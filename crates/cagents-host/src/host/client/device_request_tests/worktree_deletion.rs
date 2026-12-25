@@ -1,7 +1,10 @@
 //! A person's deletion loses only what they confirmed, however far it gets.
 use super::*;
 use crate::{
-    host::work::removal::deletion::{delete, review},
+    host::work::removal::{
+        deletion::{delete, review},
+        discards,
+    },
     terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_content::Verdict,
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Request, Review, SessionKind},
@@ -388,33 +391,112 @@ fn accept_agent(fixture: &Fixture, directory: &Path) -> crate::agent_execution::
         .agent
 }
 
+/// An agent of the fixture's worktree that a daemon stop ended, and the session
+/// it had.
+fn stopped_agent(
+    fixture: &Fixture,
+) -> (
+    crate::agent_execution::Agent,
+    crate::agent_execution::HostedSession,
+) {
+    use crate::agent_execution::HostedSession;
+    let agent = accept_agent(fixture, &fixture.worktree);
+    let mut session = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        fixture.worktree.clone(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    session.proof = Some(HostSessionProof {
+        host_session_id: HostSessionId::new("device-request-fixture"),
+        boot_id: BootId::new("device-request-boot"),
+        host_incarnation: HostIncarnation::new("an-earlier-daemon"),
+    });
+    let source = HostedSession::Chat(session);
+    let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry.bind_agent(agent.id, None, source.clone()).unwrap();
+    registry.register_agent_authority(&source).unwrap();
+    assert!(registry.stop_agent_process(&source, 2).unwrap());
+    (agent, source)
+}
+
+/// A window that predates the review never shows what keeps the worktree, so
+/// the refusal comes before it closes a session.
+#[test]
+fn an_older_windows_deletion_closes_nothing_it_cannot_finish() {
+    isolated(|fixture| {
+        let terminal = spawn(&fixture.host, &fixture.worktree).id;
+        stopped_agent(&fixture);
+        let request = remove_request(&fixture.root, true);
+        let error = process_request(&fixture.host, USER, request).unwrap_err();
+        assert!(error.message.contains("stopped agent"), "{error:?}");
+        assert!(fixture.worktree.exists() && fixture.hosts(terminal));
+        assert!(fixture.unreserved());
+    });
+}
+
+#[test]
+fn an_older_windows_deletion_closes_nothing_while_an_agent_starts() {
+    isolated(|fixture| {
+        let terminal = spawn(&fixture.host, &fixture.worktree).id;
+        accept_agent(&fixture, &fixture.worktree);
+        let request = remove_request(&fixture.root, true);
+        let error = process_request(&fixture.host, USER, request).unwrap_err();
+        assert!(error.message.contains("An agent is starting"), "{error:?}");
+        assert!(fixture.worktree.exists() && fixture.hosts(terminal));
+    });
+}
+
+/// An editor or a shell of another program is no session, so only the process
+/// table shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_older_windows_deletion_closes_nothing_while_another_program_is_there() {
+    use std::io::BufRead as _;
+    isolated(|fixture| {
+        let terminal = spawn(&fixture.host, &fixture.worktree).id;
+        // The shell stays outside, so what it runs in the worktree is not one
+        // of the worktree's own sessions. It ends with its input.
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"exec 3<&0; (cd "$1" && echo there && exec cat <&3) & wait"#,
+                "sh",
+            ])
+            .arg(&fixture.worktree)
+            .current_dir(&fixture.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "there\n");
+
+        let request = remove_request(&fixture.root, true);
+        let error = process_request(&fixture.host, USER, request.clone()).unwrap_err();
+        assert!(error.message.contains("using this worktree"), "{error:?}");
+        assert!(fixture.worktree.exists() && fixture.hosts(terminal));
+        assert!(fixture.unreserved());
+
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        process_request(&fixture.host, USER, request).unwrap();
+        assert!(!fixture.worktree.exists() && !fixture.hosts(terminal));
+    });
+}
+
 /// A daemon stop leaves its agents in place to resume. Nothing runs, but the
 /// worktree is where each would.
 #[test]
 fn a_stopped_agent_is_confirmed_and_closed_with_the_worktree() {
-    use crate::agent_execution::HostedSession;
     isolated(|fixture| {
-        let agent = accept_agent(&fixture, &fixture.worktree);
-        let mut session = crate::chat::fresh_session(
-            crate::agent::Provider::Claude,
-            TerminalId::new(),
-            fixture.worktree.clone(),
-            &crate::account::Account::system(crate::agent::Provider::Claude),
-        )
-        .unwrap();
-        session.proof = Some(HostSessionProof {
-            host_session_id: HostSessionId::new("device-request-fixture"),
-            boot_id: BootId::new("device-request-boot"),
-            host_incarnation: HostIncarnation::new("an-earlier-daemon"),
-        });
-        let source = HostedSession::Chat(session);
+        let (agent, source) = stopped_agent(&fixture);
         let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
-        {
-            let mut registry = registry.lock().unwrap();
-            registry.bind_agent(agent.id, None, source.clone()).unwrap();
-            registry.register_agent_authority(&source).unwrap();
-            assert!(registry.stop_agent_process(&source, 2).unwrap());
-        }
         let terminal = spawn(&fixture.host, &fixture.worktree).id;
 
         let review = fixture.review();
@@ -759,6 +841,64 @@ fn what_no_snapshot_keeps_is_confirmed_as_it_is_now() {
         // Without anything a snapshot could keep, none is taken.
         let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
         assert_eq!(deleted.snapshot, None);
+    });
+}
+
+/// A snapshot doesn't hold them, so whoever deletes the worktree is told, and
+/// asked again if there are more by then.
+#[test]
+fn files_undo_could_put_back_are_named_before_they_go() {
+    isolated(|fixture| {
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        let leave = |id| discards::leave(Path::new(&admin), &fixture.worktree, id);
+        let unaware = fixture.confirm(&fixture.review());
+        let store = leave("one");
+        fixture.changed(&unaware);
+        let named = fixture.review();
+        let discarded = |review: &Review| match &review.content {
+            Content::WithDiscards { discarded, .. } => discarded.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            discarded(&named),
+            "It keeps 1 discarded file, draft, which can't be put back afterwards."
+        );
+
+        let all = Capabilities::supported();
+        assert_eq!(fixture.review_offering(all), named);
+        // An app from before it is told too, as well as it can show it.
+        let older = fixture.review_offering(all.without(Capability::WorktreeDiscards));
+        assert!(matches!(older.content, Content::Inspected(_)));
+        assert_eq!(older.token(), named.token());
+        let inspection = older.inspection().unwrap();
+        assert!(inspection.ignored[0].path.contains("Undo"), "{older:?}");
+        assert_eq!(inspection.ignored_total, 1);
+
+        // More, while a session is open.
+        let session = spawn(&fixture.host, &fixture.worktree).id;
+        let confirmed = fixture.confirm(&fixture.review());
+        leave("two");
+        fixture.changed(&confirmed);
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+
+        // What can't be read keeps the worktree, and its sessions.
+        let confirmed = fixture.confirm(&fixture.review());
+        let paths = store.join("discard-two/original-paths");
+        let whole = std::fs::read(&paths).unwrap();
+        std::fs::write(&paths, "cut").unwrap();
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        for error in [refused, fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("can't be read"), "{error}");
+            assert!(error.contains("`cagents work rm --discard`"), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+        std::fs::write(&paths, whole).unwrap();
+
+        // What a snapshot can hold is saved all the same.
+        std::fs::write(fixture.worktree.join("draft"), "unsaved\n").unwrap();
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert!(deleted.snapshot.is_some());
+        assert!(!fixture.worktree.exists());
     });
 }
 

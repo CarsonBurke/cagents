@@ -282,7 +282,10 @@ fn escape_keeps_the_message_for_the_next_time() {
     let target = shown(window.app).target;
     window.update(Message::ChatUi(Action::ChooseProject(target, api)));
     assert_eq!(text(window.app), "Fix the checkout");
+    // The Escape is a press of its own, not the one that chose, again.
+    shown(window.app).composer_rests.set(None);
     press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
 
     press(&mut window, [shortcut()]);
     assert_eq!(text(window.app), "Fix the checkout");
@@ -302,6 +305,63 @@ fn escape_keeps_the_message_for_the_next_time() {
     next.restore_quick_chat(&mut unsent);
     drop(next.open_quick_chat());
     assert_eq!(text(&next), "Fix the checkout");
+}
+
+/// A clicked desktop notification opens its chat, whatever small thing is open
+/// over the window, and takes nothing the person wrote.
+#[test]
+fn a_clicked_notification_opens_its_chat_in_the_boxs_place() {
+    use crate::app::chrome_ui;
+    let clicked = |app: &Cagents, card| {
+        let session = crate::app::notification_ui::card_session(app.card_state(card).unwrap());
+        Message::NotificationUi(crate::app::notification_ui::Action::Activated(
+            crate::notifications::Target::Session(session.unwrap()),
+        ))
+    };
+    let (mut app, _, other) = in_a_chat();
+    let card = draft_chat_in(&mut app, Provider::Claude, Path::new(API));
+    drop(app.workspace.resize_viewport(1600.0));
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    write(&mut window, "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.app.workspace.focused(), Some(other));
+    assert_ne!(window.focused(), Some(origin), "the keyboard went along");
+
+    // Its own chat is in front already, so only the box closes.
+    let origin = window.app.card_keyboard_focus(other);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    assert_eq!(text(window.app), "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(origin));
+
+    // A menu makes way as well.
+    drop(window.app.update_chrome(chrome_ui::Action::ToggleNewTab));
+    assert!(window.app.chrome_ui.is_open());
+    let click = clicked(window.app, card);
+    window.update(click);
+    assert!(!window.app.chrome_ui.is_open());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+
+    // A rename is something being written: the chat waits, and the click is
+    // answered.
+    drop(window.app.update_chrome(chrome_ui::Action::Rename(card)));
+    assert!(window.app.chrome_ui.is_renaming());
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(window.app.chrome_ui.is_renaming());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+    assert_eq!(
+        window.app.notices.recent().next().unwrap().notice.message,
+        "Finish what is open in this window, and what you clicked opens."
+    );
 }
 
 #[test]

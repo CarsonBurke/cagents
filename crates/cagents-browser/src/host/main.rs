@@ -102,24 +102,45 @@ fn main() -> ExitCode {
     devtools::take_pipe();
     match run(&args, &mut app, &channel) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("cagents-browser: {message}");
+        Err(why) => {
             // Before Ready, the UI shows this as why the browser didn't start.
-            let failed = wire::Event::Failed {
-                pane: None,
-                message,
+            let event = match why {
+                NotStarted::ProfileInUse => {
+                    eprintln!("cagents-browser: another browser host runs with this profile");
+                    wire::Event::ProfileInUse
+                }
+                NotStarted::Failed(message) => {
+                    eprintln!("cagents-browser: {message}");
+                    wire::Event::Failed {
+                        pane: None,
+                        message,
+                    }
+                }
             };
-            let _ = channel.send(&failed.bounded(), &[]);
+            let _ = channel.send(&event.bounded(), &[]);
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String> {
+/// Why the host never served the UI.
+enum NotStarted {
+    /// Another host runs with the profile, and Chromium handed over to it.
+    ProfileInUse,
+    Failed(String),
+}
+
+impl From<String> for NotStarted {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), NotStarted> {
     let runtime = runtime_directory();
     let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
         .map(PathBuf::from)
-        .ok_or("CAGENTS_BROWSER_PROFILE is unset")?;
+        .ok_or_else(|| "CAGENTS_BROWSER_PROFILE is unset".to_owned())?;
     create_private_directory(&profile)
         .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -134,7 +155,8 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
             return Err(format!(
                 "page previews need Chromium's sandbox, which can't run here: {}",
                 why.describe()
-            ));
+            )
+            .into());
         }
         None
     } else {
@@ -180,7 +202,14 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
         std::ptr::null_mut(),
     ) != 1
     {
-        return Err("CEF failed to initialize; see cef.log in the profile".into());
+        const PROFILE_IN_USE: i32 =
+            sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32;
+        return Err(match get_exit_code() {
+            PROFILE_IN_USE => NotStarted::ProfileInUse,
+            code => NotStarted::Failed(format!(
+                "CEF failed to initialize (code {code}); see cef.log in the profile"
+            )),
+        });
     }
     if snapshots {
         snapshot::start()?;
@@ -190,6 +219,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
             None => wire::Sandbox::On,
             Some(why) => wire::Sandbox::Off { why, notify },
         });
+    }
+    if !snapshots {
+        // Those of an earlier run that ended without clearing them.
+        host::clear_exceptions();
     }
     let writer = host::start(channel.clone());
     let requests = channel.clone();

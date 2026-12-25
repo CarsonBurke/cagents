@@ -61,8 +61,10 @@ impl Action {
             Self::Quote(..) | Self::QuoteWords(..) => "nothing was quoted",
             Self::Interrupt(_) => "nothing was stopped",
             Self::TakeBackQueued(..) | Self::TakeBackAllQueued(_) => "nothing was taken back",
-            Self::RemoveQueued(..) => "the message wasn't removed",
-            Self::SendQueuedNow(_) => "the waiting messages weren't sent",
+            Self::RemoveQueued(..) | Self::RemoveWaitingWork(..) => "the message wasn't removed",
+            Self::SendQueuedNow(_) | Self::SendQueueByKey(..) => {
+                "the waiting messages weren't sent"
+            }
             Self::Answer(_) | Self::RefuseRequest(..) | Self::AskForChangesWithDraft(_) => {
                 "your answer wasn't sent"
             }
@@ -324,7 +326,9 @@ impl Cagents {
                 .iter()
                 .any(|request| &request.id == request_id)
         {
-            return Some(format!("{provider} no longer waits for that answer."));
+            return Some(format!(
+                "{provider} no longer waits on that prompt. Nothing was answered. Read what it asks now."
+            ));
         } else {
             return None;
         };
@@ -533,6 +537,23 @@ mod tests {
         assert!(chat_runtime(&app, card).commands.is_idle());
     }
 
+    /// An answer to a prompt the chat no longer shows isn't sent, and says so.
+    #[test]
+    fn an_answer_to_a_prompt_that_has_gone_is_not_sent() {
+        let (mut app, card, target) = live_app_for(Provider::Codex, Some("answered"));
+        let answer = Command::Answer {
+            request_id: "gone".into(),
+            action: "accept".into(),
+            answers: Vec::new(),
+        };
+        drop(app.chat_send(target, answer, false));
+        assert_eq!(
+            note(&app, card),
+            "Codex no longer waits on that prompt. Nothing was answered. Read what it asks now."
+        );
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
+
     /// Pressed again while the first is on its way, a command is not refused.
     #[test]
     fn a_command_already_on_its_way_is_not_refused() {
@@ -586,6 +607,32 @@ mod tests {
             chat_runtime(&app, card).error.as_deref(),
             Some(chat::failure::COMMAND_UNACKNOWLEDGED)
         );
+    }
+
+    /// A rule refused while Claude was still starting stays as it was typed,
+    /// and adding it again sends it again.
+    #[test]
+    fn a_refused_rule_stays_typed_and_can_be_added_again() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("starting"));
+        let rule = "Bash(npm test)";
+        drop(app.handle_chat_ui(Action::PermissionRuleText(target, rule.into())));
+        let add = || {
+            Action::PermissionSetting(
+                target,
+                chat::PermissionSettingsUpdate::AddRule {
+                    behavior: chat::PermissionBehavior::Deny,
+                    rule: rule.into(),
+                },
+            )
+        };
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(add()));
+            assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+            settle(&mut app, card, Err("Claude is still starting".into()));
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.commands.awaiting_permissions());
+            assert_eq!(runtime.permissions_form.rule, rule);
+        }
     }
 
     /// Codex says nothing of a turn it was told to stop, so the chat does,
@@ -643,6 +690,102 @@ mod tests {
             snapshot.turn_generation = 4;
         });
         assert_ne!(status(&app), chat::TURN_STOPPING);
+    }
+
+    /// A turn that goes on past its Stop says so once, and what is left to
+    /// try, until Stop is pressed again or the turn ends.
+    #[test]
+    fn a_stop_that_ends_nothing_says_so_and_what_is_left_to_try() {
+        let (mut app, card, target) = live_app_for(Provider::Antigravity, Some("overdue"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 4;
+        });
+        let press = |app: &mut Cagents| {
+            drop(app.handle_chat_ui(Action::Interrupt(target)));
+            chat_runtime(app, card).stop_pressed_at().unwrap()
+        };
+        let wait = |app: &mut Cagents, pressed| {
+            drop(app.handle_chat_ui(Action::StopOverdue(target, pressed)));
+        };
+        let status = |app: &Cagents| chat_runtime(app, card).conversation_status(false).1;
+        let ends = "Antigravity hasn't stopped yet · End chat in the tab's menu ends it";
+
+        // While the Stop is on its way, pressing it again does nothing.
+        let first = press(&mut app);
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, first);
+        assert_eq!(status(&app), ends);
+        settle(&mut app, card, Ok(()));
+        let again =
+            "Antigravity hasn't stopped yet · Press Stop again, or End chat in the tab's menu";
+        assert_eq!(status(&app), again);
+        assert_eq!(
+            chat_runtime(&app, card)
+                .closing_activity(false, None)
+                .map(|(_, label)| label)
+                .as_deref(),
+            Some(again)
+        );
+        assert_eq!(
+            chat_runtime(&app, card).own_conversation_status().1,
+            chat::TURN_STOPPING
+        );
+        // A draft takes the button's place.
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("typed since"));
+        assert_eq!(status(&app), again.replace("Press Stop", "Press Esc"));
+
+        // Another Stop gets its own time, which the first one's end leaves be.
+        let second = press(&mut app);
+        settle(&mut app, card, Ok(()));
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, first);
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, second);
+        assert_eq!(status(&app), ends);
+
+        // Nothing of it outlasts the turn, whichever number the next has.
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+        assert!(!status(&app).contains("hasn't stopped"));
+        wait(&mut app, second);
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+        assert!(!status(&app).contains("hasn't stopped"));
+    }
+
+    /// Claude Code is sent no Stop after one it accepted, so another is not
+    /// suggested.
+    #[test]
+    fn a_stop_claude_accepted_offers_only_to_end_the_chat() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("accepted"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 4;
+        });
+        drop(app.handle_chat_ui(Action::Interrupt(target)));
+        let pressed = chat_runtime(&app, card).stop_pressed_at().unwrap();
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail = chat::TURN_STOPPING.into();
+        });
+        drop(app.handle_chat_ui(Action::StopOverdue(target, pressed)));
+        assert_eq!(
+            chat_runtime(&app, card).conversation_status(false).1,
+            "Claude Code hasn't stopped yet · End chat in the tab's menu ends it"
+        );
     }
 
     /// What was said of a waiting message is still there once more has been

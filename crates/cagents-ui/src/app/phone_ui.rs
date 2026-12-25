@@ -15,7 +15,7 @@ use super::*;
 use cagents::device::DeviceId;
 use cagents::mobile::{
     access::{Ability, Allowed, Claim},
-    introductions::{self, Introductions, Left, Offer, Withdrawal},
+    introductions::{self, Introductions, Left, LetsIn, Offer, Present, Unsettled, Withdrawal},
     pairing::{self, Added, AuthorizedKeys, Outcome, Progress},
     phones,
 };
@@ -29,9 +29,11 @@ use std::{
 const OPEN_PROBE: Duration = Duration::from_secs(2);
 /// How often the popover rereads addresses, Tailscale and sshd while open.
 const NETWORK_PROBE: Duration = Duration::from_secs(10);
-/// How often devices that couldn't be told a phone was removed are asked
-/// again while the popover is open.
+/// How often devices that couldn't be told a phone was removed, or let in
+/// again, are asked again while the popover is open.
 const WITHDRAW_AGAIN: Duration = Duration::from_secs(60);
+/// How often they are otherwise, from when cagents starts.
+const WITHDRAW_AGAIN_CLOSED: Duration = Duration::from_secs(10 * 60);
 /// The popover's content width.
 const WIDTH: f32 = 312.0;
 /// The connection details' label column, wide enough for "Tailscale".
@@ -54,6 +56,22 @@ fn allow_id(fingerprint: &str) -> widget::Id {
 
 fn reach_id(fingerprint: &str) -> widget::Id {
     widget::Id::new(format!("phone.reach/{fingerprint}"))
+}
+
+fn decline_id() -> widget::Id {
+    widget::Id::new("phone.decline")
+}
+
+fn pair_id() -> widget::Id {
+    widget::Id::new("phone.pair")
+}
+
+fn details_id() -> widget::Id {
+    widget::Id::new("phone.details")
+}
+
+fn forget_id(left: &Left) -> widget::Id {
+    widget::Id::new(format!("phone.forget.{}.{}", left.id, left.phone))
 }
 
 fn cancel_id() -> widget::Id {
@@ -85,7 +103,8 @@ pub enum Action {
     Decline,
     Cancel,
     Finished(Result<Option<String>, String>),
-    /// A phone was allowed here, and is to be let in on devices too.
+    /// A phone was paired here, and is to be let in on these devices too, and
+    /// on no others.
     Allowed(Option<String>, Reaching),
     /// A phone was removed here, and is to be from the devices it was let
     /// in on.
@@ -95,9 +114,17 @@ pub enum Action {
     /// The devices were asked to let a phone in, with what to say of those
     /// that didn't.
     Reached(Reaching, Vec<String>),
-    /// Devices were asked to remove phones.
+    /// Asks the devices that haven't confirmed what was chosen for a phone, if
+    /// there are any.
+    AskDevices,
+    /// They were asked.
     Withdrawn(Withdrawal),
-    /// Stops asking a device to remove a phone.
+    /// Asks before [`Self::Forget`] stops asking a device to remove a phone.
+    AskForget(Left),
+    /// Allows a phone on a device what it may do here, as the person does who
+    /// is shown what it may do there: that state is the offer's.
+    AllowThere(Left, Offer),
+    /// Stops asking a device about a phone.
     Forget(Left),
     Forgotten(Result<(), String>),
     /// Asks about a paired phone, by its key's fingerprint.
@@ -186,6 +213,26 @@ fn connect_question(name: &str) -> String {
     format!("Allow “{name}” to connect?")
 }
 
+/// What is asked before a device is no longer told to remove a phone, and what
+/// that leaves as it is.
+fn forget_question(left: &Left) -> String {
+    let Left {
+        phone_name, device, ..
+    } = left;
+    format!(
+        "Forget {phone_name} on {device}? It may still be able to connect there, and cagents \
+         will stop asking {device} to remove it."
+    )
+}
+
+/// What a paired phone `allowed` this gets on a device it is let in on: no
+/// more than it may do here, nor than a phone paired there is allowed.
+fn reach_allows(allowed: Option<&Allowed>) -> String {
+    let asked = Allowed::asked();
+    let there = allowed.map_or_else(|| asked.clone(), |allowed| allowed.both(&asked));
+    format!("There, it will be able to {}.", can(&there))
+}
+
 /// What the person is asked before a phone `allowed` this gets all of
 /// [`Allowed::asked`]: everything it doesn't have yet, so the question never
 /// names less than its answer gives.
@@ -219,6 +266,44 @@ fn allows() -> String {
         "It will be able to {}. You can remove it here at any time.",
         can(&Allowed::asked())
     )
+}
+
+const CHECK_KEY: &str = "Check that your phone shows this key:";
+
+/// What is asked of the phone that made `request`, all of it, as a screen
+/// reader hears it: what the answer gives, and the key that tells the phone
+/// from another of its name.
+fn connect_question_said(request: &pairing::Request) -> String {
+    format!(
+        "{} {} {CHECK_KEY} {}.",
+        connect_question(&request.name),
+        allows(),
+        request.key.fingerprint()
+    )
+}
+
+/// What is said in place of the devices while they can't be read, before why.
+const CANNOT_PAIR: &str = "The phone can't be paired now.";
+
+/// What unticking does where a device lets the phone in already.
+const UNTICK: &str = "Untick a device to remove the phone there, as soon as it can be reached.";
+
+/// Each device a question about `phone` offers, whether it is ticked, and
+/// whether it lets the phone in now, for the question's answers to say when
+/// the keyboard comes to them: the ticks come before them.
+fn ticks_said(offered: &[(Offer, bool)], phone: &str, introductions: &Introductions) -> String {
+    let ticks: Vec<_> = offered
+        .iter()
+        .map(|(offer, on)| {
+            let name = &offer.device.name;
+            let ticked = if *on { "ticked" } else { "not ticked" };
+            match introductions.lets_in(phone, offer.id).map(now) {
+                Some(now) => format!("{name}, {now}, {ticked}"),
+                None => format!("{name}, {ticked}"),
+            }
+        })
+        .collect();
+    ticks.join("; ")
 }
 
 /// Of a phone in `authorized_keys` that nobody allowed, whose name is only
@@ -263,22 +348,38 @@ pub(super) struct State {
     busy: bool,
     /// The fingerprint of the phone a question is open about.
     asking: Option<(String, Question)>,
+    /// The device a question is open about, on forgetting a phone it may
+    /// still let in. Never with `asking`.
+    forgetting: Option<Left>,
     /// The devices the open question offers, and whether each is ticked.
     offered: Vec<(Offer, bool)>,
     /// The phones being let in on devices now.
     reaching: Vec<Reaching>,
-    /// Devices are being asked to remove phones.
+    /// Devices are being asked again about phones.
     withdrawing: bool,
     /// When they last were; `None` to ask again at once.
     withdrawn_at: Option<Instant>,
-    /// Why devices haven't removed a phone.
+    /// Why devices haven't confirmed what was chosen for a phone.
     withheld: Vec<(Left, String)>,
+    /// What devices answered, since the popover opened, that a phone may do
+    /// there, which is less than was chosen for it.
+    less: Vec<(Left, Present)>,
     notice: Option<Result<String, String>>,
     /// The phone just allowed, until it connects with its own key.
     joining: Option<String>,
     /// Whether the connection details are shown, once the person chose;
     /// until then they show only while something keeps a phone out.
     details: Option<bool>,
+}
+
+/// When to ask devices again, whether or not the popover is open.
+fn devices_due() -> impl cosmic::iced::futures::Stream<Item = Action> {
+    cosmic::iced::futures::stream::unfold(true, |first| async move {
+        if !first {
+            tokio::time::sleep(WITHDRAW_AGAIN_CLOSED).await;
+        }
+        Some((Action::AskDevices, false))
+    })
 }
 
 /// Every device `offers` names, ticked.
@@ -351,7 +452,8 @@ impl Cagents {
         } else {
             Subscription::none()
         };
-        Subscription::batch([connections, tick])
+        let devices = Subscription::run(devices_due).map(Message::Phone);
+        Subscription::batch([connections, tick, devices])
     }
 
     fn phone_probe(&mut self, force: bool) -> Task<Message> {
@@ -374,12 +476,15 @@ impl Cagents {
             },
             |status| Action::Probed(Box::new(status)),
             |error| host::Status {
-                phones: Err(error),
+                phones: Err(error.clone()),
                 unknown: None,
                 unwritable: None,
                 connections: Vec::new(),
                 network: None,
-                devices: devices::Devices::default(),
+                devices: devices::Devices {
+                    unreadable: Some(error),
+                    ..Default::default()
+                },
             },
         )
     }
@@ -395,7 +500,86 @@ impl Cagents {
         )
     }
 
-    /// Asks devices that may still let in a phone removed here to remove it.
+    /// The keyboard after an answer that came while the popover was open took
+    /// away the control it was on: `question`, where the answer asks one, and
+    /// one that changes no phone otherwise. Whatever has the keyboard keeps it,
+    /// and so does a reader who clicked, or whom the popover came to by itself.
+    fn keep_phone_keyboard(&self, question: Option<widget::Id>) -> Task<Message> {
+        if !self.phone_popover_open()
+            || self.chrome_ui.popup_opened_itself()
+            || self.modal_is_open()
+            || crate::interaction::pointer_pressed_last()
+        {
+            return Task::none();
+        }
+        let focus = match question {
+            Some(control) => workspace_widget::focus_if_unheld(control),
+            // A code, or why it ended: its first control puts it away.
+            None if self.phone_ui.pairing.is_some() => {
+                let opener = chrome_ui::Popup::Phone.opener();
+                crate::ui_controls::keep_keyboard(opener.clone(), opener)
+            }
+            None => workspace_widget::focus_if_unheld(self.phone_resting_control()),
+        };
+        focus.map(cosmic::Action::App)
+    }
+
+    /// Puts the keyboard in the popover the person opened, where a second
+    /// press of the key that opened it changes no phone.
+    pub(super) fn enter_phone_popover(&self) -> Task<Message> {
+        let state = &self.phone_ui;
+        let listed = state.status.as_ref().is_some_and(|status| {
+            !status.devices.left.is_empty()
+                || status
+                    .phones
+                    .as_ref()
+                    .is_ok_and(|phones| !phones.is_empty())
+        });
+        let control = match &state.pairing {
+            Some(pairing)
+                if !pairing.ending && matches!(pairing.progress, Progress::Requested(_)) =>
+            {
+                decline_id()
+            }
+            None if listed => self.phone_resting_control(),
+            // A code or how it ended, whose first control puts it away; or
+            // nothing but "Pair a phone".
+            _ => {
+                return crate::ui_controls::focus_within(
+                    chrome_ui::Popup::Phone
+                        .focus_scope()
+                        .expect("the phone popover has a scope"),
+                    crate::ui_controls::FocusStep::First,
+                );
+            }
+        };
+        iced::widget::operation::focus(control).map(cosmic::Action::App)
+    }
+
+    /// Where the keyboard waits as the popover opens, and once an answer has
+    /// gone with its controls. The popover's first control can be a phone's
+    /// Remove or a device's Forget.
+    fn phone_resting_control(&self) -> widget::Id {
+        let details = self
+            .phone_ui
+            .status
+            .as_ref()
+            .is_some_and(|status| status.network.is_some());
+        if details {
+            details_id()
+        } else {
+            chrome_ui::Popup::Phone.opener()
+        }
+    }
+
+    /// The keyboard after a press that took away its own control, unless it
+    /// was the pointer's.
+    fn leave_phone_control(&self) -> Task<Message> {
+        crate::ui_controls::return_focus(self.phone_resting_control()).map(cosmic::Action::App)
+    }
+
+    /// Asks the devices that haven't confirmed what the person last chose for
+    /// a phone.
     fn withdraw_from_devices(&mut self) -> Task<Message> {
         let state = &mut self.phone_ui;
         if state.withdrawing {
@@ -410,6 +594,18 @@ impl Cagents {
         })
     }
 
+    /// As [`Self::withdraw_from_devices`], unless they were just asked.
+    fn ask_devices_again(&mut self) -> Task<Message> {
+        let state = &self.phone_ui;
+        let just_asked = state
+            .withdrawn_at
+            .is_some_and(|at| at.elapsed() < WITHDRAW_AGAIN);
+        if state.withdrawing || just_asked {
+            return Task::none();
+        }
+        self.withdraw_from_devices()
+    }
+
     pub(super) fn update_phone(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Menu(open) => {
@@ -422,8 +618,12 @@ impl Cagents {
                     self.reconcile_phone_popover();
                     return Task::batch([opened, self.phone_probe(true)]);
                 }
+                let left = !open && self.phone_popover_open();
                 self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
                 self.reconcile_phone_popover();
+                if left {
+                    return self.leave_popup(None, chrome_ui::Popup::Phone.opener());
+                }
                 Task::none()
             }
             Action::Tick => {
@@ -477,31 +677,32 @@ impl Cagents {
                     state.joining = None;
                 }
                 state.status = Some(host::Status { network, ..*status });
+                state.choices_read();
+                // The device asked about has removed the phone since.
+                let removed_meanwhile = state.forgetting.as_ref().is_some_and(|left| {
+                    state
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| !status.devices.left.contains(left))
+                });
+                if removed_meanwhile {
+                    state.forgetting = None;
+                }
                 let still_allowed = state
                     .status
                     .as_ref()
                     .is_some_and(|status| !status.devices.left.is_empty());
-                let again = if still_allowed
-                    && !state.withdrawing
-                    && state
-                        .withdrawn_at
-                        .is_none_or(|at| at.elapsed() >= WITHDRAW_AGAIN)
-                {
-                    self.withdraw_from_devices()
+                let again = if still_allowed {
+                    self.ask_devices_again()
                 } else {
                     Task::none()
                 };
                 if first_shown && self.phone_popover_open() && !self.chrome_ui.popup_opened_itself()
                 {
-                    return Task::batch([
-                        again,
-                        crate::ui_controls::focus_within(
-                            chrome_ui::Popup::Phone
-                                .focus_scope()
-                                .expect("the phone popover has a scope"),
-                            crate::ui_controls::FocusStep::First,
-                        ),
-                    ]);
+                    return Task::batch([again, self.enter_phone_popover()]);
+                }
+                if removed_meanwhile {
+                    return Task::batch([again, self.keep_phone_keyboard(None)]);
                 }
                 again
             }
@@ -527,6 +728,7 @@ impl Cagents {
                 self.phone_ui.notice = None;
                 self.phone_ui.joining = None;
                 self.phone_ui.asking = None;
+                self.phone_ui.forgetting = None;
                 blocking(
                     move || {
                         let keys = AuthorizedKeys::of_user().map_err(|error| error.to_string())?;
@@ -564,7 +766,7 @@ impl Cagents {
                             Some(Err(format!("Couldn't start pairing. {error}")));
                     }
                 }
-                Task::none()
+                self.keep_phone_keyboard(None)
             }
             Action::Progressed(started, progress) => {
                 let Some(pairing) = self
@@ -611,15 +813,6 @@ impl Cagents {
                     progress,
                     Progress::Withdrawn | Progress::Unanswered | Progress::Expired
                 );
-                if arrived && let Progress::Requested(request) = &progress {
-                    self.phone_ui.offered = all_ticked(
-                        self.phone_ui
-                            .status
-                            .as_ref()
-                            .map(|status| status.devices.offers(&request.key))
-                            .unwrap_or_default(),
-                    );
-                }
                 pairing.progress = progress;
                 let mut tasks = Vec::new();
                 if over {
@@ -636,6 +829,9 @@ impl Cagents {
                         Err,
                     ));
                 }
+                if arrived {
+                    self.phone_ui.offered = self.phone_ui.choices_at_first();
+                }
                 if over && !self.phone_popover_open() {
                     // Nobody is looking: put it away, rather than leave the
                     // status bar saying a phone is pairing.
@@ -651,16 +847,23 @@ impl Cagents {
                     self.reconcile_phone_popover();
                     tasks.push(self.phone_probe(true));
                 }
+                if arrived || over {
+                    // On "Don't allow": a key that was on its way to the code
+                    // must not let a phone in.
+                    tasks.push(self.keep_phone_keyboard(arrived.then(decline_id)));
+                }
                 Task::batch(tasks)
             }
             Action::Allow => {
+                // What isn't ticked is taken away, so it has to be listed.
+                let listed = self.phone_ui.choices().is_some();
                 let Some(pairing) = &mut self.phone_ui.pairing else {
                     return Task::none();
                 };
                 let Progress::Requested(request) = pairing.progress.clone() else {
                     return Task::none();
                 };
-                if self.phone_ui.busy || pairing.ending {
+                if self.phone_ui.busy || pairing.ending || !listed {
                     return Task::none();
                 }
                 self.phone_ui.busy = true;
@@ -672,6 +875,7 @@ impl Cagents {
                     name: request.name.clone(),
                     devices: ticked(&self.phone_ui.offered),
                 };
+                let chosen: Vec<_> = reaching.devices.iter().map(|offer| offer.id).collect();
                 blocking(
                     move || {
                         let result = pairing::installed_cli()
@@ -680,14 +884,20 @@ impl Cagents {
                             .and_then(|command| {
                                 let phone = request.key.fingerprint();
                                 let introduced = introductions::path();
-                                introductions::on_its_own(introduced.as_deref(), &phone, || {
-                                    phones::pair(
-                                        &mut host::daemon()?,
-                                        &phone,
-                                        &Allowed::asked(),
-                                        || started.session.allow(&request, &command),
-                                    )
-                                })
+                                let keys =
+                                    AuthorizedKeys::of_user().map_err(|error| error.to_string())?;
+                                introductions::on_its_own(
+                                    introduced.as_deref(),
+                                    host::daemon()?,
+                                    &keys,
+                                    &phone,
+                                    Some(&chosen),
+                                    |mut daemon| {
+                                        phones::pair(&mut daemon, &phone, &Allowed::asked(), || {
+                                            started.session.allow(&request, &command)
+                                        })
+                                    },
+                                )
                             });
                         match result {
                             Ok(Added::Added) => Ok(Some(format!(
@@ -708,10 +918,8 @@ impl Cagents {
                         }
                     },
                     move |result| match result {
-                        Ok(message) if !reaching.devices.is_empty() => {
-                            Action::Allowed(message, reaching)
-                        }
-                        result => Action::Finished(result),
+                        Ok(message) => Action::Allowed(message, reaching),
+                        Err(error) => Action::Finished(Err(error)),
                     },
                     Err,
                 )
@@ -724,7 +932,7 @@ impl Cagents {
                 if pairing.ending {
                     // Already ended on its own: just put it away.
                     self.phone_ui.pairing = None;
-                    return Task::none();
+                    return self.leave_phone_control();
                 }
                 if self.phone_ui.busy {
                     return Task::none();
@@ -759,15 +967,23 @@ impl Cagents {
                 self.phone_ui.busy = false;
                 self.phone_ui.pairing = None;
                 self.phone_ui.asking = None;
+                self.phone_ui.forgetting = None;
                 self.phone_ui.notice = match result {
                     Ok(message) => message.map(Ok),
                     Err(error) => Some(Err(error)),
                 };
-                self.phone_probe(true)
+                let keyboard = self.keep_phone_keyboard(None);
+                Task::batch([keyboard, self.phone_probe(true)])
             }
             Action::Allowed(message, reaching) => {
-                let finished = self.update_phone(Action::Finished(Ok(message)));
-                Task::batch([finished, self.reach_devices(reaching)])
+                let mut tasks = vec![
+                    self.update_phone(Action::Finished(Ok(message))),
+                    self.withdraw_from_devices(),
+                ];
+                if !reaching.devices.is_empty() {
+                    tasks.push(self.reach_devices(reaching));
+                }
+                Task::batch(tasks)
             }
             Action::Removed(message) => {
                 let finished = self.update_phone(Action::Finished(Ok(message)));
@@ -790,6 +1006,8 @@ impl Cagents {
                     state.reaching.remove(done);
                 }
                 if !failures.is_empty() {
+                    // Those that may allow something else are asked what.
+                    state.withdrawn_at = None;
                     // Kept for the next opening if nobody is looking.
                     state.notice = Some(Err(failures.join("\n")));
                 } else if state.showing && !matches!(state.notice, Some(Err(_))) {
@@ -801,7 +1019,13 @@ impl Cagents {
                 }
                 self.phone_probe(true)
             }
-            Action::Withdrawn(Withdrawal { left, separate }) => {
+            Action::AskDevices => self.ask_devices_again(),
+            Action::Withdrawn(Withdrawal {
+                left,
+                separate,
+                less,
+            }) => {
+                let open = self.phone_popover_open();
                 let state = &mut self.phone_ui;
                 state.withheld = left;
                 state.withdrawing = false;
@@ -811,14 +1035,43 @@ impl Cagents {
                 if state.withdrawn_at.is_none() {
                     return self.withdraw_from_devices();
                 }
-                state.withdrawn_at = Some(Instant::now());
-                self.phone_probe(true)
+                // What a phone may do elsewhere is shown only as just answered.
+                state.withdrawn_at = (open || less.is_empty()).then(Instant::now);
+                state.less = if open { less } else { Vec::new() };
+                // A row's answers move as Allow comes or goes beside them.
+                let keyboard = self.keep_phone_keyboard(None);
+                // Opening the popover reads it all again anyway.
+                Task::batch([keyboard, self.phone_probe(open)])
+            }
+            Action::AllowThere(left, offer) => {
+                self.phone_ui.less.retain(|(other, _)| *other != left);
+                self.phone_ui.notice = None;
+                Task::batch([
+                    self.leave_phone_control(),
+                    self.reach_devices(Reaching {
+                        phone: left.phone,
+                        name: left.phone_name,
+                        devices: vec![offer],
+                    }),
+                ])
+            }
+            Action::AskForget(left) => {
+                self.phone_ui.asking = None;
+                self.phone_ui.forgetting = Some(left);
+                self.phone_ui.notice = None;
+                // As for a phone's question: Enter pressed twice from the
+                // list changes nothing.
+                iced::widget::operation::focus(cancel_id()).map(cosmic::Action::App)
             }
             Action::Forget(left) => {
+                self.phone_ui.forgetting = None;
                 if let Some(status) = &mut self.phone_ui.status {
                     status.devices.left.retain(|other| *other != left);
                 }
-                blocking(move || devices::forget(&left), Action::Forgotten, Err)
+                Task::batch([
+                    self.leave_phone_control(),
+                    blocking(move || devices::forget(&left), Action::Forgotten, Err),
+                ])
             }
             Action::Forgotten(result) => {
                 if let Err(error) = result {
@@ -831,6 +1084,7 @@ impl Cagents {
                     self.phone_ui.offered = all_ticked(self.phone_ui.offers(&fingerprint));
                 }
                 self.phone_ui.asking = Some((fingerprint, question));
+                self.phone_ui.forgetting = None;
                 self.phone_ui.notice = None;
                 // Enter pressed twice from the list changes nothing: both
                 // answers give or take a phone's access to this computer.
@@ -841,6 +1095,10 @@ impl Cagents {
                 Task::none()
             }
             Action::CancelQuestion => {
+                if let Some(left) = self.phone_ui.forgetting.take() {
+                    return iced::widget::operation::focus(forget_id(&left))
+                        .map(cosmic::Action::App);
+                }
                 let Some((fingerprint, question)) = self.phone_ui.asking.take() else {
                     return Task::none();
                 };
@@ -858,7 +1116,7 @@ impl Cagents {
                 });
                 let Some((phone, question)) = asked else {
                     self.phone_ui.asking = None;
-                    return Task::none();
+                    return self.leave_phone_control();
                 };
                 if self.phone_ui.busy {
                     return Task::none();
@@ -887,10 +1145,13 @@ impl Cagents {
                                 let introduced = introductions::path();
                                 introductions::on_its_own(
                                     introduced.as_deref(),
+                                    host::daemon()?,
+                                    &keys,
                                     &fingerprint,
-                                    || {
+                                    None,
+                                    |mut daemon| {
                                         phones::allow_paired(
-                                            &mut host::daemon()?,
+                                            &mut daemon,
                                             &keys,
                                             &phone,
                                             &Allowed::asked(),
@@ -913,11 +1174,14 @@ impl Cagents {
                             return Task::none();
                         }
                         self.phone_ui.asking = None;
-                        self.reach_devices(Reaching {
-                            phone: fingerprint,
-                            name: phone.name,
-                            devices,
-                        })
+                        Task::batch([
+                            self.leave_phone_control(),
+                            self.reach_devices(Reaching {
+                                phone: fingerprint,
+                                name: phone.name,
+                                devices,
+                            }),
+                        ])
                     }
                 }
             }
@@ -935,6 +1199,11 @@ impl Cagents {
             return;
         }
         self.phone_ui.asking = None;
+        self.phone_ui.forgetting = None;
+        if !self.phone_ui.less.is_empty() {
+            self.phone_ui.less.clear();
+            self.phone_ui.withdrawn_at = None;
+        }
         // The next opening shows details again only if they matter.
         self.phone_ui.details = None;
         if self
@@ -1029,7 +1298,7 @@ impl Cagents {
         }
         let blocker = pairing_blocker(status);
         match &state.pairing {
-            Some(pairing) => rows.push(inset(self.phone_pairing(pairing)).into()),
+            Some(pairing) => rows.push(inset(self.phone_pairing(pairing, status)).into()),
             None => {
                 let paired = status
                     .phones
@@ -1043,6 +1312,7 @@ impl Cagents {
                     rows.push(
                         crate::ui_controls::list_row(Some(Icon::Plus), "Pair another phone…")
                             .dense()
+                            .id(pair_id())
                             .on_press_maybe(enabled.then_some(Message::Phone(Action::Pair)))
                             .into(),
                     );
@@ -1050,6 +1320,7 @@ impl Cagents {
                     rows.push(
                         inset(
                             crate::ui_controls::button::primary("Pair a phone")
+                                .id(pair_id())
                                 .width(Length::Fill)
                                 .on_press_maybe(enabled.then_some(Message::Phone(Action::Pair))),
                         )
@@ -1070,6 +1341,18 @@ impl Cagents {
                 }
             }
         }
+        let progress = state.pairing.as_ref().map(|pairing| &pairing.progress);
+        if blocker.is_none()
+            && let Some(caution) = pairing_caution(status, progress)
+        {
+            rows.push(
+                inset(
+                    design::caption(caution)
+                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                )
+                .into(),
+            );
+        }
         if let Some(network) = &status.network {
             // Details are for when something is wrong, or for whoever asks.
             let shown = state.details.unwrap_or_else(|| unreachable(network));
@@ -1084,6 +1367,7 @@ impl Cagents {
                     "Connection details",
                 )
                 .dense()
+                .id(details_id())
                 .trailing(reach(network))
                 .name(if shown {
                     "Hide connection details"
@@ -1100,36 +1384,84 @@ impl Cagents {
         column(rows)
     }
 
-    /// The question of a phone that wants to connect, while the popover that
-    /// opened by itself to ask it leaves the keyboard elsewhere: what a screen
-    /// reader would otherwise not know is there.
-    pub(super) fn phone_question_that_came(&self) -> Option<String> {
-        if !self.phone_popover_open() || !self.chrome_ui.popup_opened_itself() {
-            return None;
-        }
-        match self.phone_ui.pairing.as_ref()? {
-            Pairing {
-                progress: Progress::Requested(request),
-                ending: false,
-                ..
-            } => Some(format!(
-                "{} Answer in Phone.",
-                connect_question(&request.name)
-            )),
+    /// A phone's question while it waits for an answer, in short, and where to
+    /// answer: a screen reader hears it wherever the person is, whether or not
+    /// the popover could open. The answers say all that is asked as the
+    /// keyboard comes to them.
+    pub(super) fn phone_asks(&self) -> Option<String> {
+        let pairing = self.phone_ui.pairing.as_ref()?;
+        match &pairing.progress {
+            // Without the status bar there is no Phone to answer in.
+            Progress::Requested(request) if !pairing.ending && self.settings.show_status_bar => {
+                Some(format!(
+                    "{} Answer in Phone.",
+                    connect_question(&request.name)
+                ))
+            }
             _ => None,
         }
     }
 
-    fn phone_pairing<'a>(&'a self, pairing: &'a Pairing) -> Element<'a, Message> {
+    /// What the popover comes to say with nothing pressed, or some time after
+    /// it was: a screen reader hears it wherever the keyboard is. The
+    /// countdown beneath the code isn't in it, nor what is still under way.
+    pub(super) fn phone_said(&self) -> Option<String> {
+        if let Some(asks) = self.phone_asks() {
+            return Some(asks);
+        }
+        if !self.phone_popover_open() {
+            return None;
+        }
+        let state = &self.phone_ui;
+        let Some(pairing) = &state.pairing else {
+            // Not drawn until the first probe answers.
+            state.status.as_ref()?;
+            return match state.notice.as_ref()? {
+                Ok(message) | Err(message) => Some(message.clone()),
+            };
+        };
+        match &pairing.progress {
+            // Answered or cancelled, and on its way out.
+            Progress::Requested(_) | Progress::Waiting if pairing.ending && state.busy => None,
+            Progress::Waiting => Some(SCAN.to_owned()),
+            over => Some(ended(over)),
+        }
+    }
+
+    fn phone_pairing<'a>(
+        &'a self,
+        pairing: &'a Pairing,
+        status: &'a host::Status,
+    ) -> Element<'a, Message> {
         let busy = self.phone_ui.busy;
         match &pairing.progress {
             Progress::Requested(request) if !pairing.ending || busy => {
+                let devices = &status.devices;
+                let ready = !busy && devices.unreadable.is_none();
+                let offered = &self.phone_ui.offered;
+                let phone = request.key.fingerprint();
+                let can_remove = offered
+                    .iter()
+                    .any(|(offer, _)| devices.introductions.lets_in(&phone, offer.id).is_some());
+                let mut question = connect_question_said(request);
+                if let Some(error) = &devices.unreadable {
+                    question.push_str(&format!(" {CANNOT_PAIR} {error}"));
+                } else if !offered.is_empty() {
+                    let ticks = ticks_said(offered, &phone, &devices.introductions);
+                    question.push_str(&format!(" Also let it reach: {ticks}."));
+                    if can_remove {
+                        question.push_str(&format!(" {UNTICK}"));
+                    }
+                }
                 let actions = widget::row::with_children(vec![
                     crate::ui_controls::button::secondary("Don't allow")
+                        .id(decline_id())
+                        .description(question.clone())
                         .on_press_maybe((!busy).then_some(Message::Phone(Action::Decline)))
                         .into(),
                     crate::ui_controls::button::primary("Allow")
-                        .on_press_maybe((!busy).then_some(Message::Phone(Action::Allow)))
+                        .description(question)
+                        .on_press_maybe(ready.then_some(Message::Phone(Action::Allow)))
                         .into(),
                 ])
                 .spacing(space::S);
@@ -1138,9 +1470,18 @@ impl Cagents {
                     design::body(allows()).into(),
                     key_to_check(&request.key.fingerprint()),
                 ];
-                if !self.phone_ui.offered.is_empty() {
+                if let Some(error) = &devices.unreadable {
+                    asks.push(
+                        design::caption(format!("{CANNOT_PAIR} {error}"))
+                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .into(),
+                    );
+                } else if !offered.is_empty() {
                     asks.push(design::body("Also let it reach:").into());
-                    asks.extend(device_ticks(&self.phone_ui.offered, !busy));
+                    asks.extend(device_ticks(offered, &phone, &devices.introductions, !busy));
+                    if can_remove {
+                        asks.push(muted(UNTICK));
+                    }
                 }
                 asks.push(widget::container(actions).align_right(Length::Fill).into());
                 widget::column::with_children(asks).spacing(space::S).into()
@@ -1148,34 +1489,21 @@ impl Cagents {
             Progress::Withdrawn
             | Progress::Unanswered
             | Progress::Expired
-            | Progress::Requested(_) => {
-                let message = match pairing.progress {
-                    Progress::Withdrawn => {
-                        "The phone stopped pairing before you answered.".to_owned()
-                    }
-                    Progress::Unanswered => format!(
-                        "Nobody answered on this computer within {} minutes, so it ended the \
-                         request.",
-                        pairing::PAIRING_LIFETIME.as_secs() / 60
-                    ),
-                    _ => "The code expired.".to_owned(),
-                };
-                widget::column::with_children(vec![
-                    design::body(message).into(),
-                    widget::row::with_children(vec![
-                        crate::ui_controls::button::secondary("Close")
-                            .on_press(Message::Phone(Action::Cancel))
-                            .into(),
-                        crate::ui_controls::button::primary("Show a new code")
-                            .on_press_maybe((!busy).then_some(Message::Phone(Action::Pair)))
-                            .into(),
-                    ])
-                    .spacing(space::S)
-                    .into(),
+            | Progress::Requested(_) => widget::column::with_children(vec![
+                design::body(ended(&pairing.progress)).into(),
+                widget::row::with_children(vec![
+                    crate::ui_controls::button::secondary("Close")
+                        .on_press(Message::Phone(Action::Cancel))
+                        .into(),
+                    crate::ui_controls::button::primary("Show a new code")
+                        .on_press_maybe((!busy).then_some(Message::Phone(Action::Pair)))
+                        .into(),
                 ])
                 .spacing(space::S)
-                .into()
-            }
+                .into(),
+            ])
+            .spacing(space::S)
+            .into(),
             Progress::Waiting => {
                 let left = pairing
                     .started
@@ -1189,7 +1517,7 @@ impl Cagents {
                     None => design::caption("The code is too long to show.").into(),
                 };
                 widget::column::with_children(vec![
-                    design::body("Scan this code with the cagents app on your phone.").into(),
+                    design::body(SCAN).into(),
                     widget::container(code).center_x(Length::Fill).into(),
                     widget::row::with_children(vec![
                         design::caption(format!(
@@ -1214,6 +1542,75 @@ impl Cagents {
 }
 
 impl State {
+    /// The key of the phone that asks to pair, if one does.
+    fn asking_to_pair(&self) -> Option<&pairing::PublicKey> {
+        match &self.pairing.as_ref()?.progress {
+            Progress::Requested(request) => Some(&request.key),
+            _ => None,
+        }
+    }
+
+    /// The devices to list for the phone that asks to pair. `None` while they
+    /// can't be read, or none asks.
+    fn choices(&self) -> Option<Vec<Offer>> {
+        let key = self.asking_to_pair()?;
+        self.status.as_ref()?.devices.choices(key)
+    }
+
+    /// Those devices, ticked as the person finds them: all for a phone paired
+    /// for the first time, and for one paired again those that it keeps.
+    fn choices_at_first(&self) -> Vec<(Offer, bool)> {
+        let first = self.pairs_for_the_first_time();
+        let choices = self.choices().unwrap_or_default().into_iter();
+        choices
+            .map(|offer| {
+                let ticked = first || self.keeps(offer.id);
+                (offer, ticked)
+            })
+            .collect()
+    }
+
+    /// Whether the phone that asks to pair is neither set up here nor known to
+    /// be on any device. False while that can't be told.
+    fn pairs_for_the_first_time(&self) -> bool {
+        let (Some(key), Some(status)) = (self.asking_to_pair(), &self.status) else {
+            return false;
+        };
+        let new_here = status
+            .phones
+            .as_ref()
+            .is_ok_and(|phones| phones.iter().all(|paired| paired.phone.key != *key));
+        new_here && !status.devices.introductions.knows(&key.fingerprint())
+    }
+
+    /// Lists what was just read of the devices in the open question about
+    /// pairing, with what the person ticked. One not listed until now is ticked
+    /// only if the phone keeps it.
+    fn choices_read(&mut self) {
+        let Some(choices) = self.choices() else {
+            return;
+        };
+        let kept = |id| self.offered.iter().find(|(offer, _)| offer.id == id);
+        let offered = choices
+            .into_iter()
+            .map(|offer| {
+                let ticked =
+                    kept(offer.id).map_or_else(|| self.keeps(offer.id), |(_, ticked)| *ticked);
+                (offer, ticked)
+            })
+            .collect();
+        self.offered = offered;
+    }
+
+    /// See [`Introductions::keeps`], of the phone that asks to pair.
+    fn keeps(&self, device: DeviceId) -> bool {
+        let (Some(key), Some(status)) = (self.asking_to_pair(), &self.status) else {
+            return false;
+        };
+        let introductions = &status.devices.introductions;
+        introductions.keeps(&key.fingerprint(), device)
+    }
+
     /// The devices the paired phone with this key fingerprint can be let in
     /// on, and isn't being.
     fn offers(&self, fingerprint: &str) -> Vec<Offer> {
@@ -1238,6 +1635,20 @@ impl State {
     }
 }
 
+const SCAN: &str = "Scan this code with the cagents app on your phone.";
+
+/// Why a pairing that stands at `progress` ended without an answer.
+fn ended(progress: &Progress) -> String {
+    match progress {
+        Progress::Withdrawn => "The phone stopped pairing before you answered.".to_owned(),
+        Progress::Unanswered => format!(
+            "Nobody answered on this computer within {} minutes, so it ended the request.",
+            pairing::PAIRING_LIFETIME.as_secs() / 60
+        ),
+        _ => "The code expired.".to_owned(),
+    }
+}
+
 /// Removes `phone` here, and notes the devices that are to remove it too.
 fn remove_phone(phone: &pairing::Phone) -> Result<String, String> {
     let keys = AuthorizedKeys::of_user().map_err(|error| error.to_string())?;
@@ -1259,42 +1670,97 @@ fn remove_phone(phone: &pairing::Phone) -> Result<String, String> {
     })
 }
 
-/// What to say, after a failure already shown, of devices that keep a phone
-/// removed here.
+/// What to say, after what is shown already, of devices that keep a phone they
+/// were to remove.
 fn paired_separately(notice: Option<Result<String, String>>, separate: &[Left]) -> String {
-    let mut lines: Vec<String> = notice.and_then(Result::err).into_iter().collect();
-    for left in separate {
-        let removed = format!(
-            "{} can no longer connect to this computer.",
-            left.phone_name
-        );
-        if !lines.contains(&removed) {
-            lines.push(removed);
-        }
-        lines.push(left.paired_separately());
-    }
+    let shown = notice.map(|(Ok(shown) | Err(shown))| shown);
+    let separate = separate.iter().map(Left::paired_separately);
+    let lines: Vec<_> = shown.into_iter().chain(separate).collect();
     lines.join("\n")
 }
 
-/// The devices a question offers, to tick.
-fn device_ticks(
-    offered: &[(Offer, bool)],
+/// The devices a question about `phone` offers, to tick, and where it is let
+/// in now.
+fn device_ticks<'a>(
+    offered: &'a [(Offer, bool)],
+    phone: &str,
+    introductions: &Introductions,
     enabled: bool,
-) -> impl Iterator<Item = Element<'_, Message>> {
-    offered.iter().map(move |(offer, on)| {
-        let id = offer.id;
-        Element::from(
-            crate::ui_controls::field::checkbox(*on)
-                .label(offer.device.name.as_str())
+) -> Vec<Element<'a, Message>> {
+    offered
+        .iter()
+        .map(|(offer, on)| {
+            let id = offer.id;
+            let name = offer.device.name.as_str();
+            let mut tick = crate::ui_controls::field::checkbox(*on)
+                .name(name)
+                .width(Length::Fill)
+                .break_words()
                 .on_toggle_maybe(
                     enabled.then_some(move |on| Message::Phone(Action::Reach(id, on))),
-                ),
-        )
-    })
+                );
+            tick = match introductions.lets_in(phone, id).map(now) {
+                Some(now) => tick.label(format!("{name} · {now}")).description(now),
+                None => tick.label(name),
+            };
+            tick.into()
+        })
+        .collect()
 }
 
-/// The devices that may still let in a phone removed here, after why that
-/// isn't known.
+/// Whether a device lets a phone in, in the words beside its name.
+fn now(lets_in: LetsIn) -> &'static str {
+    match lets_in {
+        LetsIn::Yes => "allowed now",
+        LetsIn::Perhaps => "may still be allowed",
+    }
+}
+
+/// What to say of a device that hasn't confirmed what the person last chose
+/// for a phone, and in smaller type `why`, or what it just answered, and what
+/// follows.
+fn unconfirmed(left: &Left, why: Option<&str>, less: Option<&Present>) -> (String, String) {
+    let Left {
+        phone_name, device, ..
+    } = left;
+    if left.what == Unsettled::Removal {
+        let caption = match why {
+            Some(why) => format!("{phone_name} · {why}"),
+            None => phone_name.clone(),
+        };
+        return (format!("Still allowed on {device}"), caption);
+    }
+    if let Some(present) = less {
+        return match &present.allowed {
+            None => (
+                format!("Not allowed on {device}"),
+                format!("{device} doesn't let {phone_name} in now. Allow what it may do here?"),
+            ),
+            Some(allowed) => (
+                format!("Allowed less on {device}"),
+                format!(
+                    "{phone_name} can only {}. Allow what it may do here?",
+                    can(allowed)
+                ),
+            ),
+        };
+    }
+    // What a device was asked for earlier isn't kept, only that it was no
+    // more than this.
+    let until = format!(
+        "What you allowed {phone_name} now isn't allowed there yet: you can allow it here once \
+         {device} answers. Until then, the phone may still do this there: {}.",
+        can(&Allowed::asked())
+    );
+    let caption = match why {
+        Some(why) => format!("{why} {until}"),
+        None => until,
+    };
+    (format!("Waiting for {device}"), caption)
+}
+
+/// The devices that haven't confirmed what the person last chose for a phone,
+/// after why that isn't known.
 fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<'a, Message>> {
     let unreadable = status.devices.unreadable.iter().map(|error| {
         Element::from(inset(
@@ -1302,36 +1768,125 @@ fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<
                 .class(cosmic::theme::Text::Custom(design::warning_text)),
         ))
     });
-    let left = status.devices.left.iter().map(|left| {
+    // One being let in on now has a row that says so.
+    let reaching = |left: &Left| {
+        state.reaching.iter().any(|to| {
+            to.phone == left.phone && to.devices.iter().any(|device| device.id == left.id)
+        })
+    };
+    let shown = status
+        .devices
+        .left
+        .iter()
+        .filter(move |left| left.what == Unsettled::Removal || !reaching(left));
+    let left = shown.map(|left| {
+        if state.forgetting.as_ref() == Some(left) {
+            let question = forget_question(left);
+            return Element::from(inset(
+                widget::column::with_children(vec![
+                    design::body(question.clone()).into(),
+                    answers(
+                        crate::ui_controls::button::destructive("Forget"),
+                        question,
+                        Some(Action::Forget(left.clone())),
+                    ),
+                ])
+                .spacing(space::S),
+            ));
+        }
         let why = state
             .withheld
             .iter()
-            .find(|(other, _)| other.phone == left.phone && other.id == left.id)
-            .map(|(_, why)| why);
-        Element::from(inset(
-            widget::row::with_children(vec![
-                toned(Icon::Phone, design::muted_icon_color),
-                widget::column::with_children(vec![
-                    design::body(format!("Still allowed on {}", left.device))
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
-                        .into(),
-                    muted(match why {
-                        Some(why) => format!("{} · {why}", left.phone_name),
-                        None => left.phone_name.clone(),
-                    }),
-                ])
-                .width(Length::Fill)
-                .into(),
-                crate::ui_controls::button::secondary("Forget")
+            .find(|(other, _)| other == left)
+            .map(|(_, why)| why.as_str());
+        let less = state
+            .less
+            .iter()
+            .find(|(other, _)| other == left)
+            .map(|(_, present)| present);
+        let (title, caption) = unconfirmed(left, why, less);
+        let allow: Option<Element<'_, Message>> = less.and_then(|present| {
+            let (id, device) = status.devices.known.iter().find(|(id, _)| *id == left.id)?;
+            let offer = Offer {
+                id: *id,
+                device: device.clone(),
+                token: Some(present.token),
+            };
+            // Being asked now, it is about to name another state.
+            let press = (!state.withdrawing)
+                .then(|| Message::Phone(Action::AllowThere(left.clone(), offer)));
+            Some(
+                crate::ui_controls::button::primary("Allow")
                     .compact()
-                    .on_press(Message::Phone(Action::Forget(left.clone())))
+                    // Off only while the device is asked again.
+                    .focus_stop(true)
+                    .on_press_maybe(press)
                     .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center),
+            )
+        });
+        let stop = crate::ui_controls::button::secondary(match left.what {
+            Unsettled::AllowedAgain if allow.is_some() => "Dismiss",
+            Unsettled::AllowedAgain => "Stop asking",
+            Unsettled::Removal => "Forget",
+        })
+        .id(forget_id(left))
+        .compact()
+        .on_press(Message::Phone(match left.what {
+            Unsettled::Removal => Action::AskForget(left.clone()),
+            // The phone keeps no more than it was let do there before.
+            Unsettled::AllowedAgain => Action::Forget(left.clone()),
+        }))
+        .into();
+        let mut said = vec![
+            design::body(title)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .into(),
+            muted(caption),
+        ];
+        let mut beside: Option<Element<'_, Message>> = None;
+        if let Some(allow) = allow {
+            let answers = widget::row::with_children(vec![stop, allow]).spacing(space::S);
+            said.push(widget::container(answers).align_right(Length::Fill).into());
+        } else {
+            beside = Some(stop);
+        }
+        let said = widget::column::with_children(said).width(Length::Fill);
+        let mut row = vec![toned(Icon::Phone, design::muted_icon_color), said.into()];
+        if let Some(beside) = beside {
+            row.push(beside);
+        }
+        Element::from(inset(
+            widget::row::with_children(row)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
         ))
     });
     unreadable.chain(left).collect()
+}
+
+/// Cancel, and `confirm`, which does `confirmed` where it can now. The
+/// keyboard comes to Cancel past all that is asked, so both say `question`.
+fn answers<'a>(
+    confirm: crate::ui_controls::button::Button<'a, Message>,
+    question: String,
+    confirmed: Option<Action>,
+) -> Element<'a, Message> {
+    widget::container(
+        widget::row::with_children(vec![
+            crate::ui_controls::button::secondary("Cancel")
+                .id(cancel_id())
+                .description(question.clone())
+                .on_press(Message::Phone(Action::CancelQuestion))
+                .into(),
+            confirm
+                .description(question)
+                .on_press_maybe(confirmed.map(Message::Phone))
+                .into(),
+        ])
+        .spacing(space::S),
+    )
+    .align_right(Length::Fill)
+    .into()
 }
 
 /// Why a phone can't pair now, if it can't.
@@ -1352,8 +1907,33 @@ fn pairing_blocker(status: &host::Status) -> Option<String> {
         Some(network) if network.hosts().is_empty() => {
             Some("This computer has no network address a phone can reach.".to_owned())
         }
-        Some(_) => status.unwritable.clone(),
+        Some(_) => status.unwritable.clone().or_else(|| {
+            let unreadable = status.devices.unreadable.as_ref();
+            unreadable.map(|_| "No phone can be paired until that can be read.".to_owned())
+        }),
     }
+}
+
+/// What may keep a phone from connecting though it can pair, which only its
+/// connecting tells. It is said while a code waits to be scanned, or while
+/// there is no phone yet: beside one that is paired or connected it would read
+/// as being about that one.
+fn pairing_caution(status: &host::Status, pairing: Option<&Progress>) -> Option<&'static str> {
+    let pairs = match pairing {
+        Some(progress) => matches!(progress, Progress::Waiting),
+        None => {
+            status.connections.is_empty()
+                && status.phones.as_ref().is_ok_and(|phones| phones.is_empty())
+        }
+    };
+    let may_be_blocked = status
+        .network
+        .as_ref()
+        .is_some_and(host::Network::may_be_blocked);
+    (pairs && may_be_blocked)
+        .then_some(
+            "This computer's firewall blocks SSH from some addresses. Whether it lets your phone in can't be told until the phone connects.",
+        )
 }
 
 fn column(rows: Vec<Element<'_, Message>>) -> Element<'_, Message> {
@@ -1490,60 +2070,60 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             .as_ref()
             .filter(|(asked, _)| *asked == fingerprint)
         {
-            let (mut asks, confirm) = match question {
-                Question::Remove => (
-                    vec![
-                        design::body(format!("Remove {}? It will no longer connect.", phone.name))
-                            .into(),
-                    ],
-                    crate::ui_controls::button::destructive("Remove"),
-                ),
-                Question::Allow => (
-                    vec![
-                        design::heading(allow_question(&phone.name, allowed.as_ref())).into(),
-                        design::body(allows()).into(),
-                    ]
-                    .into_iter()
-                    .chain(
-                        allowed
-                            .is_none()
-                            .then(|| design::body(NOT_PAIRED_HERE).into()),
+            let (mut asks, confirm, said) = match question {
+                Question::Remove => {
+                    let remove = format!("Remove {}? It will no longer connect.", phone.name);
+                    (
+                        vec![design::body(remove.clone()).into()],
+                        crate::ui_controls::button::destructive("Remove"),
+                        remove,
                     )
-                    .chain([fingerprint_text(format!("Phone key {fingerprint}"))])
-                    .collect(),
-                    crate::ui_controls::button::primary("Allow"),
-                ),
+                }
+                Question::Allow => {
+                    let heading = allow_question(&phone.name, allowed.as_ref());
+                    let mut texts = vec![allows()];
+                    if allowed.is_none() {
+                        texts.push(NOT_PAIRED_HERE.to_owned());
+                    }
+                    let key = format!("Phone key {fingerprint}");
+                    let said = format!("{heading} {} {key}.", texts.join(" "));
+                    let mut asks: Vec<Element<'_, Message>> = vec![design::heading(heading).into()];
+                    asks.extend(
+                        texts
+                            .into_iter()
+                            .map(|text| Element::from(design::body(text))),
+                    );
+                    asks.push(fingerprint_text(key));
+                    (asks, crate::ui_controls::button::primary("Allow"), said)
+                }
                 Question::Reach => {
                     let offered = &state.offered;
                     let devices =
                         names(offered.iter().map(|(offer, _)| offer.device.name.as_str()));
-                    let mut asks: Vec<Element<'_, Message>> = vec![
-                        design::heading(format!("Also let {} reach {devices}?", phone.name)).into(),
-                    ];
+                    let mut said = format!("Also let {} reach {devices}?", phone.name);
+                    let mut asks: Vec<Element<'_, Message>> =
+                        vec![design::heading(said.clone()).into()];
+                    let gives = reach_allows(allowed.as_ref());
+                    said.push_str(&format!(" {gives}"));
+                    asks.push(design::body(gives).into());
                     if offered.len() > 1 {
-                        asks.extend(device_ticks(offered, true));
+                        asks.extend(device_ticks(
+                            offered,
+                            &fingerprint,
+                            &status.devices.introductions,
+                            true,
+                        ));
+                        said.push_str(&format!(
+                            " {}.",
+                            ticks_said(offered, &fingerprint, &status.devices.introductions)
+                        ));
                     }
-                    (asks, crate::ui_controls::button::primary("Allow"))
+                    (asks, crate::ui_controls::button::primary("Allow"), said)
                 }
             };
             let ready = !state.busy
                 && (*question != Question::Reach || state.offered.iter().any(|(_, on)| *on));
-            asks.push(
-                widget::container(
-                    widget::row::with_children(vec![
-                        crate::ui_controls::button::secondary("Cancel")
-                            .id(cancel_id())
-                            .on_press(Message::Phone(Action::CancelQuestion))
-                            .into(),
-                        confirm
-                            .on_press_maybe(ready.then_some(Message::Phone(Action::Confirm)))
-                            .into(),
-                    ])
-                    .spacing(space::S),
-                )
-                .align_right(Length::Fill)
-                .into(),
-            );
+            asks.push(answers(confirm, said, ready.then_some(Action::Confirm)));
             rows.push(inset(widget::column::with_children(asks).spacing(space::S)).into());
             continue;
         }
@@ -1659,7 +2239,7 @@ fn fingerprint_text(text: String) -> Element<'static, Message> {
 /// the phone's own screen: its name can be anyone's.
 fn key_to_check(fingerprint: &str) -> Element<'static, Message> {
     widget::column::with_children(vec![
-        design::body("Check that your phone shows this key:").into(),
+        design::body(CHECK_KEY).into(),
         fingerprint_text(fingerprint.to_owned()),
     ])
     .spacing(space::XXS)
@@ -1721,7 +2301,20 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                 network
                     .lan
                     .iter()
-                    .map(|address| value(address.clone()))
+                    .map(|address| {
+                        if !network.maybe_blocked.contains(address) {
+                            return value(address.clone());
+                        }
+                        let note = format!("{address} · firewall may block SSH");
+                        // Only a note while another way in works.
+                        if network.may_be_blocked() {
+                            design::caption(note)
+                                .class(cosmic::theme::Text::Custom(design::warning_text))
+                                .into()
+                        } else {
+                            muted(note)
+                        }
+                    })
                     .chain(network.blocked.iter().map(|address| {
                         let note = format!("{address} · firewall blocks SSH");
                         // Only a note while another way in works.
@@ -1788,7 +2381,7 @@ mod tests {
     #[test]
     fn a_detailed_probe_owns_the_badge_until_it_finishes() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        assert_eq!(app.phone_subscription().units(), 1);
+        assert_eq!(app.phone_subscription().units(), 2);
         let generation = app.phone_ui.connection_generation;
         let observed =
             |generation, count| Message::Phone(Action::ConnectionsObserved { generation, count });
@@ -1801,7 +2394,7 @@ mod tests {
         assert!(app.phone_ui.probing);
 
         drop(app.update_phone(Action::Menu(false)));
-        assert_eq!(app.phone_subscription().units(), 0);
+        assert_eq!(app.phone_subscription().units(), 1);
         drop(app.update(observed(generation, 0)));
         assert_eq!(app.phone_ui.connected, 2);
         let status = host::Status {
@@ -1814,7 +2407,7 @@ mod tests {
         };
         drop(app.update(Message::Phone(Action::Probed(Box::new(status)))));
         assert_eq!(app.phone_ui.connected, 0);
-        assert_eq!(app.phone_subscription().units(), 1);
+        assert_eq!(app.phone_subscription().units(), 2);
         drop(app.update(observed(generation, 2)));
         assert_eq!(app.phone_ui.connected, 0);
         drop(app.update(observed(app.phone_ui.connection_generation, 2)));
@@ -1833,9 +2426,52 @@ mod tests {
                 addresses: vec!["100.1.2.3".into()],
             },
             lan: Vec::new(),
+            maybe_blocked: Vec::new(),
             blocked: vec!["192.168.1.20".into()],
             only_tailscale: true,
         }
+    }
+
+    /// Pairing is offered where only some phones may get in, with a word that
+    /// this one may not.
+    #[test]
+    fn a_firewall_that_may_block_the_phone_cautions_and_does_not_refuse() {
+        let status = |network| host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: None,
+            connections: Vec::new(),
+            network: Some(network),
+            devices: devices::Devices::default(),
+        };
+        let mut lan = network();
+        lan.tailscale = host::Tailscale::NotInstalled;
+        lan.lan = vec!["192.168.1.20".into()];
+        lan.blocked.clear();
+        let open = status(lan.clone());
+        assert_eq!(pairing_blocker(&open), None);
+        assert_eq!(pairing_caution(&open, None), None);
+        assert_eq!(pairing_caution(&open, Some(&Progress::Waiting)), None);
+        lan.maybe_blocked = lan.lan.clone();
+        let mut unsure = status(lan);
+        assert_eq!(pairing_blocker(&unsure), None);
+        assert!(pairing_caution(&unsure, None).is_some());
+
+        // A phone that is connected, or paired, isn't told it may not get in;
+        // one that is to scan the code is.
+        let cautions_only_beside_the_code = |status: &host::Status| {
+            assert_eq!(pairing_caution(status, None), None);
+            assert!(pairing_caution(status, Some(&Progress::Waiting)).is_some());
+            assert_eq!(pairing_caution(status, Some(&Progress::Expired)), None);
+        };
+        unsure.connections = vec![host::Connection {
+            from: "192.168.1.50".into(),
+            route: host::Route::Lan,
+        }];
+        cautions_only_beside_the_code(&unsure);
+        unsure.connections.clear();
+        unsure.phones = two_devices(&pairing::PublicKey::ed25519(&[1; 32])).phones;
+        cautions_only_beside_the_code(&unsure);
     }
 
     #[test]
@@ -1889,7 +2525,13 @@ mod tests {
         }
         drop(app.update_phone(Action::Menu(true)));
         let task = app.update_phone(Action::Menu(false));
-        assert_eq!(task_focuses(task, &control), (false, true), "outside");
+        assert_eq!(task_focuses(task, &control), (true, false), "its control");
+        let task = app.update_phone(Action::Menu(false));
+        assert_eq!(
+            task_focuses(task, &control),
+            (false, true),
+            "already closed"
+        );
     }
 
     /// A popover that opened by itself leaves the keyboard with the reader:
@@ -1919,6 +2561,408 @@ mod tests {
         assert!(!app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
     }
 
+    fn nothing_paired() -> host::Status {
+        host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: None,
+            connections: Vec::new(),
+            network: None,
+            devices: devices::Devices::default(),
+        }
+    }
+
+    /// Has `app` show a code that no phone has used yet, kept in `home`.
+    fn show_code(app: &mut Cagents, home: &std::path::Path) -> Arc<Started> {
+        let session = pairing::Pairing::start(
+            AuthorizedKeys::in_home(home),
+            std::path::Path::new("/x/cagents"),
+            home,
+            SystemTime::now(),
+        )
+        .unwrap();
+        let started = Arc::new(Started {
+            session,
+            code: None,
+        });
+        app.phone_ui.pairing = Some(Pairing {
+            started: started.clone(),
+            progress: Progress::Waiting,
+            reading: false,
+            ending: false,
+        });
+        started
+    }
+
+    fn request(seed: u8) -> Progress {
+        Progress::Requested(pairing::Request {
+            key: pairing::PublicKey::ed25519(&[seed; 32]),
+            name: "Pixel 9".into(),
+        })
+    }
+
+    /// A phone's question takes the place of the code and its Cancel, so the
+    /// keyboard goes to "Don't allow": never to Allow, nor away from where
+    /// the reader has gone. The end of the question returns it likewise.
+    #[test]
+    fn a_question_that_arrives_keeps_the_keyboard_and_never_on_allow() {
+        use crate::app::tests::Keyboard;
+        let control = widget::Id::new(CONTROL_ID);
+        for elsewhere in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.settings.show_status_bar = true;
+            drop(app.update_phone(Action::Menu(true)));
+            app.phone_ui.status = Some(nothing_paired());
+            let started = show_code(&mut app, home.path());
+            let mut keyboard = Keyboard::new(&mut app);
+            if elsewhere {
+                keyboard.focus(&control);
+            }
+            let task = keyboard
+                .app
+                .update_phone(Action::Progressed(started, Ok(request(1))));
+            keyboard.run(task);
+            let expected = if elsewhere {
+                control.clone()
+            } else {
+                decline_id()
+            };
+            assert_eq!(keyboard.focused(), Some(expected));
+        }
+    }
+
+    /// What the buttons named `name` in the open popover say of themselves.
+    fn descriptions(app: &Cagents, name: &str) -> Vec<String> {
+        crate::app::tests::accessible_nodes(
+            &mut app.phone_popover(),
+            &crate::app::tests::headless_renderer(),
+            iced::Size::new(WIDTH, 2_000.0),
+        )
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.label() == Some(name))
+        .filter_map(|node| node.description().map(str::to_owned))
+        .collect()
+    }
+
+    /// The keyboard comes to the answers past everything asked, so each says
+    /// what allowing gives, the key to check and the devices as ticked now.
+    #[test]
+    fn both_answers_to_a_phone_say_all_that_is_asked() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        drop(app.update_phone(Action::Menu(true)));
+        app.phone_ui.status = Some(host::Status {
+            phones: Ok(Vec::new()),
+            ..two_devices(&key)
+        });
+        let started = show_code(&mut app, home.path());
+        drop(app.update_phone(Action::Progressed(started, Ok(request(1)))));
+        let asked = format!(
+            "Allow “Pixel 9” to connect? {} Check that your phone shows this key: {}.",
+            allows(),
+            key.fingerprint()
+        );
+        // The answers have the rest, and the keyboard comes to one of them.
+        let heard = Some("Allow “Pixel 9” to connect? Answer in Phone.".to_owned());
+        assert_eq!(app.phone_said(), heard);
+        for name in ["Allow", "Don't allow"] {
+            assert_eq!(
+                descriptions(&app, name),
+                [format!(
+                    "{asked} Also let it reach: laptop, ticked; home-server, ticked."
+                )]
+            );
+        }
+        let laptop = app.phone_ui.offered[0].0.id;
+        drop(app.update_phone(Action::Reach(laptop, false)));
+        assert_eq!(app.phone_said(), heard, "the tick says itself");
+        for name in ["Allow", "Don't allow"] {
+            assert_eq!(
+                descriptions(&app, name),
+                [format!(
+                    "{asked} Also let it reach: laptop, not ticked; home-server, ticked."
+                )]
+            );
+        }
+    }
+
+    /// A question about a paired phone puts the keyboard on Cancel, past what
+    /// it asks.
+    #[test]
+    fn both_answers_about_a_paired_phone_say_what_is_asked() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        drop(app.update_phone(Action::Menu(true)));
+        app.phone_ui.status = Some(two_devices(&key));
+        let reach = format!(
+            "Also let Pixel 9 reach laptop and home-server? There, it will be able to {}. \
+             laptop, ticked; home-server, ticked.",
+            can(&Allowed::asked())
+        );
+        for (question, confirm, asked) in [
+            (
+                Question::Remove,
+                "Remove",
+                "Remove Pixel 9? It will no longer connect.",
+            ),
+            (Question::Reach, "Allow", reach.as_str()),
+        ] {
+            drop(app.update_phone(Action::Ask(key.fingerprint(), question)));
+            for name in ["Cancel", confirm] {
+                assert_eq!(descriptions(&app, name), [asked], "{name}");
+            }
+        }
+        // One allowed less here gets no more there.
+        let status = app.phone_ui.status.as_mut().unwrap();
+        status.phones.as_mut().unwrap()[0].allowed = Some(Allowed::follow());
+        let said = descriptions(&app, "Cancel").concat();
+        assert!(said.contains(&can(&Allowed::follow())), "{said}");
+    }
+
+    fn left_on_laptop() -> Left {
+        Left {
+            phone: "SHA256:gone".into(),
+            phone_name: "Pixel 8".into(),
+            id: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".parse().unwrap(),
+            device: "laptop".into(),
+            what: Unsettled::Removal,
+        }
+    }
+
+    fn one_left(network: Option<host::Network>) -> host::Status {
+        host::Status {
+            network,
+            devices: devices::Devices {
+                left: vec![left_on_laptop()],
+                ..Default::default()
+            },
+            ..nothing_paired()
+        }
+    }
+
+    /// With no phone paired and a removed one still allowed on a device,
+    /// Forget is the popover's first control: neither Enter pressed twice as
+    /// the popover opens nor twice on Forget itself forgets.
+    #[test]
+    fn enter_pressed_twice_never_forgets_a_phone() {
+        use crate::app::tests::Keyboard;
+        use keyboard::key::Named;
+        for (network, resting) in [
+            (Some(network()), details_id()),
+            (None, widget::Id::new(CONTROL_ID)),
+        ] {
+            // Whether the popover opens on "Checking…".
+            for checking in [false, true] {
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                app.settings.show_status_bar = true;
+                // Nothing is read of this computer, nor asked of a device.
+                app.phone_ui.probing = true;
+                app.phone_ui.withdrawing = true;
+                let status = one_left(network.clone());
+                if !checking {
+                    app.phone_ui.status = Some(status.clone());
+                }
+                let mut keyboard = Keyboard::new(&mut app);
+                keyboard.focus(&widget::Id::new(CONTROL_ID));
+                keyboard.press(Named::Enter);
+                assert!(keyboard.app.phone_popover_open());
+                if checking {
+                    keyboard.update(Message::Phone(Action::Probed(Box::new(status))));
+                    keyboard.app.phone_ui.probing = true;
+                }
+                assert_eq!(keyboard.focused(), Some(resting.clone()));
+                keyboard.press(Named::Enter);
+                let state = &keyboard.app.phone_ui;
+                assert_eq!(state.forgetting, None);
+                assert_eq!(
+                    state.status.as_ref().unwrap().devices.left,
+                    [left_on_laptop()]
+                );
+            }
+        }
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        app.phone_ui.probing = true;
+        app.phone_ui.status = Some(one_left(Some(network())));
+        drop(app.update_phone(Action::Menu(true)));
+        let mut keyboard = Keyboard::new(&mut app);
+        let forget = forget_id(&left_on_laptop());
+        keyboard.focus(&forget);
+        keyboard.press(Named::Enter);
+        assert_eq!(keyboard.focused(), Some(cancel_id()));
+        for name in ["Cancel", "Forget"] {
+            assert_eq!(
+                descriptions(keyboard.app, name),
+                [forget_question(&left_on_laptop())],
+                "{name}"
+            );
+        }
+        keyboard.press(Named::Enter);
+        assert_eq!(keyboard.focused(), Some(forget));
+        let state = &keyboard.app.phone_ui;
+        assert_eq!(state.forgetting, None);
+        assert_eq!(
+            state.status.as_ref().unwrap().devices.left,
+            [left_on_laptop()]
+        );
+    }
+
+    /// A question about a device that has removed the phone meanwhile goes,
+    /// and leaves the keyboard where a press changes nothing.
+    #[test]
+    fn a_question_about_a_device_that_removed_the_phone_goes() {
+        use crate::app::tests::Keyboard;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        app.phone_ui.probing = true;
+        app.phone_ui.withdrawing = true;
+        app.phone_ui.status = Some(one_left(Some(network())));
+        drop(app.update_phone(Action::Menu(true)));
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.update(Message::Phone(Action::AskForget(left_on_laptop())));
+        assert_eq!(keyboard.focused(), Some(cancel_id()));
+        let probed = |status| Message::Phone(Action::Probed(Box::new(status)));
+        keyboard.update(probed(one_left(Some(network()))));
+        assert_eq!(keyboard.focused(), Some(cancel_id()), "still allowed there");
+        keyboard.update(probed(nothing_paired()));
+        assert_eq!(keyboard.app.phone_ui.forgetting, None);
+        assert_eq!(keyboard.focused(), Some(details_id()));
+    }
+
+    /// Letting a paired phone in on devices takes its question away, and
+    /// leaves the keyboard off that phone's Remove, listed above it.
+    #[test]
+    fn letting_a_phone_reach_devices_leaves_the_keyboard_off_remove() {
+        use crate::app::tests::task_focuses;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        drop(app.update_phone(Action::Menu(true)));
+        app.phone_ui.status = Some(host::Status {
+            network: Some(network()),
+            ..two_devices(&key)
+        });
+        let ask = Action::Ask(key.fingerprint(), Question::Reach);
+        drop(app.update_phone(ask.clone()));
+        // Not run, which would reach for the devices: it does that, and moves
+        // the keyboard.
+        let allowed = app.update_phone(Action::Confirm).units();
+        assert_eq!(app.phone_ui.asking, None);
+        let reaching = app.phone_ui.reaching.remove(0);
+        assert_eq!(allowed, app.reach_devices(reaching).units() + 1);
+        // And so for a phone that is no longer paired.
+        app.phone_ui.reaching.clear();
+        drop(app.update_phone(ask));
+        app.phone_ui.status.as_mut().unwrap().phones = Ok(Vec::new());
+        let task = app.update_phone(Action::Confirm);
+        assert_eq!(app.phone_ui.asking, None);
+        assert_eq!(task_focuses(task, &details_id()), (true, false));
+    }
+
+    /// A phone's question is heard while something else keeps the popover
+    /// from opening, such as another popup or a dialog, over which nothing
+    /// beneath is read; and not once it is answered.
+    #[test]
+    fn a_question_is_said_while_something_else_is_open() {
+        let asks = "Allow “Pixel 9” to connect? Answer in Phone.";
+        let opens: [fn(&mut Cagents); 2] = [
+            |app| drop(app.update_chrome(chrome_ui::Action::ToggleNotices)),
+            |app| app.settings_ui.reset_confirm = true,
+        ];
+        for open in opens {
+            let home = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.settings.show_status_bar = true;
+            let started = show_code(&mut app, home.path());
+            open(&mut app);
+            let mut listener = crate::app::tests::Listener::new();
+            let mut heard = |app: &Cagents| {
+                let dialog = app.modal_view()?;
+                let words = listener.hears(dialog, Duration::from_secs(1));
+                Some(words.iter().any(|words| words == asks))
+            };
+            let dialog = app.modal_is_open();
+            assert_eq!(app.phone_said(), None);
+            assert_eq!(heard(&app), dialog.then_some(false));
+            drop(app.update_phone(Action::Progressed(started, Ok(request(1)))));
+            assert!(!app.phone_popover_open());
+            assert_eq!(app.phone_said().as_deref(), Some(asks));
+            assert_eq!(heard(&app), dialog.then_some(true));
+            app.phone_ui.pairing.as_mut().unwrap().ending = true;
+            assert_eq!(app.phone_said(), None);
+            assert_eq!(heard(&app), dialog.then_some(false));
+        }
+    }
+
+    /// Once a pairing is answered or put away, the keyboard waits where a
+    /// press changes no phone, with one paired or removed listed first; the
+    /// same control takes it when Close or Forget goes with its press.
+    #[test]
+    fn an_answered_pairing_leaves_the_keyboard_off_forget_and_remove() {
+        use crate::app::tests::{Keyboard, task_focuses};
+        for (network, resting) in [
+            (Some(network()), details_id()),
+            (None, widget::Id::new(CONTROL_ID)),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.settings.show_status_bar = true;
+            drop(app.update_phone(Action::Menu(true)));
+            app.phone_ui.status = Some(one_left(network));
+            let started = show_code(&mut app, home.path());
+            drop(app.update_phone(Action::Progressed(started, Ok(request(1)))));
+            // Nothing is read of this computer.
+            app.phone_ui.probing = true;
+            let mut keyboard = Keyboard::new(&mut app);
+            keyboard.focus(&decline_id());
+            let answered = Action::Finished(Ok(Some("Pixel 9 wasn't allowed.".into())));
+            let task = keyboard.app.update_phone(answered);
+            keyboard.run(task);
+            assert_eq!(keyboard.focused(), Some(resting.clone()));
+
+            let started = show_code(&mut app, home.path());
+            drop(app.update_phone(Action::Progressed(started, Ok(Progress::Expired))));
+            let task = app.update_phone(Action::Cancel);
+            assert!(app.phone_ui.pairing.is_none());
+            assert_eq!(task_focuses(task, &resting), (true, false), "Close");
+        }
+    }
+
+    /// Each step of a pairing is said as it comes, once, without the
+    /// countdown; and so is what came of it, until the popover closes.
+    #[test]
+    fn the_open_popover_says_each_step_of_a_pairing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.update_phone(Action::Menu(true)));
+        app.phone_ui.status = Some(nothing_paired());
+        assert_eq!(app.phone_said(), None);
+        let started = show_code(&mut app, home.path());
+        assert_eq!(app.phone_said().as_deref(), Some(SCAN));
+        drop(app.update_phone(Action::Progressed(started.clone(), Ok(request(1)))));
+        assert_eq!(
+            app.phone_said().as_deref(),
+            Some("Allow “Pixel 9” to connect? Answer in Phone.")
+        );
+        drop(app.update_phone(Action::Progressed(started, Ok(Progress::Withdrawn))));
+        assert_eq!(
+            app.phone_said().as_deref(),
+            Some("The phone stopped pairing before you answered.")
+        );
+        let expiring = tempfile::tempdir().unwrap();
+        let started = show_code(&mut app, expiring.path());
+        drop(app.update_phone(Action::Progressed(started, Ok(Progress::Expired))));
+        assert_eq!(app.phone_said().as_deref(), Some("The code expired."));
+        drop(app.update_phone(Action::Finished(Ok(Some("Pixel 9 is paired.".into())))));
+        assert_eq!(app.phone_said().as_deref(), Some("Pixel 9 is paired."));
+        drop(app.update_phone(Action::Menu(false)));
+        assert_eq!(app.phone_said(), None);
+    }
+
     /// Pressing the control of a popover that opened by itself makes it the
     /// reader's, rather than closing it: it takes the keyboard, and its
     /// first control is focused once the first status replaces "Checking…".
@@ -1928,14 +2972,7 @@ mod tests {
         app.settings.show_status_bar = true;
         let probed = |app: &mut Cagents| {
             app.phone_ui.status = None;
-            app.update_phone(Action::Probed(Box::new(host::Status {
-                phones: Ok(Vec::new()),
-                unknown: None,
-                unwritable: None,
-                connections: Vec::new(),
-                network: None,
-                devices: devices::Devices::default(),
-            })))
+            app.update_phone(Action::Probed(Box::new(nothing_paired())))
         };
         assert!(app.open_chrome_popup_by_itself(chrome_ui::Popup::Phone));
         assert_eq!(probed(&mut app).units(), 0, "the keyboard isn't its own");
@@ -1996,29 +3033,7 @@ mod tests {
     fn assert_replacing_the_request_ends_the_pairing(replaced: Option<u8>) {
         let home = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let request = |seed: u8| {
-            Progress::Requested(pairing::Request {
-                key: pairing::PublicKey::ed25519(&[seed; 32]),
-                name: "Pixel 9".into(),
-            })
-        };
-        let session = pairing::Pairing::start(
-            AuthorizedKeys::in_home(home.path()),
-            std::path::Path::new("/x/cagents"),
-            home.path(),
-            SystemTime::now(),
-        )
-        .unwrap();
-        app.phone_ui.pairing = Some(Pairing {
-            started: Arc::new(Started {
-                session,
-                code: None,
-            }),
-            progress: Progress::Waiting,
-            reading: false,
-            ending: false,
-        });
-        let started = app.phone_ui.pairing.as_ref().unwrap().started.clone();
+        let started = show_code(&mut app, home.path());
         let read = |app: &mut Cagents, progress| {
             app.update_phone(Action::Progressed(started.clone(), progress))
         };
@@ -2028,12 +3043,12 @@ mod tests {
         assert!(reading(&app));
         let ticks = app.update_phone(Action::Tick).units();
         app.settings.show_status_bar = true;
-        assert_eq!(app.phone_question_that_came(), None);
+        assert_eq!(app.phone_said(), None);
         drop(read(&mut app, Ok(request(1))));
         // The popover it opens leaves the keyboard elsewhere, so the status
         // bar tells a screen reader.
         assert_eq!(
-            app.phone_question_that_came().as_deref(),
+            app.phone_said().as_deref(),
             Some("Allow “Pixel 9” to connect? Answer in Phone.")
         );
         assert!(!reading(&app));
@@ -2050,7 +3065,7 @@ mod tests {
         let pairing = app.phone_ui.pairing.as_ref().unwrap();
         assert!(pairing.ending);
         assert_eq!(pairing.progress, request(1));
-        assert_eq!(app.phone_question_that_came(), None);
+        assert_eq!(app.phone_said(), None);
         assert_eq!(app.update_phone(Action::Allow).units(), 0);
         assert_eq!(app.phone_ui.joining, None);
     }
@@ -2156,6 +3171,238 @@ mod tests {
         );
     }
 
+    /// [`two_devices`] that were asked to let the phone in, with how each
+    /// stands.
+    fn let_in_on(key: &pairing::PublicKey, states: [serde_json::Value; 2]) -> host::Status {
+        let mut status = two_devices(key);
+        let device = |at: usize, state: serde_json::Value| {
+            let (id, device) = &status.devices.known[at];
+            (
+                id.to_string(),
+                serde_json::json!({ "device": device, "state": state }),
+            )
+        };
+        let [laptop, home_server] = states;
+        let devices: serde_json::Map<_, _> = [device(0, laptop), device(1, home_server)]
+            .into_iter()
+            .collect();
+        status.devices.introductions = serde_json::from_value(serde_json::json!({
+            "given": { key.fingerprint(): {
+                "name": "Pixel 9", "key": key.openssh(), "devices": devices,
+            } },
+        }))
+        .unwrap();
+        status
+    }
+
+    /// The state of a device that lets the phone in.
+    fn introduced(key: &pairing::PublicKey) -> serde_json::Value {
+        serde_json::json!({ "introduced": {
+            "user": "dev", "port": 22, "host_key": key.fingerprint(), "hosts": ["laptop"],
+        } })
+    }
+
+    /// An app that shows the question of whether to pair the phone with `key`.
+    fn asked_to_pair(
+        key: &pairing::PublicKey,
+        home: &std::path::Path,
+        status: host::Status,
+    ) -> Cagents {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.update_phone(Action::Menu(true)));
+        drop(app.update_phone(Action::Probed(Box::new(status))));
+        let started = Arc::new(Started {
+            session: pairing::Pairing::start(
+                AuthorizedKeys::in_home(home),
+                std::path::Path::new("/x/cagents"),
+                home,
+                SystemTime::now(),
+            )
+            .unwrap(),
+            code: None,
+        });
+        drop(app.update_phone(Action::Started(Ok(started.clone()))));
+        let request = Progress::Requested(pairing::Request {
+            key: key.clone(),
+            name: "Pixel 9".into(),
+        });
+        drop(app.update_phone(Action::Progressed(started, Ok(request))));
+        app
+    }
+
+    /// Paired again, a phone may still be let in on a device: the answers say
+    /// where, and what unticking does there.
+    #[test]
+    fn both_answers_say_where_a_phone_paired_again_is_let_in() {
+        let home = tempfile::tempdir().unwrap();
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let status = let_in_on(&key, [introduced(&key), "asked".into()]);
+        let app = asked_to_pair(&key, home.path(), status);
+        for name in ["Allow", "Don't allow"] {
+            let described = descriptions(&app, name).concat();
+            let ticks = format!(
+                " Also let it reach: laptop, allowed now, ticked; home-server, may still be \
+                 allowed, ticked. {UNTICK}"
+            );
+            assert!(described.ends_with(&ticks), "{name}: {described}");
+        }
+    }
+
+    /// To stop asking a device about a phone that is allowed again asks
+    /// nothing: the phone gets no more there than it had. The keyboard is
+    /// left where a press changes no phone, as it is by Allow beside it.
+    #[test]
+    fn no_longer_asking_about_a_phone_allowed_again_needs_no_answer() {
+        use crate::app::tests::Keyboard;
+        use keyboard::key::Named;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        // Nothing is read of this computer, nor asked of a device.
+        app.phone_ui.probing = true;
+        app.phone_ui.withdrawing = true;
+        let left = Left {
+            what: Unsettled::AllowedAgain,
+            ..left_on_laptop()
+        };
+        let mut status = one_left(Some(network()));
+        status.devices.left = vec![left.clone()];
+        app.phone_ui.status = Some(status);
+        drop(app.update_phone(Action::Menu(true)));
+
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let (id, device) = two_devices(&key).devices.known.remove(0);
+        let offer = Offer {
+            id,
+            device,
+            token: None,
+        };
+        // Not run, which would reach for the device: it does that, and moves
+        // the keyboard.
+        let allowed = app.update_phone(Action::AllowThere(left.clone(), offer));
+        let allowed = allowed.units();
+        let reaching = app.phone_ui.reaching.remove(0);
+        assert_eq!(allowed, app.reach_devices(reaching).units() + 1);
+        app.phone_ui.reaching.clear();
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&forget_id(&left));
+        let (messages, _) = keyboard.deliver(Named::Enter);
+        // Not run either, which would write to this computer's list.
+        let forgets = |message: &Message| matches!(message, Message::Phone(Action::Forget(forgotten)) if *forgotten == left);
+        assert!(messages.iter().any(forgets), "it stops asking at once");
+    }
+
+    #[test]
+    fn a_phone_paired_again_is_asked_about_on_every_device() {
+        let home = tempfile::tempdir().unwrap();
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let mut status = let_in_on(&key, [introduced(&key), "asked".into()]);
+        let mut app = asked_to_pair(&key, home.path(), status.clone());
+        // The row of a paired phone offers only those that don't let it in.
+        assert_eq!(app.phone_ui.offers(&key.fingerprint()).len(), 1);
+        let listed = |app: &Cagents| -> Vec<_> {
+            let state = &app.phone_ui;
+            let introductions = &state.status.as_ref().unwrap().devices.introductions;
+            let devices = state.offered.iter();
+            devices
+                .map(|(offer, ticked)| {
+                    let lets_in = introductions.lets_in(&key.fingerprint(), offer.id);
+                    let now = lets_in.map(now);
+                    (offer.device.name.clone(), now, *ticked)
+                })
+                .collect()
+        };
+        assert_eq!(
+            listed(&app),
+            [
+                ("laptop".to_owned(), Some("allowed now"), true),
+                ("home-server".to_owned(), Some("may still be allowed"), true),
+            ]
+        );
+
+        // What is read again changes no choice. A device saved meanwhile isn't
+        // chosen for the person.
+        let laptop = status.devices.known[0].0;
+        drop(app.update_phone(Action::Reach(laptop, false)));
+        status.devices.known.push((
+            "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a48".parse().unwrap(),
+            cagents::device::Device {
+                name: "desk".into(),
+                ..status.devices.known[0].1.clone()
+            },
+        ));
+        drop(app.update_phone(Action::Probed(Box::new(status.clone()))));
+        assert_eq!(
+            listed(&app)
+                .iter()
+                .map(|(_, _, ticked)| *ticked)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+
+        // Without knowing what to list, nothing is paired.
+        status.devices = devices::Devices {
+            unreadable: Some("Couldn't read your saved devices.".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pairing_blocker(&host::Status {
+                network: Some(network()),
+                ..status.clone()
+            })
+            .as_deref(),
+            Some("No phone can be paired until that can be read.")
+        );
+        let readable = app.phone_ui.status.clone().unwrap();
+        drop(app.update_phone(Action::Probed(Box::new(status))));
+        assert_eq!(app.update_phone(Action::Allow).units(), 0);
+        assert!(!app.phone_ui.busy);
+        drop(app.update_phone(Action::Probed(Box::new(readable))));
+        assert!(app.update_phone(Action::Allow).units() > 0);
+        assert!(app.phone_ui.busy);
+    }
+
+    #[test]
+    fn only_a_phone_paired_for_the_first_time_finds_every_device_ticked() {
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let ticks = |status: host::Status| -> Vec<bool> {
+            let home = tempfile::tempdir().unwrap();
+            let app = asked_to_pair(&key, home.path(), status);
+            let offered = app.phone_ui.offered.iter();
+            offered.map(|(_, ticked)| *ticked).collect()
+        };
+        let first = host::Status {
+            phones: Ok(Vec::new()),
+            ..two_devices(&key)
+        };
+        assert_eq!(ticks(first.clone()), [true, true]);
+        // Paired here only, or perhaps.
+        assert_eq!(ticks(two_devices(&key)), [false, false]);
+        let unknown = host::Status {
+            phones: Err("Couldn't read authorized_keys.".into()),
+            ..first
+        };
+        assert_eq!(ticks(unknown), [false, false]);
+        // One that is to remove the phone goes on doing so.
+        let mut again = let_in_on(&key, ["asked".into(), "withdrawing".into()]);
+        assert_eq!(ticks(again.clone()), [true, false]);
+        again.phones = Ok(Vec::new());
+        assert_eq!(ticks(again), [true, false]);
+    }
+
+    #[test]
+    fn devices_not_chosen_are_asked_to_remove_a_phone_once_it_is_paired_again() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let reaching = Reaching {
+            phone: "SHA256:phone".into(),
+            name: "Pixel 9".into(),
+            devices: Vec::new(),
+        };
+        drop(app.update_phone(Action::Allowed(None, reaching)));
+        assert!(app.phone_ui.withdrawing);
+        assert!(app.phone_ui.reaching.is_empty());
+    }
+
     #[test]
     fn a_phone_nobody_allowed_or_its_line_doesnt_name_is_offered_no_device() {
         let key = pairing::PublicKey::ed25519(&[1; 32]);
@@ -2186,6 +3433,7 @@ mod tests {
             phone_name: "Pixel 9".into(),
             id: status.devices.known[0].0,
             device: "laptop".into(),
+            what: Unsettled::Removal,
         }];
         let probed = |app: &mut Cagents| {
             drop(app.update_phone(Action::Probed(Box::new(status.clone()))));
@@ -2207,18 +3455,131 @@ mod tests {
         drop(app.update_phone(Action::Withdrawn(Withdrawal {
             left: Vec::new(),
             separate: vec![left.clone()],
+            less: Vec::new(),
         })));
         assert_eq!(
             app.phone_ui.notice,
             Some(Err(
-                "Pixel 9 can no longer connect to this computer.\nStill allowed on laptop, \
-                 where it was paired separately. Remove it there."
+                "Pixel 9 is still allowed on laptop, where it was paired separately. Remove it \
+                 there."
                     .into()
             ))
         );
         drop(app.update_phone(Action::Forget(left)));
         let status = app.phone_ui.status.as_ref().unwrap();
         assert!(status.devices.left.is_empty());
+    }
+
+    #[test]
+    fn devices_are_asked_again_while_the_popover_is_closed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let asks = |app: &mut Cagents| {
+            drop(app.update_phone(Action::AskDevices));
+            app.phone_ui.withdrawing
+        };
+        assert!(asks(&mut app));
+        drop(app.update_phone(Action::Withdrawn(Withdrawal::default())));
+        assert!(!app.phone_ui.probing);
+        // The popover may have had them asked meanwhile.
+        assert!(!asks(&mut app));
+        app.phone_ui.withdrawn_at = Instant::now().checked_sub(WITHDRAW_AGAIN);
+        assert!(asks(&mut app));
+    }
+
+    #[test]
+    fn a_device_that_missed_what_was_allowed_again_is_allowed_it_by_the_person() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let mut status = two_devices(&key);
+        let (id, device) = status.devices.known[0].clone();
+        let left = Left {
+            phone: key.fingerprint(),
+            phone_name: "Pixel 9".into(),
+            id,
+            device: "laptop".into(),
+            what: Unsettled::AllowedAgain,
+        };
+        status.devices.left = vec![left.clone()];
+        drop(app.update_phone(Action::Menu(true)));
+        drop(app.update_phone(Action::Probed(Box::new(status))));
+        assert!(app.phone_ui.withdrawing);
+        let (title, caption) = unconfirmed(&left, Some("laptop couldn't be reached."), None);
+        assert_eq!(title, "Waiting for laptop");
+        assert_eq!(
+            caption,
+            "laptop couldn't be reached. What you allowed Pixel 9 now isn't allowed there yet: \
+             you can allow it here once laptop answers. Until then, the phone may still do this \
+             there: read your chats, code and pull requests, message your agents, approve what \
+             they ask, start agents in your projects, commit changes, push them, open pull \
+             requests and merge them, as you."
+        );
+
+        // Only what a device answered is said of it, and allowed there.
+        let token = "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".parse().unwrap();
+        let answered = |allowed| Present { token, allowed };
+        assert_eq!(
+            unconfirmed(&left, None, Some(&answered(None))),
+            (
+                "Not allowed on laptop".into(),
+                "laptop doesn't let Pixel 9 in now. Allow what it may do here?".into()
+            )
+        );
+        let follows = answered(Some(Allowed::follow()));
+        assert_eq!(
+            unconfirmed(&left, None, Some(&follows)),
+            (
+                "Allowed less on laptop".into(),
+                "Pixel 9 can only read your chats, code and pull requests, message your agents \
+                 and approve what they ask, as you. Allow what it may do here?"
+                    .into()
+            )
+        );
+        let withdrawal = Withdrawal {
+            less: vec![(left.clone(), follows)],
+            ..Withdrawal::default()
+        };
+        drop(app.update_phone(Action::Withdrawn(withdrawal.clone())));
+        assert_eq!(app.phone_ui.less, withdrawal.less);
+        let offer = Offer {
+            id,
+            device,
+            token: Some(token),
+        };
+        drop(app.update_phone(Action::AllowThere(left.clone(), offer.clone())));
+        assert!(app.phone_ui.less.is_empty());
+        let [reaching] = &app.phone_ui.reaching[..] else {
+            panic!("the phone is being let in once");
+        };
+        assert_eq!(reaching.phone, left.phone);
+        assert_eq!(reaching.devices, [offer]);
+        // Refused, it is asked at once what the phone may do there.
+        let reaching = reaching.clone();
+        drop(app.update_phone(Action::Reached(reaching, vec!["It was changed.".into()])));
+        assert_eq!(app.phone_ui.withdrawn_at, None);
+
+        // An answer isn't kept for the next opening, which asks at once.
+        drop(app.update_phone(Action::Withdrawn(withdrawal.clone())));
+        drop(app.update_phone(Action::Withdrawn(withdrawal.clone())));
+        assert_eq!(app.phone_ui.less, withdrawal.less);
+        drop(app.update_phone(Action::Menu(false)));
+        assert!(app.phone_ui.less.is_empty());
+        assert_eq!(app.phone_ui.withdrawn_at, None);
+        app.phone_ui.withdrawn_at = Some(Instant::now());
+        drop(app.update_phone(Action::Withdrawn(withdrawal)));
+        assert!(app.phone_ui.less.is_empty());
+        assert_eq!(app.phone_ui.withdrawn_at, None);
+
+        let removed = Left {
+            what: Unsettled::Removal,
+            ..left
+        };
+        assert_eq!(
+            unconfirmed(&removed, Some("laptop couldn't be reached."), None),
+            (
+                "Still allowed on laptop".into(),
+                "Pixel 9 · laptop couldn't be reached.".into()
+            )
+        );
     }
 
     /// Two devices the phone with `key`, which is paired here, isn't let in

@@ -1,9 +1,11 @@
 //! A best-effort wake-up from committed attention. The journal stays the
 //! source of truth for unread state and is never changed by relay delivery.
+//! How far the alerts got is kept beside it, so that a new daemon sends the one
+//! the last had yet to.
 
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,11 +31,12 @@ use ureq::{
 };
 use url::{Origin, Url};
 
-use super::journal::Journal;
+use super::journal::{Journal, Reader};
 use crate::{
     mobile::{
         notify::{Detail, Settings, public_address},
         pairing::AuthorizedKeys,
+        push::{read_private, write_private},
     },
     model::TerminalId,
     notifications::{Event, Kind, Target, TestOutcome},
@@ -183,8 +186,13 @@ fn run(
     send: impl Fn(&Settings, Alert) -> Result<(), Failure>,
 ) {
     let mut settings = None;
-    let mut journal = None;
+    let mut journal = Reader::default();
     let mut delivery = Delivery::default();
+    let covered_path = journal_path.with_file_name("phone-relay.json");
+    // How far the last daemon got, until its settings are known, and what the
+    // file says, as far as this one knows.
+    let mut left = load_covered(&covered_path);
+    let mut saved = left;
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
     let watch = || {
@@ -204,24 +212,30 @@ fn run(
             .filter(|settings| settings.enabled);
         if next != settings {
             settings = next;
-            journal = None;
+            journal = Reader::default();
             delivery.reset();
+            // Only what this daemon starts with is what the last one used.
+            delivery.resume = left.take();
         }
+        left = None;
         if let Some(settings) = &settings {
-            if journal.is_none() {
-                journal = Journal::open_reader(journal_path).ok();
-            }
-            if let Some(reader) = &mut journal
-                && delivery
+            let polled = journal.at(journal_path).is_ok_and(|reader| {
+                delivery
                     .poll(Instant::now, reader, settings, |alert| {
                         send(settings, alert)
                     })
-                    .is_err()
-            {
+                    .is_ok()
+            });
+            if !polled {
                 // A read failure cannot authorize a send. Reopen on the next
                 // pass. Keep the original expiry and attempt budget.
-                journal = None;
+                journal = Reader::default();
             }
+        }
+        // Until the first pass, the file is still what the last daemon left.
+        if delivery.resume.is_none() && delivery.through != saved {
+            save_covered(&covered_path, delivery.through);
+            saved = delivery.through;
         }
         // A healthy, disabled relay parks until a settings change, test, or
         // shutdown. Poll only for active attention or to recover a lost watch.
@@ -274,10 +288,41 @@ fn run(
     }
 }
 
+/// The notices the last daemon's alerts covered. `None` where it sent none, or
+/// where that can't be read, which leaves all there are as covered.
+fn load_covered(path: &Path) -> Option<i64> {
+    let read = read_private(path).and_then(|bytes| {
+        bytes
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(io::Error::from)
+    });
+    read.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not read how far mobile alerts got");
+        None
+    })
+}
+
+fn save_covered(path: &Path, through: Option<i64>) {
+    let saved = match through {
+        Some(through) => write_private(path, through.to_string().as_bytes()),
+        None => match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        },
+    };
+    if let Err(error) = saved {
+        tracing::warn!(%error, "Could not save how far mobile alerts got");
+    }
+}
+
 #[derive(Default)]
 struct Delivery {
     /// Notices already covered, including the startup and opt-in backlog.
     through: Option<i64>,
+    /// Those the last daemon covered, until the first pass takes it. What came
+    /// after and is still news is alerted for.
+    resume: Option<i64>,
     batch: Option<Batch>,
     minimum_until: Option<Instant>,
     relay_until: HashMap<Origin, Instant>,
@@ -296,6 +341,7 @@ struct Batch {
 impl Delivery {
     fn reset(&mut self) {
         self.through = None;
+        self.resume = None;
         self.batch = None;
     }
 
@@ -328,7 +374,11 @@ impl Delivery {
         let now = clock();
         let latest = journal.latest_ordinal()?;
         let Some(mut through) = self.through else {
-            self.through = Some(latest);
+            self.through = Some(match self.resume {
+                Some(covered) => journal.old_through(covered.min(latest))?,
+                None => latest,
+            });
+            self.resume = None;
             return Ok(());
         };
         if let Some(batch) = self.batch

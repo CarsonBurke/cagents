@@ -192,6 +192,62 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual(written["targets"][0]["products"]["cagents"]["archive"], ARCHIVE)
         self.assertEqual(run("check", "--dir", str(self.release)).returncode, 0)
 
+    def desktop_inputs(self, version: str) -> tuple[Path, Path, Path]:
+        """What the Actions build jobs hand over to be signed as VERSION."""
+        linux, macos, files = (self.root / version / name for name in ("linux", "macos", "files"))
+        for directory in (linux, macos, files):
+            directory.mkdir(parents=True)
+
+        def fill(directory: Path, checksums: str, names: set[str]):
+            for name in names:
+                (directory / name).write_bytes(b"payload")
+            sha256 = hashlib.sha256(b"payload").hexdigest()
+            (directory / checksums).write_text("".join(f"{sha256}  {name}\n" for name in sorted(names)))
+        editor = f"ceditor-{version}-{metadata.TARGET}.tar.gz"
+        fill(linux, "SHA256SUMS-ceditor", {editor})
+        editor_sums = (linux / "SHA256SUMS-ceditor").read_text()
+        fill(linux, "SHA256SUMS", {editor, f"cagents-{version}-{metadata.TARGET}.tar.gz", f"cagents_{version}_amd64.deb",
+                                   f"cagents-{version}-sizes.txt", "install.sh", *metadata.appimage_names(version)})
+        with (linux / "SHA256SUMS").open("a") as sums:
+            sums.write(f"{hashlib.sha256(editor_sums.encode()).hexdigest()}  SHA256SUMS-ceditor\n")
+        fill(macos, "SHA256SUMS-macos", metadata.macos_checksum_members(version))
+        run("write", "--dir", str(linux), "--version", version, "--source-commit", COMMIT, "--protocol", "332")
+        return linux, macos, files
+
+    def test_a_complete_release_has_file_lists_and_pieces_from_0_2_20_on(self):
+        for version in ("0.2.19", "0.2.20", "0.3.0"):
+            linux, macos, files = self.desktop_inputs(version)
+            output = self.root / version / "release"
+
+            def assemble(check: bool = True, lists: tuple[str, ...] = ("--files", str(files))):
+                return run("assemble", "--linux", str(linux), "--macos", str(macos), *lists, "--output", str(output),
+                           "--version", version, "--source-commit", COMMIT, check=check)
+            names = [f"cagents-{version}-{target}.{kind}" for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+                     for kind in ("files.json", "pieces")]
+            for name in names:
+                (files / name).write_bytes(name.encode())
+            with self.subTest(version=version):
+                if version == "0.2.19":
+                    self.assertIn("unexpected assets (cagents-0.2.19-", assemble(check=False).stderr)
+                    assemble(lists=())
+                    (output / names[0]).write_bytes(b"list")
+                    (output / "release-metadata.json").unlink()
+                    run("write", "--dir", str(output), "--version", version, "--source-commit", COMMIT, "--protocol", "332")
+                    refused = run("check", "--dir", str(output), "--require-assets", "desktop", check=False)
+                    self.assertIn(f"unexpected assets ({names[0]})", refused.stderr)
+                    continue
+                self.assertIn(f"missing assets ({', '.join(sorted(names))})", assemble(check=False, lists=()).stderr)
+                (files / names[1]).unlink()
+                self.assertIn(f"missing assets ({names[1]})", assemble(check=False).stderr)
+                self.assertFalse(output.exists())
+                (files / names[1]).write_bytes(b"pieces")
+                assemble()
+                run("check", "--dir", str(output), "--require-assets", "desktop")
+                assets = json.loads((output / "release-metadata.json").read_bytes())["assets"]
+                self.assertEqual(assets[names[1]], {"size": 6, "sha256": hashlib.sha256(b"pieces").hexdigest()})
+                # What an older updater looks up by name is as it was.
+                self.assertNotIn(names[0], (output / "SHA256SUMS").read_text())
+
     def test_check_refuses_a_changed_added_or_removed_file(self):
         self.write()
         for change, message in (

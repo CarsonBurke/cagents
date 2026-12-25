@@ -6,11 +6,15 @@ use super::{
 use cagents::{
     agent_execution::mailbox::State as MailboxState,
     candidates::{
-        Candidate, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, ListPage, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
-        StewardMode, TimelinePage,
+        Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
+        FeedbackReceipt, ListPage, MAX_LIMIT, MAX_TEXT_BYTES, Request, Response, SessionStatus,
+        State, StewardMode, TimelinePage,
     },
-    control::grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    control::{
+        ControlClient, ControlError,
+        grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    },
+    model::{MIN_ID_PREFIX, id_prefix},
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -20,10 +24,51 @@ use uuid::Uuid;
 /// A JSON review file may include escapes and anchor fields in addition to its text.
 const MAX_REVIEW_FILE_BYTES: usize = 8 * MAX_TEXT_BYTES;
 
+struct Connection<'a> {
+    client: Option<ControlClient>,
+    context: &'a ServiceRequestContext,
+}
+
+impl Connection<'_> {
+    fn client(&mut self) -> Result<&mut ControlClient, AppError> {
+        if self.client.is_none() {
+            self.client = Some(self.context.connect()?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
+
+    fn resolve_id(&mut self, raw: &str) -> Result<CandidateId, AppError> {
+        resolve_candidate_id(raw, |before| {
+            let authority = self.context.authority.clone();
+            let response = self
+                .client()?
+                .candidates(
+                    authority,
+                    Request::List {
+                        project: None,
+                        before,
+                        limit: MAX_LIMIT,
+                    },
+                )
+                .map_err(protocol_error)?;
+            match response {
+                Response::List(page) => Ok(page),
+                _ => Err(unexpected()),
+            }
+        })
+    }
+}
+
 pub(super) fn execute(
     command: CandidateCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let mut connection = Connection {
+        client: None,
+        context,
+    };
+    // The command that reads the page before this one, but for its cursor.
+    let mut again = format!("{} candidates", format::program());
     let (name, request) = match command {
         CandidateCommand::Create {
             id,
@@ -33,15 +78,17 @@ pub(super) fn execute(
             base_branch,
         } => {
             let directory = match directory {
-                // A scoped agent runs on the daemon's device, and the work it
-                // files is where it runs the command, not where it launched.
-                None if context.scoped() => std::env::current_dir().ok(),
+                // This computer's directory names nothing on another device,
+                // whoever asks.
                 None if cagents::device::is_remote() => {
                     return Err(AppError::new(
                         "candidate_directory",
                         "Give --directory with an absolute path on the selected device",
                     ));
                 }
+                // The work an agent files is where it runs the command, not
+                // where it launched.
+                None if context.scoped() => std::env::current_dir().ok(),
                 directory => Some(absolute_path(directory)?),
             };
             (
@@ -59,24 +106,38 @@ pub(super) fn execute(
             id,
             title,
             description: markdown,
-        } => (
-            "candidates.update",
-            Request::Update {
-                id,
-                title,
-                description: description(markdown)?,
-            },
-        ),
-        CandidateCommand::List { project, page } => (
-            "candidates.list",
-            Request::List {
-                project: project.map(|path| absolute_path(Some(path))).transpose()?,
-                before: page.before,
-                limit: page.limit,
-            },
-        ),
+        } => {
+            let description = description(markdown)?;
+            let id = connection.resolve_id(&id)?;
+            (
+                "candidates.update",
+                Request::Update {
+                    id,
+                    title,
+                    description,
+                },
+            )
+        }
+        CandidateCommand::List { project, page } => {
+            again.push_str(" list");
+            if let Some(project) = &project {
+                let project = format::shell_word(&project.to_string_lossy());
+                let _ = write!(again, " --project {project}");
+            }
+            let _ = write!(again, " --limit {}", page.limit);
+            (
+                "candidates.list",
+                Request::List {
+                    project: project.map(|path| absolute_path(Some(path))).transpose()?,
+                    before: page.before,
+                    limit: page.limit,
+                },
+            )
+        }
         CandidateCommand::Show { id, page } => {
-            let mut client = context.connect()?;
+            let id = connection.resolve_id(&id)?;
+            let _ = write!(again, " show {id} --limit {}", page.limit);
+            let client = connection.client()?;
             let authority = &context.authority;
             let Response::Timeline(timeline) = client
                 .candidates(
@@ -98,7 +159,7 @@ pub(super) fn execute(
                 return Err(unexpected());
             };
             let human = if human_output() {
-                show_human(&candidate, &timeline)
+                show_human(&candidate, &timeline, &again)
             } else {
                 String::new()
             };
@@ -108,24 +169,29 @@ pub(super) fn execute(
                 human,
             });
         }
-        CandidateCommand::Comment { id, message } => (
-            "candidates.comment",
-            Request::Comment {
-                id,
-                text: read_text(
-                    message.text,
-                    message.file,
-                    "candidate_comment",
-                    "Give a comment or --file FILE",
-                    MAX_TEXT_BYTES,
-                )?,
-            },
-        ),
+        CandidateCommand::Comment { id, message } => {
+            let text = read_text(
+                message.text,
+                message.file,
+                "candidate_comment",
+                "Give a comment or --file FILE",
+                MAX_TEXT_BYTES,
+            )?;
+            let id = connection.resolve_id(&id)?;
+            ("candidates.comment", Request::Comment { id, text })
+        }
         CandidateCommand::Close { id, pull_request } => {
+            let id = connection.resolve_id(&id)?;
             ("candidates.close", Request::Promote { id, pull_request })
         }
-        CandidateCommand::Discard { id } => ("candidates.discard", Request::Discard { id }),
-        CandidateCommand::Feedback(arguments) => ("candidates.feedback", feedback(arguments)?),
+        CandidateCommand::Discard { id } => {
+            let id = connection.resolve_id(&id)?;
+            ("candidates.discard", Request::Discard { id })
+        }
+        CandidateCommand::Feedback(arguments) => (
+            "candidates.feedback",
+            feedback(arguments, |id| connection.resolve_id(id))?,
+        ),
     };
     let authority = &context.authority;
     let retry = match &request {
@@ -133,20 +199,10 @@ pub(super) fn execute(
         Request::Feedback { feedback_id, .. } => Some(("--feedback-id", *feedback_id)),
         _ => None,
     };
-    let response = context
-        .connect()?
+    let response = connection
+        .client()?
         .candidates(authority.clone(), request)
-        .map_err(|error| {
-            let mut error = protocol_error(error);
-            if let Some((option, id)) = retry
-                && matches!(error.kind, "timeout" | "connection")
-            {
-                error.message.push_str(&format!(
-                    ". If you retry, use {option} {id} with the same arguments"
-                ));
-            }
-            error
-        })?;
+        .map_err(|error| unanswered(error, retry))?;
     let (data, human) = match response {
         Response::Candidate(candidate) => {
             let human = format!(
@@ -159,7 +215,7 @@ pub(super) fn execute(
         }
         Response::List(list) => {
             let human = if human_output() {
-                list_human(&list)
+                list_human(&list, &again)
             } else {
                 String::new()
             };
@@ -176,6 +232,23 @@ pub(super) fn execute(
         data,
         human,
     })
+}
+
+/// A failed request. One without an answer may still have been carried out,
+/// and repeating it under the ID it had, which `retry` names with its option,
+/// doesn't file the candidate or start an agent on the feedback twice.
+fn unanswered(error: ControlError, retry: Option<(&str, Uuid)>) -> AppError {
+    let uncertain = error.may_have_been_carried_out();
+    let mut error = protocol_error(error);
+    if let Some((option, id)) = retry
+        && uncertain
+    {
+        error.message.push_str(&format!(
+            ". The request may have been carried out all the same. To try again without doing it twice, run the same command with {option} {id}"
+        ));
+        error.details = Some(json!({ "retry": { "option": option, "id": id } }));
+    }
+    error
 }
 
 fn absolute_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
@@ -203,7 +276,91 @@ fn description(arguments: Description) -> Result<Option<String>, AppError> {
     .map(Some)
 }
 
-fn feedback(arguments: FeedbackArgs) -> Result<Request, AppError> {
+/// Resolves a candidate ID argument: either a full UUID (without listing) or a
+/// unique hex prefix of at least [`MIN_ID_PREFIX`] characters across filed
+/// candidates.
+fn resolve_candidate_id(
+    raw: &str,
+    mut list_page: impl FnMut(Option<i64>) -> Result<ListPage, AppError>,
+) -> Result<CandidateId, AppError> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            "candidate_id",
+            format!(
+                "Candidate ID is empty; give a full UUID or at least {MIN_ID_PREFIX} characters of one from `{} candidates list`",
+                format::program()
+            ),
+        ));
+    }
+    let Some(prefix) = id_prefix(trimmed) else {
+        return Err(AppError::new(
+            "candidate_id",
+            format!(
+                "Candidate ID {:?} must be a full UUID or at least {MIN_ID_PREFIX} characters of one; `{} candidates list` lists them",
+                format::plain(trimmed),
+                format::program()
+            ),
+        ));
+    };
+    let mut before = None;
+    let mut matches = Vec::new();
+    loop {
+        let page = list_page(before)?;
+        let empty = page.candidates.is_empty();
+        for candidate in page.candidates {
+            if candidate.id.to_string().starts_with(&prefix) && !matches.contains(&candidate.id) {
+                matches.push(candidate.id);
+                if matches.len() > 1 {
+                    return Err(ambiguous_candidate_id(trimmed, &matches));
+                }
+            }
+        }
+        match page.earlier {
+            Some(earlier)
+                if !empty && earlier > 0 && before.is_none_or(|previous| earlier < previous) =>
+            {
+                before = Some(earlier);
+            }
+            _ => break,
+        }
+    }
+    match matches.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(AppError::new(
+            "not_found",
+            format!(
+                "No candidate has an ID starting with {}; `{} candidates list` lists them",
+                format::plain(trimmed),
+                format::program()
+            ),
+        )),
+        _ => Err(ambiguous_candidate_id(trimmed, &matches)),
+    }
+}
+
+fn ambiguous_candidate_id(given: &str, matches: &[CandidateId]) -> AppError {
+    let shown = matches
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    AppError::new(
+        "ambiguous",
+        format!(
+            "More than one candidate ID starts with {} (including {shown}); give more of the ID",
+            format::plain(given)
+        ),
+    )
+}
+
+fn feedback(
+    arguments: FeedbackArgs,
+    resolve_id: impl FnOnce(&str) -> Result<CandidateId, AppError>,
+) -> Result<Request, AppError> {
     let feedback = if let Some(file) = arguments.review_file {
         let json = read_text(
             None,
@@ -236,8 +393,9 @@ fn feedback(arguments: FeedbackArgs) -> Result<Request, AppError> {
             )?,
         }
     };
+    let id = resolve_id(&arguments.id)?;
     Ok(Request::Feedback {
-        id: arguments.id,
+        id,
         feedback_id: arguments.feedback_id.unwrap_or_else(Uuid::new_v4),
         feedback,
         destination,
@@ -265,7 +423,12 @@ fn availability(candidate: &Candidate) -> String {
     .join(", ")
 }
 
-fn list_human(page: &ListPage) -> String {
+/// The hint that reads the page before `earlier` with the command `again`.
+fn earlier_hint(again: &str, earlier: i64, what: &str) -> String {
+    format::hint(&[(format!("{again} --before {earlier}"), what)])
+}
+
+fn list_human(page: &ListPage, again: &str) -> String {
     let mut human = format::sparse_table(
         ["CANDIDATE", "STATE", "BRANCH", "AVAILABILITY", "TITLE"],
         page.candidates
@@ -283,19 +446,20 @@ fn list_human(page: &ListPage) -> String {
         "No candidates",
     );
     if let Some(earlier) = page.earlier {
-        human.push_str(&format!("\nContinue with --before {earlier}"));
+        human.push('\n');
+        human.push_str(&earlier_hint(again, earlier, "lists older ones"));
     }
     human
 }
 
-fn show_human(candidate: &Candidate, timeline: &TimelinePage) -> String {
+fn show_human(candidate: &Candidate, timeline: &TimelinePage, again: &str) -> String {
     let mut human = format!(
         "{}\n{}  {}\nProject     {}\nWorktree    {}\nBranch      {} → {}\n",
         format::visible(&candidate.title),
         candidate.id,
         state(&candidate.state),
-        format::plain(&candidate.project.to_string_lossy()),
-        format::plain(&candidate.worktree.to_string_lossy()),
+        format::plain(&format::project_location(&candidate.project)),
+        format::plain(&format::location(&candidate.worktree, None)),
         format::visible(&candidate.branch),
         format::visible(&candidate.base_branch),
     );
@@ -328,7 +492,7 @@ fn show_human(candidate: &Candidate, timeline: &TimelinePage) -> String {
         }
     }
     if let Some(earlier) = timeline.earlier {
-        let _ = writeln!(human, "Continue with --before {earlier}");
+        human.push_str(&earlier_hint(again, earlier, "shows earlier events"));
     }
     human.trim_end().to_owned()
 }
@@ -463,7 +627,9 @@ fn feedback_human(receipt: &FeedbackReceipt, id: Option<Uuid>) -> (&'static str,
             session: None,
         } => (
             "succeeded",
-            format!("Feedback accepted as the first message for agent {agent}"),
+            format!(
+                "Feedback accepted as the first message for agent {agent}, which hasn’t started yet"
+            ),
         ),
         FeedbackDelivery::Pending => (
             "pending",
@@ -496,12 +662,33 @@ fn feedback_retry(id: Option<Uuid>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents::candidates::{Author, InlineComment, MAX_LIMIT};
+    use cagents::candidates::{Author, InlineComment};
     use cagents::control::grammar::{Cli, TopCommand};
     use clap::Parser;
+    use std::path::Path;
 
     const ID: &str = "11111111-1111-4111-8111-111111111111";
     const FEEDBACK_ID: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn sample_candidate(id: &str, project: &str, worktree: &str) -> Candidate {
+        Candidate {
+            id: id.parse().unwrap(),
+            title: "Prepared change".into(),
+            description: String::new(),
+            project: project.into(),
+            worktree: worktree.into(),
+            branch: "topic".into(),
+            base_branch: "main".into(),
+            author: None,
+            created_ms: 1,
+            updated_ms: 2,
+            state: State::Open,
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        }
+    }
 
     fn parse(arguments: &[&str]) -> Result<CandidateCommand, clap::Error> {
         let cli = Cli::try_parse_from(
@@ -561,11 +748,166 @@ mod tests {
             panic!("expected feedback");
         };
         assert!(
-            feedback(arguments)
-                .unwrap_err()
-                .message
-                .contains("--review-file")
+            feedback(arguments, |_| unreachable!(
+                "missing feedback fails before resolving id"
+            ))
+            .unwrap_err()
+            .message
+            .contains("--review-file")
         );
+    }
+
+    #[test]
+    fn candidate_cli_accepts_short_prefixes_on_lookup_subcommands() {
+        for command in [
+            vec!["show", "1111"],
+            vec!["update", "1111", "--title", "Changed"],
+            vec!["comment", "1111", "Looks good"],
+            vec![
+                "close",
+                "1111",
+                "--pr",
+                "https://github.com/org/repo/pull/1",
+            ],
+            vec!["discard", "1111"],
+            vec!["feedback", "1111", "--author", "Please rebase"],
+        ] {
+            assert!(parse(&command).is_ok(), "{command:?}");
+        }
+        // Client-generated retry IDs still require full UUIDs.
+        assert!(parse(&["create", "Title", "--id", "1111"]).is_err());
+        assert!(
+            parse(&[
+                "feedback",
+                "1111",
+                "--author",
+                "--feedback-id",
+                "2222",
+                "Please rebase",
+            ])
+            .is_err()
+        );
+
+        let CandidateCommand::Feedback(arguments) =
+            parse(&["feedback", "1111", "--author", "Please rebase"]).unwrap()
+        else {
+            panic!("expected feedback");
+        };
+        let Request::Feedback { id, .. } = feedback(arguments, |prefix| {
+            resolve_candidate_id(prefix, |_| {
+                Ok(ListPage {
+                    candidates: vec![sample_candidate(ID, "/projects/a/.git", "/projects/a")],
+                    earlier: None,
+                })
+            })
+        })
+        .unwrap() else {
+            panic!("expected feedback request");
+        };
+        assert_eq!(id, ID.parse::<Uuid>().unwrap());
+    }
+
+    #[test]
+    fn resolve_candidate_id_handles_exact_unique_ambiguous_unknown_and_invalid() {
+        let first = "1111aaaa-1111-4111-8111-111111111111";
+        let second = "1111bbbb-2222-4222-8222-222222222222";
+        let third = "3333cccc-3333-4333-8333-333333333333";
+
+        // Full UUID (including uppercase and surrounding whitespace) skips listing.
+        let exact = resolve_candidate_id(&format!("  {}  ", first.to_uppercase()), |_| {
+            unreachable!("full UUID must not list candidates")
+        })
+        .unwrap();
+        assert_eq!(exact, first.parse::<Uuid>().unwrap());
+
+        // Unique prefix resolves across pages, case-insensitively and across hyphens.
+        let mut seen_cursors = Vec::new();
+        let resolved = resolve_candidate_id("3333CCCC-33", |before| {
+            seen_cursors.push(before);
+            Ok(match before {
+                None => ListPage {
+                    candidates: vec![sample_candidate(first, "/projects/a/.git", "/projects/a")],
+                    earlier: Some(10),
+                },
+                Some(10) => ListPage {
+                    candidates: vec![sample_candidate(third, "/projects/c/.git", "/projects/c")],
+                    earlier: None,
+                },
+                other => panic!("unexpected cursor {other:?}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(resolved, third.parse::<Uuid>().unwrap());
+        assert_eq!(seen_cursors, [None, Some(10)]);
+
+        // Ambiguous prefix colliding across two pages is rejected with both IDs.
+        let ambiguous = resolve_candidate_id("1111", |before| {
+            Ok(match before {
+                None => ListPage {
+                    candidates: vec![sample_candidate(first, "/projects/a/.git", "/projects/a")],
+                    earlier: Some(5),
+                },
+                Some(5) => ListPage {
+                    candidates: vec![sample_candidate(second, "/projects/b/.git", "/projects/b")],
+                    earlier: None,
+                },
+                other => panic!("unexpected cursor {other:?}"),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(ambiguous.kind, "ambiguous");
+        assert!(ambiguous.message.contains(first), "{}", ambiguous.message);
+        assert!(ambiguous.message.contains(second), "{}", ambiguous.message);
+
+        // Longer prefix disambiguates the two candidates.
+        let unique = resolve_candidate_id("1111bbbb", |_| {
+            Ok(ListPage {
+                candidates: vec![
+                    sample_candidate(first, "/projects/a/.git", "/projects/a"),
+                    sample_candidate(second, "/projects/b/.git", "/projects/b"),
+                ],
+                earlier: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(unique, second.parse::<Uuid>().unwrap());
+
+        // Unknown valid prefix reports not_found.
+        let missing = resolve_candidate_id("9999", |_| {
+            Ok(ListPage {
+                candidates: vec![sample_candidate(first, "/projects/a/.git", "/projects/a")],
+                earlier: None,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(missing.kind, "not_found");
+        assert!(
+            missing.message.contains("candidates list"),
+            "{}",
+            missing.message
+        );
+
+        // Empty, too-short, or malformed inputs fail before listing.
+        for bad in ["", "   ", "111", "not-a-uuid", "1111-aaaa"] {
+            let error = resolve_candidate_id(bad, |_| {
+                unreachable!("invalid candidate ID {bad:?} must not list candidates")
+            })
+            .unwrap_err();
+            assert_eq!(error.kind, "candidate_id", "{bad:?}");
+        }
+
+        // Non-decreasing or non-positive cursors stop cleanly instead of looping.
+        let mut calls = 0usize;
+        let stuck = resolve_candidate_id("9999", |_| {
+            calls += 1;
+            Ok(ListPage {
+                candidates: vec![sample_candidate(first, "/projects/a/.git", "/projects/a")],
+                earlier: Some(10),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(stuck.kind, "not_found");
+        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -597,7 +939,10 @@ mod tests {
             panic!("expected review feedback");
         };
         assert_eq!(
-            feedback(arguments).unwrap(),
+            feedback(arguments, |id| {
+                resolve_candidate_id(id, |_| unreachable!("full UUID needs no list"))
+            })
+            .unwrap(),
             Request::Feedback {
                 id: ID.parse().unwrap(),
                 feedback_id: FEEDBACK_ID.parse().unwrap(),
@@ -608,6 +953,99 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn show_human_strips_dot_git_component_without_mutating_bare_repos_or_json() {
+        let empty = TimelinePage {
+            through_ms: None,
+            earlier: None,
+            events: Vec::new(),
+        };
+
+        let standard =
+            sample_candidate(ID, "/projects/atlas/.git", "/projects/atlas/.worktrees/fix");
+        let shown = show_human(&standard, &empty, "cagents candidates show ID --limit 20");
+        assert!(
+            shown.contains("Project     /projects/atlas\n"),
+            "expected checkout path without /.git:\n{shown}"
+        );
+        assert!(
+            !shown.contains("/projects/atlas/.git"),
+            "leaked /.git in human output:\n{shown}"
+        );
+        assert!(shown.contains("Worktree    /projects/atlas/.worktrees/fix\n"));
+        // Wire / JSON payload preserves the canonical repository key untouched.
+        assert_eq!(
+            json!({ "candidate": standard })["candidate"]["project"],
+            json!("/projects/atlas/.git")
+        );
+
+        // Bare repositories, folder projects, and sibling names starting with `.git` stay intact.
+        for project in [
+            "/projects/atlas.git",
+            "/projects/nongit",
+            "/projects/atlas/.git-backup",
+        ] {
+            let candidate = sample_candidate(ID, project, "/projects/worktree");
+            let shown = show_human(&candidate, &empty, "cagents candidates show ID --limit 20");
+            assert!(
+                shown.contains(&format!("Project     {project}\n")),
+                "expected {project} unchanged:\n{shown}"
+            );
+        }
+
+        if !cagents::device::is_remote()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home.is_absolute()
+            && home.as_path() != Path::new("/")
+        {
+            let candidate = sample_candidate(
+                ID,
+                &home.join("atlas/.git").to_string_lossy(),
+                &home.join("atlas/.worktrees/fix").to_string_lossy(),
+            );
+            let shown = show_human(&candidate, &empty, "cagents candidates show ID --limit 20");
+            assert!(shown.contains("Project     ~/atlas\n"), "{shown}");
+            assert!(
+                shown.contains("Worktree    ~/atlas/.worktrees/fix\n"),
+                "{shown}"
+            );
+            assert!(!shown.contains(".git"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_request_names_the_id_that_makes_a_retry_safe() {
+        use cagents::terminal_ipc::FrameError;
+        let id: Uuid = FEEDBACK_ID.parse().unwrap();
+        let timeout = || ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+        };
+        for lost in [timeout(), ControlError::ConnectionClosed] {
+            let error = unanswered(lost, Some(("--feedback-id", id)));
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("the same command with --feedback-id {id}")),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.details.unwrap()["retry"]["id"], FEEDBACK_ID);
+        }
+        let error = unanswered(timeout(), Some(("--id", id)));
+        assert!(error.message.contains(&format!("--id {id}")));
+
+        // Nothing was sent, so there is nothing to do twice; and what has no
+        // ID can't be told to use one.
+        let refused = ControlError::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(
+            !unanswered(refused, Some(("--id", id)))
+                .message
+                .contains("--id")
+        );
+        assert!(!unanswered(timeout(), None).message.contains("same command"));
     }
 
     #[test]
@@ -636,12 +1074,19 @@ mod tests {
             worktree_gone: true,
             session_ended: true,
         };
-        let list = list_human(&ListPage {
-            candidates: vec![candidate.clone()],
-            earlier: Some(2),
-        });
+        let list = list_human(
+            &ListPage {
+                candidates: vec![candidate.clone()],
+                earlier: Some(2),
+            },
+            "cagents candidates list --limit 1",
+        );
         assert!(list.contains("Prepared change") && list.contains("Worktree gone, Chat ended"));
-        assert!(list.ends_with("Continue with --before 2"));
+        assert!(
+            list.ends_with(
+                "\nhint: `cagents candidates list --limit 1 --before 2` lists older ones"
+            )
+        );
         let timeline = TimelinePage {
             through_ms: None,
             earlier: Some(3),
@@ -654,10 +1099,16 @@ mod tests {
                 },
             }],
         };
-        let show = show_human(&candidate, &timeline);
+        let show = show_human(
+            &candidate,
+            &timeline,
+            "cagents candidates show ID --limit 1",
+        );
         assert!(show.contains(&session.to_string()));
         assert!(show.contains(&candidate.description));
         assert!(show.contains("Reviewed against the fixture"));
-        assert!(show.ends_with("Continue with --before 3"));
+        assert!(show.ends_with(
+            "\nhint: `cagents candidates show ID --limit 1 --before 3` shows earlier events"
+        ));
     }
 }

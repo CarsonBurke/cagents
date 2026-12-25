@@ -69,12 +69,16 @@ impl Registry {
     }
 
     /// The run of `firing`, where it waits for its scheduler to send it. One
-    /// that waits for its account goes on from the agent's queue instead.
+    /// that waits for its account goes on from the agent's queue instead, and
+    /// one that waits for a later version is that version's to send.
     pub(crate) fn unsent_automation_run(&self, firing: &Firing) -> Result<Option<Unsent>, String> {
         let Some(id) = firing.run else {
             return Ok(None);
         };
-        if !self.agent_run_is_queued(id)? || super::super::execution::run_was_held(&self.db, id)? {
+        if !self.agent_run_is_queued(id)?
+            || super::super::execution::run_was_held(&self.db, id)?
+            || self.agent_run_waits_for_newer(id)?
+        {
             return Ok(None);
         }
         let run = self.agent_run(id)?;

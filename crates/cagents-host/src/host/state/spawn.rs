@@ -414,7 +414,7 @@ pub(super) fn start_terminal_view_owned_reserved(
     adoption: Option<std::path::PathBuf>,
     previous: Option<crate::terminal::holder::Recovery>,
     pane: TerminalPaneStart<'_>,
-    execution_recipe: Option<crate::model::LaunchRecipe>,
+    mut execution_recipe: Option<crate::model::LaunchRecipe>,
     transition: Option<&super::super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
@@ -557,6 +557,14 @@ pub(super) fn start_terminal_view_owned_reserved(
                 .unwrap_or(&recipe.environment),
             &removals,
             execution_environment.is_none(),
+        )?;
+    }
+    if adoption.is_none() {
+        // Its descriptor stays as it is: what it runs alone names the switch.
+        execution_recipe = super::super::agent_execution::sandbox::terminal_recipe(
+            shared,
+            &session,
+            execution_recipe,
         )?;
     }
     let terminal_id = session.id;
@@ -960,8 +968,9 @@ pub(super) fn start_terminal_view_owned_reserved(
     };
     let wake_redraw = Arc::clone(&redraw);
     let adopting = config.adoption.is_some();
-    let launched_ceiling =
-        crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(&session.launch);
+    let launched_ceiling = crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(
+        execution_recipe.as_ref().unwrap_or(&session.launch),
+    );
     let install_ceiling = launched_ceiling.clone();
     let install_options = options.clone();
     let install_environment = retained_environment.clone();
@@ -1177,6 +1186,10 @@ pub(super) fn start_terminal_view_owned_reserved(
         return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
+    super::super::torture_fault::hit_if(
+        !adopting,
+        super::super::torture_fault::TERMINAL_SPAWN_AFTER_HOLDER_BEFORE_PUBLISH,
+    );
     let descriptor = match publish_installed_terminal(
         shared,
         subscriber,

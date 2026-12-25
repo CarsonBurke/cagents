@@ -918,6 +918,17 @@ impl Cagents {
             || self.terminal_close_state.completed_release == Some(card)
     }
 
+    /// The daemon has been asked to close some terminal and hasn't said how
+    /// that went, whether or not a dialog shows it. An update that took the
+    /// window now would find the terminal gone and its pane still saved.
+    pub(super) fn terminal_closing_in_background(&self) -> bool {
+        self.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.pending)
+            || self.terminal_close_state.completed_release.is_some()
+    }
+
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
@@ -1004,9 +1015,12 @@ impl Cagents {
     }
 
     /// Whether [`Self::tidy_ended_terminal`] would leave `card` for now, as
-    /// another pane is closing.
+    /// another pane is closing or an update is taking the window, which a
+    /// close started now would stop.
     pub(super) fn tidying_waits(&self, card: CardId) -> bool {
-        self.chat_close_dialog_visible() || self.another_close_under_way(card)
+        self.window_exit.update_prepared
+            || self.chat_close_dialog_visible()
+            || self.another_close_under_way(card)
     }
 
     /// Settles [`Self::tidy_ended_terminal`] with the daemon's answer.
@@ -1107,7 +1121,7 @@ impl Cagents {
             };
         }
         self.persist();
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(card, kept)]);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1744,7 +1758,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(id, kept)]);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {
@@ -1852,9 +1866,8 @@ impl Cagents {
             let _ = self.workspace.focus(card);
         }
         match card {
-            Some(card) => self.focus_pane_keyboard(card),
-            None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                .map(cosmic::Action::App),
+            Some(card) if !self.modal_is_open() => self.focus_pane_keyboard(card),
+            _ => self.focus_after_dialog(),
         }
         .chain(self.next_queued_card_close())
     }

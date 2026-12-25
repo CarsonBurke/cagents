@@ -445,6 +445,9 @@ private val TIGHT_ROOM = 400.dp
 internal val REQUEST_IN_VIEW = 96.dp
 internal const val REQUEST_SHARE = 0.3f
 
+/** How much of a tall sheet a request too long for it keeps, with its answers scrolling in the rest where they want more. */
+private const val CROWDED_SHARE = 0.45f
+
 /** The least of the request that stays in view, its headline, while a note is written. */
 internal val REQUEST_FLOOR = 56.dp
 
@@ -468,10 +471,13 @@ internal data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val ans
     /**
      * How much of the height the request keeps when it's above its answers:
      * a share of a short sheet, so it's never decided unseen, and some of
-     * any sheet however large the font. A note being written takes all the rest.
+     * any sheet however large the font; more of it when the request doesn't
+     * fit in that ([crowded]), so a plan is never a line above its buttons.
+     * A note being written takes all the rest.
      */
-    fun keep(noting: Boolean): Dp = when {
+    fun keep(noting: Boolean, crowded: Boolean = false): Dp = when {
         fit == Fit.Tight && !noting -> limit * ANSWERS_SHARE
+        fit == Fit.Stacked && crowded && !noting -> maxOf(limit * CROWDED_SHARE, REQUEST_IN_VIEW)
         // Too short for the headline and a note, as with a phone's large
         // keyboard up on its side: the note being written takes it all.
         noting && limit < REQUEST_FLOOR + NOTE_ROOM -> 0.dp
@@ -634,6 +640,13 @@ private fun DecisionPanel(
             if (less) writing.bringIntoView()
         }
     }
+    // Settled once for a request: the room it is then given may hold all of
+    // it, which mustn't hand that room back.
+    var crowded by remember(request, room) { mutableStateOf(false) }
+    LaunchedEffect(request, room, scroll) {
+        snapshotFlow { scroll.maxValue in 1 until Int.MAX_VALUE }.first { it }
+        crowded = true
+    }
     val onExpand = { state.expandedFor = request.id }
     val inline: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -658,10 +671,14 @@ private fun DecisionPanel(
         Header(decision, position, requests.size, enabled, onClose = onClose, onExpand = onExpand.takeIf { clipped }, onStep = step)
     }
     val noting = state.notingFor(request.id) != null
+    val answersScroll = remember(request) { ScrollState(0) }
     val actions: @Composable (Modifier) -> Unit = { modifier ->
         // Scrolling only in what's left when even the answers don't fit.
-        Column(modifier.verticalScroll(rememberScrollState())) {
-            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+        Column(modifier) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(answersScroll)) {
+                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+            }
+            if (!noting) MoreAnswers(answersScroll)
         }
     }
 
@@ -694,7 +711,7 @@ private fun DecisionPanel(
     // request changes the fit, and a field composed anew would lose the focus.
     RequestAndAnswers(
         beside = beside,
-        keep = room.keep(noting),
+        keep = room.keep(noting, crowded),
         modifier = Modifier
             .heightIn(max = room.limit)
             .padding(top = if (refusing != null) 6.dp else 12.dp)
@@ -865,6 +882,17 @@ private fun MoreBelow(scroll: ScrollState, held: Int, files: Int, style: TextSty
         }
     }
     if (overflows || held > 0) BelowLine(says)
+}
+
+/**
+ * The line beneath answers that don't all fit, so that the first of them is
+ * never taken for the only one. It keeps its place, as [MoreBelow] does.
+ */
+@Composable
+private fun MoreAnswers(scroll: ScrollState) {
+    val overflows by remember(scroll) { derivedStateOf { scroll.maxValue in 1 until Int.MAX_VALUE } }
+    val more by remember(scroll) { derivedStateOf { !atEnd(scroll.value, scroll.maxValue) } }
+    if (overflows) Box(Modifier.padding(bottom = 8.dp)) { BelowLine(if (more) "More answers below." else "") }
 }
 
 @Composable
@@ -1175,7 +1203,7 @@ private fun WorkingDirectory(directory: String, sessions: Boolean) {
         Spacer(Modifier.width(6.dp))
         Text(
             // Where the request doesn't say, the session's folder is all that is known.
-            if (sessions) "Session folder: $directory" else "In $directory",
+            if (sessions) "The chat's folder: $directory" else "In $directory",
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1492,7 +1520,7 @@ private fun ReplyButton(onReply: () -> Unit) {
  * column before it gives up the end of its words.
  */
 @Composable
-private fun ButtonLabel(label: String) {
+internal fun ButtonLabel(label: String) {
     val size = LocalTextStyle.current.fontSize
     Text(
         label,

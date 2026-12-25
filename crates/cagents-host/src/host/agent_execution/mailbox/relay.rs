@@ -9,13 +9,22 @@
 //! waits here while its asker waits on it here; one to a session that waits
 //! on it with a relayed reply goes at once, and its computer holds it for the
 //! session as this one would.
+//!
+//! The same connection tells that computer which sessions run here; see
+//! [`crate::device_trust::RelayWatch`]. It could list them already, proved
+//! as one of its sessions, and learns no more of them than their
+//! [`crate::device_trust::DirectoryRow`]s say.
 
 use super::{
-    Authority, Origin, Outgoing, Receipt, Sender, SharedHost, To, leave_as, registry, wake,
+    Authority, Origin, Outgoing, Receipt, Sender, SharedHost, To, directory, leave_as, registry,
+    wake,
 };
 use crate::{
     agent_execution::Lineage,
-    device_trust::{RELAY_WATCH, Relay, RelayReply, RelayedMail, peer_lineage},
+    device_trust::{
+        MAX_DIRECTORY_BYTES, RELAY_WATCH, Relay, RelayNews, RelayReply, RelayWatch, RelayedMail,
+        peer_lineage,
+    },
     host::{client::agent_acceptance_refusal, device_trust as trust, state::ClientId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -28,9 +37,16 @@ use std::{
 /// for its envelope: the rest waits for the next.
 const WATCH_BYTES: usize = crate::terminal_ipc::MAX_FRAME_BYTES / 2;
 
+/// The list of the sessions here goes with it in one frame.
+const _: () = assert!(WATCH_BYTES + MAX_DIRECTORY_BYTES < crate::terminal_ipc::MAX_FRAME_BYTES);
+
 /// The most sessions a watch may refuse mail for: more than a linked
 /// computer could have used this device with in any reasonable while.
 const MAX_REFUSED: usize = 4096;
+
+/// The least time between two lists of the sessions here that one computer
+/// is given: a busy device's sessions change many times a second.
+const DIRECTORY_PACE: Duration = Duration::from_secs(2);
 
 /// The most of a relayed sender's title kept.
 const TITLE_CHARS: usize = 256;
@@ -78,10 +94,7 @@ pub(in crate::host) fn serve_at(
     match request {
         Relay::Authenticate { .. } => unreachable!("answered above"),
         Relay::Watch { refused } => {
-            if refused.len() > MAX_REFUSED {
-                return Err(invalid("A watch names too many sessions"));
-            }
-            watch(host, client, peer, &refused).map(RelayReply::Mail)
+            watch(host, client, peer, &refused, None).map(|news| RelayReply::Mail(news.mail))
         }
         Relay::Acknowledge { lineage, ids } => {
             let receipt = Receipt { ids };
@@ -151,21 +164,55 @@ fn linked(host: &SharedHost, peer: uuid::Uuid, lineage: Lineage) -> Result<Linea
         .ok_or_else(|| denied("No session of that computer has used this device"))
 }
 
+/// Answers a [`RelayWatch`] of a connection proved with
+/// [`Relay::Authenticate`].
+pub(in crate::host) fn serve_watch(
+    host: &SharedHost,
+    client: ClientId,
+    RelayWatch { refused, seen }: RelayWatch,
+) -> Result<RelayNews, ProtocolError> {
+    let peer = relaying(host, client)?;
+    watch(
+        host,
+        client,
+        peer,
+        &refused,
+        Some(Listing {
+            seen,
+            compared: None,
+        }),
+    )
+}
+
+/// What a computer that lists the sessions here holds of them.
+struct Listing {
+    seen: Option<[u8; 32]>,
+    /// The sessions' generation when they were last compared with `seen`.
+    compared: Option<u64>,
+}
+
 /// The mail waiting here for `peer`'s sessions but those `refused`, as soon
 /// as there is any, or none after [`RELAY_WATCH`], when the daemon begins to
-/// stop, or when the relay ends.
+/// stop, or when the relay ends. With `listing`, the sessions here end the
+/// wait too once they differ from it, no more often than [`DIRECTORY_PACE`].
+/// Mail never waits for that, and they go with it once they are due, however
+/// steadily mail comes.
 fn watch(
     host: &SharedHost,
     client: ClientId,
     peer: uuid::Uuid,
     refused: &[Lineage],
-) -> Result<Vec<RelayedMail>, ProtocolError> {
+    mut listing: Option<Listing>,
+) -> Result<RelayNews, ProtocolError> {
+    if refused.len() > MAX_REFUSED {
+        return Err(invalid("A watch names too many sessions"));
+    }
     let registry = registry(host).map_err(invalid)?;
     let posted = host.mail_posted().clone();
     let deadline = Instant::now() + RELAY_WATCH;
     loop {
         // Read before looking, so mail left meanwhile ends the wait below.
-        let seen = posted.generation();
+        let seen = posted.generations();
         relaying(host, client)?;
         // Refused rather than answered, so the linked computer waits before
         // asking again instead of asking a stopping daemon at once.
@@ -184,14 +231,57 @@ fn watch(
                 registry.relay_held_until(peer, now).map_err(invalid)?,
             )
         };
-        if !mail.is_empty() || Instant::now() >= deadline {
-            return Ok(mail);
+        // When the sessions changed since they were compared, or were not
+        // yet, that is due.
+        let mut due = None;
+        let mut directory = None;
+        if let Some(listing) = &mut listing
+            && listing.compared != Some(seen.sessions)
+        {
+            let turn = host
+                .peers()
+                .lock()
+                .take_listing_turn(peer, Instant::now(), DIRECTORY_PACE);
+            match turn {
+                Err(at) => due = Some(at),
+                Ok(()) => {
+                    let listed = directory::relayed(host, peer);
+                    let began_failing = host
+                        .peers()
+                        .lock()
+                        .listing_began_failing(peer, listed.is_err());
+                    match listed {
+                        Ok(listed) => {
+                            listing.compared = Some(seen.sessions);
+                            directory = (listing.seen != Some(listed.digest)).then_some(listed);
+                        }
+                        // Its mail still goes, and the list is tried again.
+                        Err(error) => {
+                            if began_failing {
+                                tracing::warn!(%error, "cannot list the sessions here for a linked computer");
+                            }
+                            due = Some(Instant::now() + DIRECTORY_PACE);
+                        }
+                    }
+                    // The peer may have been forgotten while they were
+                    // listed.
+                    relaying(host, client)?;
+                }
+            }
+        }
+        if !mail.is_empty() || directory.is_some() || Instant::now() >= deadline {
+            return Ok(RelayNews { mail, directory });
         }
         // A reply held for an asker here goes once the asker stops waiting.
         let until = held_until.map_or(deadline, |until| {
             deadline.min(Instant::now() + Duration::from_millis(until.saturating_sub(now)))
         });
-        posted.wait_past(seen, until);
+        match due {
+            // Further changes to the sessions say nothing new before then.
+            Some(due) => posted.wait_past(seen.mail, until.min(due)),
+            None if listing.is_some() => posted.wait_past_either(seen, until),
+            None => posted.wait_past(seen.mail, until),
+        }
     }
 }
 

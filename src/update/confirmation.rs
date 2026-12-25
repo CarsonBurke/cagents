@@ -628,6 +628,16 @@ fn input_settling_limit() -> Duration {
     }
 }
 
+/// How long a confirmed update looks again while a chat or terminal closes or
+/// opens before asking the person.
+fn passing_blocker_limit() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
 /// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], while input
 /// is the only thing holding up preparation. Returns a changed observation
 /// to the caller, which still holds the original approval.
@@ -732,6 +742,9 @@ pub(super) fn check_window_checkpoint(
     Ok(())
 }
 
+/// A review's message, unless it is asked again and the message says why.
+pub const REVIEW_READY: &str = "Verified update is ready for review";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Approval {
     Required,
@@ -749,10 +762,7 @@ impl Approval {
 
     fn publication(self) -> (UpdatePhase, &'static str) {
         match self {
-            Self::Required => (
-                UpdatePhase::AwaitingConfirmation,
-                "Verified update is ready for review",
-            ),
+            Self::Required => (UpdatePhase::AwaitingConfirmation, REVIEW_READY),
             Self::Granted => (
                 UpdatePhase::WaitingForIdle,
                 "Waiting for the confirmed chats to finish",
@@ -780,9 +790,10 @@ impl Review {
 
     /// Once the person confirmed, the update holds new turns and goes on
     /// while what it reports stays [covered](impact::Preview::covers) by
-    /// that answer, as every later step checks, or adds only a
-    /// [turn to wait for](impact::Preview::waiting_again) to a wait for turns
-    /// to finish; until then, any change it does not
+    /// that answer, as every later step checks, or differs only by a
+    /// [chat or terminal that closed, or a turn to wait
+    /// for](impact::Preview::waiting_again) in a wait for turns to finish;
+    /// until then, any change it does not
     /// [preserve](impact::Preview::preserves_consent) is asked again.
     fn observe(&mut self, current: impact::Preview) {
         let (kept, current) = match self.approval {
@@ -852,6 +863,17 @@ impl Lifetime {
             began,
             deadline: began + duration,
             expires_at_unix_ms: now_ms().saturating_add(duration.as_millis() as u64),
+        }
+    }
+
+    /// The deadline stands still while the computer sleeps, but the wall clock
+    /// an answer is checked against does not. A review still open after a sleep
+    /// can be answered for the time it has left.
+    fn keep_answerable(&mut self) {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let now = now_ms();
+        if !left.is_zero() && now >= self.expires_at_unix_ms {
+            self.expires_at_unix_ms = now.saturating_add(left.as_millis() as u64);
         }
     }
 }
@@ -952,6 +974,9 @@ fn wait_for(
     // From the confirmation until the review returns or needs answering
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
+    // Since when a confirmed wait has only seen a chat or terminal on its way
+    // out or in.
+    let mut passing: Option<Instant> = None;
     loop {
         // Confirming starts the drain; a review that needs answering again
         // ends it, and its own lifetime starts over.
@@ -977,7 +1002,11 @@ fn wait_for(
             _ => {}
         }
         // While the computer sleeps only the clock that answers are held to
-        // goes on, and a review nobody can answer is over.
+        // goes on. A review nobody can answer is over; a confirmed wait goes on
+        // and can still be told to interrupt.
+        if review.approval == Approval::Granted {
+            expiry.keep_answerable();
+        }
         if Instant::now() >= expiry.deadline
             || review.approval == Approval::Required && now_ms() >= expiry.expires_at_unix_ms
         {
@@ -1184,6 +1213,23 @@ fn wait_for(
             Err(error) => return Err(error),
         }
         let current = observe(review.policy)?;
+        // Closing a reviewed chat blocks the update until its provider is gone.
+        // Such a look neither withdraws the answer nor lets the update go on;
+        // the next one without the blocker is compared as any other.
+        if initial_review
+            && review.approval == Approval::Granted
+            && review
+                .preview
+                .daemon
+                .as_ref()
+                .zip(current.daemon.as_ref())
+                .is_some_and(|(reviewed, seen)| reviewed.only_passing_blockers_added(seen))
+            && passing.get_or_insert_with(Instant::now).elapsed() < passing_blocker_limit()
+        {
+            thread::sleep(decision_poll());
+            continue;
+        }
+        passing = None;
         if !review.can_finish_review(&current) {
             let unattended =
                 review.approval == Approval::Required && expiry.began.elapsed() >= REVIEW_ATTENDED;
@@ -1313,8 +1359,7 @@ pub(super) fn wait_stop(
     terminal: bool,
     mut observe: impl FnMut() -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError>,
 ) -> Result<Option<ApprovedStop>, UpdateError> {
-    let deadline = Instant::now() + CONFIRMATION_LIFETIME;
-    let expires = now_ms().saturating_add(CONFIRMATION_LIFETIME.as_millis() as u64);
+    let mut expiry = Lifetime::from_now(CONFIRMATION_LIFETIME);
     check_review_closed(state, job)?;
     let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
@@ -1342,7 +1387,8 @@ pub(super) fn wait_stop(
     let mut answered = None;
     let mut renewed = false;
     loop {
-        if Instant::now() >= deadline {
+        expiry.keep_answerable();
+        if Instant::now() >= expiry.deadline {
             return Err(invalid(
                 "Stop confirmation expired; nothing further was stopped",
             ));
@@ -1357,7 +1403,7 @@ pub(super) fn wait_stop(
                 preview: preview.clone(),
                 stop: Some(list.clone()),
                 terminal_command: None,
-                expires_at_unix_ms: expires,
+                expires_at_unix_ms: expiry.expires_at_unix_ms,
             };
             publish_review(
                 state,

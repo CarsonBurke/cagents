@@ -98,6 +98,8 @@ pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
 pub mod hidden_text;
+/// The installation on disk: its versions, moving between them and going back.
+pub use cagents_install as install;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -134,6 +136,7 @@ pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
 pub mod project_trust;
+pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
