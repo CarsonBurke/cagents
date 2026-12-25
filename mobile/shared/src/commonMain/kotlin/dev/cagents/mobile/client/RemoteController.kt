@@ -260,6 +260,9 @@ class RemoteController(
     /** Held while the computer reads a page of a transcript detail. */
     private val readingDetail = Mutex()
 
+    /** Conversations opened that haven't been watched since: their next watch starts at the newest items. Guarded by [locked]. */
+    private val newlyOpened = HashSet<String>()
+
     /** Restarts under way, each of which starts the loop once done. Guarded by [locked]. */
     private var restarts = 0
 
@@ -491,7 +494,9 @@ class RemoteController(
                 left = state.left - session,
             )
         }
-        if (added) sync(session, SyncKind.Watch)
+        if (!added) return
+        locked { newlyOpened += session }
+        sync(session, SyncKind.Watch)
     }
 
     /** Stops following a conversation. */
@@ -503,6 +508,7 @@ class RemoteController(
         locked {
             resyncing -= session
             recoveries -= session
+            newlyOpened -= session
         }
         sync(session, SyncKind.Settle)
     }
@@ -770,6 +776,7 @@ class RemoteController(
     suspend fun setFastMode(session: String, enabled: Boolean) = call(Call.SetFastMode(session, enabled))
     suspend fun compact(session: String) = call(Call.Compact(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
+    suspend fun showLatest(session: String, following: Boolean = false) = call(Call.ShowLatest(session, following))
     suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
         call(Call.Answer(session, request, action, answers, note))
 
@@ -1245,7 +1252,8 @@ class RemoteController(
             val call = when {
                 wanted && (force || session !in watched) -> {
                     watched += session
-                    Call.WatchConversation(session)
+                    // Only one just opened starts at its newest items.
+                    Call.WatchConversation(session, returning = !locked { newlyOpened.remove(session) })
                 }
                 !wanted && watched.remove(session) -> {
                     // Let go, it no longer hears what changes there.
