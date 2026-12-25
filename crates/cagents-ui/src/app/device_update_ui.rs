@@ -364,6 +364,22 @@ impl Cagents {
             .map(|run| run.device.as_str())
     }
 
+    /// Why this window can't go to another device yet: that would end it, and
+    /// with it an update it can still cancel.
+    pub(super) fn device_update_switch_blocker(&self) -> Option<&'static str> {
+        self.device_update_ui
+            .run
+            .as_ref()
+            .filter(|run| matches!(run.status, RunStatus::Running(_)))
+            .filter(|run| {
+                matches!(
+                    run.cancel.stage(),
+                    CancelStage::Offered | CancelStage::Asked
+                )
+            })
+            .map(|_| "Wait for the device update to finish, or cancel it.")
+    }
+
     /// Whether the strip stands in for the daemon health banner: it explains
     /// this window's own daemon, rather than a device it failed to open.
     pub(super) fn device_update_replaces_health(&self) -> bool {
@@ -1104,4 +1120,4 @@ pub(super) fn mismatch(output: &str) -> Option<u16> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

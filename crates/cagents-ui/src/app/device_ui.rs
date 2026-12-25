@@ -1910,12 +1910,14 @@ impl Cagents {
     }
 
     fn device_switch_blocker(&self) -> Option<&'static str> {
-        self.window_close_transient_blocker().or_else(|| {
-            self.cards
-                .values()
-                .any(CardRuntime::blocks_navigation)
-                .then_some("Finish saving or resolve your editor changes.")
-        })
+        self.window_close_transient_blocker()
+            .or_else(|| self.device_update_switch_blocker())
+            .or_else(|| {
+                self.cards
+                    .values()
+                    .any(CardRuntime::blocks_navigation)
+                    .then_some("Finish saving or resolve your editor changes.")
+            })
     }
 
     pub(super) fn switch_activation_token(

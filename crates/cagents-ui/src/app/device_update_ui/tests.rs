@@ -14,7 +14,7 @@ fn offer(app: &mut Cagents, device: &str, need: Need) {
 }
 
 /// An update in progress, as `Start` leaves it, without starting the CLI.
-fn running(app: &mut Cagents, device: &str, need: Need) {
+pub(in crate::app) fn running(app: &mut Cagents, device: &str, need: Need) {
     app.device_update_ui.run = Some(Run {
         device: device.into(),
         need,

@@ -388,6 +388,51 @@ fn choosing_a_device_again_names_the_window_already_open_there() {
     }
 }
 
+/// A switch ends this window, and with it an update that can still be
+/// cancelled. It waits for that, and no longer than it has to.
+#[test]
+fn a_switch_waits_for_an_update_it_would_cancel() {
+    use super::super::device_update_ui::tests::running;
+    const WAIT: Option<&str> = Some("Wait for the device update to finish, or cancel it.");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    app.device_ui.devices = vec!["studio".into()];
+    running(&mut app, "attic", device_update_ui::Need::Install);
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy() && app.device_ui.switching.is_none());
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+
+    // The update began while the other window was opening.
+    let (_, opened) = OpenedSwitch::target(
+        "studio",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "studio".into(),
+        result: Ok(Some(opened)),
+        replace: true,
+        source_token: None,
+    })));
+    assert!(app.window_exit.exit.is_none());
+    assert!(app.device_ui.ready_switch.is_some());
+    assert_eq!(app.device_switch_blocker(), WAIT);
+    // Asked to cancel, it still has to clean up.
+    drop(app.update(Message::DeviceUpdate(device_update_ui::Action::Cancel)));
+    assert_eq!(app.device_switch_blocker(), WAIT);
+
+    let cancelled = device_update_ui::Action::Cancelled("Update cancelled.".into());
+    for over in [device_update_ui::Action::Committed, cancelled] {
+        running(&mut app, "attic", device_update_ui::Need::Install);
+        assert_eq!(app.device_switch_blocker(), WAIT);
+        drop(app.update(Message::DeviceUpdate(over)));
+        assert_eq!(app.device_switch_blocker(), None);
+    }
+}
+
 #[test]
 fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
     use super::super::tests::{editing_repository_app, repository_runtime};

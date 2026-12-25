@@ -403,6 +403,10 @@ opens in a separate window. Save your work and select **Finish switching** in
 the original window, or choose **Keep both windows**. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
 
+Switching ends this window, and closing a window cancels a device update it
+started. So while that update can still be cancelled, a switch waits until you
+cancel it or it goes on by itself.
+
 Choosing a device for a new chat keeps both windows open. Choosing again from
 the device's window brings forward the window you came from, or, in a device
 window you opened on its own, the one its first choice opened.
