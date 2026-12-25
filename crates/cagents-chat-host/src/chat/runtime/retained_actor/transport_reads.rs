@@ -118,10 +118,14 @@ impl Reads {
                     Err(error) => Some(Answer::Value(Err(error))),
                 }
             }
-            "presentation_codec" => Some(Answer::Value(self.value(request, |args| {
-                let (version,): (u16,) = decode(args)?;
-                Ok(version == crate::terminal_ipc::PROTOCOL_VERSION)
-            }))),
+            "presentation_codec" | "own_window_codec" => {
+                Some(Answer::Value(self.value(request, |args| {
+                    let (version,): (u16,) = decode(args)?;
+                    Ok(version == crate::terminal_ipc::PROTOCOL_VERSION)
+                })))
+            }
+            "own_window" => self.own_window(actor, request, false),
+            "own_window_binary" => self.own_window(actor, request, true),
             "presentation" => self.presentation(actor, request, false, wake),
             "presentation_binary" => self.presentation(actor, request, true, wake),
             _ => None,
@@ -203,21 +207,7 @@ impl Reads {
             if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache_reader.epoch() {
                 return Ok(Some(Answer::Retry));
             }
-            let (sources, loss) = {
-                let publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-                (publication.sources.clone(), publication.loss.clone())
-            };
-            if let Some(loss) = loss {
-                return Err(loss.to_string());
-            }
-            let is_published = |snapshot: &Snapshot| {
-                let alias = published_source(
-                    &current,
-                    snapshot.session_id.as_deref(),
-                    &snapshot.native_continuity,
-                );
-                sources.contains(&alias)
-            };
+            let is_published = self.publications(&current)?;
             // The writer validates and commits a previously unseen alias
             // before replies can carry it. No journal write runs on a worker.
             if response
@@ -247,6 +237,71 @@ impl Reads {
         match read {
             Ok(answer) => answer,
             Err(error) if binary => Some(Answer::Binary(Err(error))),
+            Err(error) => Some(Answer::Value(Err(error))),
+        }
+    }
+
+    /// Whether the journal holds the identity a snapshot of `source` carries,
+    /// which must be so before a reply does.
+    fn publications(&self, source: &chat::Session) -> Result<impl Fn(&Snapshot) -> bool, String> {
+        let sources = {
+            let publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(loss) = &publication.loss {
+                return Err(loss.to_string());
+            }
+            publication.sources.clone()
+        };
+        Ok(move |snapshot: &Snapshot| {
+            let alias = published_source(
+                source,
+                snapshot.session_id.as_deref(),
+                &snapshot.native_continuity,
+            );
+            sources.contains(&alias)
+        })
+    }
+
+    /// A window of one reader's own, or the shared one where that is what it
+    /// asks for. Nothing of it is kept for another read.
+    fn own_window(
+        &self,
+        actor: &LocalHandle,
+        request: &Invocation,
+        binary: bool,
+    ) -> Option<Answer> {
+        let read = (|| {
+            let source = self.source(request)?;
+            let ask: chat::own_window::Ask = if binary {
+                let (version, ask) = decode(&request.args)?;
+                validate_presentation_codec(version)?;
+                ask
+            } else {
+                let (ask,) = decode(&request.args)?;
+                ask
+            };
+            if ask.chat != source.id {
+                return Err("Retained presentation names another chat".into());
+            }
+            self.check_loss()?;
+            let reset = actor.0.cache_reader.epoch();
+            let (scope, response) = actor.own_window(&ask)?;
+            let current = self.source(request)?;
+            if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache_reader.epoch() {
+                return Ok(Some(Answer::Retry));
+            }
+            let is_published = self.publications(&current)?;
+            if presentation_metadata(&response).is_some_and(|snapshot| !is_published(snapshot)) {
+                return Ok(None);
+            }
+            Ok(Some(if binary {
+                Answer::OwnWindow(Ok(Box::new((scope, response))))
+            } else {
+                Answer::Value(to_value((scope, response)))
+            }))
+        })();
+        match read {
+            Ok(answer) => answer,
+            Err(error) if binary => Some(Answer::OwnWindow(Err(error))),
             Err(error) => Some(Answer::Value(Err(error))),
         }
     }

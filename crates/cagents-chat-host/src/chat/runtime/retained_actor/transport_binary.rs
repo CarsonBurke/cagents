@@ -2,6 +2,7 @@
 //! encodes and the daemon relays as bytes, and the changed files panel.
 use super::*;
 use crate::agent_execution::mailbox::ReceiptLookup;
+use crate::chat::own_window::{Ask, Scope};
 use crate::chat::runtime::{ReadFailure, ReceiptRetries};
 use crate::terminal_ipc::{PreparedResponse, ServerResponse};
 
@@ -73,9 +74,41 @@ impl RemoteActor {
         after: Option<u64>,
         deadline: Instant,
     ) -> Result<PreparedResponse, ReadFailure> {
+        self.recognized_by(after, deadline, |after, deadline| {
+            let response = self.read_by("presentation", deadline, |deadline| {
+                self.presentation_until(id, after, deadline)
+            })?;
+            Ok((Scope::Shared, response))
+        })
+        .map(|(_, response)| response)
+    }
+    /// What `ask` wants to be shown. A helper that predates the read gives
+    /// the window its readers share, wherever that is, and one that ended
+    /// left its newest messages.
+    pub(in crate::chat::runtime) fn own_window(
+        &self,
+        ask: &Ask,
+    ) -> Result<(Scope, PreparedResponse), ReadFailure> {
+        self.recognized_by(ask.after, Instant::now() + READ_WAIT, |after, deadline| {
+            let ask = Ask {
+                after,
+                ..ask.clone()
+            };
+            self.read_by("own_window", deadline, |deadline| {
+                self.own_window_until(&ask, deadline)
+            })
+        })
+    }
+    /// A transcript read as a reader is shown it.
+    fn recognized_by(
+        &self,
+        after: Option<u64>,
+        deadline: Instant,
+        read: impl FnMut(Option<u64>, Instant) -> Result<(Scope, PreparedResponse), ReadFailure>,
+    ) -> Result<(Scope, PreparedResponse), ReadFailure> {
         let read = self
-            .read_presentation_by(id, after, deadline)
-            .map(|mut response| {
+            .read_recognized_by(after, deadline, read)
+            .map(|(scope, mut response)| {
                 // Older helpers report idle retirement in resident metadata
                 // but omit it from their JSON presentation.
                 if let PreparedResponse::Decoded(response) = &mut response {
@@ -92,11 +125,12 @@ impl RemoteActor {
                         metadata.provider_parked = state.completed && state.provider_parked;
                     }
                 }
-                if self.shows_internal_prompts_as_users() {
+                let response = if self.shows_internal_prompts_as_users() {
                     crate::agent_execution::mailbox::present_internal_prompts(response)
                 } else {
                     response
-                }
+                };
+                (scope, response)
             });
         // A read due after another reader's failure stays due after this one
         // succeeds: that reader still needs it.
@@ -108,27 +142,43 @@ impl RemoteActor {
         read
     }
 
-    fn read_presentation_by(
+    fn read_recognized_by(
         &self,
-        id: crate::model::TerminalId,
         mut after: Option<u64>,
         deadline: Instant,
-    ) -> Result<PreparedResponse, ReadFailure> {
-        let state = &self.0.receipt_presentation;
-        let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+        mut read: impl FnMut(Option<u64>, Instant) -> Result<(Scope, PreparedResponse), ReadFailure>,
+    ) -> Result<(Scope, PreparedResponse), ReadFailure> {
         loop {
             let started = Instant::now();
             if self.0.frames.get().is_some() {
-                after = after.filter(|&after| !lock().needs_snapshot(after, started));
+                let shared = self
+                    .0
+                    .receipt_presentation
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                after = after.filter(|&after| !shared.needs_snapshot(after, started));
             }
-            let response = self.read_by("presentation", deadline, |deadline| {
-                self.presentation_until(id, after, deadline)
-            })?;
+            let (mut scope, response) = read(after, deadline)?;
+            // A window of one reader's own holds other rows than the one
+            // readers share, so neither repairs a row for the other.
+            let state = match scope {
+                Scope::Own { .. } | Scope::Kept | Scope::Ended => {
+                    after = None;
+                    &self.0.receipt_own_window
+                }
+                Scope::Shared | Scope::SharedOnly => &self.0.receipt_presentation,
+            };
+            let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
             // Restored mailbox authority can install the recognizer during
             // the read. Project its result with the authority now available.
             let Some(frames) = self.0.frames.get() else {
-                return Ok(response);
+                return Ok((scope, response));
             };
+            // A row of it can be recognized later, without any change to the
+            // helper's own, so the reader is always given them again.
+            if let Scope::Own { rows, .. } = &mut scope {
+                *rows = 0;
+            }
             let sampled = lock().clone();
             let now = Instant::now();
             let crossed_retry = sampled
@@ -168,7 +218,7 @@ impl RemoteActor {
             if let Some(at) = at {
                 self.reread_at(at);
             }
-            return Ok(response);
+            return Ok((scope, response));
         }
     }
     /// The changed files the panel asked for, from the helper's cached edit
@@ -210,6 +260,62 @@ impl RemoteActor {
             )
         })
     }
+    /// The conversation with its newest messages; see
+    /// [`Handle::newest`](crate::chat::runtime::Handle::newest).
+    pub(in crate::chat::runtime) fn newest(&self) -> Result<Snapshot, ReadFailure> {
+        let ended = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        let read = if ended {
+            None
+        } else {
+            self.read_by("newest", Instant::now() + READ_WAIT, |deadline| {
+                Ok(
+                    match self.answer_until::<Snapshot>("newest", json!([]), deadline)? {
+                        Ok(snapshot) => Ok(Some(snapshot)),
+                        Err(refusal) if refusal == UNKNOWN_METHOD => Ok(None),
+                        Err(refusal) => Err(refusal),
+                    },
+                )
+            })?
+        };
+        if let Some(mut snapshot) = read {
+            self.received(&mut snapshot);
+            return Ok(snapshot);
+        }
+        if let Some(mut snapshot) = self.final_newest() {
+            self.received(&mut snapshot);
+            return Ok(snapshot);
+        }
+        // What a helper that predates this read, or did when it ended, can
+        // give is the window its readers share, which may end before the
+        // newest messages.
+        self.snapshot(None)
+            .filter(|snapshot| !snapshot.has_later)
+            .ok_or_else(|| {
+                ReadFailure::from("The conversation's newest messages cannot be read".to_owned())
+            })
+    }
+    /// The final snapshot with the newest messages, where those were published
+    /// apart from it.
+    fn final_newest(&self) -> Option<Snapshot> {
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let newest = self
+            .0
+            .final_newest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some(newest.shown_in(&last))
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is
@@ -243,6 +349,80 @@ impl RemoteActor {
                 message: error,
                 transient,
             });
+        }
+    }
+    /// One read of the window `ask` wants, as [`Self::presentation_until`]
+    /// reads the one readers share.
+    fn own_window_until(
+        &self,
+        ask: &Ask,
+        deadline: Instant,
+    ) -> Result<Result<(Scope, PreparedResponse), String>, String> {
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(last) = last {
+            if ask.chat != self.0.source.id {
+                return Ok(Err("Retained presentation names another chat".into()));
+            }
+            if let Some(loss) = &self.state().continuity_loss {
+                return Ok(Err(loss.reason.clone()));
+            }
+            let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
+            return Ok(Ok((
+                Scope::Ended,
+                ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: Some(snapshot),
+                }
+                .into(),
+            )));
+        }
+        let codec = if let Some(codec) = self.0.own_window_codec.get() {
+            *codec
+        } else {
+            let codec = match self.answer_until::<bool>(
+                "own_window_codec",
+                json!([crate::terminal_ipc::PROTOCOL_VERSION]),
+                deadline,
+            )? {
+                Ok(binary) => Some(binary),
+                Err(refusal) if refusal == UNKNOWN_METHOD => None,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let _ = self.0.own_window_codec.set(codec);
+            codec
+        };
+        match codec {
+            None => Ok(self
+                .presentation_until(ask.chat, ask.after, deadline)?
+                .map(|response| (Scope::SharedOnly, response))),
+            Some(false) => Ok(self
+                .answer_until::<(Scope, ServerResponse)>("own_window", json!([ask]), deadline)?
+                .map(|(scope, response)| (scope, response.into()))),
+            Some(true) => {
+                let bytes = match self.encoded_until(
+                    "own_window_binary",
+                    json!([crate::terminal_ipc::PROTOCOL_VERSION, ask]),
+                    deadline,
+                )? {
+                    Ok(bytes) => bytes,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let (scope, rest) =
+                    postcard::take_from_bytes::<Scope>(&bytes).map_err(|e| e.to_string())?;
+                let bytes = rest.to_vec();
+                Ok(Ok((
+                    scope,
+                    PreparedResponse::EncodedChat {
+                        chat_id: ask.chat,
+                        bytes,
+                    },
+                )))
+            }
         }
     }
     /// One read within `deadline`. The outer error means the exchange
@@ -303,7 +483,23 @@ impl RemoteActor {
                     }))
                 }));
         }
-        let bytes = (|| {
+        Ok(self
+            .encoded_until(
+                "presentation_binary",
+                json!([crate::terminal_ipc::PROTOCOL_VERSION, id, after]),
+                deadline,
+            )?
+            .map(|bytes| PreparedResponse::EncodedChat { chat_id: id, bytes }))
+    }
+    /// What the helper answers a read with in the daemon's own encoding,
+    /// past the `Result` it comes in. The answer itself stays encoded.
+    fn encoded_until(
+        &self,
+        method: &str,
+        args: Value,
+        deadline: Instant,
+    ) -> Result<Result<Vec<u8>, String>, String> {
+        let mut bytes = (|| {
             #[cfg(debug_assertions)]
             super::super::fixture_refusal::hold_read(deadline)?;
             let control =
@@ -314,8 +510,8 @@ impl RemoteActor {
                 &Invocation {
                     proof: self.0.proof.clone(),
                     epoch: Some(self.0.epoch),
-                    method: "presentation_binary".into(),
-                    args: json!([crate::terminal_ipc::PROTOCOL_VERSION, id, after]),
+                    method: method.into(),
+                    args,
                 },
                 deadline,
             )?;
@@ -323,7 +519,7 @@ impl RemoteActor {
             verify_replied_peer(&control, &self.0.identity.record)?;
             Ok(bytes)
         })()
-        .map_err(|error| interrupted_request("presentation_binary", error))?;
+        .map_err(|error| interrupted_request(method, error))?;
         // Decode only the Result discriminant/error; the transcript stays encoded.
         let (result, rest) =
             postcard::take_from_bytes::<Result<(), String>>(&bytes).map_err(|e| e.to_string())?;
@@ -334,9 +530,8 @@ impl RemoteActor {
             return Ok(Err("Retained presentation omitted its payload".into()));
         }
         let offset = bytes.len() - rest.len();
-        let mut bytes = bytes;
         bytes.drain(..offset);
-        Ok(Ok(PreparedResponse::EncodedChat { chat_id: id, bytes }))
+        Ok(Ok(bytes))
     }
     /// Ask the reader to read the conversation again after `delay`, unless
     /// it is already due to sooner.
@@ -366,6 +561,16 @@ impl RemoteActor {
     }
 }
 impl Server {
+    pub(super) fn binary_own_window(
+        &mut self,
+        request: Invocation,
+    ) -> Result<(Scope, ServerResponse), String> {
+        validate_attachment(&request, self.epoch, &self.proof, self.close_only)?;
+        let (version, ask): (u16, Ask) =
+            serde_json::from_value(request.args).map_err(|error| error.to_string())?;
+        validate_presentation_codec(version)?;
+        self.own_window(&ask)
+    }
     pub(super) fn binary_presentation(
         &mut self,
         request: Invocation,
