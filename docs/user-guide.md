@@ -1622,8 +1622,22 @@ and pauses the automation, also with a notification.
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it. Its page says
-which of the two to check. After a folder was moved or replaced, save the
-automation again under **Edit** before you enable it.
+which of the two to check. After a folder was moved or deleted, choose where it
+runs under **Edit** and save it before you enable it.
+
+An automation runs only in the folder it was saved with. If a different folder
+is at that path, or a restart leaves cagents unable to tell that it is the same
+one, the automation is paused and its page says which of the two happened. If
+the folder there is the right one, press **Use this folder and resume**: the
+automation is saved as it is, with that folder, and turned on again. If it can't
+be turned on again, the page says why, and **Enable…** does so once that is
+fixed. If you had paused the automation yourself, or something else paused it,
+**Enable…** says what is wrong with the folder and the button is **Use this
+folder**, which leaves the automation paused. cagents looks at the folder again
+before it saves: if what it finds isn't what the page said, nothing is saved
+until you press again. An automation that answers permission prompts isn't
+paused: its runs fail until you press **Use this folder**, and it stays on.
+Agents can't confirm a folder.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project
@@ -1734,6 +1748,12 @@ Moving a definition does not move its earlier audit receipts into the new
 project; management inspection retains the complete retained chain. Run history
 follows the same rule: a hosted chat sees only the runs that ran in its
 project.
+
+When an automation is paused because of its folder, `show` says so, and with
+`--json` in `paused_because`. If the folder now at its path is the right one,
+`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`--definition`, saves the automation as it is with that folder;
+`cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Reuse the same request UUID when retrying a
 manual request whose response was lost; a new UUID means a new run. `list`, `history`
