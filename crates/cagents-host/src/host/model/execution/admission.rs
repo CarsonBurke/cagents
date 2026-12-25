@@ -10,7 +10,9 @@ use super::super::{
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
+    pin_agent_directory_in, read_agent, require_checkout, require_placement,
+    sandbox::{self, Led},
+    saved_conversation,
 };
 use crate::{
     agent_execution::{
@@ -39,6 +41,8 @@ pub(in crate::host) struct Selection<'a> {
     /// being refused. An automation's is refused either way: its schedule
     /// starts it.
     pub(in crate::host) waits_for_slot: bool,
+    /// What its caller settled of a new agent by what starts it.
+    pub(in crate::host) led: Led,
 }
 
 impl Registry {
@@ -116,6 +120,7 @@ impl Registry {
         execution: &Submit,
         selected: Option<&Spec>,
         directory: Option<DirectoryIdentity>,
+        led: Led,
         prepared: &Prepared<'_>,
         now_ms: u64,
     ) -> Result<AcceptedCommand, SubmissionError> {
@@ -149,6 +154,7 @@ impl Registry {
             spec: selected,
             directory,
             waits_for_slot: true,
+            led,
             ..Default::default()
         };
         let mut execution = execution.clone();
@@ -390,6 +396,7 @@ impl Registry {
                     params![agent.id.to_string(), origin_json, encode(&agent)?],
                 )
                 .map_err(|error| error.to_string())?;
+                sandbox::settle_in(tx, agent.id, origin, selection.led)?;
                 agent
             }
         };

@@ -1376,12 +1376,24 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
-    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    // `--setting-sources ""` skips the user/project/local layers, also beside
+    // `--bare` or `--safe-mode`, which skip none themselves.
     assert_eq!(
         check(&recipe, &["--setting-sources", ""]),
         ClaudeSandbox::Disabled
     );
-    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    for switch in ["--bare", "--safe-mode"] {
+        assert_eq!(
+            check(&recipe, &[switch]),
+            ClaudeSandbox::Enabled,
+            "{switch}"
+        );
+        assert_eq!(
+            check(&recipe, &[switch, "--setting-sources", ""]),
+            ClaudeSandbox::Disabled,
+            "{switch}"
+        );
+    }
 
     // 2. Project layer (ancestor and cwd `.claude/settings.json`).
     std::fs::create_dir_all(parent.join(".claude")).unwrap();
@@ -1391,6 +1403,12 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // Beside `--bare`, the project layer counts unless the sources leave it out.
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    assert_eq!(
+        check(&recipe, &["--bare", "--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     std::fs::write(
         project.join(".claude/settings.json"),
@@ -1411,6 +1429,7 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
     std::fs::write(
         user_config.join("settings.local.json"),
         r#"{"sandbox":{"enabled":true}}"#,

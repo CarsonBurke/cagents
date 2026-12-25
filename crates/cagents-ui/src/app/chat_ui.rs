@@ -196,6 +196,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use field_value::FieldValue;
@@ -4595,9 +4596,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
-    /// The turn a Stop pressed here was for, by its generation: it reads as
-    /// stopping until it ends, whatever its provider still says of it.
-    stopped_turn: Option<u64>,
+    /// The turn a Stop pressed here was for: it reads as stopping until it
+    /// ends, whatever its provider still says of it.
+    stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4605,6 +4606,12 @@ pub(super) struct Runtime {
     logical_prose: logical_prose::State,
     fork_requested: bool,
     fork_seen: Option<String>,
+    /// The message the person chose, here, to go back to before, until that is
+    /// done or refused.
+    going_back: Option<runtime::GoingBack>,
+    /// The provider's draft with its hidden characters written out, when it
+    /// holds any.
+    revealed_draft: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
@@ -4845,6 +4852,9 @@ pub(super) struct Runtime {
     /// Why something tried in this pane didn't happen, told at the
     /// composer rather than as a failure; see [`composer_note`].
     composer_notes: composer_note::Notes,
+    /// The provider's suggested draft this window has put in the composer,
+    /// until the reader sends what they made of it.
+    placed_offer: Option<String>,
     /// A Send was turned away because another window started the
     /// conversation, which says so again once this composer gives way to it.
     /// Unlike the note, it outlives what changes the draft, such as a paste.
@@ -4923,6 +4933,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader

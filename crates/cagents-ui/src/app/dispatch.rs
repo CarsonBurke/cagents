@@ -1514,10 +1514,8 @@ impl Cagents {
                     }
                     // Asked before anything stops: from here on the background
                     // service goes too, which holds up a change made just now.
-                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
-                        let _ = request.response.send(format!(
-                            "error: {lost} To update without that, close the window it was done in."
-                        ));
+                    if let Some(refusal) = self.unsent_changes_refusing_update() {
+                        let _ = request.response.send(refusal);
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
@@ -3050,12 +3048,14 @@ impl Cagents {
             },
             Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
+                | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
+            Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::FileSearch(card, action) => {
@@ -3769,6 +3769,7 @@ impl Cagents {
                     && self.source_control_is_active(&key)
                     && !self.waited_on_remote(&key);
                 if askable {
+                    self.index_change_questioned(&key, operation);
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));
                     let ask = self.dispatch(Message::Sidebar(
@@ -3900,6 +3901,7 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.note_recent_pane();
         self.report_status_notice();
+        self.settle_device_switch();
         self.resolve_card_notices();
         if projection == Projection::Full && !camera_only {
             self.reconcile_startup_pane_notice();
@@ -4017,7 +4019,11 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
-        let keyboard = self.settle_owed_keyboard();
+        let keyboard = Task::batch([
+            self.settle_owed_keyboard(),
+            self.settle_opened_file(),
+            self.settle_diff_keyboard(),
+        ]);
         let preview = self.settle_workspace_switcher_preview();
         self.settle_resume_preview();
         // Showing a cold chat can classify a current rejection synchronously,

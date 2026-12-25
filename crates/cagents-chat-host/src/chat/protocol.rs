@@ -1181,6 +1181,11 @@ pub trait Adapter: Send {
     fn courier_steers(&self) -> bool {
         false
     }
+    /// Starts a turn with the courier's `command`, a [`Command::Prompt`]
+    /// that another agent wrote and not the person.
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        self.command(command)
+    }
     /// Steers the courier's `command`, a steering [`Command::Prompt`], into
     /// the running turn. Unlike the person's steer, a provider's refusal is
     /// the courier's to act on, not the conversation's error.
@@ -1202,6 +1207,12 @@ pub trait Adapter: Send {
     /// yet to start as it closes, and says when it starts one.
     fn courier_steer_unrun_at_close(&self) -> bool {
         false
+    }
+    /// What to tell the reader about a settings change they made that the
+    /// provider, now closed, had yet to confirm, so that the conversation
+    /// won't have it when it runs again.
+    fn unkept_change_at_exit(&self) -> Option<super::Item> {
+        None
     }
     /// Whether the conversation is busy only because the provider holds a
     /// courier message to start a turn of its own, the one it was meant for

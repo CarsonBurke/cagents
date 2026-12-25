@@ -626,6 +626,46 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// Creating a missing worktree again, cancelled before Git took its record
+/// over, made nothing, and doesn't stand in the way of the next try.
+#[test]
+fn a_cancelled_try_at_a_missing_worktree_can_be_repeated() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    fs::remove_dir_all(&destination).unwrap();
+
+    let again = |fixture: &Fixture| {
+        let mut again = fixture.input("foo");
+        again.destination = destination.display().to_string();
+        again
+    };
+    fixture.resolve(again(&fixture));
+    assert!(fixture.request.replaces_missing);
+    let service = RepositoryService::new("git", Arc::new(CancelAtGit { after_exit: false }));
+    let (sender, _) = async_channel::bounded(8);
+    let report = service.create_worktree_journaled(
+        &fixture.store,
+        &fixture.request,
+        7,
+        &CancellationToken::new(),
+        &sender,
+    );
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(!destination.exists());
+
+    fixture.resolve(again(&fixture));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(destination.join("tracked.txt").is_file());
+}
+
 /// A worktree on a new branch foo whose folder is gone after `work` ran in
 /// it, by its path and its administrative directory.
 fn missing_worktree(
@@ -2839,7 +2879,7 @@ fn a_failed_fetch_is_not_told_as_why_a_creation_stopped() {
             "{journal:?}"
         );
         let unexplained = "The branch offline/new was left without a worktree. \
-             Create the worktree again to use that branch.";
+             Create the worktree again, with the base left empty, to use that branch.";
         fixture
             .service
             .reconcile_quiescent_worktree_journal(&mut journal);

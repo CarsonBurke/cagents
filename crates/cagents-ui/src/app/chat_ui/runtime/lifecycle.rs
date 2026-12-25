@@ -163,6 +163,7 @@ impl Runtime {
     pub(super) fn look_back(&self) {
         if self.is_visible()
             && self.selected_subagent.is_none()
+            && self.kept_place.is_none()
             && self.reader().is_some_and(|handle| !handle.is_behind())
             && self.shows_publication()
         {
@@ -181,6 +182,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if !visible {
+            self.drop_kept_place();
+        }
         if changed && !visible {
             self.find_navigation.reader_moved();
             // Behind a subagent's transcript it was out of sight already.
@@ -471,6 +475,7 @@ impl Runtime {
 
     pub(in crate::app) fn freeze_resume_source(&mut self) {
         self.resume_source_pinned = true;
+        self.drop_kept_place();
         // The frozen snapshot is already the visible logical projection.
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
@@ -666,6 +671,13 @@ impl Runtime {
                 .clone()
                 .unwrap_or_else(|| card_control_id(self.target.card, control)),
         )
+    }
+
+    /// What the window calls the computer the conversation runs on.
+    pub(in crate::app::chat_ui) fn computer(&self) -> String {
+        self.files_elsewhere
+            .clone()
+            .unwrap_or_else(conversation_place)
     }
 
     /// The source this runtime can identify, including provider identity

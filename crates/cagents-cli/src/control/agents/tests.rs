@@ -4,9 +4,9 @@ use cagents::agent::Provider;
 /// The words of the refusal are what says that it may be on another device.
 #[test]
 fn an_unknown_handle_says_where_else_to_look() {
-    let mut message = resolve(&[], "tests").unwrap_err().message;
-    crate::control::device_handles::elsewhere(&mut message, &["studio".into()]);
-    assert!(message.contains("write `studio:` before it"), "{message}");
+    let message = resolve(&[], "tests").unwrap_err().message;
+    let missing = crate::control::device_handles::Missing::from(&message, &["tests".into()]);
+    assert!(missing.is_some(), "{message}");
 }
 
 #[test]

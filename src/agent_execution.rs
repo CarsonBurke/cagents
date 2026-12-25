@@ -505,7 +505,9 @@ pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), S
 pub const MESSAGE_RUN_KEY: &str = "cagents-message:";
 
 /// Prefixes the idempotency key of a run an agent session gave an agent it
-/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. The
+/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. A
+/// linked computer's session has none here, so its peer lineage's ID stands
+/// there, which is also the agent's owner's. The
 /// daemon writes it when it accepts the run, where it knows who asked, so
 /// the run is delivered as that session's message rather than as the
 /// person's words. Clients cannot use it, as with [`MESSAGE_RUN_KEY`].
@@ -1251,6 +1253,19 @@ pub struct ConsoleView {
     pub requests: Vec<chat::Request>,
     pub ready: bool,
     pub run: Run,
+}
+
+impl Operation {
+    /// Whether this gives an agent that exists another prompt.
+    pub fn follows_up(&self) -> bool {
+        matches!(
+            self,
+            Self::Submit(request)
+                | Self::Prompt { request, .. }
+                | Self::ContinueInterrupted { request, .. }
+                if matches!(request.destination, Destination::Existing(_))
+        )
+    }
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,

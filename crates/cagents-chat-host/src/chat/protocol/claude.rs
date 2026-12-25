@@ -1584,6 +1584,13 @@ struct Claude {
     /// When the permission settings read or change still unanswered was
     /// sent; a reply this late is taken as lost.
     permissions_asked: Option<Instant>,
+    /// The settings were asked for while the chat was starting. They are read
+    /// once its saved settings are back.
+    permissions_wanted: bool,
+    /// Changes to the permission settings that Claude may have made without
+    /// confirming them. The next read tells, and only then are they kept for
+    /// when the chat comes back.
+    unconfirmed_permissions: Vec<chat::PermissionSettingsUpdate>,
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
     plans: Option<PathBuf>,

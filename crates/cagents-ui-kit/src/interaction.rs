@@ -56,7 +56,9 @@ pub(crate) use reveal_focus::revealing_focused;
 pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
+pub(crate) use row_focus::{
+    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control, row_content,
+};
 mod focus_fallback;
 pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
@@ -260,6 +262,8 @@ pub fn unclaimed_key<'a, Message: 'a>(
 
 /// As [`unclaimed_key`], but only while a control inside `content` has the
 /// keyboard: for a surface that shares the window with others being typed in.
+/// A field that only lets go of the keyboard has no use for the key, as one
+/// has none for Escape, so the first press reaches `on_key`.
 pub fn focused_unclaimed_key<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
@@ -1447,9 +1451,11 @@ thread_local! {
     static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
         const { std::cell::Cell::new(cosmic::iced::keyboard::Modifiers::empty()) };
-    /// The control the next Tab or Shift+Tab continues from while nothing
-    /// holds keyboard focus: see [`continue_tab_from`].
-    static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// Whether the reader is on a control they didn't go to: see
+    /// [`keyboard_handed_on`].
+    static KEYBOARD_HANDED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the next Tab or Shift+Tab goes, once something has decided it.
+    static TAB_START: RefCell<Option<NextTab>> = const { RefCell::new(None) };
     /// The popover the last key was pressed in: see [`key_popover`].
     static KEY_POPOVER: RefCell<Option<Id>> = const { RefCell::new(None) };
     /// The control the last press was a key's on: see [`key_pressed_control`].
@@ -1695,6 +1701,15 @@ fn repeats_space_press(event: &Event) -> bool {
         )
 }
 
+/// What decides where the next Tab goes.
+enum NextTab {
+    /// It goes on from this control, while nothing holds keyboard focus: see
+    /// [`continue_tab_from`].
+    From(Id),
+    /// It goes to this control: see [`lead_tab_to`].
+    To(Id),
+}
+
 /// Notes that an open menu took `event`, when it is a key's press. A repeat is
 /// no press of its own: a key held since before the menu opened is let go of
 /// where its press went.
@@ -1870,6 +1885,28 @@ pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
 }
 
+/// Whether the control the reader had the keyboard on went away and a list
+/// gave the keyboard to one of its rows, and they have only pressed Enter,
+/// Space or Escape since. A press there may be one more of the control that
+/// went, so what it asks shouldn't be agreed to by the next. That stays so
+/// however often it asks, until they move on by key or take the pointer.
+pub fn keyboard_handed_on() -> bool {
+    KEYBOARD_HANDED_ON.get()
+}
+
+/// Has [`keyboard_handed_on`] answer that it was.
+#[cfg(any(test, feature = "test-support"))]
+pub fn note_keyboard_handed_on() {
+    KEYBOARD_HANDED_ON.set(true);
+}
+
+/// Has [`keyboard_handed_on`] answer that it wasn't, as after a key that
+/// moves the reader on.
+#[cfg(any(test, feature = "test-support"))]
+pub fn note_reader_moved_on() {
+    KEYBOARD_HANDED_ON.set(false);
+}
+
 /// A count that every press of the pointer's or a finger's moves on, so that
 /// one kept from earlier tells whether there has been a press since.
 pub fn pointer_presses() -> u64 {
@@ -1889,6 +1926,7 @@ fn note_pointer_press() {
     POINTER_PRESSED_LAST.set(true);
     POINTER_PRESSES.set(POINTER_PRESSES.get().wrapping_add(1));
     POINTER_USED_LAST.set(true);
+    KEYBOARD_HANDED_ON.set(false);
     KEY_PRESSED_CONTROL.set(None);
     FOCUS_STEPPED_LAST.set(false);
     TAB_START.set(None);
@@ -1933,7 +1971,16 @@ pub fn key_pressed_control() -> Option<Id> {
 /// the window losing focus does; a modifier pressed alone, such as the
 /// Shift of Shift+Tab, does not.
 pub fn continue_tab_from(control: Id) {
-    TAB_START.set(Some(control));
+    TAB_START.set(Some(NextTab::From(control)));
+}
+
+/// Has the next Tab go to `control`, whatever holds focus then: a shortcut
+/// that shows something beside what is being typed in leaves the keyboard
+/// where it is, and Tab leads into what it showed. Any other key or press
+/// forgets it, as with [`continue_tab_from`], and a control that takes Tab for
+/// itself, as a terminal does, keeps it.
+pub fn lead_tab_to(control: Id) {
+    TAB_START.set(Some(NextTab::To(control)));
 }
 
 /// Leaves the keyboard on `control`, which the person's press acted on or
@@ -1995,9 +2042,15 @@ impl TabStart {
             (before + usize::from(is_stop)) % self.stops
         })
     }
+
+    /// `start` itself, when it is a stop here.
+    fn at_start(&self) -> Option<usize> {
+        self.found
+            .and_then(|(before, is_stop)| is_stop.then_some(before))
+    }
 }
 
-/// Focuses the `target`th stop Tab visits.
+/// Focuses the `target`th stop Tab visits, and no other.
 struct FocusStop {
     target: usize,
     index: usize,
@@ -2018,6 +2071,8 @@ impl Operation for FocusStop {
         }
         if self.index == self.target {
             state.focus();
+        } else if state.is_focused() {
+            state.unfocus();
         }
         self.index += 1;
     }
@@ -2151,6 +2206,21 @@ pub fn space_presses<'a, Message: 'a>(
     Effect {
         content: content.into(),
         kind: Kind::SpacePresses,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Presses a button inside `content` once however long Enter is held on it,
+/// for one whose press puts another like it in its place. The window keeps a
+/// held Space from pressing again: see [`window_input`].
+pub fn presses_once<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::PressesOnce,
         tip: None,
         on_focused_key: None,
     }
@@ -2360,15 +2430,39 @@ fn is_tab(event: &Event) -> bool {
     )
 }
 
-/// A key held down long enough to repeat Enter or Space.
-fn is_held_activation(event: &Event) -> bool {
+/// Enter or Space, held down or not.
+fn is_activation(event: &Event) -> bool {
     use cosmic::iced::keyboard::{self, key::Named};
     matches!(
         event,
-        Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
             if *key == keyboard::Key::Named(Named::Enter)
                 || *key == keyboard::Key::Character(" ".into())
     )
+}
+
+/// Enter, Space or Escape: what answers a question or presses a control, and
+/// moves the keyboard to none.
+fn is_answer(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    is_activation(event)
+        || matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                ..
+            })
+        )
+}
+
+/// A key held down long enough to repeat Enter or Space.
+fn is_held_activation(event: &Event) -> bool {
+    use cosmic::iced::keyboard;
+    is_activation(event)
+        && matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { repeat: true, .. })
+        )
 }
 
 /// A printable key other than Space, pressed without a command modifier.
@@ -2471,6 +2565,22 @@ pub fn pressed<'a, Message: 'a>(
             pressed,
             radio: false,
         },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Tells assistive technology whether what a button opens and closes is
+/// open. The button's name says what it opens, and the state says the rest,
+/// so the name needs no "Expand" or "Collapse".
+pub fn expanded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    open: bool,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Expanded(open),
         tip: None,
         on_focused_key: None,
     }
@@ -3593,12 +3703,18 @@ enum Kind {
     /// What a screen reader is told of the controls: see
     /// [`describe_controls`].
     DescribeControls(Option<String>),
+    /// Whether what a button opens is open: see [`expanded`].
+    Expanded(bool),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
     UnclaimedKey(Focus),
     /// Says where the keyboard goes when the control goes away.
     Passing(Passing),
+    /// Names the control for [`retain_row_focus`].
+    Marked(RowMark),
+    /// The content of a list row's button: see [`row_content`].
+    RowContent(RowMark),
     KeyOutOfView {
         /// The controls that take no key unseen.
         controls: Vec<Id>,
@@ -3609,6 +3725,8 @@ enum Kind {
         form: bool,
     },
     SpacePresses,
+    /// See [`presses_once`].
+    PressesOnce,
     NotesInput {
         /// The popover this is the surface of, by its opener.
         popover: Option<Id>,
@@ -3875,6 +3993,8 @@ struct FocusedKeyTag;
 struct UnclaimedKeyTag;
 struct KeyOutOfViewTag;
 struct PassingTag;
+struct MarkedTag;
+struct RowContentTag;
 struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
@@ -3935,6 +4055,7 @@ struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
 struct DescribeControlsTag;
+struct ExpandedTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -3948,6 +4069,7 @@ struct DialogNode {
 struct KeyboardModalTag;
 struct FocusScopeTag;
 struct SpacePressesTag;
+struct PressesOnceTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
@@ -4440,6 +4562,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::KeyOutOfView { .. } => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::Passing(_) => tree::Tag::of::<PassingTag>(),
+            Kind::Marked(_) => tree::Tag::of::<MarkedTag>(),
+            Kind::RowContent(_) => tree::Tag::of::<RowContentTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
             Kind::Fade(_) => tree::Tag::of::<FadeTag>(),
@@ -4448,10 +4572,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
+            Kind::Expanded(_) => tree::Tag::of::<ExpandedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
+            Kind::PressesOnce => tree::Tag::of::<PressesOnceTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput { .. } | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
@@ -4542,6 +4668,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if let Kind::Passing(passing) = &mut self.kind {
             operation.custom(None, layout.bounds(), passing);
         }
+        if let Kind::Marked(mut mark) = self.kind {
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
         if matches!(self.kind, Kind::Tooltip) {
             operation.custom(
                 None,
@@ -4555,6 +4684,15 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             renderer,
             operation,
         );
+        // The button reports itself next, after the controls inside it.
+        if let Kind::RowContent(mut mark) = self.kind {
+            operation.custom(
+                None,
+                layout.bounds() - layout.virtual_offset(),
+                &mut ListRowMarker { entry: false },
+            );
+            operation.custom(None, layout.bounds(), &mut mark);
+        }
     }
     fn update(
         &mut self,
@@ -4603,6 +4741,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     POINTER_USED_LAST.set(false);
                     if !is_modifier_press(event) {
                         FOCUS_STEPPED_LAST.set(tab_step(event).is_some());
+                    }
+                    if !is_modifier_press(event) && !is_answer(event) {
+                        KEYBOARD_HANDED_ON.set(false);
                     }
                     if tab_step(event).is_none() && !is_modifier_press(event) {
                         TAB_START.set(None);
@@ -4888,6 +5029,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
+        if matches!(self.kind, Kind::PressesOnce)
+            && is_held_activation(event)
+            && self.focused_inside(tree, layout, renderer).is_some()
+        {
+            shell.capture_event();
+            return;
+        }
         // Where focus was before a key acts on it: focus a click or a task
         // gave the control is not the key's doing, and a key acting on the
         // focused control puts its tip away.
@@ -4911,6 +5059,62 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 shell.request_redraw();
                 shell.request_redraw_at(now + FOCUS_SETTLE / 2);
             }
+        }
+        // Whether a control inside has the keyboard is asked before the key
+        // reaches it: a field may let go of the keyboard on this very key.
+        let mut inside = None;
+        if matches!(self.kind, Kind::UnclaimedKey(Focus::Inside))
+            && !shell.is_event_captured()
+            && let Event::Keyboard(key) = event
+        {
+            inside = self
+                .on_focused_key
+                .as_ref()
+                .and_then(|on_key| on_key(key))
+                .filter(|_| self.child_focused(tree, layout, renderer));
+        }
+        if let Some(message) = inside {
+            use cosmic::iced::keyboard;
+            // An editor the keyboard has just left reports its dropped
+            // selection on whatever event comes next, which is no answer to
+            // this key. The modifiers, as the key has them, bring that out
+            // first: they are only ever noted.
+            if let Event::Keyboard(
+                keyboard::Event::KeyPressed { modifiers, .. }
+                | keyboard::Event::KeyReleased { modifiers, .. },
+            ) = event
+            {
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &Event::Keyboard(keyboard::Event::ModifiersChanged(*modifiers)),
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+            let mut published = Vec::new();
+            let mut taken = Shell::new(&mut published);
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut taken,
+                viewport,
+            );
+            let silent = taken.is_empty();
+            shell.merge(taken, |message| message);
+            if !shell.is_event_captured() || (silent && !self.child_focused(tree, layout, renderer))
+            {
+                shell.publish(message);
+                shell.capture_event();
+            }
+            return;
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -5058,7 +5262,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         {
             let answers = match focus {
                 Focus::Anywhere => true,
-                Focus::Inside => self.child_focused(tree, layout, renderer),
+                // Answered above, where it had the keyboard.
+                Focus::Inside => false,
                 Focus::Control => self.focused_stop(tree, layout, renderer).is_some(),
             };
             if answers {
@@ -5099,10 +5304,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         // the window has handed traversal to another surface.
         if let Kind::WindowInput { keyboard_nav } = self.kind
             && let Some(backwards) = tab_step(event)
-            && let Some(start) = TAB_START.take()
+            && let Some(next) = TAB_START.take()
             && keyboard_nav
             && !shell.is_event_captured()
         {
+            let (start, leads) = match next {
+                NextTab::From(start) => (start, false),
+                NextTab::To(start) => (start, true),
+            };
             let mut stops = TabStart {
                 start,
                 stops: 0,
@@ -5115,7 +5324,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 renderer,
                 &mut stops,
             );
-            if let Some(target) = stops.target(backwards) {
+            let target = if leads {
+                stops.at_start().filter(|_| !backwards)
+            } else {
+                stops.target(backwards)
+            };
+            if let Some(target) = target {
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
                     layout,
@@ -5570,7 +5784,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if let Some(tip) = &self.tip {
             tip.describe(&mut accessible);
         }
-        if let Kind::Pressed { pressed, radio } = self.kind {
+        if matches!(self.kind, Kind::Pressed { .. } | Kind::Expanded(_)) {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =
                 |node: &iced_accessibility::A11yNode| node.node().role() == Role::Button;
@@ -5580,14 +5794,21 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 accessible.children_mut()
             };
             if let Some(button) = nodes.iter_mut().find(|node| is_button(node)) {
-                if radio {
-                    button.node_mut().set_role(Role::RadioButton);
+                let button = button.node_mut();
+                match self.kind {
+                    Kind::Expanded(open) => button.set_expanded(open),
+                    Kind::Pressed { pressed, radio } => {
+                        if radio {
+                            button.set_role(Role::RadioButton);
+                        }
+                        button.set_toggled(if pressed {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        });
+                    }
+                    _ => {}
                 }
-                button.node_mut().set_toggled(if pressed {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                });
             }
         }
         if let Kind::DescribeControls(Some(words)) = &self.kind {

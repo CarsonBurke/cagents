@@ -18,7 +18,12 @@ pub(super) struct SessionControls<'a> {
 
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
-    pub(super) fn paging(&self) -> Option<Page> {
+    pub(in crate::app::chat_ui) fn paging(&self) -> Option<Page> {
+        // What comes before rows kept over a reconnect loads with the place
+        // being looked for.
+        if self.kept_place.is_some() {
+            return self.reaches_history().then_some(Page::Earlier);
+        }
         if !self.can_page() {
             return None;
         }

@@ -420,7 +420,6 @@ fn a_prompt_left_for_the_person_stays_theirs_in_another_versions_words() {
 
 #[test]
 fn a_prompt_left_for_the_person_stays_theirs_under_the_id_an_update_gives_it() {
-    let made = |digit: &str| format!("r{}", digit.repeat(32));
     let digest = serde_json::from_str(r#"{"sha256":"00","version":"0.2.20"}"#).unwrap();
     for kept in [
         whole(request("0", "Push")),
@@ -462,6 +461,139 @@ fn a_prompt_left_for_the_person_stays_theirs_under_the_id_an_update_gives_it() {
     ledger.restore([((session, "0".into()), whole(request("0", "Push")), 0)], 0);
     ledger.observe(to_a([(session, request(&made("a"), "Tag"))]), none(), 1);
     assert_eq!(due_for(&ledger, A).len(), 1);
+}
+
+/// An ID of cagents' own.
+fn made(digit: &str) -> String {
+    format!("r{}", digit.repeat(32))
+}
+
+/// `command` asked under `id`, in the words `heading`.
+fn runs(id: &str, heading: &str, command: &str) -> chat::Request {
+    let mut subject = chat::Subject {
+        heading: heading.into(),
+        literal: command.into(),
+        ..chat::Subject::default()
+    };
+    subject.detail(chat::subject::FOLDER, "/work");
+    about(id, subject)
+}
+
+fn about(id: &str, subject: chat::Subject) -> chat::Request {
+    chat::Request {
+        subject: Some(Box::new(subject)),
+        ..request(id, "Approval")
+    }
+}
+
+/// `request` as another version of cagents kept it.
+fn kept_by_another(request: &chat::Request) -> SettledRequest {
+    let mut kept = serde_json::to_value(SettledRequest::of(request)).unwrap();
+    kept["version"] = "0.2.20".into();
+    serde_json::from_value(kept).unwrap()
+}
+
+#[test]
+fn a_prompt_left_for_the_person_stays_theirs_when_an_update_rewords_it() {
+    let session = TerminalId::new();
+    let before = runs(&made("a"), "Command approval", "git push");
+    let now = runs(&made("b"), "Codex wants to run a command", "git push");
+    let after_update = |kept: SettledRequest| {
+        let mut ledger = Ledger::default();
+        ledger.restore([((session, before.id.clone()), kept, 0)], 0);
+        ledger
+    };
+    // Also when its session is slow to return.
+    for at in [1, SETTLED_RETENTION_MS / 4] {
+        let mut ledger = after_update(kept_by_another(&before));
+        ledger.observe(nothing(), none(), 1);
+        let stored = ledger.observe(to_a([(session, now.clone())]), none(), at);
+        assert_eq!(stored, [((session, now.id.clone()), now.clone())]);
+        ledger.observe(to_a([(session, now.clone())]), none(), at + RENAMED_FOR_MS);
+        assert!(due_for(&ledger, A).is_empty());
+    }
+    // Where cagents words what is asked, nothing tells whether it is the same.
+    let changes = |paths: &[&str]| -> Vec<chat::FileChange> {
+        let change = |path: &&str| chat::FileChange {
+            path: (*path).into(),
+            kind: chat::ChangeKind::Updated,
+            diff: "@@ -1 +1 @@\n-a\n+b\n".into(),
+            lines: Default::default(),
+            patch_too_large: false,
+        };
+        paths.iter().map(change).collect()
+    };
+    let unknown_kind = chat::Subject {
+        literal: "link: a.rs".into(),
+        unshown: chat::subject::UNKNOWN_CHANGE.into(),
+        ..chat::Subject::default()
+    };
+    let known_kind = chat::Subject {
+        changes: changes(&["a.rs"]),
+        ..chat::Subject::default()
+    };
+    let input = |literal: &str| chat::Subject {
+        literal: literal.into(),
+        ..chat::Subject::default()
+    };
+    let mut cut = runs(&made("a"), "Command approval", "git pu");
+    cut.subject.as_mut().unwrap().unshown = chat::subject::TOO_LONG.into();
+    let mut cut_now = cut.clone();
+    cut_now.id = made("b");
+    for (kept, shown) in [
+        (request(&made("a"), "Push"), now.clone()),
+        (cut, now.clone()),
+        (before.clone(), cut_now),
+        (
+            about(&made("a"), unknown_kind),
+            about(&made("b"), known_kind.clone()),
+        ),
+        (
+            about(&made("a"), input("berth: 1")),
+            about(&made("b"), input("berth = 1")),
+        ),
+    ] {
+        let mut ledger = after_update(kept_by_another(&kept));
+        ledger.observe(to_a([(session, shown.clone())]), none(), 1);
+        assert!(due_for(&ledger, A).is_empty(), "{kept:?}");
+    }
+    // An update holds up no other command, nor does what this version kept:
+    // it words a prompt it still shows as before.
+    let other = runs(&made("c"), "Codex wants to run a command", "cargo test");
+    for (kept, asked) in [
+        (kept_by_another(&before), other),
+        (
+            kept_by_another(&about(&made("a"), known_kind)),
+            about(
+                &made("b"),
+                chat::Subject {
+                    changes: changes(&["b.rs"]),
+                    ..chat::Subject::default()
+                },
+            ),
+        ),
+        (SettledRequest::of(&before), now),
+    ] {
+        let mut ledger = after_update(kept);
+        ledger.observe(to_a([(session, asked.clone())]), none(), 1);
+        assert_eq!(due_for(&ledger, A), [((session, asked.id.clone()), asked)]);
+    }
+}
+
+#[test]
+fn a_prompt_left_for_the_person_stays_theirs_after_another_was_taken_for_it() {
+    let session = TerminalId::new();
+    let left = runs(&made("a"), "Command approval", "git push");
+    let alike = runs(&made("b"), "Command approval", "git push");
+    let mut ledger = Ledger::default();
+    let key = (session, left.id.clone());
+    ledger.restore([(key, kept_by_another(&left), 0)], 0);
+    ledger.observe(to_a([(session, alike.clone())]), none(), 1);
+    // The one that was kept is shown a little later, in the same words.
+    let both = || to_a([(session, alike.clone()), (session, left.clone())]);
+    ledger.observe(both(), none(), 2);
+    ledger.observe(both(), none(), 2 + RENAMED_FOR_MS);
+    assert!(due_for(&ledger, A).is_empty());
 }
 
 #[test]

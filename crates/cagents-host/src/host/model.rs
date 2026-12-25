@@ -116,7 +116,7 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 71;
+const SCHEMA_VERSION: u32 = 72;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -153,7 +153,10 @@ const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 /// The steward queue came back, for branches and pull requests alike.
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
+/// An agent keeps its sandbox setting, and whether an agent started it.
+const AGENT_SANDBOX_SCHEMA: u32 = 72;
 pub(in crate::host) use execution::live_agent_source;
+pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -2352,6 +2355,10 @@ fn migrate_through(
     if version < STEWARD_QUEUE_SCHEMA && target >= STEWARD_QUEUE_SCHEMA {
         steward_queue::migrate(tx)?;
         schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
+    }
+    if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
+        execution::sandbox::migrate(tx)?;
+        schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
     }
     Ok(())
 }

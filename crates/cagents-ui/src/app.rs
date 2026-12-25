@@ -2160,9 +2160,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match (activation.session, activation.notice) {
                     (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
@@ -2437,16 +2438,17 @@ impl Application for Cagents {
         // shown project whose conversation no pane holds. Always present, as
         // the bars below are, so their coming and going does not shift the
         // strip's widget state.
-        let workspace: Element<'_, Message> = widget::column::with_children(vec![
-            self.missing_checkout_banner(),
-            self.automation_request_notice(),
-            workspace,
-            #[cfg(target_os = "linux")]
-            self.browser_downloads_strip(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let workspace = self.hand_on_from_missing_checkout(
+            widget::column::with_children(vec![
+                self.missing_checkout_banner(),
+                self.automation_request_notice(),
+                workspace,
+                #[cfg(target_os = "linux")]
+                self.browser_downloads_strip(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
         drop(workspace_part);
         let workspace = crate::ui_trace::region("workspace", workspace);
         let chrome_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "chrome");
