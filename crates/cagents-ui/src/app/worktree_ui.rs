@@ -2267,8 +2267,8 @@ impl Cagents {
     /// is the channel holding it, if any does. A checkout no listed project
     /// holds, such as one whose project has since closed, is named by its
     /// path once the project showing the pane has listed its own rows, so a
-    /// list still loading never marks a pane that works at home. `None` for a
-    /// pane working in the project it is shown in, and for a sign-in, an
+    /// list still loading never marks a pane that works at home. A folder has
+    /// no rows to wait for. `None` for a pane working in the project it is shown in, and for a sign-in, an
     /// install or a clone, whose work is not in the folder they run in.
     pub(super) fn pane_works_elsewhere(
         &self,
@@ -2300,7 +2300,7 @@ impl Cagents {
         let Some((at, project, row)) = found else {
             let home = self.sidebar_model.project(shown_in)?;
             let outside = home.unreachable.is_none()
-                && !home.worktrees.is_empty()
+                && (home.kind == ProjectKind::Folder || !home.worktrees.is_empty())
                 && !home
                     .worktrees
                     .iter()

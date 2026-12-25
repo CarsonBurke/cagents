@@ -2402,6 +2402,36 @@ fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
     assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
 }
 
+/// A folder that isn't a Git project lists no checkouts, and a shell opened
+/// from it in a directory no project holds is marked all the same.
+#[test]
+fn a_terminal_opened_outside_a_folder_project_is_marked_with_where_it_works() {
+    let works_in = |elsewhere: &str| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                "notes".into(),
+                "/notes".into(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+        let (first, shell) = open_a_terminal_elsewhere(&mut app, "/notes", elsewhere);
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&first].works_in, None);
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in("/elsewhere").as_deref(),
+        Some("Works in /elsewhere")
+    );
+    assert_eq!(works_in("/notes/drafts"), None, "inside the folder");
+}
+
 /// Workspace home keeps a new terminal no worktree claims beside the
 /// panes it holds, and opens the view of one a worktree claims, which
 /// home cannot hold.
