@@ -242,6 +242,9 @@ impl Runtime {
         } else if snapshot.plan != self.snapshot.plan {
             self.plan_turn = snapshot.turn_generation;
         }
+        if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() {
+            self.plan_collapsed = false;
+        }
         pinned
     }
 

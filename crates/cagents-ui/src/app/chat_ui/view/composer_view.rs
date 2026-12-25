@@ -89,9 +89,15 @@ impl Runtime {
     ///
     /// The plan is the lead's, so a subagent's transcript doesn't show it;
     /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
         let working = self.plan_shown()?;
-        Some(plan_card(&self.snapshot.plan, working))
+        Some(plan_card_in(
+            &self.snapshot.plan,
+            working,
+            self.plan_collapsed,
+            plan_ceiling(pane_height),
+            Some(Action::TogglePlan(self.target)),
+        ))
     }
 
     /// Whether the pinned plan is drawn, and if so whether the agent is at

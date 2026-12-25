@@ -20515,6 +20515,46 @@ fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
 }
 
 #[test]
+fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
+    use chat::PlanState::{Active, Done, Pending};
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the single-flight lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    assert!(Action::TogglePlan(target).is_from_reader());
+    let mut folded = plan_card_in(
+        &plan,
+        true,
+        true,
+        plan_ceiling(900.0),
+        Some(Action::TogglePlan(target)),
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut folded, &renderer, iced::Size::new(520.0, 400.0));
+    assert!(
+        node.size().height <= 48.0,
+        "collapsed plan card must stay one compact row tall: {:?}",
+        node.size()
+    );
+    let said = texts(&mut folded, iced::Size::new(520.0, 400.0));
+    assert!(
+        said.iter().any(|text| text == "Plan")
+            && said.iter().any(|text| text == "1 of 3")
+            && said
+                .iter()
+                .any(|text| text == "Hold the token behind the single-flight lock"),
+        "collapsed plan card should keep title, active step, and progress: {said:?}"
+    );
+    assert!(plan_ceiling(400.0) < PLAN_CEILING);
+    assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
+}
+
+#[test]
 fn assistant_prose_reserves_no_dead_footer_space_and_has_symmetric_tool_spacing() {
     let tool = |id: &str| chat::Item {
         id: id.into(),
