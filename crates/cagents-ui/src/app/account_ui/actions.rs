@@ -2119,6 +2119,11 @@ impl Cagents {
             Action::UseCodeForBlockedLogin(key) => self.use_code_for_blocked_login(key),
             Action::LinkStart(provider) => {
                 self.account_ui.table.add_menu = false;
+                // The form is busy with the home it was given last.
+                if self.account_ui.table.linking {
+                    return crate::ui_controls::return_focus(table::add_id())
+                        .map(cosmic::Action::App);
+                }
                 self.account_ui.table.link = Some((provider, String::new()));
                 widget::text_input::focus(table::link_id())
             }

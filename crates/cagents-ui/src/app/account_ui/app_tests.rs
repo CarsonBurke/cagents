@@ -10029,6 +10029,29 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     assert_eq!(keyboard.focused(), Some(table::add_id()));
 }
 
+/// While a home is being added its form takes no other: one chosen meanwhile
+/// leaves the form as it is, and the keyboard at Add account.
+#[test]
+fn choosing_another_home_keeps_the_form_of_the_one_being_added() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::add_id());
+    keyboard.press(Named::Enter);
+    assert!(keyboard.app.account_ui.table.add_menu);
+
+    let link = Some((Provider::Claude, "/cagents-fixture/claude".to_owned()));
+    keyboard.app.account_ui.table.link = link.clone();
+    keyboard.app.account_ui.table.linking = true;
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.app.account_ui.table.link, link);
+    assert!(!keyboard.app.account_ui.table.add_menu);
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
 /// Pressed again, Install goes to the tab it runs in, which another project's
 /// page can't reach by focusing a pane of its own.
 #[tokio::test]

@@ -862,38 +862,34 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
     }
-    if claude {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Claude),
-                "Existing Claude home",
-                existing_home(Provider::Claude),
-                action(Action::LinkStart(Provider::Claude)),
-            )
-            .into(),
-        );
-    }
-    if codex {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Codex),
-                "Existing Codex home",
-                existing_home(Provider::Codex),
-                action(Action::LinkStart(Provider::Codex)),
-            )
-            .into(),
-        );
-    }
-    if antigravity {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Antigravity),
-                "Existing Antigravity home",
-                existing_home(Provider::Antigravity),
-                action(Action::LinkStart(Provider::Antigravity)),
-            )
-            .into(),
-        );
+    // The form these open holds one home until it is added or refused.
+    let linking = state.table.linking;
+    for (used, provider, title) in [
+        (claude, Provider::Claude, "Existing Claude home"),
+        (codex, Provider::Codex, "Existing Codex home"),
+        (
+            antigravity,
+            Provider::Antigravity,
+            "Existing Antigravity home",
+        ),
+    ] {
+        if used {
+            let start = action(Action::LinkStart(provider));
+            items.push(
+                crate::ui_controls::popover_item(
+                    crate::ui_controls::provider_icon(provider),
+                    title,
+                    if linking {
+                        Cow::Borrowed("Another home is still being added")
+                    } else {
+                        existing_home(provider)
+                    },
+                    start.clone(),
+                )
+                .on_press_maybe((!linking).then_some(start))
+                .into(),
+            );
+        }
     }
     // What follows the rows isn't one of them: the pointer rings none of it.
     let mut items = vec![

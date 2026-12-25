@@ -226,6 +226,42 @@ fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() 
     }
 }
 
+/// The form an existing home is typed into holds one at a time, so the menu
+/// offers no other while that one is being added, and says why.
+#[test]
+fn a_home_being_added_leaves_the_menus_other_homes_waiting() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let size = iced::Size::new(420.0, 900.0);
+    let unavailable = |app: &Cagents| {
+        accessible(add_menu(&app.account_ui, false), size)
+            .into_iter()
+            .filter(|(_, _, enabled)| !enabled)
+            .map(|(label, ..)| label)
+            .collect::<Vec<_>>()
+    };
+    let waiting = |app: &Cagents| {
+        rendered_texts(add_menu(&app.account_ui, false), size.width)
+            .iter()
+            .filter(|text| *text == "Another home is still being added")
+            .count()
+    };
+    let homes = [
+        "Existing Claude home",
+        "Existing Codex home",
+        "Existing Antigravity home",
+    ];
+    for home in homes {
+        assert!(!unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), 0);
+
+    app.account_ui.table.linking = true;
+    for home in homes {
+        assert!(unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), homes.len());
+}
+
 #[test]
 fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
