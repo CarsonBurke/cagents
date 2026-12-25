@@ -2275,6 +2275,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
+- **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
+  the selected lines; in the staged comparison it unstages them. **Revert**, or
+  **Delete**, takes only those changes out of the file, and Undo brings them
+  back. In a split diff a row counts with both its lines. A new or deleted file
+  is staged whole.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of a chat. When you opened the diff from a change a
   chat reported, that chat gets them. Otherwise they go to an open chat known

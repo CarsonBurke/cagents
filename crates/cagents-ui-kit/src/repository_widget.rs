@@ -32,6 +32,7 @@ mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
+pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -113,10 +114,11 @@ use crate::{
     ui_controls::{Icon, icon_button},
 };
 
-/// What [`RepositoryAction::StageHunk`] asks of Git.
+/// What [`RepositoryAction::StageHunk`] and
+/// [`RepositoryAction::StageLines`] ask of Git.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HunkStaging {
-    /// The hunk is the whole file: stage or unstage it as a file.
+    /// The change is the whole file: stage or unstage it as a file.
     File(crate::repository::PathSelection),
     /// Apply these hunks to the index.
     Patch(crate::repository::IndexPatchRequest),
@@ -1000,6 +1002,24 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// [`Self::StageHunk`] for the changes among the selected lines alone;
+    /// [`RepositoryRuntime::line_staging`] says what to run.
+    StageLines {
+        card: CardId,
+        lines: LinesRef,
+        stage: bool,
+    },
+    /// A key asked for one of these and `reason` says why it can't be done. The
+    /// host shows it.
+    LinesRefused {
+        card: CardId,
+        reason: &'static str,
+    },
+    /// [`Self::RevertHunk`] for the changes among the selected lines alone.
+    RevertLines {
+        card: CardId,
+        lines: LinesRef,
+    },
     /// Gives one working-tree hunk back the index's lines, as one edit of
     /// the buffer that Undo takes back.
     RevertHunk {
@@ -1239,6 +1259,9 @@ pub enum DiffTextCommand {
     CopyWithoutRemoved,
     CopyPatch,
     CopyReference,
+    /// Stages them, or unstages them in the staged comparison.
+    StageLines,
+    RevertLines,
     OpenInEditor,
     AskAgent,
     SelectAll,
@@ -1306,6 +1329,9 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::StageLines { card, .. }
+            | Self::RevertLines { card, .. }
+            | Self::LinesRefused { card, .. }
             | Self::RevertHunk { card, .. }
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }
