@@ -382,7 +382,7 @@ impl Cagents {
             ];
             if !state.stops.as_ref().is_some_and(nothing_runs) {
                 rows.push(notice_detail(format!(
-                    "What their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
+                    "What their agents are doing stops, with any subagents and commands. {GOES_ON} You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
                 )));
             }
             rows.push(notice_detail(forced_stop(&state.health)));
@@ -390,9 +390,9 @@ impl Cagents {
         } else {
             vec![
                 design::title("Restart the background service?").into(),
-                notice_body(
-                    "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
-                ),
+                notice_body(format!(
+                    "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. {GOES_ON} You can resume a chat afterwards if its agent saved it. Files and drafts are kept."
+                )),
                 notice_detail(forced_stop(&state.health)),
             ]
         };
@@ -554,6 +554,9 @@ fn forced_stop(health: &daemon_health::State) -> &'static str {
 fn nothing_runs(review: &Review) -> bool {
     review.sessions == Some(0) && review.background_subagents == Some(0)
 }
+
+/// What a restart doesn't end for good, unlike stopping the service.
+const GOES_ON: &str = "An agent still working on a task it was handed goes on by itself afterwards, so stop it first if it shouldn't.";
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
 /// daemon also hosts work this window doesn't show, so an unknown count says

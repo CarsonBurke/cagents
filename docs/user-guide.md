@@ -1829,9 +1829,10 @@ running. If it stops replying, a banner shows since when; the banner goes when i
 replies again.
 
 **Restart background service** asks first. Its chats and terminals close, and what
-their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
+their agents are doing stops, with any subagents and commands. An agent still
+working on a task it was handed goes on by itself afterwards, so stop it first if
+it shouldn't. You can resume a chat afterwards if its agent saved it. Files and
+drafts are kept. cagents never restarts it by itself because it doesn't reply. From a terminal, use
 `cagents daemon restart`.
 
 ### Alerts while windows are closed

@@ -88,9 +88,9 @@ fn review(target: Option<&cagents::daemon::RestartTarget>) -> Review {
 fn describe(review: &Review) -> String {
     match (review.daemon.is_some(), review.sessions) {
         (false, _) => "The background service isn't running; a restart only starts it".into(),
-        (true, None) => "The background service didn't say what it runs. Restarting it ends every chat and terminal, with all background subagents".into(),
+        (true, None) => "The background service didn't say what it runs. Restarting it ends every chat and terminal, with all background subagents. Agents still working on a task they were handed go on by themselves afterwards".into(),
         (true, Some(sessions)) => format!(
-            "Restarting ends {} with all background subagents ({} currently running or waiting on their own background work)",
+            "Restarting ends {} with all background subagents ({} currently running or waiting on their own background work). Agents still working on a task they were handed go on by themselves afterwards",
             cagents::control::chats_and_terminals(sessions),
             review.background_subagents.unwrap_or_default()
         ),
@@ -165,7 +165,7 @@ mod tests {
         review.background_subagents = Some(2);
         assert_eq!(
             describe(&review),
-            "Restarting ends 4 chats and terminals with all background subagents (2 currently running or waiting on their own background work)"
+            "Restarting ends 4 chats and terminals with all background subagents (2 currently running or waiting on their own background work). Agents still working on a task they were handed go on by themselves afterwards"
         );
     }
 
