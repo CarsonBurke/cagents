@@ -409,6 +409,9 @@ fn alone(
         let edge = transfer_edge(&app, talk, source, destination, uuid::Uuid::new_v4());
         drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
         assert!(holds(&app, destination, talk));
+        // As after a complete model, or the panes taken out below would stay
+        // until an edit says where they went.
+        app.shared_views.view_sequences.clear();
         (terminal, conversation)
     };
     for (channel, pane) in [(source, &lone), (destination, &next)] {
@@ -467,6 +470,7 @@ fn closed_edge(app: &Cagents, channel: ChannelId, card: CardId) -> ModelUpdate {
                     before: Some(before),
                     after: Some(before + 1),
                 }],
+                closed: vec![card],
                 ..Default::default()
             },
             views: ViewChanges {
