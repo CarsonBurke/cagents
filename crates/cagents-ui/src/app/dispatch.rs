@@ -2623,6 +2623,7 @@ impl Cagents {
                 self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
+            Message::RunWorktreeSetup(creation) => self.run_worktree_setup(creation),
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }

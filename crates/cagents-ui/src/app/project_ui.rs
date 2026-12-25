@@ -786,10 +786,11 @@ impl Cagents {
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
+        let declined = self.decline_worktree_setups(entry_id);
         if changed && self.session.is_some() && !self.settings_write_blocked {
-            return self.save_settings_task(false);
+            return Task::batch([declined, self.save_settings_task(false)]);
         }
-        Task::none()
+        declined
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {

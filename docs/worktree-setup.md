@@ -95,16 +95,18 @@ and 32 commands, scans to 100,000 directory entries, copies to 10,000 files and
 individual files to 64 MiB. Exceeding a limit reports an error and keeps the
 checkout. Existing production/development sessions are unaffected by setup.
 
-Creation requests can retain `WorktreeSetupIntent`: the reviewed plan, primary
-checkout, Skip choice, setup run identity, and completed-copy checkpoint. Legacy
-requests default to no intent. This metadata never authorizes automatic shell
-replay after restart or an uncertain creation result.
+If Cagents closes after a worktree was created and before its setup began, the
+next start says so in Notices and offers **Run setup**. It never runs setup by
+itself, commands still need trust, and dismissing the notice is remembered. A
+pull request checkout that changed since it was reviewed is not set up.
 
-`RepositoryService::update_worktree_setup_intent` changes only a settled Created
-journal. Callers supply the exact prior intent and the updated intent; both this
-expectation and a whole-payload compare-and-swap must match. A stale callback
-cannot overwrite a newer resumed run. This method performs no Git, filesystem or
-shell effects; callers still verify configuration/trust before explicit setup.
+Creation requests retain `WorktreeSetupIntent`: the reviewed plan, primary
+checkout, Skip choice, and whether the setup was handled, which is to say handed
+over or declined. Requests recorded by earlier versions carry no such mark and
+are never offered. `mark_worktree_setup_handled` sets it on a settled Created
+journal with a whole-payload compare-and-swap, and performs no Git, filesystem or
+shell effects. This metadata never authorizes automatic shell replay after a
+restart or an uncertain creation result.
 
 Copies preserve source access ACLs as well as mode bits and remove inherited
 access ACLs when the source has none. An ACL-copy error prevents publication of

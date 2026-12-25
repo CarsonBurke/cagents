@@ -534,6 +534,10 @@ impl Cagents {
                 .worktree_creation_action(*creation, chrome_ui::notice_edit_creation_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(NoticeKey::WorktreeSetup(creation)) => self
+                .worktree_setup_action(*creation, chrome_ui::notice_run_setup_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",
