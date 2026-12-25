@@ -439,6 +439,17 @@ impl State {
             prefixes.push(offset);
             offset += line.text().len() + line.ending().as_str().len();
         }
+        // A formula span lays out its full width on glyph 0 and 0-width
+        // trailing glyphs at the far-right edge. A Find match anywhere inside
+        // the formula therefore resolves to the formula's whole box so
+        // horizontal scrolling reveals the formula rather than its right edge.
+        let formula_start = self.spans.as_deref().and_then(|spans| {
+            formula_bytes(spans, self.inlines.as_deref())
+                .into_iter()
+                .find(|range| range.contains(&byte))
+                .map(|range| range.start)
+        });
+        let target_byte = formula_start.unwrap_or(byte);
         let mut last = None;
         for run in paragraph.buffer().layout_runs() {
             for glyph in run.glyphs {
@@ -446,15 +457,15 @@ impl State {
                     Point::new(glyph.x.min(glyph.x + glyph.w), run.line_top),
                     Size::new(glyph.w.abs(), run.line_height),
                 );
-                if prefixes[run.line_i] + glyph.start <= byte
-                    && byte < prefixes[run.line_i] + glyph.end
+                if prefixes[run.line_i] + glyph.start <= target_byte
+                    && target_byte < prefixes[run.line_i] + glyph.end
                 {
                     return Some(bounds);
                 }
                 last = Some(bounds);
             }
         }
-        (byte == self.plain.len()).then_some(last).flatten()
+        (target_byte == self.plain.len()).then_some(last).flatten()
     }
 
     pub(super) fn hit(&self, position: Point) -> usize {
@@ -872,7 +883,33 @@ pub(super) fn labelled_text(
     find: Option<&str>,
     logical: Option<Logical>,
 ) -> Element<'static, Message> {
-    build_text(spans, inlines, size, font, target, find, logical, None)
+    build_text(
+        spans, inlines, size, font, target, find, logical, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn display_math_text(
+    spans: Arc<[Span<'static, markdown::Uri>]>,
+    inlines: Option<Arc<markdown::Inlines>>,
+    size: iced::Pixels,
+    font: iced::Font,
+    target: Target,
+    find: Option<&str>,
+    logical: Option<Logical>,
+    display_room: std::rc::Rc<std::cell::Cell<f32>>,
+) -> Element<'static, Message> {
+    build_text(
+        spans,
+        inlines,
+        size,
+        font,
+        target,
+        find,
+        logical,
+        None,
+        Some(display_room),
+    )
 }
 
 pub(super) fn text(
@@ -882,7 +919,7 @@ pub(super) fn text(
     target: Target,
     find: Option<&str>,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, None, None)
+    build_text(spans, None, size, font, target, find, None, None, None)
 }
 pub(super) fn flow_source(
     size: iced::Pixels,
@@ -917,6 +954,7 @@ pub(super) fn flow_source_optional(
     let body = Element::new(Selectable {
         find_enabled: find.is_some(),
         inlines: None,
+        display_room: None,
         logical,
         flow: Some(flow),
         _flow_ready: ready,
@@ -1203,9 +1241,11 @@ pub(super) fn flow_text(
         find,
         Some(logical),
         Some(flow),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text(
     spans: Arc<[Span<'static, markdown::Uri>]>,
     inlines: Option<Arc<markdown::Inlines>>,
@@ -1215,6 +1255,7 @@ fn build_text(
     find: Option<&str>,
     logical: Option<Logical>,
     flow: Option<flow_layout::Handle>,
+    display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
 ) -> Element<'static, Message> {
     let plain: Arc<str> = spans
         .iter()
@@ -1232,6 +1273,7 @@ fn build_text(
         find_enabled: find.is_some(),
         _flow_ready: flow_ready,
         inlines,
+        display_room,
         spans,
         plain,
         size,
@@ -1274,6 +1316,9 @@ struct Selectable {
     /// The paragraph's pull request link glyphs; a flow layout carries its
     /// own with the spans it shaped.
     inlines: Option<Arc<markdown::Inlines>>,
+    /// The enclosing column width recorded outside a display-math horizontal
+    /// scrollable so layout and drawing agree on [`math::Formula::fit_scale`].
+    display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
     flow: Option<flow_layout::Handle>,
     /// Never read: it keeps the geometry the widget was built from, and that
     /// geometry's admission, alive for as long as the widget is.
@@ -1476,7 +1521,9 @@ impl Selectable {
                         &Matches::default(),
                         0..0,
                         self.size,
-                        state.shape,
+                        state
+                            .shape
+                            .map_or(f32::INFINITY, |shape| shape.bounds.width),
                     ),
                     StandIn::Flow(prepared) => {
                         let selection = if Arc::ptr_eq(&state.plain, &prepared.plain) {
@@ -1525,6 +1572,15 @@ impl Selectable {
         }
         let paragraph = state.paragraph();
         let matches = self.marks(&self.matches);
+        let spans = state.spans.as_deref().unwrap_or(&self.spans);
+        let formula_room = self.display_room.as_ref().map_or_else(
+            || {
+                state
+                    .shape
+                    .map_or(f32::INFINITY, |shape| shape.bounds.width)
+            },
+            |room| room.get(),
+        );
         paint_shaped(
             renderer,
             theme,
@@ -1532,12 +1588,12 @@ impl Selectable {
             layout.position(),
             viewport,
             paragraph,
-            &self.spans,
+            spans,
             self.inlines.as_deref(),
             &matches,
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
-            state.shape,
+            formula_room,
         );
     }
 
@@ -1707,7 +1763,7 @@ fn paint_shaped(
     matches: &Matches<'_>,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
-    shape: Option<Shape>,
+    formula_room: f32,
 ) {
     let translation = position - Point::ORIGIN;
     // Preserve inline code surfaces, emphasis, links and strike-throughs
@@ -1807,7 +1863,7 @@ fn paint_shaped(
             spans,
             inlines,
             translation,
-            shape.map_or(f32::INFINITY, |shape| shape.bounds.width),
+            formula_room,
             size,
             defaults.text_color,
             *viewport,
@@ -2135,10 +2191,38 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         state.relayout_stand_in.0 = None;
+        let effective_spans: Arc<[Span<'static, markdown::Uri>]> = if let Some(room) =
+            &self.display_room
+            && let Some(inlines) = &self.inlines
+            && let [(span_index, formula)] = &*inlines.formulas
+            && formula.display
+            && let Some(span) = self.spans.get(*span_index)
+        {
+            let text_size = span.size.unwrap_or(self.size).0;
+            let fit = formula.fit_scale(room.get(), text_size);
+            if (fit - 1.0).abs() >= f32::EPSILON {
+                let line = match iced::widget::text::LineHeight::default() {
+                    iced::widget::text::LineHeight::Relative(line) => line,
+                    iced::widget::text::LineHeight::Absolute(_) => 1.3,
+                };
+                let mut scaled = self.spans.to_vec();
+                scaled[*span_index] = span
+                    .clone()
+                    .inline_box(formula.advance() * fit)
+                    .line_height(iced::widget::text::LineHeight::Relative(
+                        formula.line_height_scaled(line, fit),
+                    ));
+                scaled.into()
+            } else {
+                self.spans.clone()
+            }
+        } else {
+            self.spans.clone()
+        };
         if state
             .spans
             .as_ref()
-            .is_none_or(|previous| !Arc::ptr_eq(previous, &self.spans))
+            .is_none_or(|previous| !Arc::ptr_eq(previous, &effective_spans))
         {
             // Each publication of a growing message parses into new span
             // allocations, settled blocks included. Spans that shape alike
@@ -2149,12 +2233,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             if state
                 .spans
                 .as_deref()
-                .is_none_or(|previous| previous != &*self.spans)
+                .is_none_or(|previous| previous != &*effective_spans)
             {
                 state.paragraph.take();
                 state.stop_lines.take();
             }
-            state.spans = Some(self.spans.clone());
+            state.spans = Some(effective_spans);
         }
         if let Some(paragraph) = state.paragraph.get_mut() {
             match paragraph.compare(shape.text(())) {

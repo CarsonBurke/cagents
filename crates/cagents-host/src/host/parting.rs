@@ -4,10 +4,12 @@
 //! Terminals and conversations run in processes of their own, and saved data
 //! is as a crash would leave it at every moment, so there is nothing to take
 //! apart. What a crash would lose is what this daemon had only in its hands:
-//! requests it was carrying out, input on its way to a terminal, output
-//! between the terminal and its record. [`let_go`] finishes those, or tells
-//! the client that a request wasn't taken, so that it can ask the next daemon
-//! the same. Whatever doesn't finish in time is left as a crash leaves it.
+//! requests it was carrying out, and input on its way to a terminal.
+//! [`let_go`] finishes those, or tells the client that a request wasn't taken,
+//! so that it can ask the next daemon the same. Whatever doesn't finish in time
+//! is left as a crash leaves it. Output isn't waited for: on Linux a terminal's
+//! helper keeps the newest, and the next daemon records what of that this one
+//! didn't get to.
 
 use super::{
     delivery::{InHand, Outbound},

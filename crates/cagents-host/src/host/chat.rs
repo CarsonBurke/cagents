@@ -813,15 +813,17 @@ fn registry_automation_owns_attention(
     registry: &super::model::Registry,
     id: TerminalId,
 ) -> Result<bool, String> {
-    registry.agent_for_session(id).and_then(|agent| match agent {
-        Some(agent) => Ok(matches!(
-            agent.origin,
-            crate::agent_execution::Origin::Automation { .. }
-        )),
-        // An observation can arrive just after the saved run
-        // moves to history. Its attention is still run-scoped.
-        None => registry.archived_automation_session(id),
-    })
+    registry
+        .agent_for_session(id)
+        .and_then(|agent| match agent {
+            Some(agent) => Ok(matches!(
+                agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            )),
+            // An observation can arrive just after the saved run
+            // moves to history. Its attention is still run-scoped.
+            None => registry.archived_automation_session(id),
+        })
 }
 
 /// Whether `id`'s attention belongs to an automation run (or ownership could
@@ -1935,27 +1937,41 @@ pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError>
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
-    if session.launch.provider == Provider::Codex {
-        let record = registry::execution_record(&socket).map_err(|failure| {
-            retryable_unavailable(format!("Cannot read holder record: {failure}"))
-        })?;
-        if let Some(record) = record {
-            let boot = crate::daemon::read_boot_id().map_err(|error| {
-                retryable_unavailable(format!("Cannot read kernel boot: {error}"))
-            })?;
-            if !record.boot.as_str().is_empty() && record.boot != boot
-                || chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
-                    .map_err(retryable_unavailable)?
-            {
-                return Ok(false);
-            }
+    let record = registry::execution_record(&socket).map_err(|failure| {
+        retryable_unavailable(format!("Cannot read holder record: {failure}"))
+    })?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    if record.kind == Kind::Native
+        && (record.application == crate::instance::APPLICATION_ID
+            || registry::production_role_pair(&record.application, crate::instance::APPLICATION_ID))
+    {
+        let boot = crate::daemon::read_boot_id()
+            .map_err(|error| retryable_unavailable(format!("Cannot read kernel boot: {error}")))?;
+        let recorded = record.boot.as_str();
+        if !recorded.is_empty()
+            && recorded.len() <= 128
+            && recorded == recorded.trim()
+            && record.boot != boot
+        {
+            return Ok(false);
         }
     }
-    registry::recovery_candidate(&socket, Kind::Native)
+    let Some(record) = registry::recovery_candidate(&socket, Kind::Native)
         // Unsupported retained protocols still own this allocation. Discovery
         // fences launch; only authenticated recovery may interpret its version.
-        .map(|record| record.is_some())
-        .map_err(retryable_unavailable)
+        .map_err(retryable_unavailable)?
+    else {
+        return Ok(false);
+    };
+    let abandoned = if session.launch.provider == Provider::Codex {
+        chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
+    } else {
+        chat::runtime::retained_actor_abandoned(&record.holder, &record.root)
+    }
+    .map_err(retryable_unavailable)?;
+    Ok(!abandoned)
 }
 
 /// Whether `session`'s complete proof names a kernel boot other than this one,

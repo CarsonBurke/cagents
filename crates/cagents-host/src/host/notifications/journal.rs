@@ -1394,8 +1394,7 @@ impl Journal {
                 .map_err(|error| error.to_string())?
             };
             for (session, id) in &rows {
-                remember_notice_withdrawal(&tx, session, id)
-                    .map_err(|error| error.to_string())?;
+                remember_notice_withdrawal(&tx, session, id).map_err(|error| error.to_string())?;
             }
             acknowledged.extend(rows);
         }

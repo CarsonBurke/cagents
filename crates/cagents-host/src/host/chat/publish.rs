@@ -263,6 +263,9 @@ fn start_publishing_inner(
         .transpose()?;
     // One whose helper was killed leaves a record that reads as an owner.
     retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
+    if !session.native_continuity.retains_provider() {
+        retained_actor::forget_lost_startups(host, &session);
+    }
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -2015,6 +2018,9 @@ fn start_publishing_inner(
             Err(error) => {
                 drop(state);
                 drop(publication_store);
+                if !remote {
+                    let _ = record.handle().close();
+                }
                 return Err(error);
             }
         };
