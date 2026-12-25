@@ -23,6 +23,9 @@ mod pty_reader_tests;
 mod scrollback_compression;
 mod search;
 mod transcript;
+mod typed;
+#[cfg(test)]
+mod typed_crash_tests;
 mod viewport;
 mod visual;
 
@@ -32,6 +35,7 @@ use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus}
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
 use transcript::{TranscriptOptions, TranscriptWriter};
+pub use typed::{InputClaim, InputNumber};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};
 
@@ -62,6 +66,7 @@ use ghostty_vt::{
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
+use uuid::Uuid;
 
 use crate::{
     model::{
@@ -76,7 +81,9 @@ use super::{
     KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
     MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
     TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
-    TerminalWake, service_init::ServiceInit,
+    TerminalWake,
+    service_init::ServiceInit,
+    typing::{TypedInput, TypingReply},
 };
 use visual::VisualResources;
 
@@ -263,6 +270,8 @@ enum Command {
     Paste(String, PasteOrigin),
     Key(KeyInput),
     Mouse(MouseInput),
+    /// A release whose press an earlier daemon wrote.
+    OwedRelease(input_queue::Release),
     ReadViewport {
         position: ViewportPosition,
         /// `None` reads as many rows as the terminal has.
@@ -776,6 +785,7 @@ struct InputOrder {
     interrupt_key: Option<KeyInput>,
     interrupt_claim: Option<Arc<admission::Cleanup>>,
     interrupt_ticket: Option<admission::QueuedPress>,
+    interrupt_typed: Vec<Arc<typed::Typed>>,
     next_sequence: u64,
     pending: VecDeque<Weak<u64>>,
 }
@@ -895,6 +905,7 @@ struct PublishedState {
     retained_holder: Mutex<Option<RetainedHolder>>,
     completed_without_status: OnceLock<TerminalExit>,
     holder_identity: OnceLock<super::holder::Record>,
+    typed: OnceLock<Arc<typed::Ledger>>,
     launch_directory: OnceLock<(holder::LaunchDirectoryPin, PinnedProcess)>,
     original_holder_process: OnceLock<Arc<PinnedProcess>>,
     original_holder_role: OnceLock<crate::daemon::holder_registry::OriginalRole>,
@@ -1060,6 +1071,7 @@ impl PublishedState {
             retained_holder: Mutex::new(None),
             completed_without_status: OnceLock::new(),
             holder_identity: OnceLock::new(),
+            typed: OnceLock::new(),
             launch_directory: OnceLock::new(),
             original_holder_process: OnceLock::new(),
             original_holder_role: OnceLock::new(),
@@ -1074,7 +1086,7 @@ impl PublishedState {
         }
     }
 
-    fn request_interrupt(&self, key: Option<KeyInput>) -> bool {
+    fn request_interrupt(&self, key: Option<KeyInput>, typed: Option<Arc<typed::Typed>>) -> bool {
         let mut order = self.input_order.lock().unwrap_or_else(|p| p.into_inner());
         if order.handoff || self.shutdown_requested.load(Ordering::Acquire) {
             return false;
@@ -1099,6 +1111,8 @@ impl PublishedState {
             .checked_add(1)
             .expect("terminal input generation exhausted");
         order.interrupt_key = key;
+        // One already asked for and not taken yet becomes this one.
+        order.interrupt_typed.extend(typed);
         self.interrupt_requested.store(true, Ordering::Release);
         let _ = self.capture_tx.try_send(());
         true
@@ -1146,9 +1160,17 @@ impl PublishedState {
 
     fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
+        self.freeze_typed();
         // Wake the same select loop as capture credit. A full wake channel
         // already guarantees a pending event; shutdown cannot wait on input.
         let _ = self.capture_tx.try_send(());
+    }
+
+    /// What is typed and not written yet is the next daemon's to write.
+    fn freeze_typed(&self) {
+        if let Some(typed) = self.typed.get() {
+            typed.freeze();
+        }
     }
 
     fn settle_startup(&self) {
@@ -1724,15 +1746,6 @@ impl std::fmt::Debug for TerminalHandle {
     }
 }
 
-fn is_interrupt_key(key: &KeyInput) -> bool {
-    key.modifiers.control
-        && !key.modifiers.alt
-        && !key.modifiers.super_key
-        && matches!(key.key, TerminalKey::Character('c' | 'C'))
-        // Compound text is ordinary input, not the fixed-size priority key.
-        && key.text.as_ref().is_none_or(|text| text.chars().nth(1).is_none())
-}
-
 fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
     match command {
         Command::Admitted { command, .. } | Command::InputClaim { command, .. } => {
@@ -1745,7 +1758,9 @@ fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
             Some(key_storage_bound(input).and_then(|bound| bound.checked_add(128)))
         }
         Command::Key(input) => Some(key_storage_bound(input)),
-        Command::Mouse(_) | Command::Focus(_) | Command::SetTheme(..) => Some(Some(128)),
+        Command::Mouse(_) | Command::OwedRelease(_) | Command::Focus(_) | Command::SetTheme(..) => {
+            Some(Some(128))
+        }
         _ => None,
     }
 }
@@ -1826,6 +1841,17 @@ fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
     let (queue, commands) = crossbeam_channel::unbounded();
     let capacity = capacity.max(1);
     (CommandSender { queue, capacity }, commands)
+}
+
+/// Whoever stops writing to a terminal leaves what it hasn't written to the
+/// next daemon, however it stops.
+#[must_use]
+struct FreezeTyped(Arc<PublishedState>);
+
+impl Drop for FreezeTyped {
+    fn drop(&mut self) {
+        self.0.freeze_typed();
+    }
 }
 
 struct WorkerCompletion {
@@ -2810,6 +2836,18 @@ fn main_key(keypad: KeypadKey) -> Option<TerminalKey> {
         KeypadKey::Equal => TerminalKey::Character('='),
         _ => return None,
     })
+}
+
+fn encode_release(
+    terminal: &Terminal<'_>,
+    keys: &mut KeyEncoder,
+    mouse: &mut MouseEncoder,
+    release: &input_queue::Release,
+) -> Result<Vec<u8>, ghostty_vt::Error> {
+    match release {
+        input_queue::Release::Key(input) => encode_key_input(terminal, keys, input.clone()),
+        input_queue::Release::Mouse(input) => encode_mouse_input(terminal, mouse, input),
+    }
 }
 
 fn encode_key_input(

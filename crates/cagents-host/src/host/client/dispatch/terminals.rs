@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::host::agent_execution::console_operator::{Ends, typing};
+use crate::terminal::{
+    InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
+};
 
 pub(super) fn agent_activity(
     host: &SharedHost,
@@ -114,82 +117,88 @@ pub(super) fn detach(
     Ok((ServerResponse::Detached, Vec::new(), false))
 }
 
-pub(super) fn input(
+/// Types what a client sends once and keeps no record of.
+pub(super) fn type_unnumbered(
     host: &SharedHost,
     client_id: ClientId,
     terminal_id: TerminalId,
-    bytes: Vec<u8>,
+    input: TypedInput,
 ) -> Result<RequestOutcome, ProtocolError> {
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::InvalidRequest,
-            format!("terminal input exceeds the {MAX_INPUT_BYTES}-byte limit"),
-            false,
-        ));
-    }
-    let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    let ends = Ends::bytes(&bytes);
-    typing(host, client_id, terminal_id, ends, || handle.input(bytes)).map_err(send_error)?;
+    type_in(host, client_id, terminal_id, input, None)?;
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 
-pub(super) fn paste(
+/// Types `input` into a terminal the client is attached to, unless its number
+/// says that this has happened already.
+pub(in crate::host::client) fn type_in(
     host: &SharedHost,
     client_id: ClientId,
     terminal_id: TerminalId,
-    text: String,
-    origin: crate::terminal::PasteOrigin,
-) -> Result<RequestOutcome, ProtocolError> {
-    if text.len() > MAX_INPUT_BYTES {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::InvalidRequest,
-            format!("terminal paste exceeds the {MAX_INPUT_BYTES}-byte limit"),
-            false,
-        ));
-    }
+    input: TypedInput,
+    number: Option<InputNumber>,
+) -> Result<TerminalHandle, ProtocolError> {
+    ensure_typeable(&input)?;
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    let ends = Ends::paste(&text);
-    let pasted = !text.is_empty();
-    typing(host, client_id, terminal_id, ends, || {
-        handle.paste(text, origin)
-    })
-    .map_err(send_error)?;
+    let claim = match number {
+        Some(number) => handle
+            .claim_input(number)
+            .map_err(|error| refusal(host, error))?,
+        None => Some(InputClaim::default()),
+    };
+    let Some(claim) = claim else {
+        return Ok(handle);
+    };
+    let ends = match &input {
+        TypedInput::Bytes(bytes) => Some(Ends::bytes(bytes)),
+        TypedInput::Paste { text, .. } => Some(Ends::paste(text)),
+        TypedInput::Key(input) | TypedInput::HeldKey(input) => Some(Ends::key(input)),
+        TypedInput::Mouse(_) | TypedInput::HeldButton(_) => None,
+    };
+    let pasted = matches!(&input, TypedInput::Paste { text, .. } if !text.is_empty());
+    let send = || handle.type_in(input, claim);
+    match ends {
+        Some(ends) => typing(host, client_id, terminal_id, ends, send),
+        None => send(),
+    }
+    .map_err(|error| refusal(host, error))?;
     if pasted {
         // The worker moves only its own view, which a scrolled client left.
         host.presentation().return_to_bottom(client_id, terminal_id);
     }
-    Ok((ServerResponse::Accepted, Vec::new(), false))
+    Ok(handle)
 }
 
-pub(super) fn key(
+/// Why nothing came of typing into a terminal. A daemon that is ending lets go
+/// of its terminals first, which says nothing about those.
+pub(in crate::host::client) fn refusal(
     host: &SharedHost,
-    client_id: ClientId,
-    terminal_id: TerminalId,
-    input: crate::terminal::KeyInput,
-) -> Result<RequestOutcome, ProtocolError> {
-    if input
-        .text
-        .as_ref()
-        .is_some_and(|text| text.len() > MAX_INPUT_BYTES)
-    {
+    error: TerminalSendError,
+) -> ProtocolError {
+    ensure_open(host, None)
+        .err()
+        .unwrap_or_else(|| send_error(error))
+}
+
+fn ensure_typeable(input: &TypedInput) -> Result<(), ProtocolError> {
+    let (what, length) = match input {
+        TypedInput::Bytes(bytes) => ("input", bytes.len()),
+        TypedInput::Paste { text, .. } => ("paste", text.len()),
+        TypedInput::Key(input) | TypedInput::HeldKey(input) => {
+            ("key text", input.text.as_ref().map_or(0, String::len))
+        }
+        TypedInput::Mouse(input) | TypedInput::HeldButton(input) => return ensure_on_screen(input),
+    };
+    if length > MAX_INPUT_BYTES {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            format!("terminal key text exceeds the {MAX_INPUT_BYTES}-byte limit"),
+            format!("terminal {what} exceeds the {MAX_INPUT_BYTES}-byte limit"),
             false,
         ));
     }
-    let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    let ends = Ends::key(&input);
-    typing(host, client_id, terminal_id, ends, || handle.key(input)).map_err(send_error)?;
-    Ok((ServerResponse::Accepted, Vec::new(), false))
+    Ok(())
 }
 
-pub(super) fn mouse(
-    host: &SharedHost,
-    client_id: ClientId,
-    terminal_id: TerminalId,
-    input: crate::terminal::MouseInput,
-) -> Result<RequestOutcome, ProtocolError> {
+fn ensure_on_screen(input: &crate::terminal::MouseInput) -> Result<(), ProtocolError> {
     if !input.x.is_finite()
         || !input.y.is_finite()
         || input.x < 0.0
@@ -211,9 +220,7 @@ pub(super) fn mouse(
             false,
         ));
     }
-    let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    handle.mouse(input).map_err(send_error)?;
-    Ok((ServerResponse::Accepted, Vec::new(), false))
+    Ok(())
 }
 
 pub(super) fn focus(
@@ -271,7 +278,7 @@ pub(super) fn clear_scrollback(
     let handle = host.presentation().history_handle(client_id, terminal_id)?;
     #[cfg(feature = "development")]
     if reply_fixture::refuse_clear_scrollback() {
-        return Err(send_error(crate::terminal::TerminalSendError::Full));
+        return Err(send_error(TerminalSendError::Full));
     }
     handle.clear_scrollback().map_err(send_error)?;
     Ok((ServerResponse::Accepted, Vec::new(), false))

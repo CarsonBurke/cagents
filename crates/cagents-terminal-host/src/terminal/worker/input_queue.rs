@@ -1,14 +1,16 @@
 //! Bounded PTY frames retain pair ownership after command encoding.
 use super::{
     KeyAction, KeyInput, MouseAction, MouseButton, MouseInput, PTY_WRITE_CAPACITY, admission,
+    typed::Owed,
 };
 use std::{collections::VecDeque, sync::Arc};
 
 const HELD_LIMIT: usize = 512;
 const FRAME_LIMIT: usize = 4096;
 const RELEASE_BYTES: usize = 128;
+const PASTE_CLOSING: usize = b"\x1b[201~".len();
 
-use super::admission::Identity;
+use super::{admission::Identity, typed::Typed};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     User,
@@ -26,10 +28,34 @@ enum Kind {
 struct Frame {
     bytes: Vec<u8>,
     offset: usize,
+    /// Encoded bytes of the same input before `bytes`.
+    before: u64,
     kind: Kind,
     paired: bool,
     // The command's aggregate credit survives transfer into its encoded bytes.
-    _permit: Option<Arc<admission::Permit>>,
+    permit: Option<Arc<admission::Permit>>,
+}
+
+impl Frame {
+    /// Leaves only `bytes` of what isn't written yet.
+    fn finish_with(&mut self, bytes: Vec<u8>) {
+        self.before += self.offset as u64;
+        self.offset = 0;
+        self.bytes = bytes;
+        self.kind = Kind::Finish;
+    }
+
+    fn typed(&self) -> &[Arc<Typed>] {
+        self.permit.as_ref().map_or(&[], |permit| permit.typed())
+    }
+
+    fn end(&self) -> u64 {
+        self.before + self.bytes.len() as u64
+    }
+
+    fn written(&self) -> u64 {
+        self.before + self.offset as u64
+    }
 }
 /// The release a held press is owed, as its view would have sent it.
 #[derive(Clone, Debug)]
@@ -135,17 +161,56 @@ impl PendingInput {
         if bytes.is_empty() {
             return;
         }
-        self.bytes += bytes.len();
-        self.frames.push_back(Frame {
+        let mut frame = Frame {
             bytes: bytes.to_vec(),
             offset: 0,
+            before: 0,
             kind,
             paired: paired
                 || kind == Kind::Reply
                 || (bytes.len() > 1
                     && matches!(kind, Kind::Press(_) | Kind::Repeat(_) | Kind::Release(_))),
-            _permit: permit,
+            permit,
+        };
+        self.leave_out_written(&mut frame);
+        if frame.offset == frame.bytes.len() {
+            self.retire_closed_owners();
+            return;
+        }
+        self.bytes += frame.bytes.len() - frame.offset;
+        self.frames.push_back(frame);
+    }
+    /// An earlier daemon may have written the frame's beginning, or all of it.
+    fn leave_out_written(&mut self, frame: &mut Frame) {
+        let length = frame.bytes.len();
+        // Every number of a permit names the same bytes.
+        let mut before = 0;
+        for typed in frame.typed() {
+            before = typed.encoded(length);
+        }
+        let owed = frame.typed().first().map_or(Owed::From(0), |typed| {
+            typed.owed(before, before + length as u64)
         });
+        frame.before = before;
+        match owed {
+            Owed::From(0) => return,
+            Owed::From(written) => frame.offset = written,
+            Owed::End(length) => {
+                frame.offset = frame.bytes.len();
+                if frame.kind == Kind::Paste {
+                    let closing = length.min(PASTE_CLOSING);
+                    frame.offset -= closing;
+                    let bytes = frame.bytes.split_off(frame.offset);
+                    frame.finish_with(bytes);
+                }
+            }
+        }
+        self.kernel_protected = true;
+        if let Kind::Press(token) | Kind::Repeat(token) = frame.kind
+            && let Some(owner) = self.owners.iter_mut().find(|owner| owner.token == token)
+        {
+            owner.escaped = true;
+        }
     }
     pub(super) fn admit_bytes(
         &mut self,
@@ -170,9 +235,12 @@ impl PendingInput {
                 // Keep a consumed text prefix until its scalar has finished;
                 // compacting it could hide an escaped UTF-8 leading byte.
                 && (kind != Kind::Text || frame.offset == 0)
-                && match (&frame._permit, &permit) {
+                && match (&frame.permit, &permit) {
                     (None, None) => true,
-                    (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                    // Numbered bytes stay in the frame they were counted in.
+                    (Some(left), Some(right)) => {
+                        Arc::ptr_eq(left, right) && left.typed().is_empty()
+                    }
                     _ => false,
                 }
         });
@@ -397,6 +465,22 @@ impl PendingInput {
         self.append(bytes, Kind::Press(token), paired, permit);
         true
     }
+    /// Says that the front frame is about to be written, and must be followed
+    /// by [`Self::consume`] or [`Self::wrote_nothing`].
+    pub(super) fn writing(&self) {
+        if let Some(frame) = self.frames.front() {
+            for typed in frame.typed() {
+                typed.writing(frame.written(), frame.end());
+            }
+        }
+    }
+    pub(super) fn wrote_nothing(&self) {
+        if let Some(frame) = self.frames.front() {
+            for typed in frame.typed() {
+                typed.wrote(frame.written(), frame.end());
+            }
+        }
+    }
     pub(super) fn consume(&mut self, count: usize) {
         let frame = self.frames.front_mut().expect("written PTY frame exists");
         assert!(count <= frame.bytes.len() - frame.offset);
@@ -406,6 +490,9 @@ impl PendingInput {
         let partial = count < frame.bytes.len() - frame.offset;
         let written_start = frame.offset;
         frame.offset += count;
+        for typed in frame.typed() {
+            typed.wrote(frame.written(), frame.end());
+        }
         self.bytes -= count;
         if let Kind::Press(token) | Kind::Repeat(token) = frame.kind
             && let Some(owner) = self.owners.iter_mut().find(|owner| owner.token == token)
@@ -523,9 +610,8 @@ impl PendingInput {
                 }
                 // Complete only a scalar whose prefix escaped. Later text is
                 // still cancelable, and another interrupt cannot drop Finish.
-                frame.bytes = frame.bytes[frame.offset..end].to_vec();
-                frame.offset = 0;
-                frame.kind = Kind::Finish;
+                let scalar = frame.bytes[frame.offset..end].to_vec();
+                frame.finish_with(scalar);
                 true
             }
             Kind::Packet => frame.offset > 0,
@@ -533,7 +619,7 @@ impl PendingInput {
                 if frame.offset == 0 {
                     return false;
                 }
-                let closing = frame.bytes.len() - 6;
+                let closing = frame.bytes.len() - PASTE_CLOSING;
                 let mut remaining = Vec::with_capacity(12);
                 if frame.offset < 6 {
                     remaining.extend_from_slice(&frame.bytes[frame.offset..6]);
@@ -546,9 +632,7 @@ impl PendingInput {
                     suffix += 1;
                 }
                 remaining.extend_from_slice(&frame.bytes[frame.offset.max(closing)..]);
-                frame.bytes = remaining;
-                frame.offset = 0;
-                frame.kind = Kind::Finish;
+                frame.finish_with(remaining);
                 true
             }
             Kind::Release(token) => self.owners.iter().any(|owner| owner.token == token),

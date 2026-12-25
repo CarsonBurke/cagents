@@ -350,6 +350,17 @@ pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
 #[cfg(feature = "host")]
 const EXIT_NOTE: &str = "exit";
 
+/// Where the daemon that owns a terminal records what was typed into it, for
+/// the daemon that takes it up next. Private like the record beside it, and
+/// removed with it.
+#[cfg(feature = "host")]
+pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{TYPED}"))
+}
+
+#[cfg(feature = "host")]
+const TYPED: &str = "typed";
+
 #[cfg(feature = "host")]
 pub use crate::descriptor::{socket_fits, with_socket_address};
 
@@ -467,6 +478,30 @@ impl Record {
         Ok(zombies)
     }
 
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
+    #[cfg(feature = "host")]
+    pub fn execution(&self) -> uuid::Uuid {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new()
+            .chain_update(self.boot.to_string())
+            .chain_update([0])
+            .chain_update(self.terminal.to_string());
+        for process in [&self.holder, &self.root] {
+            digest.update(process.pid.to_le_bytes());
+            digest.update(process.start.to_le_bytes());
+        }
+        let digest = digest.finalize();
+        let (name, _) = digest.split_first_chunk().expect("a digest holds a name");
+        uuid::Builder::from_random_bytes(*name).into_uuid()
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_notes(&self, directory: &Path) {
+        let _ = fs::remove_file(exit_note(directory, self.terminal));
+        let _ = fs::remove_file(typed(directory, self.terminal));
+    }
+
     fn supported_version(&self) -> bool {
         match self.kind {
             Kind::Terminal => matches!(self.version, 3..=5),
@@ -528,7 +563,7 @@ impl Record {
     pub fn remove(&self, directory: &Path) {
         // A stale cleanup can never erase the evidence of a replacement.
         if read(&self.path(directory)).is_ok_and(|record| record == *self) {
-            let _ = fs::remove_file(exit_note(directory, self.terminal));
+            self.remove_notes(directory);
             let _ = fs::remove_file(self.path(directory));
             let _ = fs::remove_file(socket(directory, self.terminal));
         }
@@ -541,8 +576,8 @@ impl Record {
         let path = self.path(directory);
         match read(&path) {
             Ok(record) if record == *self => {
-                // First, while the record still says the note is this holder's.
-                let _ = fs::remove_file(exit_note(directory, self.terminal));
+                // First, while the record still says they are this holder's.
+                self.remove_notes(directory);
                 match fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     result => result,
@@ -763,8 +798,11 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
         });
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
-    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
-    if !staging && !discovery && !exit_note {
+    let note = named_for_terminal
+        && name
+            .extension()
+            .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
+    if !staging && !discovery && !note {
         return None;
     }
 
@@ -773,7 +811,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || exit_note {
+    if staging || note {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -1129,7 +1167,30 @@ fn discover_inner(
             return Err("holder inventory exceeds session limit".into());
         }
     }
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
     Ok(records)
+}
+
+/// A holder of an older version removes its record and doesn't know of the
+/// ledger beside it. One is only ever begun beside a record.
+#[cfg(feature = "host")]
+fn remove_orphaned_ledgers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == TYPED)
+            && path
+                .with_extension("json")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1236,6 +1297,8 @@ mod tests {
             let staging = staged_record(&directory);
             let note = exit_note(&directory, TerminalId::new());
             write_private(&note, b"note");
+            let ledger = typed(&directory, TerminalId::new());
+            write_private(&ledger, b"typed");
             let receipt = directory.join("retained.closed");
             let unrelated = directory.join(".cagents-tmp-foreign");
             write_private(&receipt, b"receipt");
@@ -1258,6 +1321,7 @@ mod tests {
             assert!(!torn.exists());
             assert!(!staging.exists());
             assert!(!note.exists());
+            assert!(!ledger.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
             assert_eq!(fs::read(&unrelated).unwrap(), b"other");
             assert!(link.is_symlink());
