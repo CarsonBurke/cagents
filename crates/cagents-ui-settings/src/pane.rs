@@ -5682,10 +5682,16 @@ mod keyboard_table_tests {
                     )
                     .expect("combobox menu opens on chevron click");
                 let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+                // The rows around the field pass its menu on in groups as large
+                // as the window.
+                let mut menu = &menu_node;
+                while let [inner] = menu.children() {
+                    menu = inner;
+                }
                 // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
                 let row2_center = Point::new(
-                    menu_node.bounds().center_x(),
-                    menu_node.bounds().y
+                    menu.bounds().center_x(),
+                    menu.bounds().y
                         + design::POPOVER_INSET
                         + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
                         + design::DENSE_ROW_HEIGHT / 2.0,

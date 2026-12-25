@@ -16,7 +16,7 @@ use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
-    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
+    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
     pane_inspector, pull_request_ui, slots,
 };
 
@@ -122,6 +122,13 @@ pub struct Startup {
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
     pub(super) carried: super::carried_state::State,
+}
+
+impl Startup {
+    /// `settings` for this window, which opens as it was last.
+    pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
+        WindowFrame::of(self.window_view.as_ref()).placed(settings)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,6 +253,9 @@ pub(super) struct WindowView {
     /// from a window saved when closing a tab always closed the chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) put_away: Vec<CardId>,
+    /// Absent from a window saved before it kept its size and place.
+    #[serde(default, deserialize_with = "sidebar::known_or_default")]
+    pub(super) frame: WindowFrame,
 }
 
 /// Has a window open on Home rather than with the panes it showed last. They
@@ -386,6 +396,9 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
+    /// The unsaved text of open files, where nothing else has it once this
+    /// process is gone.
+    pub(super) edits: Vec<crate::editor::unsaved::Unwritten>,
     /// What settings.toml is to hold, or why this window can't write it. The
     /// workspace is saved either way.
     pub(super) settings: Result<SettingsSave, String>,
@@ -411,6 +424,12 @@ pub(super) async fn flush_workspace(
                 save.flush
                     .recv_timeout(Duration::from_secs(20))
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
+            })
+            .and_then(|()| {
+                let kept = save.edits.iter().all(|edits| edits.write());
+                kept.then_some(()).ok_or_else(|| {
+                    "the unsaved text of an open file couldn't be kept, so save it first".into()
+                })
             });
         (saved, result)
     })

@@ -114,6 +114,7 @@ mod settings_persistence;
 mod source_control_binding;
 mod streams;
 mod terminal_launch;
+mod window_frame;
 mod window_lifecycle;
 mod window_state;
 mod workspace_persistence;
@@ -138,6 +139,8 @@ use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
 use terminal_notices::TerminalRequest;
+use window_frame::WindowFrame;
+pub use window_frame::WindowNow;
 use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
@@ -1091,6 +1094,7 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
+            carried.put_back_editor_places(workspace);
             let unrestored = (bootstrap.restore_warnings.iter())
                 .map(|warning| warning.card)
                 .collect();
@@ -1610,6 +1614,10 @@ impl Application for Cagents {
             session.save_worktrees(retired);
         }
         let window_view = startup.window_view;
+        let opens = WindowFrame::of(window_view.as_ref());
+        // The window is created with it, and says its size in it from the
+        // first: the action that applies it otherwise can come after that.
+        core.set_scale_factor(settings.ui_scale);
         let inspector_open_by_default = settings.inspector_open_by_default;
         if let Some(view) = &window_view {
             settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
@@ -1778,7 +1786,7 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             external_opens: file_ui::ExternalOpensState::default(),
-            window_geometry: window_lifecycle::WindowGeometry::default(),
+            window_geometry: window_lifecycle::WindowGeometry::opening(opens),
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
@@ -2032,6 +2040,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
+        app.restore_looks();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -2141,6 +2150,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("window moves", self.window_moves_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             #[cfg(target_os = "linux")]
@@ -2753,6 +2763,13 @@ impl Application for Cagents {
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {
             Some(title) => Task::batch([task, title]),
+            None => task,
+        };
+        let task = match (self.dispatching == 0)
+            .then(|| self.take_up_looks())
+            .flatten()
+        {
+            Some(taken_up) => Task::batch([task, taken_up]),
             None => task,
         };
         // After every handler has placed its panes, as for the slots.

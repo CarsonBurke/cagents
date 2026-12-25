@@ -154,6 +154,7 @@ pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
+pub(in crate::app) mod carried_look;
 mod changes;
 pub(in crate::app) use changes::Follow as FollowChanges;
 mod close_refusal;

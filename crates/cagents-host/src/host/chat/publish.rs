@@ -689,7 +689,7 @@ pub(super) fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+    let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
         retained_resume::settings_for_successor(
             host,
             &requested_source,
@@ -699,6 +699,41 @@ pub(super) fn start_publishing(
         .map_err(setup_error)?
     } else {
         None
+    };
+    let follows_unnamed = !saved_history_only
+        && source.is_none()
+        && restart_launch.is_none()
+        && process_launch.provider.speaks_acp()
+        && retained_resume::follows_unnamed(host, &requested_source).map_err(setup_error)?;
+    let mut keeps_model = false;
+    let (claude_settings, antigravity_policy) = match kept {
+        Some(retained_resume::SuccessorSettings::Claude(settings)) => {
+            (Some(settings), antigravity_policy)
+        }
+        Some(retained_resume::SuccessorSettings::Antigravity(settings)) => {
+            if !chat::apply_native_permission_mode(
+                &mut process_launch.recipe,
+                Provider::Antigravity,
+                settings.policy.mode(),
+            ) {
+                return Err(unavailable(
+                    "The stopped conversation's permission mode cannot be restored.",
+                ));
+            }
+            // One that never got ready reported no model, so its launch's own
+            // stays.
+            if settings.model.is_some() {
+                super::super::agent_execution::settings::apply_recorded_model_settings(
+                    &mut process_launch.recipe,
+                    Provider::Antigravity,
+                    settings.model.as_deref(),
+                    settings.reasoning.as_deref(),
+                );
+                keeps_model = true;
+            }
+            (None, Some(settings.policy))
+        }
+        None => (None, antigravity_policy),
     };
     if !saved_history_only
         && source.is_none()
@@ -712,6 +747,9 @@ pub(super) fn start_publishing(
             requested_source.id,
             process_launch.provider,
         )
+        // What was chosen for an agent is at least as new as what its last
+        // process left. One nothing was chosen for goes on with the latter.
+        && (!keeps_model || model.is_some() || effort.is_some())
     {
         super::super::agent_execution::settings::apply_recorded_model_settings(
             &mut process_launch.recipe,
@@ -838,13 +876,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial.events.extend(
-        untrusted
-            .clone()
-            .into_iter()
-            .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
-            .map(chat::Event::Item),
-    );
+    let opening = untrusted
+        .into_iter()
+        .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+        .collect::<Vec<_>>();
+    initial
+        .events
+        .extend(opening.iter().cloned().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -1273,18 +1311,10 @@ pub(super) fn start_publishing(
         };
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
-        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
-            Some(
-                adapter
-                    .provider_metadata()
-                    .prepared_claude_identity()
-                    .ok_or_else(|| {
-                        unavailable("Retained Claude adapter lacks its prepared launch identity")
-                    })?,
-            )
-        } else {
-            None
-        };
+        let prepared = remote
+            .then(|| chat::protocol::Prepared::of(&process_launch, adapter.as_ref()))
+            .transpose()
+            .map_err(unavailable)?;
         if remote {
             let context = execution
                 .clone()
@@ -1342,16 +1372,16 @@ pub(super) fn start_publishing(
                 session.launch.provider,
                 &session.launch.recipe,
             );
-        let handle = if remote {
+        let handle = if let Some(prepared) = prepared {
             // The helper creates and owns the sole live reducer and Store, so
-            // it is told of the row that only `initial` here has.
+            // it is told of the rows that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
-                prepared_identity,
+                prepared,
                 recovery_environment,
-                untrusted,
+                opening,
                 notify,
             )
         } else {
@@ -1799,6 +1829,18 @@ pub(super) fn start_publishing(
             resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
             state.direct_chat_resumes.remove(&id);
+            // Its first prompt was given under the tool rules it had then.
+            if follows_unnamed
+                && remote
+                && (process_launch.provider != Provider::Antigravity
+                    || antigravity_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.preserves_tool_rules()))
+            {
+                state.unnamed_chat_resumes.insert(id, execution_instance);
+            } else {
+                state.unnamed_chat_resumes.remove(&id);
+            }
         }
         if let Some(((_, terminal), store)) =
             managed_handoff.as_ref().zip(publication_store.as_mut())

@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn genuine_terminal_wait_timeout_stays_exit_three_even_on_remote() {
-        let error = ask(
+        let error = ask::<()>(
             &mut daemon(None),
             Some(Instant::now() + Duration::from_secs(30)),
             QUICK_REMOTE,

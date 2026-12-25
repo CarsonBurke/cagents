@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
 mod chats;
+mod editors;
+mod looks;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
@@ -28,6 +30,9 @@ const FACETS: &[&str] = &[
     chats::KEPT_ASIDE,
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    editors::PLACE,
+    looks::PLACES,
+    looks::LOOK,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
@@ -51,6 +56,9 @@ struct Aside<T> {
 pub(super) struct State {
     /// `None` in a window that keeps no state, and where the file can't be
     /// used: the window's own store then has what it had before.
+    ///
+    /// What is drawn holds on to it weakly, to hand over what moves without a
+    /// message.
     store: Option<Rc<Carried>>,
     /// What each snapshot says instead where the file could be read and nothing
     /// more.
@@ -65,6 +73,9 @@ pub(super) struct State {
     marked: Weak<WorkspaceState>,
     chats: chats::Chats,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
+    looks: looks::Looks,
 }
 
 impl State {
@@ -151,7 +162,7 @@ impl State {
     }
 
     #[cfg(test)]
-    fn flush(&self) -> bool {
+    pub(super) fn flush(&self) -> bool {
         (self.store.as_ref()).is_some_and(|store| store.flush(Duration::from_secs(5)))
     }
 }
@@ -166,6 +177,8 @@ impl Cagents {
         store.hold();
         self.carry_chats();
         self.carry_typed();
+        self.carry_editor_places();
+        self.carry_looks();
         store.release();
     }
 }

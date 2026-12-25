@@ -1,0 +1,54 @@
+{
+  "client": {
+    "Container": "cagents::device_trust::RelayStatuses"
+  },
+  "server": {
+    "Seq": {
+      "Container": "cagents::device_trust::DeviceRelayStatus"
+    }
+  },
+  "containers": {
+    "cagents::device_trust::DeviceRelayStatus": {
+      "Struct": [
+        [
+          "device",
+          "Str"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::device_trust::RelayState"
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayState": {
+      "Enum": [
+        [
+          "Connecting",
+          "Unit"
+        ],
+        [
+          "Connected",
+          "Unit"
+        ],
+        [
+          "BackingOff",
+          {
+            "Struct": [
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "NeedsUpdate",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayStatuses": "UnitStruct"
+  }
+}

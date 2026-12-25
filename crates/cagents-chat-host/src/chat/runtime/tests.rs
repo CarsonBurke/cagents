@@ -8368,7 +8368,7 @@ for line in sys.stdin:
     assert_eq!(outcomes, vec![crate::notifications::Kind::Cancelled]);
 }
 
-fn prepare_python_provider_fixture(root: &std::path::Path) {
+pub(super) fn prepare_python_provider_fixture(root: &std::path::Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(
@@ -14458,6 +14458,123 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     );
     assert!(!handle.is_completed());
     handle.close().unwrap();
+}
+
+#[test]
+fn update_readiness_waits_for_codex_queue_list_reply() {
+    use tungstenite::Message;
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket_path = directory.path().join("codex.sock");
+    let listener = crate::descriptor::bind(&socket_path).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Codex,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "/nonexistent/codex".into(),
+            arguments: vec!["--sock".into(), socket_path.to_string_lossy().into_owned()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([(
+                "CODEX_HOME".into(),
+                directory.path().to_str().unwrap().into(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let (spec, mut adapter) = super::super::protocol::codex::create(&launch).unwrap();
+    let codex_home = directory.path().to_str().unwrap().to_owned();
+    let (asked_tx, asked_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(message) = socket.read() {
+            if message.is_close() {
+                break;
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = frame.get("id") else {
+                continue;
+            };
+            let result = match frame["method"].as_str().unwrap() {
+                "initialize" => json!({
+                    "userAgent": "codex-readiness-fixture/0.159.3",
+                    "codexHome": codex_home,
+                }),
+                "thread/start" => json!({
+                    "thread": {
+                        "id": "thread-readiness",
+                        "canAcceptDirectInput": true,
+                        "status": { "type": "idle" },
+                    },
+                    "model": "fixture-model",
+                    "initialTurnsPage": { "data": [], "nextCursor": null },
+                }),
+                "thread/queue/list" => {
+                    asked_tx.send(()).unwrap();
+                    if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                        break;
+                    }
+                    json!({ "data": [], "nextCursor": null })
+                }
+                "config/read" => json!({ "config": {} }),
+                "model/list"
+                | "skills/list"
+                | "thread/list"
+                | "thread/turns/list"
+                | "thread/backgroundTerminals/list" => {
+                    json!({ "data": [], "nextCursor": null })
+                }
+                method => panic!("unexpected Codex request {method}"),
+            };
+            if socket
+                .send(Message::Text(
+                    json!({ "id": id, "result": result }).to_string().into(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    asked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(handle.snapshot(None).unwrap().ready);
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.check_update_readiness().unwrap() != UpdateReadiness::Idle {
+        assert!(
+            Instant::now() < deadline,
+            "chat never became idle after thread/queue/list reply"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.close().unwrap();
+    assert!(!handle.0.may_begin.load(Ordering::Acquire));
+    server.join().unwrap();
 }
 
 /// Answering a WebSocket prompt must wait for the serialized frame to flush to
