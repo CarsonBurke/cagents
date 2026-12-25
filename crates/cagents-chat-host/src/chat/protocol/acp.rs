@@ -361,6 +361,11 @@ fn prepare_startup(
         reasoning,
         mode,
     } = startup.settings;
+    let mode = if bypass {
+        Some(crate::agent::antigravity::BYPASS_SESSION_MODE.to_owned())
+    } else {
+        mode
+    };
     let selection = match model {
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
@@ -1334,6 +1339,14 @@ impl Acp {
                 *model = base;
                 reasoning.get_or_insert(level);
             }
+            // The switch already names this conversation's mode, so a version
+            // without session modes has nothing more to be told.
+            if self.bypass
+                && matches!(setting, Setting::Mode(_))
+                && self.config.mode_setter().is_none()
+            {
+                continue;
+            }
             let (what, value) = setting.choice();
             let (setter, offered) = match &setting {
                 Setting::Model { model, .. } => {
@@ -1366,6 +1379,7 @@ impl Acp {
                 continue;
             };
             if let Setting::Mode(requested) = &setting
+                && !self.bypass
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
@@ -1447,8 +1461,13 @@ impl Acp {
         true
     }
 
-    fn setting_failed(&mut self, setting: &Setting, message: String, step: &mut Step) {
+    fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
         let required = match setting {
+            // The switch still approves what it can on its own.
+            Setting::Mode(_) if self.bypass => {
+                message.push_str(" It may still ask before it edits files.");
+                false
+            }
             Setting::Mode(_) => self.stage == Stage::Configuring,
             _ => self.choosing_first_model(),
         };
@@ -1581,6 +1600,7 @@ impl Acp {
                     self.antigravity_authorized_mode = Some(self.shown_mode(mode));
                 }
                 if confirmed
+                    && !self.bypass
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))

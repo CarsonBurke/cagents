@@ -2475,7 +2475,8 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened.
+  ends, and the chat keeps that choice when it is reopened. If your organization
+  requires approval for something, Antigravity still asks for it.
 
 Usage and cost are what the agent reports.
 

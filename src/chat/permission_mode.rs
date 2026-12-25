@@ -192,8 +192,9 @@ pub fn description(provider: Provider, mode: &str) -> &str {
             "Approve edits and safe commands; ask before irreversible actions"
         }
         (Provider::Antigravity, "plan") => "Plan carefully before carrying out a task",
+        // An organisation's account can still require its own approvals.
         (Provider::Antigravity, "bypassPermissions") => {
-            "Run every action without asking for approval"
+            "Run every action without asking, unless your organization requires it"
         }
         // Muse's.
         (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",

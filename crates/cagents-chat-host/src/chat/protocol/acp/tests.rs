@@ -9505,6 +9505,102 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     assert_eq!(resume(&saved, &records, false), (true, None));
 }
 
+/// On an organisation's account the switch leaves edits asking, so such a
+/// conversation also takes Antigravity's own mode that accepts them. Failing
+/// to is said, but neither ends the conversation nor changes its shown or
+/// saved mode, and what Antigravity still asks reaches the reader.
+#[test]
+fn an_antigravity_that_approves_everything_also_accepts_edits() {
+    let accepting = |value: &str| {
+        let mut options = agy_new()["configOptions"].clone();
+        options[2]["currentValue"] = json!(value);
+        json!({ "configOptions": options })
+    };
+    for resumed in [false, true] {
+        for outcome in ["confirmed", "ignored", "refused", "no modes"] {
+            let data = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let mut opened = agy_new();
+            let session = opened["sessionId"].as_str().unwrap().to_owned();
+            let mut launch =
+                antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+            let records = antigravity_records(data.path(), home.path());
+            if resumed {
+                launch.session_id = Some(session.clone());
+                assert!(
+                    records
+                        .save_permission_mode(&session, BYPASS, true)
+                        .unwrap()
+                );
+            }
+            let startup =
+                antigravity::startup_following_choice(&launch, Some(&records), false, false)
+                    .unwrap();
+            let (_, mut acp) =
+                prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+            let records = antigravity_records(data.path(), home.path());
+
+            let initialize = acp.initialize().unwrap();
+            let opening = acp
+                .receive(reply(only_write(&initialize), agy_initialize()))
+                .unwrap();
+            if outcome == "no modes" {
+                opened.as_object_mut().unwrap().remove("modes");
+                opened["configOptions"].as_array_mut().unwrap().pop();
+            }
+            let mut step = acp.receive(reply(only_write(&opening), opened)).unwrap();
+            if outcome == "no modes" {
+                assert!(step.writes.is_empty(), "{:?}", step.writes);
+            } else {
+                let setting = only_write(&step).clone();
+                assert_eq!(setting["method"], "session/set_config_option");
+                assert_eq!(setting["params"]["configId"], "mode");
+                assert_eq!(setting["params"]["value"], "accept-edits");
+                if resumed {
+                    // A process that dies here reopens as the reader chose.
+                    assert_eq!(
+                        records.permission_choice(&session),
+                        Some((BYPASS.to_owned(), true))
+                    );
+                }
+                step = acp
+                    .receive(match outcome {
+                        "confirmed" => reply(&setting, accepting("accept-edits")),
+                        "ignored" => reply(&setting, accepting("default")),
+                        _ => json!({"jsonrpc": "2.0", "id": setting["id"],
+                            "error": {"code": -32603, "message": "Not allowed here"}}),
+                    })
+                    .unwrap();
+            }
+            assert!(acp.stage == Stage::Ready, "{resumed} {outcome}");
+            assert!(step.events.contains(&Event::Ready(true)));
+            let warned = step.events.iter().any(|event| {
+                matches!(event, Event::Error { message, fatal: false }
+                    if message.contains("may still ask before it edits files"))
+            });
+            assert_eq!(
+                warned,
+                matches!(outcome, "ignored" | "refused"),
+                "{:?}",
+                step.events
+            );
+            assert!(step.events.iter().all(|event| match event {
+                Event::PermissionMode(mode) => mode.as_deref() == Some(BYPASS),
+                _ => true,
+            }));
+            assert_eq!(records.permission_mode(&session).as_deref(), Some(BYPASS));
+
+            // The agent leaving that mode by itself doesn't refuse a message.
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
+            ))
+            .unwrap();
+            let _ = prompt(&mut acp, "Edit it");
+        }
+    }
+}
+
 /// Antigravity takes Always proceed only as a switch of its process, so an
 /// open chat crossing it moves to a new process that resumes the same
 /// conversation, once the running turn ends, and its choice is kept.
