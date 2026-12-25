@@ -2,10 +2,24 @@
 //! answering one both decide by [`Answers::allowed`], so a caller is offered
 //! what would be accepted from it.
 use super::{
-    Answerer, Authority, Run, SharedHost, answer_grants, answer_outlasts_chat, caller_ceiling,
-    chat, registry,
+    Answerer, Authority, Run, SharedHost, State, answer_grants, answer_outlasts_chat,
+    caller_ceiling, chat, registry,
 };
 use crate::{agent::Provider, agent_execution::permission::Ceiling};
+
+const ASK_AGAIN: &str = "send the child a new message that asks for the work again";
+
+/// How a lead asks again for the work of a child whose `run` has ended.
+fn ask_again(run: &Run) -> String {
+    match run.state {
+        // A plain message is refused until its owner acknowledges this.
+        State::Interrupted => format!(
+            "inspect its conversation and ask for the work again with `cagents agent send {} --acknowledge-interrupted {} PROMPT`",
+            run.agent, run.id
+        ),
+        _ => ASK_AGAIN.into(),
+    }
+}
 
 /// Whether a caller may give one answer, and otherwise why not.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,8 +35,9 @@ pub(super) struct Answers {
     provider: Provider,
     /// The caller isn't a person, and one has taken the agent over.
     taken_over: bool,
-    /// The caller isn't a person, and the agent's run has ended.
-    ended: bool,
+    /// The caller isn't a person, and the agent's run has ended: how it asks
+    /// for the work again.
+    ended: Option<String>,
     ceiling: Option<Ceiling>,
 }
 
@@ -43,18 +58,19 @@ impl Answers {
         Ok(Self {
             provider,
             taken_over,
-            ended: !person && run.state.is_terminal(),
+            ended: (!person && run.state.is_terminal()).then(|| ask_again(run)),
             ceiling,
         })
     }
 
-    /// Those of a caller about whom nothing could be read: any caller of an
-    /// agent may give them.
+    /// For a caller whose standing couldn't be read: only refusals, the least
+    /// an agent's owner is held to while it has the agent. Answering reads
+    /// the standing again.
     pub fn least(provider: Provider) -> Self {
         Self {
             provider,
             taken_over: false,
-            ended: true,
+            ended: Some(ASK_AGAIN.into()),
             ceiling: Some(Ceiling::unknown()),
         }
     }
@@ -67,8 +83,17 @@ impl Answers {
         // What is kept past the child's conversation also holds for the
         // person's own, so no agent decides it, whatever it may do itself.
         if self.ceiling.is_some() && answer_outlasts_chat(request, action) {
+            // Once it is withheld, only this says what the answer is called.
+            let label = request
+                .actions
+                .iter()
+                .find(|choice| choice.id == action)
+                .map(|choice| choice.label.trim())
+                .filter(|label| !label.is_empty() && *label != action)
+                .map(|label| format!(" ({label})"))
+                .unwrap_or_default();
             return Allowed::No(format!(
-                "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
+                "Only a person can give the answer {action}{label}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
             ));
         }
         // Only an agent that runs with nothing asking may grant what its
@@ -88,15 +113,15 @@ impl Answers {
                 None => ceiling.approval_refusal(),
             });
         }
-        if self.ended {
-            return Allowed::IfRefusing(self.ended_refusal(request));
+        if let Some(ask_again) = &self.ended {
+            return Allowed::IfRefusing(self.ended_refusal(request, ask_again));
         }
         Allowed::Yes
     }
 
     /// The approvals of a plan the caller may still give under `ceiling`.
     fn plans<'a>(&self, request: &'a chat::Request, ceiling: &Ceiling) -> Vec<&'a str> {
-        if self.ended {
+        if self.ended.is_some() {
             return Vec::new();
         }
         request
@@ -112,17 +137,18 @@ impl Answers {
 
     /// Why an agent can't grant what its child asks after its run, and what
     /// it can do instead.
-    fn ended_refusal(&self, request: &chat::Request) -> String {
+    fn ended_refusal(&self, request: &chat::Request, ask_again: &str) -> String {
         let refusable = request
             .actions
             .iter()
             .any(|choice| request.refused_by(self.provider, choice));
         if refusable {
-            "The child's run has ended, so you can only refuse this request. Refuse it, then send the child a new message that asks for the work again, or ask the person to answer it in the child's pane in cagents."
+            format!(
+                "The child's run has ended, so you can only refuse this request. Refuse it, then {ask_again}, or ask the person to answer it in the child's pane in cagents."
+            )
         } else {
-            "The child's run has ended, so you could only refuse this request, and cagents knows none of its answers to do that. Ask the person to answer it in the child's pane in cagents."
+            "The child's run has ended, so you could only refuse this request, and cagents knows none of its answers to do that. Ask the person to answer it in the child's pane in cagents.".into()
         }
-        .into()
     }
 
     /// Leaves in `request` the answers that would be accepted from the
@@ -179,7 +205,7 @@ mod tests {
         Answers {
             provider,
             taken_over: false,
-            ended,
+            ended: ended.then(|| ASK_AGAIN.into()),
             ceiling: Some(Ceiling::confirmed(
                 Provider::Claude,
                 Some("bypassPermissions"),
@@ -278,6 +304,39 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_run_is_followed_up_as_a_new_message_to_it_must_be() {
+        let mut run = Run {
+            id: crate::model::RunId::new(),
+            agent: crate::model::AgentId::new(),
+            state: State::Succeeded,
+            revision: 0,
+            accepted_ms: 0,
+            started_ms: None,
+            finished_ms: None,
+            provider_key: None,
+            result: Default::default(),
+        };
+        assert_eq!(ask_again(&run), ASK_AGAIN);
+        run.state = State::Interrupted;
+        let command = format!(
+            "`cagents agent send {} --acknowledge-interrupted {} PROMPT`",
+            run.agent, run.id
+        );
+        let answers = Answers {
+            ended: Some(ask_again(&run)),
+            ..unlimited(Provider::Claude, true)
+        };
+        let request = asks(
+            RequestKind::Approval,
+            &[("allow", "Allow once", ""), ("deny", "Deny", "")],
+        );
+        let (ids, description) = offered(&answers, request);
+        assert_eq!(ids, ["deny"]);
+        assert!(description.contains(&command), "{description}");
+        assert!(!description.contains(ASK_AGAIN), "{description}");
+    }
+
+    #[test]
     fn a_request_nothing_refuses_is_left_to_the_person() {
         let question = asks(RequestKind::Question, &[("submit", "Submit answers", "")]);
         let (ids, description) = offered(&unlimited(Provider::Codex, true), question.clone());
@@ -308,7 +367,7 @@ mod tests {
         let (ids, description) = offered(&answers, request.clone());
         assert_eq!(ids, ["decision-0", "decision-2"]);
         assert!(
-            description.contains("Only a person can give the answer decision-1"),
+            description.contains("Only a person can give the answer decision-1 (Always allow \u{201c}cargo\u{201d}), which"),
             "{description}"
         );
         answers.ceiling = None;
@@ -337,7 +396,7 @@ mod tests {
             description.contains("It can approve with `approve:manual`"),
             "{description}"
         );
-        answers.ended = true;
+        answers.ended = Some(ASK_AGAIN.into());
         let (ids, description) = offered(&answers, plan.clone());
         assert_eq!(ids, ["deny"]);
         assert!(!description.contains("It can approve"), "{description}");

@@ -3133,8 +3133,12 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             lines.push(line);
         }
         for field in &request.fields {
-            let mut line = format!("  --field {}=…", field.id);
-            let id = field.id.trim();
+            // Without an answer to give, a field only says what is asked.
+            let (mut line, id) = if request.actions.is_empty() {
+                ("  asks:".to_owned(), "")
+            } else {
+                (format!("  --field {}=…", field.id), field.id.trim())
+            };
             let mut separator = "  ";
             for text in [field.label.trim(), field.description.trim()] {
                 if !text.is_empty() && text != id {
