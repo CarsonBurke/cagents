@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{Entry, Left, Pick, State, Who};
-use crate::{chat::latest::Latest, host::model::PragmaOverride, model::TerminalId};
+use crate::{chat::latest::Latest, model::TerminalId};
 
 const SCHEMA_VERSION: i32 = 2;
 /// How long a chat nobody settled or went back to keeps its fact.
@@ -132,31 +132,40 @@ impl Store {
         Ok(Self(connection))
     }
 
-    /// Drops what is older than `before`. The next start does that again if a
-    /// power cut undoes it, so this one doesn't wait for the disk.
-    fn forget_old(&mut self, delete: &str, before: u64) -> Result<(), String> {
-        let db = PragmaOverride::set(&mut self.0, "synchronous", "NORMAL").map_err(failed)?;
-        let forgotten = db.execute(delete, params![stored(before)]);
-        db.restore().map_err(failed)?;
-        forgotten.map(drop).map_err(failed)
+    /// Drops what [`load`](Self::load) and [`load_latest`](Self::load_latest)
+    /// leave out as too old. That waits for the disk, so a start doesn't do it
+    /// before it goes on.
+    pub(super) fn forget_old(&self, now: u64) -> Result<(), String> {
+        for (delete, kept) in [
+            (
+                "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
+                KEPT_MS,
+            ),
+            (
+                "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
+                LATEST_KEPT_MS,
+            ),
+        ] {
+            self.0
+                .execute(delete, params![stored(now.saturating_sub(kept))])
+                .map_err(failed)?;
+        }
+        Ok(())
     }
 
     /// Every chat remembered, without those stopped too long ago to matter
     /// and any this version cannot read.
     pub(super) fn load(&mut self, now: u64) -> Result<BTreeMap<TerminalId, Entry>, String> {
-        self.forget_old(
-            "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
-            now.saturating_sub(KEPT_MS),
-        )?;
         let mut statement = self
             .0
             .prepare(
                 "SELECT session, provider, conversation, state, commands, changed_at_unix_ms
-                 FROM unfinished",
+                 FROM unfinished WHERE changed_at_unix_ms >= ?1",
             )
             .map_err(failed)?;
+        let since = stored(now.saturating_sub(KEPT_MS));
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![since], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -259,20 +268,18 @@ impl Store {
 
     /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
-        self.forget_old(
-            "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
-            now.saturating_sub(LATEST_KEPT_MS),
-        )?;
         let mut statement = self
             .0
             .prepare(
                 "SELECT session, asked, said, started_at_unix_ms, finished_at_unix_ms
-                 FROM latest ORDER BY changed_at_unix_ms DESC LIMIT ?1",
+                 FROM latest WHERE changed_at_unix_ms >= ?1
+                 ORDER BY changed_at_unix_ms DESC LIMIT ?2",
             )
             .map_err(failed)?;
+        let since = stored(now.saturating_sub(LATEST_KEPT_MS));
         let time = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
         let rows = statement
-            .query_map(params![LATEST_LOADED], |row| {
+            .query_map(params![since, LATEST_LOADED], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Latest {

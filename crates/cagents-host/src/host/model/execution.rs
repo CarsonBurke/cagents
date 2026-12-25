@@ -1447,7 +1447,7 @@ impl Registry {
     /// [`Self::adopt_authenticated_agent_session`] for a terminal that went on
     /// under this daemon. A power cut that undoes it ends the terminal too, so
     /// a start, which does this for one after another, doesn't wait for the
-    /// disk.
+    /// disk here.
     pub(in crate::host) fn adopt_carried_terminal(
         &mut self,
         retained: &[HostedSession],
