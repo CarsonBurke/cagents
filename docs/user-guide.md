@@ -1392,7 +1392,8 @@ meanwhile are skipped, and only the automation's name can be edited. Cancel the 
 to stop waiting.
 
 A run whose account can't take its work waits as well, before it starts or
-wherever it was stopped, and says what for:
+wherever it was stopped. So does one whose agent lost its connection. It says
+what for:
 
 - **Waiting for usage**: the account is at its limit. The run continues once the
   limit resets, or sooner on another account that has room.
@@ -1403,7 +1404,12 @@ wherever it was stopped, and says what for:
   none does.
 - **Waiting for the model**: there is no capacity for the chosen model now. The
   run is tried again after a minute, then after longer waits. If there is still
-  none after several tries, the run fails and says so.
+  none after 24 tries, which take ten hours or more, the run fails and says so.
+- **Waiting for the network**: the agent lost its connection to its provider, as
+  on a laptop that is offline. The run continues where it stopped, within a
+  minute or so of the computer having a network again. If there is a network but
+  the provider still can't be reached, it is tried again after a minute, then
+  after longer waits, and fails after 24 tries, which takes ten hours or more.
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
