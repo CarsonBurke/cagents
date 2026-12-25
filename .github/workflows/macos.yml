@@ -60,6 +60,10 @@ jobs:
         timeout-minutes: 45
         if: ${{ !cancelled() }}
         run: scripts/test-macos daemon "$RUNNER_TEMP/macos"
+      - name: Coming back and changing versions
+        timeout-minutes: 45
+        if: ${{ !cancelled() }}
+        run: scripts/test-macos service "$RUNNER_TEMP/macos"
       - name: The interface and the Trash
         timeout-minutes: 45
         if: ${{ !cancelled() }}

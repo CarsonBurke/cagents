@@ -515,3 +515,17 @@ fn an_ordinary_request_with_a_deadline_waits_only_while_its_client_does() {
     );
     assert!(gate.try_exclusive().is_some());
 }
+
+#[test]
+fn a_gate_that_is_not_closed_after_all_lets_everybody_in_again() {
+    let gate = ControlGate::default();
+    let now = Instant::now();
+    assert!(!gate.close(now, now, || true));
+    assert!(!gate.is_closed());
+    drop(gate.shared());
+    drop(gate.exclusive());
+
+    assert!(gate.close(now, now, || false));
+    assert!(gate.is_closed());
+    assert!(gate.try_shared().is_none());
+}

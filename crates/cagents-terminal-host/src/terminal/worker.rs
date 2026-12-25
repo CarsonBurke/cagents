@@ -33,6 +33,7 @@ use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus}
 pub use conversation_reports::sweep_stale_in as sweep_stale_report_sockets;
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
+pub use pty_reader::stop_reading_output;
 use transcript::{TranscriptOptions, TranscriptWriter};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};

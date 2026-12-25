@@ -36,10 +36,12 @@ mod fixture_hold;
 mod fixture_startup_recovery;
 #[cfg(test)]
 mod fixture_test;
+mod kept;
 mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod parting;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -91,7 +93,7 @@ use thiserror::Error;
 
 use crate::{
     daemon::{self, HostLease, PlatformError, RuntimePaths},
-    supervisor::Supervision,
+    supervisor::{self, Supervision},
     terminal_ipc::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         write_frame,
@@ -1924,18 +1926,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut local_publication = standby
         .as_mut()
         .and_then(daemon::standby::Activated::take_local_publication);
-    // Inherited Ready custody must reserve its listener before selecting a
-    // staged build or claiming permission to change the workspace.
-    #[cfg(target_os = "macos")]
-    let reserved_listener = ready_admission
-        .as_ref()
-        .map(|_| reserve_serving_listener(&paths))
-        .transpose()?;
-    #[cfg(not(target_os = "macos"))]
-    let reserved_listener = supervision
-        .successor()
-        .map(|place| place.listener(&paths, || reserve_serving_listener(&paths)))
-        .transpose()?;
+    let reserved_listener = match supervision.successor() {
+        Some(place) => Some(place.listener(&paths, || reserve_serving_listener(&paths))?),
+        // Inherited Ready custody must reserve its listener before selecting a
+        // staged build or claiming permission to change the workspace.
+        #[cfg(target_os = "macos")]
+        None if ready_admission.is_some() => Some(reserve_serving_listener(&paths)?),
+        None => None,
+    };
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()
@@ -2510,7 +2508,30 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         Vec::new()
     };
-    let _supervised = supervision.serve(&listener, &lease, arguments);
+    let line = host.services().supervisor();
+    let expected = supervision
+        .successor()
+        .and_then(supervisor::Successor::expects);
+    let _supervised = supervision.serve(
+        &listener,
+        &lease,
+        supervisor::Duties {
+            arguments,
+            line: Arc::clone(&line),
+            part: Box::new({
+                let host = Arc::clone(&host);
+                move || parting::let_go(&host)
+            }),
+            kept: Box::new(kept::stays),
+        },
+    );
+    if let Some(expected) = expected
+        && let Err(error) = parting::watch_health(&host, expected, line)
+    {
+        // During a trial the supervisor hears nothing, and has the version
+        // from before back.
+        tracing::error!(%error, "nobody sees whether everything goes on in this daemon");
+    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2752,6 +2773,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             continue;
         }
+        // Whoever connects from now on waits at the socket for the next daemon.
+        if host.control_gate().is_closed() {
+            parting::shut_out();
+        }
         let fatal = match accept_client(
             &listener,
             &host,
@@ -2959,18 +2984,10 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
-    let proof = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
     for delivery in deliveries {
-        let _ = delivery.push(ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: None,
-            proof: proof.clone(),
-            message: ServerMessage::HostShuttingDown,
-        });
+        // A client with a request still in hand doesn't hear that it was left
+        // undone.
+        delivery.part(parting::last_word(host.proof()));
         delivery.close_after_drain();
     }
 }
