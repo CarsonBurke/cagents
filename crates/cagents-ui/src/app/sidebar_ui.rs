@@ -1234,16 +1234,12 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => {
-                        chat_ui::invalidate_copy_intent();
-                        iced::clipboard::write(output).map(cosmic::Action::App)
-                    }
+                    Some(output) => chat_ui::copy_saying(output, "Copied Git output"),
                     None => Task::none(),
                 }
             }
             SidebarAction::CopyCommand { command, .. } => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(command).map(cosmic::Action::App)
+                chat_ui::copy_saying(command, "Copied command")
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.
@@ -1319,16 +1315,12 @@ impl Cagents {
                         Message::FileRevealed(file_manager::reveal(&path).await)
                     })
                 }
-                sidebar::FileCommand::CopyPath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(
-                        key.canonical_path.join(path.as_path()).display().to_string(),
-                    ).map(cosmic::Action::App)
-                },
+                sidebar::FileCommand::CopyPath => chat_ui::copy_saying(
+                    key.canonical_path.join(path.as_path()).display().to_string(),
+                    "Copied path",
+                ),
                 sidebar::FileCommand::CopyRelativePath => {
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(path.display().into_owned())
-                        .map(cosmic::Action::App)
+                    chat_ui::copy_saying(path.display().into_owned(), "Copied relative path")
                 }
                 sidebar::FileCommand::Rename
                 | sidebar::FileCommand::CopyFile

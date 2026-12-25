@@ -1316,13 +1316,9 @@ impl Cagents {
                 }
             }
             Action::CopyPath(id) => self.pane_path(id).map_or_else(Task::none, |path| {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(path.display().to_string())
+                chat_ui::copy_saying(path.display().to_string(), "Copied path")
             }),
-            Action::CopyCommand(command) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(command)
-            }
+            Action::CopyCommand(command) => chat_ui::copy_saying(command, "Copied command"),
             Action::Reveal(id) => {
                 let was_collapsed = self.chrome_ui.projects_collapsed;
                 self.chrome_ui.projects_collapsed = false;
