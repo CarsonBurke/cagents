@@ -12,8 +12,7 @@ use crate::{
     device_service::Unanswered,
     model::OperationId,
     repository::{
-        DeadRecord, LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs,
-        WorktreeStart,
+        LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs, WorktreeStart,
     },
     worktree_creation::{self, Refusal},
 };
@@ -89,6 +88,8 @@ impl WorktreeField {
 pub struct WorktreeInputError {
     pub field: Option<WorktreeField>,
     pub message: String,
+    /// More about a refused branch, such as commands to copy.
+    detail: Option<String>,
     /// The worktree that has the branch already, where it can be opened.
     pub existing: Option<PathBuf>,
     /// The one that has it and whose folder is gone, where cagents can be
@@ -103,6 +104,7 @@ impl WorktreeInputError {
         Self {
             field: Some(field),
             message: message.into(),
+            detail: None,
             existing: None,
             dead: None,
             branch_exists: false,
@@ -113,6 +115,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: sentence(message.as_ref()),
+            detail: None,
             existing: None,
             dead: None,
             branch_exists: false,
@@ -124,6 +127,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: punctuated(detail),
+            detail: None,
             existing: None,
             dead: None,
             branch_exists: false,
@@ -146,20 +150,21 @@ impl WorktreeInputError {
                 path,
                 missing,
                 record,
-            } => Self {
-                existing: (!missing).then(|| path.clone()),
-                dead: (*missing && record.clearable()).then(|| path.clone()),
-                ..Self::at(
-                    WorktreeField::Branch,
-                    punctuated(&ValidationError::branch_checked_out(
-                        branch,
-                        &super::display_path(path),
-                        path,
-                        *missing,
-                        record,
-                    )),
-                )
-            },
+            } => {
+                let (message, way_out) = ValidationError::branch_checked_out(
+                    branch,
+                    &super::display_path(path),
+                    path,
+                    *missing,
+                    record,
+                );
+                Self {
+                    detail: way_out.as_deref().map(punctuated),
+                    existing: (!missing).then(|| path.clone()),
+                    dead: (*missing && record.clearable()).then(|| path.clone()),
+                    ..Self::at(WorktreeField::Branch, punctuated(&message))
+                }
+            }
             ValidationError::InvalidBase(detail) => Self {
                 branch_exists: detail.ends_with(crate::repository::BASE_OF_EXISTING_BRANCH),
                 ..Self::at(
@@ -1203,11 +1208,11 @@ impl Cagents {
             }
             Err(reason) => {
                 let message = format!(
-                    "Git's record of the worktree at {} wasn't removed. {}",
-                    super::display_path(&path),
-                    punctuated(&reason)
+                    "Git's record of the worktree at {} wasn't removed.",
+                    super::display_path(&path)
                 );
                 dialog.show_error(WorktreeInputError {
+                    detail: Some(punctuated(&reason)),
                     dead: Some(path),
                     ..WorktreeInputError::at(WorktreeField::Branch, message)
                 })
@@ -1388,6 +1393,9 @@ impl Cagents {
         if let Some(suggestions) = dialog.suggestions(WorktreeField::Branch, editable) {
             rows.insert(2, suggestions);
         }
+        if let Some(detail) = branch_error.and_then(|error| error.detail.as_deref()) {
+            rows.insert(2, error_block(detail, "dialog.worktree.error-detail"));
+        }
         if let Some(notice) = &dialog.checkout_notice {
             rows.insert(1, design::caption(notice).into());
         }
@@ -1475,18 +1483,7 @@ impl Cagents {
         // Branch field that takes the cursor, so it is in view even when
         // the open options fill the dialog.
         if let Some(error) = dialog.error.as_ref().filter(|error| error.field.is_none()) {
-            rows.insert(
-                1,
-                widget::container(
-                    widget::selectable_text(error.message.as_str())
-                        .size(design::TEXT_BODY)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill)
-                        .class(cosmic::theme::Text::Custom(design::destructive_text)),
-                )
-                .id(widget::Id::new("dialog.worktree.error"))
-                .into(),
-            );
+            rows.insert(1, error_block(&error.message, "dialog.worktree.error"));
         }
         let working = if dialog.clearing {
             Some("Checking and removing Git's record…")
@@ -1670,6 +1667,20 @@ pub(super) fn error_note(message: &str) -> Element<'_, Message> {
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .class(cosmic::theme::Text::Custom(design::destructive_text))
         .into()
+}
+
+/// An error too long for a note, or with commands to select and copy, across
+/// the whole dialog.
+fn error_block<'a>(message: &'a str, id: &'static str) -> Element<'a, Message> {
+    widget::container(
+        widget::selectable_text(message)
+            .size(design::TEXT_BODY)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .class(cosmic::theme::Text::Custom(design::destructive_text)),
+    )
+    .id(widget::Id::new(id))
+    .into()
 }
 
 /// The worktree dialog's first field, focused when it opens.
@@ -1957,6 +1968,7 @@ fn worktree_setup_section<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::DeadRecord;
     use crate::repository::{
         WorktreeCreationOutcome, WorktreeOperationState, WorktreeProgressEvent,
         WorktreeProgressStage,
@@ -2423,6 +2435,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            detail: None,
             existing: None,
             dead: None,
             branch_exists: false,
@@ -2450,6 +2463,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            detail: None,
             existing: None,
             dead: None,
             branch_exists: false,
@@ -2465,6 +2479,58 @@ mod tests {
             error.y >= viewport.y
                 && error.y + 2.0 * design::TEXT_BODY <= viewport.y + viewport.height,
             "the error starts in view: {error:?} in {viewport:?}"
+        );
+    }
+
+    /// The commands of a refusal get the dialog's width below the sentence and
+    /// its button, which stays whole.
+    #[test]
+    fn a_long_way_out_goes_below_the_button_at_the_scaled_minimum_window() {
+        use super::super::dialog_ui::tests::{
+            SCALED_MINIMUM_WINDOW, action_geometry, long_message,
+        };
+        let Fixture {
+            mut app, _state, ..
+        } = fixture();
+        let dialog = app.dialogs.worktree.as_mut().unwrap();
+        dialog.draft.branch = "feature/topic".into();
+        let place = PathBuf::from(format!("/elsewhere/{}", "topic".repeat(20)));
+        dialog.error = Some(WorktreeInputError {
+            detail: Some(long_message()),
+            dead: Some(place.clone()),
+            ..WorktreeInputError::at(
+                WorktreeField::Branch,
+                format!(
+                    "Git's record of the worktree at {} wasn't removed.",
+                    place.display()
+                ),
+            )
+        });
+        let geometry = |window, id: &'static str| {
+            let (_, viewport, _, bounds) = action_geometry(
+                super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
+                window,
+                &widget::Id::new(id),
+            );
+            (viewport, bounds)
+        };
+        let remove = "dialog.worktree.remove-dead";
+        let (_, natural) = geometry(iced::Size::new(1200.0, 900.0), remove);
+        let (viewport, button) = geometry(SCALED_MINIMUM_WINDOW, remove);
+        assert!(natural.width > 0.0, "{natural:?}");
+        assert_eq!(button.size(), natural.size());
+        assert!(
+            button.x + button.width <= viewport.x + viewport.width,
+            "{button:?} in {viewport:?}"
+        );
+        let (_, detail) = geometry(SCALED_MINIMUM_WINDOW, "dialog.worktree.error-detail");
+        assert!(
+            detail.y >= button.y + button.height,
+            "{detail:?} below {button:?}"
+        );
+        assert!(
+            detail.x < button.x && detail.x + detail.width >= button.x + button.width - 1.0,
+            "{detail:?} is as wide as the note and {button:?}"
         );
     }
 
@@ -2948,7 +3014,13 @@ mod tests {
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` in the project frees the branch, and drops what only Git's record of it holds, such as staged changes or commits in its submodules."
+            "main is already checked out at /repo, but that folder is gone."
+        );
+        assert_eq!(
+            checked_out.detail.as_deref(),
+            Some(
+                "`git worktree remove /repo` in the project frees the branch, and drops what only Git's record of it holds, such as staged changes or commits in its submodules. If the project is on another device, run the commands there."
+            )
         );
         let quoted = ValidationError::BranchCheckedOut {
             branch: "main".into(),
@@ -2957,7 +3029,7 @@ mod tests {
             record: DeadRecord::Gone,
         };
         assert!(
-            read(quoted, &typed).message.contains(
+            read(quoted, &typed).detail.unwrap().contains(
                 r"`git worktree remove '/my work/it'\''s'` in the project frees the branch"
             )
         );
@@ -2971,14 +3043,19 @@ mod tests {
             missing: true,
             record: DeadRecord::Gone,
         };
-        let message = read(at_home, &typed).message;
+        let refused = read(at_home, &typed);
         assert!(
-            message.starts_with("main is already checked out at ~/my work, but"),
-            "{message}"
+            refused
+                .message
+                .starts_with("main is already checked out at ~/my work, but"),
+            "{refused:?}"
         );
         assert!(
-            message.contains(&format!("remove '{}'`", path.display())),
-            "{message}"
+            refused
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.contains(&format!("remove '{}'`", path.display()))),
+            "{refused:?}"
         );
         assert_eq!(checked_out.existing, None);
         assert_eq!(checked_out.dead.as_deref(), Some(Path::new("/repo")));
@@ -2992,7 +3069,13 @@ mod tests {
                 missing: true,
                 record,
             };
-            assert_eq!(read(kept, &typed).dead, None);
+            let kept = read(kept, &typed);
+            assert_eq!(kept.dead, None);
+            assert!(!kept.message.contains("git worktree"), "{kept:?}");
+            assert!(
+                kept.detail
+                    .is_some_and(|detail| detail.contains("`git worktree "))
+            );
         }
         let occupied = read(ValidationError::DestinationOccupied, &typed);
         assert_eq!(occupied.field, Some(WorktreeField::Destination));
@@ -3112,10 +3195,13 @@ mod tests {
         assert!(!dialog(&app).busy());
         let kept = dialog(&app).error.clone().unwrap();
         assert!(
-            kept.message
-                .ends_with("wasn't removed. Git still keeps staged changes for it."),
+            kept.message.ends_with("wasn't removed."),
             "{}",
             kept.message
+        );
+        assert_eq!(
+            kept.detail.as_deref(),
+            Some("Git still keeps staged changes for it.")
         );
         assert!(kept.dead.is_some(), "it can be tried again");
 

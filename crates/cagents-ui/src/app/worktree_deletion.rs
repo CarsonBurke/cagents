@@ -94,9 +94,13 @@ fn remove_record(
         Content::Disconnected { .. } => {
             return Err(format!(
                 "It may be on a disk that isn't connected. If so, connect the disk: Git needs the \
-                 record to use it again. If it is gone for good, `git worktree remove {}` in the \
-                 project removes the record, with any commits that only its log still has.",
-                crate::process::shell_quote(&path.to_string_lossy())
+                 record to use it again.\n\n\
+                 If it is gone for good, delete it in the Worktrees pane if it is still listed \
+                 there, which saves commits that only its log still has. Otherwise run this in \
+                 the project, which drops them:\n\
+                 git worktree remove {}\n\n{}",
+                crate::process::shell_quote(&path.to_string_lossy()),
+                crate::repository::ON_ANOTHER_DEVICE
             ));
         }
         Content::Inspected(_) => return Err("Its folder is there again.".into()),

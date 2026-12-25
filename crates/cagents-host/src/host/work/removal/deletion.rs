@@ -18,7 +18,7 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{
-        CREATION_LOCK, RepositoryService, WorktreeRecord, may_be_disconnected,
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
         refuse_nested_worktrees,
     },
     worktree_cleanup::{
@@ -76,15 +76,26 @@ fn ways_out(
 ) -> String {
     // Made again where a disk is mounted, it would hide the one on the disk.
     let first = if may_be_disconnected(path, common, admin) {
-        "It may be on a disk that isn't connected. If so, it is still there: connect the disk.\n\n"
+        "It may be on a disk that isn't connected. If so, it is still there: connect the disk. "
     } else {
         ""
     };
     let bring_back = service()
         .bring_back_advice(admin, path, cancellation)
-        .unwrap_or_else(|error| error.to_string());
+        // Discarding must not be left to look like the way to keep it.
+        .unwrap_or_else(|error| {
+            format!(
+                "How to bring that worktree back couldn't be worked out: {error}\n\n\
+                 Try again before you discard anything. If its folder was moved, run this in \
+                 the folder:\n\
+                 git worktree repair"
+            )
+        });
     let remove = restore::remove_command(repository, path);
-    format!("{first}{bring_back}\n\nTo discard {what}, run {remove}.")
+    format!(
+        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}\n\n\
+         To discard {what} and anything else only that record holds, run {remove}."
+    )
 }
 
 /// A linked worktree as Git lists it now.

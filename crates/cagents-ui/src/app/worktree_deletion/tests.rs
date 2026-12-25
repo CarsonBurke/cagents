@@ -664,7 +664,13 @@ fn only_a_record_is_removed_to_free_its_branch() {
     )
     .unwrap_err();
     assert!(kept.contains("a disk that isn't connected"), "{kept}");
-    assert!(kept.contains("`git worktree remove '/my work'`"), "{kept}");
+    // The app's own deletion saves what the command drops.
+    let (own, command) = (
+        kept.find("in the Worktrees pane"),
+        kept.find("\ngit worktree remove '/my work'\n"),
+    );
+    assert!(own.is_some() && own < command, "{kept}");
+    assert!(kept.contains("on another device"), "{kept}");
 
     // A refusal counts as removed only if Git is known not to list it.
     let refused = |listed: Result<bool, String>| {

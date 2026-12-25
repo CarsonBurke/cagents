@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
-    repository::{RepositoryService, WorktreeRecord, worktree_locked},
+    repository::{ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, worktree_locked},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
     worktree_content::{Blocker, Inspection, SNAPSHOT_REFS, Verdict},
@@ -219,15 +219,15 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
                     format!("{what}. What was made so far is in {place}. To go on, {writable}")
                 }
                 Progress::Decided(_) => format!(
-                    "{what}. Its files are still in {place}, but are to be deleted. To keep them, {back}. To have them deleted, {writable}"
+                    "{what}. Its files are still in {place}, but are to be deleted. To keep them, {back}. To have them deleted, {writable}. {ON_ANOTHER_DEVICE}"
                 ),
                 _ => format!(
-                    "{what}. Nothing was lost: its files are safe in {place}. To have them put back, {writable}. If that doesn't help, {back}"
+                    "{what}. Nothing was lost: its files are safe in {place}. To have them put back, {writable}. If that doesn't help, {back}. {ON_ANOTHER_DEVICE}"
                 ),
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
-            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock}, then `git -C {project} worktree remove -- {word}` and try again"
+            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock}, then `git -C {project} worktree remove -- {word}` and try again. {ON_ANOTHER_DEVICE}"
         ),
         Err(error) => format!(
             "{what}. Its folder should be {place}, which can't be looked at: {error}. Try again once it can"
@@ -239,7 +239,7 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
 /// of it isn't finished.
 fn unended(repository: &Path, path: &Path) -> String {
     format!(
-        "cagents still has to finish an earlier restore or deletion of this worktree. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`",
+        "cagents still has to finish an earlier restore or deletion of this worktree. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`. {ON_ANOTHER_DEVICE}",
         shell_word(repository),
         shell_word(path)
     )
@@ -247,7 +247,7 @@ fn unended(repository: &Path, path: &Path) -> String {
 
 fn cut_short(repository: &Path, path: &Path) -> String {
     format!(
-        "The worktree at {} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
+        "The worktree at {} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again. {ON_ANOTHER_DEVICE}",
         path.display(),
         shell_word(repository),
         shell_word(path)

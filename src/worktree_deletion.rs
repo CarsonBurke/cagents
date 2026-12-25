@@ -156,8 +156,9 @@ fn refusal(blocker: &Blocker, path: &Path) -> String {
         // which the window may clear; one from before it did never says.
         Blocker::Locked => format!(
             "This worktree is locked. If cagents is still creating it, try again in a moment. If \
-             nothing needs the lock any more, run {}, then try again.",
-            cagents_repository::git::unlock_command(path, path)
+             nothing needs the lock any more, run {}, then try again. {}",
+            cagents_repository::git::unlock_command(path, path),
+            cagents_repository::git::ON_ANOTHER_DEVICE
         ),
         Blocker::Prunable => {
             "Git's record of this worktree is broken. Run git worktree repair, then try again."

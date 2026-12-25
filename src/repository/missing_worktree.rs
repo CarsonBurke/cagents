@@ -261,8 +261,7 @@ impl MissingWorktree {
             )
         })?;
         // The window may show a project of another computer.
-        let elsewhere =
-            format!("{elsewhere} If the project is on another device, run the commands there.");
+        let elsewhere = format!("{elsewhere} {ON_ANOTHER_DEVICE}");
         let gone = format!("The folder of the worktree at {place} is gone");
         // Git would refuse too, but only once the new worktree has begun.
         if record.lock.locked {

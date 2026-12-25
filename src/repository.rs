@@ -134,8 +134,8 @@ use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
 pub use cagents_repository::git::{
-    CREATION_LOCK, DeadRecord, RemoteRecord, ValidatedBranchName, ValidationError, lock_label,
-    unlock_command, worktree_locked,
+    CREATION_LOCK, DeadRecord, ON_ANOTHER_DEVICE, RemoteRecord, ValidatedBranchName,
+    ValidationError, lock_label, unlock_command, worktree_locked,
 };
 #[doc(hidden)]
 pub use cagents_repository::git_read;

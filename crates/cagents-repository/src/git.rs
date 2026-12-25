@@ -53,6 +53,10 @@ pub fn lock_label(reason: Option<&str>) -> String {
     }
 }
 
+/// Said with every command for a project: the window may show one of another
+/// computer, and a worktree here can be at the same path.
+pub const ON_ANOTHER_DEVICE: &str = "If the project is on another device, run the commands there.";
+
 /// What a person runs to unlock the worktree at `path`, in backquotes.
 pub fn unlock_command(repository: &Path, path: &Path) -> String {
     format!(
@@ -69,15 +73,16 @@ pub fn worktree_locked(repository: &Path, path: &Path, reason: Option<&str>) -> 
     match lock_reason(reason) {
         Some(reason) if reason.starts_with(CREATION_LOCK) => format!(
             "cagents locked this worktree while creating it. If it is still being created, try \
-             again in a moment. If that was cut short, run {unlock}, then try again."
+             again in a moment. If that was cut short, run {unlock}, then try again. \
+             {ON_ANOTHER_DEVICE}"
         ),
         Some(reason) => format!(
             "This worktree is locked: {reason}. If it no longer has to be, run {unlock}, then \
-             try again."
+             try again. {ON_ANOTHER_DEVICE}"
         ),
         None => format!(
             "This worktree is locked, and no reason was given. If it no longer has to be, run \
-             {unlock}, then try again."
+             {unlock}, then try again. {ON_ANOTHER_DEVICE}"
         ),
     }
 }
@@ -113,7 +118,7 @@ impl DeadRecord {
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{}", Self::branch_checked_out(.branch, &.path.to_string_lossy(), .path, *.missing, .record))]
+    #[error("{}", Self::branch_checked_out_whole(.branch, .path, *.missing, .record))]
     BranchCheckedOut {
         branch: String,
         path: PathBuf,
@@ -164,18 +169,19 @@ pub enum ValidationError {
 }
 
 impl ValidationError {
-    /// What [`Self::BranchCheckedOut`] says, with the worktree at `path` written
-    /// as `shown`. A command to run names it in full.
+    /// What [`Self::BranchCheckedOut`] says in one sentence, with the worktree at
+    /// `path` written as `shown`, and what to do about it if that takes a
+    /// command, which names the worktree in full. Neither ends in a period.
     pub fn branch_checked_out(
         branch: &str,
         shown: &str,
         path: &Path,
         missing: bool,
         record: &DeadRecord,
-    ) -> String {
+    ) -> (String, Option<String>) {
         let place = format!("{branch} is already checked out at {shown}");
         if !missing {
-            return place;
+            return (place, None);
         }
         let path = shell_quote(&path.to_string_lossy());
         // Names the one worktree: `git worktree prune` would also forget others
@@ -185,15 +191,25 @@ impl ValidationError {
             "`git worktree remove {path}` in the project frees the branch, and drops what only \
              Git's record of it holds, such as staged changes or commits in its submodules"
         );
+        let on_another_device = ON_ANOTHER_DEVICE.trim_end_matches('.');
         match record {
-            DeadRecord::Gone => format!("{place}, but that folder is gone. {remove}"),
-            DeadRecord::Unsure => format!(
-                "{place}, but that folder can't be found. If it is on a disk that isn't \
-                 connected, connect it. If it is gone for good, {remove}"
+            DeadRecord::Gone => (
+                format!("{place}, but that folder is gone"),
+                Some(format!("{remove}. {on_another_device}")),
             ),
-            DeadRecord::Locked(_) if record.clearable() => format!(
-                "{place}, but that folder can't be found, and cagents hasn't finished deleting \
-                 or restoring that worktree"
+            DeadRecord::Unsure => (
+                format!("{place}, but that folder can't be found"),
+                Some(format!(
+                    "If it is on a disk that isn't connected, connect it. If it is gone for \
+                     good, {remove}. {on_another_device}"
+                )),
+            ),
+            DeadRecord::Locked(_) if record.clearable() => (
+                format!(
+                    "{place}, but that folder can't be found, and cagents hasn't finished \
+                     deleting or restoring that worktree"
+                ),
+                None,
             ),
             DeadRecord::Locked(reason) => {
                 let why: String = match lock_reason(reason.as_deref()) {
@@ -203,11 +219,27 @@ impl ValidationError {
                     }
                     Some(reason) => format!("that worktree is locked: {reason}"),
                 };
-                format!(
-                    "{place}, but that folder can't be found, and {why}. If it no longer has to \
-                     be locked, run `git worktree unlock {path}` in the project, then try again"
+                (
+                    format!("{place}, but that folder can't be found, and {why}"),
+                    Some(format!(
+                        "If it no longer has to be locked, run `git worktree unlock {path}` in \
+                         the project, then try again. {on_another_device}"
+                    )),
                 )
             }
+        }
+    }
+
+    fn branch_checked_out_whole(
+        branch: &str,
+        path: &Path,
+        missing: bool,
+        record: &DeadRecord,
+    ) -> String {
+        let shown = path.to_string_lossy();
+        match Self::branch_checked_out(branch, &shown, path, missing, record) {
+            (said, Some(way_out)) => format!("{said}. {way_out}"),
+            (said, None) => said,
         }
     }
 }
@@ -281,17 +313,20 @@ mod tests {
             told(Some("on the\nblue \u{1b}disk.\n")),
             format!(
                 "This worktree is locked: on the blue disk. If it no longer has to be, run \
-                 {unlock}, then try again."
+                 {unlock}, then try again. If the project is on another device, run the \
+                 commands there."
             )
         );
         for none in [None, Some(" \n")] {
             let told = told(none);
             assert!(told.contains("no reason was given"), "{told}");
             assert!(told.contains(unlock), "{told}");
+            assert!(told.ends_with(ON_ANOTHER_DEVICE), "{told}");
         }
         let creating = told(Some("cagents:6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47"));
         assert!(creating.contains("while creating it"), "{creating}");
         assert!(!creating.contains("6f1c1f0e"), "{creating}");
+        assert!(creating.ends_with(ON_ANOTHER_DEVICE), "{creating}");
     }
 
     #[test]
@@ -329,6 +364,9 @@ mod tests {
             "{locked}"
         );
         assert!(!locked.contains(remove), "{locked}");
+        for commands in [&gone, &unsure, &locked] {
+            assert!(commands.contains("on another device"), "{commands}");
+        }
 
         let (own, clearable) = told(DeadRecord::Locked(Some(format!("{RESTORE_LOCK} (6f1c)"))));
         assert!(clearable);

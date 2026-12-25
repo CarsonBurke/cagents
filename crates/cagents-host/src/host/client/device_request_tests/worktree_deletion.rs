@@ -752,8 +752,12 @@ fn staged_work_outlives_a_missing_folder() {
             quoted(&fixture.worktree)
         );
         let (keep, discard) = refused
-            .split_once("To discard staged changes, run ")
+            .split_once("To discard staged changes and anything else only that record holds, run ")
             .unwrap();
+        assert!(
+            keep.contains("If the project is on another device, run the commands there."),
+            "{refused}"
+        );
         assert!(
             keep.contains("To bring that worktree back, run:\n"),
             "{refused}"
@@ -774,6 +778,20 @@ fn a_ref_only_the_worktree_has_outlives_a_missing_folder() {
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
         assert!(refused.contains("refs/worktree/mark"), "{refused}");
+        assert!(refused.contains("To bring that worktree back"), "{refused}");
+
+        // Discarding isn't left as the only thing to do once that can't be told.
+        std::fs::write(fixture.root.join(".git/worktrees/feature/index"), "damaged").unwrap();
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let (unknown, repair, discard) = (
+            refused.find("couldn't be worked out"),
+            refused.find("git worktree repair"),
+            refused.find("To discard the ref refs/worktree/mark and anything else"),
+        );
+        assert!(
+            unknown.is_some() && unknown < repair && repair < discard,
+            "{refused}"
+        );
     });
 }
 
