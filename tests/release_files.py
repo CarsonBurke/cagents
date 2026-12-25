@@ -214,6 +214,15 @@ class ReleaseFiles(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("7 files, 6 pieces and 2 patches match", checked.stdout)
 
+    def test_a_copy_of_the_script_reads_the_source_from_the_repository_it_is_given(self):
+        # `release cut` and `publish-release` run the release's own copy, which they unpack.
+        self.make()
+        repository, self.checkout = self.checkout, self.root / "copy"
+        shutil.copytree(repository / "scripts", self.checkout / "scripts")
+        self.assertRefused(f"cannot read src/terminal/ipc.rs at {self.commit}")
+        checked = self.check("--repository", repository)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_the_same_inputs_give_the_same_bytes(self):
         self.make_with_patches()
         again = self.root / "again"
@@ -375,6 +384,11 @@ class ReleaseFiles(unittest.TestCase):
             with self.subTest(line):
                 self.assertRefused("cannot read the oldest protocol", made(self.commit_protocols(line)))
         self.assertRefused("cannot read src/terminal/ipc.rs", made("a" * 40))
+
+    def test_this_source_names_the_oldest_protocol(self):
+        # Under another name it would be missing from the list, and the new
+        # version would seem to answer nobody from before its own protocol.
+        self.assertIn("oldest_protocol", release_files.describe_source(ROOT, "HEAD", 65535))
 
     def test_a_frame_states_its_size_and_a_window_updates_can_read(self):
         frame = self.root / "frame"

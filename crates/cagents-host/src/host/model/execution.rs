@@ -4713,6 +4713,33 @@ impl Registry {
                 .map_err(|error| error.to_string())?;
             read_list("agent_runs", &mut query, [])?.collect::<Result<_, _>>()?
         };
+        self.interrupt_unproven(runs, now_ms, retained)
+    }
+
+    /// The same for what [`Self::sent_agent_runs`] read of a chat before its
+    /// helper answered, which it does only after the start.
+    pub(in crate::host) fn interrupt_unproven_agent_runs_among(
+        &mut self,
+        sent: &[Run],
+        now_ms: u64,
+        retained: &Retained,
+    ) -> Result<(), String> {
+        let mut runs = Vec::new();
+        for run in sent {
+            let run = self.agent_run(run.id)?;
+            if !run.state.is_terminal() {
+                runs.push(run);
+            }
+        }
+        self.interrupt_unproven(runs, now_ms, retained)
+    }
+
+    fn interrupt_unproven(
+        &mut self,
+        runs: Vec<Run>,
+        now_ms: u64,
+        retained: &Retained,
+    ) -> Result<(), String> {
         for run in runs {
             // Like a run that can't be read, one whose agent, or automation or
             // its firings, can't be stays for the release that reads it.
@@ -4733,10 +4760,11 @@ impl Registry {
             });
             if !agent.closed
                 && retained_actor.is_some_and(|source| {
-                    retained
-                        .runs
-                        .iter()
-                        .any(|(id, held)| *id == run.id && held == source)
+                    retained.returning.contains(&source.id())
+                        || retained
+                            .runs
+                            .iter()
+                            .any(|(id, held)| *id == run.id && held == source)
                 })
             {
                 continue;
@@ -4749,6 +4777,18 @@ impl Registry {
             )?;
         }
         Ok(())
+    }
+
+    /// The unfinished runs of `agent` that its provider may have got.
+    pub(in crate::host) fn sent_agent_runs(&self, agent: AgentId) -> Result<Vec<Run>, String> {
+        let mut query = self
+            .db
+            .prepare(&format!(
+                "SELECT r.id, r.record FROM agent_runs r WHERE r.agent = ?1
+                 AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
+            ))
+            .map_err(|error| error.to_string())?;
+        read_list("agent_runs", &mut query, [agent.to_string()])?.collect()
     }
 
     /// Settles what the agent in `source` had been sent, whose process is gone
@@ -4767,18 +4807,7 @@ impl Registry {
         }) else {
             return Ok(());
         };
-        let runs: Vec<Run> = {
-            let mut query = self
-                .db
-                .prepare(&format!(
-                    "SELECT r.id, r.record FROM agent_runs r WHERE r.agent = ?1
-                     AND r.state IN ('accepted', 'running', 'waiting') AND NOT ({UNSENT})"
-                ))
-                .map_err(|error| error.to_string())?;
-            read_list("agent_runs", &mut query, [agent.id.to_string()])?
-                .collect::<Result<_, _>>()?
-        };
-        for run in runs {
+        for run in self.sent_agent_runs(agent.id)? {
             self.settle_lost_run(
                 &run,
                 false,
@@ -5059,6 +5088,8 @@ pub(in crate::host) struct Retained {
     /// Each descriptor an adopted helper's conversation goes by, whether or
     /// not it owns a run.
     pub actors: Vec<HostedSession>,
+    /// The chats whose helpers haven't said yet what they hold, but live.
+    pub returning: BTreeSet<TerminalId>,
 }
 
 /// A retained actor's semantic cursor and run transition share this

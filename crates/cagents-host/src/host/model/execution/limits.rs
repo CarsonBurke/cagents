@@ -1459,9 +1459,14 @@ impl Registry {
 
     /// Has every run under way go on with the next daemon, as this one is told
     /// to end by the computer and takes the agents' processes with it. What
-    /// those still report is about the turn that was cut off. Returns how many
-    /// will.
-    pub(in crate::host) fn cut_off_agent_runs(&mut self, now_ms: u64) -> Result<usize, String> {
+    /// those still report is about the turn that was cut off. `stays` says of
+    /// which sessions it doesn't have the processes, so that they go on as they
+    /// are. Returns how many runs go on with the next daemon.
+    pub(in crate::host) fn cut_off_agent_runs(
+        &mut self,
+        now_ms: u64,
+        stays: impl Fn(&str) -> bool,
+    ) -> Result<usize, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1478,6 +1483,18 @@ impl Registry {
         };
         let mut cut = 0;
         for run in runs {
+            let session: Option<String> = tx
+                .query_row(
+                    "SELECT session_id FROM agents WHERE id = ?1",
+                    [run.agent.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            if session.is_some_and(|session| stays(&session)) {
+                continue;
+            }
             // One whose agent, or automation or its firings, can't be read is
             // not this daemon's work.
             let goes_on = read_agent(&tx, run.agent).and_then(|agent| may_go_on(&tx, &agent));

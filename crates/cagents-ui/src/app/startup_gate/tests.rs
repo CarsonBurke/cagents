@@ -1373,7 +1373,7 @@ fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() 
     assert_eq!(app.startup_gave_up_caption(card), RETAINED_TERMINAL_CAPTION);
 
     job.phase = crate::update::UpdatePhase::Complete;
-    job.message = "Update installed; saved windows reopened after retry".into();
+    job.message = format!("Updated to cagents {}", job.version);
     drop(app.update(poll(Some(job.id.clone()), job)));
     assert!(!app.notices.has(NoticeKey::StartupRecovery));
     assert!(!app.notices.has(verification));

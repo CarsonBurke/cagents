@@ -372,7 +372,9 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. Start the search with `>` for actions only, `/` for saved
+  nothing now is left out. **New worktree…** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
@@ -2996,15 +2998,16 @@ runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
 A chat that loses its connection, as when the background service restarts, keeps its draft and
-reconnects by itself, starting its agent again if that went down too. Its pane shows
-**Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat that still
-cannot reconnect keeps **Reconnect** and the reason, and one notice says how many
-chats came back and how many did not. No message is sent again. One that was queued
-behind the interrupted turn returns to the composer for you to send; where the agent
-has no queue of its own, it is sent once the chat is ready. A chat whose agent had
-already stopped is not started again by itself, nor is one started with `cagents
-agent spawn`. A window opened on another computer reconnects by itself only the chats
-that computer still runs; use **Reconnect** for the others.
+reconnects by itself, starting its agent again if that went down too. When it is back within ten
+seconds, as after an update, you see nothing of it, and a message sent meanwhile goes once the
+chat is back. After that its pane shows **Reconnecting**, and **Reconnect now** skips the wait.
+A chat that still cannot reconnect keeps **Reconnect** and the reason, and one notice says how
+many chats came back and how many did not. No message is sent again. One that was queued behind
+the interrupted turn returns to the composer for you to send; where the agent has no queue of
+its own, it is sent once the chat is ready. A chat whose agent had already stopped is not
+started again by itself, nor is one started with `cagents agent spawn`. A window opened on
+another computer reconnects by itself only the chats that computer still runs; use **Reconnect**
+for the others.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.

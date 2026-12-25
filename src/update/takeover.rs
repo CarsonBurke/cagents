@@ -35,7 +35,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(45);
 const NOTE_WAIT: Duration = Duration::from_secs(10);
 /// How much longer a service may take to start for each session it finds again.
 const SESSION_WAIT: Duration = Duration::from_secs(3);
-/// The same when nobody could say how many sessions there are.
+/// The least it may take longer, whether or not their number is known.
 const SESSIONS_WAIT: Duration = Duration::from_secs(300);
 /// What the registry and its log may grow by between their copy's space being
 /// taken and its being made.
@@ -130,8 +130,8 @@ impl Hosted {
 
     /// Asks the running service, whose answers stay in `self` as far as it
     /// gave any. A chat whose helper keeps its provider isn't touched by the
-    /// kill. Messages a provider hadn't taken yet are with the windows, which
-    /// saved them and give them back.
+    /// kill. The windows saved the messages their providers hadn't taken yet,
+    /// and give them back.
     fn observe(&mut self, paths: &RuntimePaths) -> Result<(), UpdateError> {
         let mut service = source::Client::connect(&paths.socket)
             .map_err(|error| invalid(error.to_string()))?
@@ -281,12 +281,17 @@ fn declined(error: &dyn std::fmt::Display) {
 /// The version to go back to, if the running service can be replaced at once.
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
+    let served = served_version_root(candidate).ok()?;
+    let selected = locate(&served.join("bin/cagents")).ok()?;
     if owner.version_root == candidate.version_root
-        || installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE
+        || !replaces(
+            &installed_version(&candidate.version).ok()?,
+            &installed_version(&owner.version).ok()?,
+            &installed_version(&selected.version).ok()?,
+        )
     {
         return None;
     }
-    let served = served_version_root(candidate).ok()?;
     Some(if served == candidate.version_root {
         owner.version_root
     } else {
@@ -294,13 +299,10 @@ fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     })
 }
 
-fn stop(process: &PinnedProcess) -> Result<(), UpdateError> {
-    process.signal(libc::SIGKILL)?;
-    if process.wait_for_exit(STOP_WAIT)? {
-        Ok(())
-    } else {
-        Err(invalid("The background service didn't end"))
-    }
+/// Whether `new` may replace the version that runs. While it was fetched,
+/// somebody may have installed a later one.
+fn replaces(new: &Version, running: &Version, selected: &Version) -> bool {
+    *running >= OLDEST_REPLACEABLE && running.max(selected) <= new
 }
 
 /// The new version, started but not yet serving.
@@ -337,6 +339,16 @@ impl Takeover<'_> {
         }
     }
 
+    /// Ends a service without a last word, so that what it hosts goes on, and
+    /// whoever would start it again.
+    fn stop(&self, service: &PinnedProcess) -> Result<(), UpdateError> {
+        if crate::daemon::for_good::kill_for_good(&self.paths, service, STOP_WAIT)? {
+            Ok(())
+        } else {
+            Err(invalid("The background service didn't end"))
+        }
+    }
+
     /// What the service this update killed, or is about to, hosted.
     fn hosted(&self) -> Hosted {
         Hosted::read(&self.kept.hosted()).unwrap_or_else(|error| {
@@ -346,11 +358,11 @@ impl Takeover<'_> {
     }
 
     /// A service finds its sessions again before it serves. One that can't
-    /// start ends, so this is for one that hangs.
+    /// start ends, so this is for one that hangs. Some took minutes with few
+    /// sessions, so their number only adds to that.
     fn start_timeout(&self) -> Result<Duration, UpdateError> {
-        let sessions = self.hosted().sessions;
-        Ok(crate::install_guard::daemon_start_timeout()?
-            + sessions.map_or(SESSIONS_WAIT, |count| SESSION_WAIT.saturating_mul(count)))
+        let sessions = SESSION_WAIT.saturating_mul(self.hosted().sessions.unwrap_or_default());
+        Ok(crate::install_guard::daemon_start_timeout()? + sessions.max(SESSIONS_WAIT))
     }
 
     fn is_candidate(&self, process: &PinnedProcess) -> bool {
@@ -444,7 +456,7 @@ impl Takeover<'_> {
                 eprintln!("Could not see all the previous version hosts: {error}");
             }
             self.kept.note_hosted(&hosted)?;
-            stop(&running)?;
+            self.stop(&running)?;
         }
         let lease = self.lease()?;
         let timeout = self.start_timeout()?;
@@ -469,7 +481,7 @@ impl Takeover<'_> {
             })
             .and_then(|()| self.confirm(Some(&standby)));
         if started.is_err() {
-            stop(&standby)?;
+            self.stop(&standby)?;
         }
         started
     }
@@ -477,17 +489,26 @@ impl Takeover<'_> {
     /// Waits until the new service has found again what the old one hosted.
     /// It serves by now, so what it couldn't find is no reason to go back.
     fn confirm(&self, standby: Option<&PinnedProcess>) -> Result<(), UpdateError> {
-        let timeout = self.start_timeout()?;
+        let deadline = Instant::now() + self.start_timeout()?;
         let pid = standby.map(PinnedProcess::pid);
-        match installed::confirm_daemon_ready(&self.daemon(), pid, timeout) {
-            Err(error)
-                if self.serves_candidate()
-                    && source::Client::connect(&self.paths.socket).is_ok() =>
-            {
-                eprintln!("{error}");
-                Ok(())
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match installed::confirm_daemon_ready(&self.daemon(), pid, left) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if !self.serves_candidate() {
+                return Err(error);
             }
-            result => result,
+            if source::Client::connect(&self.paths.socket).is_ok() {
+                eprintln!("{error}");
+                return Ok(());
+            }
+            // One that this process didn't start may not listen yet.
+            if left.is_zero() {
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -501,9 +522,13 @@ impl Takeover<'_> {
             if let Some(lease) = lease {
                 return Ok(lease);
             }
-            if Instant::now() >= deadline {
+            let patience = deadline.saturating_duration_since(Instant::now());
+            if patience.is_zero() {
                 return Err(invalid("Another background service is running"));
             }
+            // The one that ended may have started another supervisor right
+            // before, which would keep the lease for it.
+            crate::daemon::for_good::end_supervisors(&self.paths, patience)?;
             thread::sleep(Duration::from_millis(25));
         }
     }
@@ -583,6 +608,7 @@ impl Takeover<'_> {
             &format!("Starting cagents {old} again"),
         );
         let back = self.start_previous(&guard, &reason);
+        let reason = first_line(&reason);
         let windows = self
             .reopen(guard, &self.previous)
             .map(|note| format!("\n\n{note}"))
@@ -603,7 +629,8 @@ impl Takeover<'_> {
                     }
                 };
                 invalid(format!(
-                    "{went_wrong}, and {old} didn't start again either. {error}{kept}{windows}"
+                    "{went_wrong}, and {old} didn't start again either. {}{kept}{windows}",
+                    first_line(&error.to_string())
                 ))
             }
         }
@@ -614,7 +641,7 @@ impl Takeover<'_> {
             if !self.is_candidate(&running) {
                 return Ok(());
             }
-            stop(&running)?;
+            self.stop(&running)?;
         }
         {
             let _lease = self.lease()?;
@@ -738,7 +765,10 @@ impl Kept {
     }
 
     fn open_copy(path: &Path) -> io::Result<File> {
+        // Where a filesystem can't reserve space, it is taken by reading and
+        // writing it.
         fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -836,6 +866,13 @@ fn in_plain_words(error: io::Error) -> UpdateError {
         }
         _ => error.into(),
     }
+}
+
+/// What a person is told of a reason, which can go on with what a database
+/// was asked. The log has all of it.
+fn first_line(reason: &str) -> &str {
+    let line = reason.trim().lines().next().unwrap_or_default();
+    line.trim_end_matches([' ', '(', ':'])
 }
 
 fn create_directory(path: &Path) -> io::Result<()> {
@@ -989,6 +1026,30 @@ mod tests {
         assert_eq!(kept.reason(), None);
         kept.note_reason("The disk is full");
         assert_eq!(kept.reason().as_deref(), Some("The disk is full"));
+    }
+
+    #[test]
+    fn a_person_reads_one_line_of_a_reason() {
+        assert_eq!(
+            first_line("no such table: chats in CREATE INDEX chats_by_day (\n  day INTEGER\n)"),
+            "no such table: chats in CREATE INDEX chats_by_day"
+        );
+        assert_eq!(first_line("The disk is full."), "The disk is full.");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn only_an_older_version_is_replaced() {
+        let version = |text| Version::parse(text).unwrap();
+        let replaces = |new, running, selected| {
+            super::replaces(&version(new), &version(running), &version(selected))
+        };
+        assert!(replaces("0.2.20", "0.2.19", "0.2.19"));
+        assert!(replaces("0.2.20", "0.2.19", "0.2.20"));
+        assert!(replaces("0.2.20", "0.2.20", "0.2.20"));
+        assert!(!replaces("0.2.20", "0.2.18", "0.2.18"));
+        assert!(!replaces("0.2.20", "0.2.21", "0.2.21"));
+        assert!(!replaces("0.2.20", "0.2.19", "0.2.21"));
     }
 
     #[test]

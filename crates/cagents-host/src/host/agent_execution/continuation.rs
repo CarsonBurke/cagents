@@ -3698,7 +3698,14 @@ pub(in crate::host) fn owe_ended_modes(
 /// The computer ends this daemon and the agents with it, as when it shuts
 /// down. Their runs go on once a daemon serves again.
 pub(in crate::host) fn cut_off_at_exit(host: &SharedHost) {
-    match with_registry(host, |registry| registry.cut_off_agent_runs(now())) {
+    // An agent that this daemon never took up goes on in its helper.
+    let left = host.lifecycle().taking_up().still_left(host);
+    let left = left
+        .into_iter()
+        .map(|(_, id)| id.to_string())
+        .collect::<BTreeSet<_>>();
+    let stays = |session: &str| left.contains(session);
+    match with_registry(host, |registry| registry.cut_off_agent_runs(now(), stays)) {
         Ok(0) => {}
         Ok(runs) => tracing::info!(runs, "agents at work go on when cagents next runs"),
         Err(error) => {
