@@ -547,7 +547,8 @@ pub fn is_trusted(
 }
 
 /// Call only after the person, or an agent with Full approvals, approved this
-/// exact plan for this project. A repository file cannot grant trust to itself, and changing config revokes it.
+/// exact plan for this project. A repository file cannot grant trust to itself,
+/// and changing config revokes it.
 pub fn trust(
     primary: &Path,
     plan: &SetupPlan,

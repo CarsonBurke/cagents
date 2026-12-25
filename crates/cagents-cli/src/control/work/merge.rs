@@ -41,6 +41,9 @@ pub(super) fn merge(
     }
     let described = question_human(&question);
     if arguments.dry_run {
+        still_at(&question.standing.head, &arguments).map_err(|reason| {
+            AppError::new("work_merge_refused", format!("{described}\n\n{reason}"))
+        })?;
         return Ok(CommandOutput {
             command: "work.merge",
             data: json!({ "plan": question_json(&question), "merged": false }),
@@ -126,6 +129,24 @@ fn pull_request(
     }
 }
 
+/// Refuses a pull request that isn't at the commit `--head` names.
+fn still_at(head: &str, arguments: &MergeArgs) -> Result<(), String> {
+    let Some(expected) = &arguments.head else {
+        return Ok(());
+    };
+    let expected = expected.trim().to_ascii_lowercase();
+    if expected.len() < 7 {
+        return Err("Give --head at least 7 characters of the commit".into());
+    }
+    if !head.starts_with(&expected) {
+        return Err(format!(
+            "It isn't at {} any more. Review what changed, then try again",
+            super::super::format::plain(&expected)
+        ));
+    }
+    Ok(())
+}
+
 /// The merge of what `question` found, or why it isn't made.
 fn confirmed(
     pull_request: PullRequestKey,
@@ -136,18 +157,7 @@ fn confirmed(
     if let Some(held) = &standing.held {
         return Err(held.reason(&standing.base));
     }
-    if let Some(expected) = &arguments.head {
-        let expected = expected.trim().to_ascii_lowercase();
-        if expected.len() < 7 {
-            return Err("Give --head at least 7 characters of the commit".into());
-        }
-        if !standing.head.starts_with(&expected) {
-            return Err(format!(
-                "It isn't at {} any more. Review what changed, then try again",
-                super::super::format::plain(&expected)
-            ));
-        }
-    }
+    still_at(&standing.head, arguments)?;
     if !standing.against.is_empty() && !arguments.anyway {
         return Err("Pass --anyway to merge it despite that".into());
     }

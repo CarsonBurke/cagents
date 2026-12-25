@@ -65,8 +65,12 @@ fn another_commit_or_what_holds_it_back_stops_it_even_with_anyway() {
     let open = question(MergeMethod::Squash, Vec::new(), None);
     for head in ["1234567", "abcdef", ""] {
         let arguments = arguments(&["--anyway", "--head", head]);
-        confirmed(key(), &open, &arguments).unwrap_err();
+        let refused = confirmed(key(), &open, &arguments).unwrap_err();
+        // A dry run, which only shows the plan, asks the same of it.
+        assert_eq!(still_at(HEAD, &arguments).unwrap_err(), refused);
     }
+    still_at(HEAD, &arguments(&["--dry-run", "--head", "abcdef0"])).unwrap();
+    still_at(HEAD, &arguments(&["--dry-run"])).unwrap();
     for held in [Held::Conflicts, Held::Draft, Held::Blocked, Held::Behind] {
         let held = question(MergeMethod::Squash, Vec::new(), Some(held));
         confirmed(key(), &held, &arguments(&["--anyway"])).unwrap_err();
