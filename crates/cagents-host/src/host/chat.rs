@@ -2410,10 +2410,11 @@ pub(super) fn reopen_codex_terminal(
                 "The resumed Codex conversation has no shared server for its terminal",
             ));
         }
+        // The thread, which this resumes, holds the mode its chat is in.
         let recipe = session
             .launch
-            .terminal_recipe()
-            .expect("checked terminal recipe");
+            .terminal_recipe_with_permission_mode(None)
+            .map_err(unavailable)?;
         let owners = paired_close::Owners::capture(&state, record)?;
         let closing = capacity::Reservation::closing(host, &mut state, &session)?;
         (owners, closing, session, recipe)

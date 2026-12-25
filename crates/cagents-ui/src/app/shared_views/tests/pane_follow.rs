@@ -997,3 +997,402 @@ fn a_run_deleting_a_channel_keeps_the_pane_moved_out_of_it() {
     );
     assert_eq!(outcome(true), (false, true, true));
 }
+
+/// An older edge on `channel` whose view the observer had to read, and read
+/// at `read`: the channel as it stands in `views`, without the others.
+fn channel_read_ahead(app: &Cagents, views: &[View], channel: ChannelId, read: u64) -> ModelUpdate {
+    let scope = Scope::Channel(channel);
+    let view = views.iter().find(|view| view.scope == scope).unwrap();
+    ModelUpdate::Changed {
+        sequence: read - 1,
+        edit: ModelEdit::AgentsChanged,
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            views: ViewChanges {
+                sequence: read - 1,
+                observed: HashMap::from([(scope, read)]),
+                views: vec![view.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }
+}
+
+fn is_open(app: &Cagents, card: CardId) -> bool {
+    app.cards.contains_key(&card)
+        && app
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+}
+
+fn said(app: &Cagents) -> Vec<String> {
+    app.status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.to_string())
+        .collect()
+}
+
+/// A channel read on its own can show a move half done: the pane gone from
+/// the channel it left, or in the one it went to and still in the other. The
+/// window keeps the one pane it has through both, says nothing about it
+/// closing and publishes no move of its own.
+#[test]
+fn a_moved_pane_stays_open_whichever_of_its_channels_is_read_first() {
+    for source_first in [true, false] {
+        let (mut app, source, destination, [moved, _]) = two_panes(1);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let before = said(&app);
+        let sequence = app.workspace_model.sequence + 2;
+        let (edge, views) = transfer_over(
+            app.workspace_model.identity,
+            sequence,
+            app.workspace_model.views.clone(),
+            moved.id,
+            source,
+            destination,
+            uuid::Uuid::new_v4(),
+        );
+        let first = if source_first { source } else { destination };
+        let read = channel_read_ahead(&app, &views, first, sequence);
+        deliver(&mut app, vec![read], false);
+        assert!(is_open(&app, moved.id), "source first: {source_first}");
+        assert_eq!(holds(&app, source, moved.id), source_first);
+        assert_eq!(holds(&app, destination, moved.id), !source_first);
+        assert_eq!(said(&app), before, "source first: {source_first}");
+
+        deliver(&mut app, vec![edge], false);
+        assert!(is_open(&app, moved.id), "source first: {source_first}");
+        assert!(!holds(&app, source, moved.id));
+        assert!(holds(&app, destination, moved.id));
+        assert!(!app.shared_views.retained.contains(&moved.id));
+        assert_eq!(
+            notice(&app),
+            source_first.then_some("example.com moved to Release notes")
+        );
+        let published = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(published, [], "source first: {source_first}");
+    }
+}
+
+/// A close another window made looks the same in a channel read on its own,
+/// so the pane closes here once the edit that closed it says so.
+#[test]
+fn a_close_read_ahead_of_its_edit_closes_the_pane_when_the_edit_arrives() {
+    let (mut app, source, _, [closed, stays]) = two_panes(1);
+    let before = said(&app);
+    let sequence = app.workspace_model.sequence + 2;
+    let mut views = app.workspace_model.views.clone();
+    let scope = Scope::Channel(source);
+    let view = views.iter_mut().find(|view| view.scope == scope).unwrap();
+    let revision = view.revision;
+    let change = Change::Remove { id: closed.id };
+    assert!(view.apply(&change).unwrap());
+    view.revision += 1;
+    let emptied = view.clone();
+    let read = channel_read_ahead(&app, &views, source, sequence);
+    deliver(&mut app, vec![read], false);
+    assert!(is_open(&app, closed.id), "nothing says it closed yet");
+    assert!(holds(&app, source, closed.id));
+    assert_eq!(said(&app), before);
+
+    let edge = ModelUpdate::Changed {
+        sequence,
+        edit: ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: uuid::Uuid::new_v4(),
+            change,
+        },
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(revision),
+                    after: Some(revision + 1),
+                }],
+                closed: vec![closed.id],
+                ..Default::default()
+            },
+            views: ViewChanges {
+                sequence,
+                views: vec![emptied],
+                ..Default::default()
+            },
+        },
+    };
+    deliver(&mut app, vec![edge], false);
+    assert!(!app.card_state(closed.id).unwrap().existence.is_open());
+    assert!(!holds(&app, source, closed.id));
+    assert!(is_open(&app, stays.id));
+}
+
+/// The window stops after reading only the channel a pane left. Started
+/// again, it offers its views to the registry, which closes in every window
+/// what they name closed: never the pane that only moved.
+#[test]
+fn a_restart_after_half_a_move_closes_the_pane_nowhere() {
+    let (mut app, source, destination, [moved, _]) = two_panes(1);
+    let sequence = app.workspace_model.sequence + 2;
+    let (_, views) = transfer_over(
+        app.workspace_model.identity,
+        sequence,
+        app.workspace_model.views.clone(),
+        moved.id,
+        source,
+        destination,
+        uuid::Uuid::new_v4(),
+    );
+    let read = channel_read_ahead(&app, &views, source, sequence);
+    deliver(&mut app, vec![read], false);
+    app.workspace_model.views = views;
+    assert_eq!(
+        super::removal_tests::seeded_closes_after_a_restart(&mut app),
+        []
+    );
+}
+
+/// A window can hold the tombstone of a pane it once took for closed because
+/// a view had stopped listing it. A registry that lists the pane knows better,
+/// so only a close someone made goes out with the seed.
+#[test]
+fn a_seed_names_only_panes_someone_closed() {
+    for (reason, asked) in [
+        ("pane closed in another client", false),
+        ("empty channel removed by cagents", false),
+        ("channel no longer exists", false),
+        ("closed by user", true),
+    ] {
+        let (mut app, _, _, [closed, _]) = two_panes(1);
+        app.card_state_mut(closed.id).unwrap().existence =
+            crate::app::project_ui::removed_existence(reason);
+        let expected = if asked { vec![closed.id] } else { vec![] };
+        assert_eq!(
+            super::removal_tests::seeded_closes_after_a_restart(&mut app),
+            expected,
+            "{reason}"
+        );
+    }
+}
+
+/// Someone moved a channel's panes to another and the channel went away, all
+/// while this window was disconnected, so one complete model tells it. The
+/// panes are where they were put: the window publishes no move out of the
+/// channel that is gone, which the registry would refuse, and none within the
+/// channel they are in, which would reorder it in every window.
+#[test]
+fn a_reconnect_after_a_channel_lost_its_panes_and_went_publishes_no_move() {
+    let (mut app, source, destination, [first, second]) = two_panes(0);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.persist();
+    assert!(
+        app.shared_views
+            .baseline
+            .get(&Scope::Channel(source))
+            .is_some_and(|panes| panes.len() == 2)
+    );
+    let mut model = app.workspace_model.clone();
+    for pane in [first.id, second.id] {
+        views::transfer(
+            &mut model.views,
+            &Scope::Channel(source),
+            pane,
+            &Scope::Channel(destination),
+            None,
+        )
+        .unwrap();
+    }
+    model.sequence += 3;
+    model.channels.retain(|channel| channel.id != source);
+    model
+        .views
+        .retain(|view| view.scope != Scope::Channel(source));
+    for view in &mut model.views {
+        view.revision += 2;
+    }
+    std::iter::from_fn(|| rx.try_recv().ok()).for_each(drop);
+    deliver(&mut app, vec![ModelUpdate::Read(model)], false);
+    app.persist();
+
+    assert!(app.durable.channels.iter().all(|row| row.id != source));
+    for pane in [first.id, second.id] {
+        assert!(is_open(&app, pane));
+        assert!(holds(&app, destination, pane));
+    }
+    // Which of two baselines naming one pane is taken for its home is down to
+    // the map's order, so what published is not enough to go by.
+    assert!(
+        !app.shared_views
+            .baseline
+            .contains_key(&Scope::Channel(source))
+    );
+    let published = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(published, []);
+    assert!(app.shared_views.pending.is_empty());
+}
+
+/// Whether this window's deletion of `channel` is done.
+fn deleted_here(app: &Cagents, channel: ChannelId) -> bool {
+    !app.channel_ui.is_deleting(channel)
+        && app.channel_ui.was_deleted(channel)
+        && app.durable.channels.iter().all(|row| row.id != channel)
+}
+
+/// This window deletes a channel just after someone moved a pane out of it,
+/// and the registry's receipt arrives ahead of the edit that moved the pane.
+/// The pane is in neither channel then, and must not close for it.
+#[test]
+fn a_deletion_answered_ahead_of_a_move_keeps_the_moved_pane() {
+    for run in [false, true] {
+        let (mut app, source, destination, [moved, stays]) = two_panes(1);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut registry = app.workspace_model.clone();
+        registry.sequence += 1;
+        let (transfer, views) = transfer_over(
+            registry.identity,
+            registry.sequence,
+            registry.views.clone(),
+            moved.id,
+            source,
+            destination,
+            uuid::Uuid::new_v4(),
+        );
+        registry.views = views;
+        drop(app.delete_channel(source));
+        let answer = test_server::channel_deleted(&registry, source);
+        let ModelUpdate::Committed {
+            receipt,
+            edit,
+            views,
+        } = answer.clone()
+        else {
+            unreachable!()
+        };
+        let echo = ModelUpdate::Changed {
+            sequence: receipt.sequence,
+            edit,
+            changes: EdgeChanges {
+                identity: Some(receipt.identity),
+                views,
+                effects: receipt.effects,
+            },
+        };
+
+        deliver(&mut app, vec![answer], false);
+        assert!(is_open(&app, moved.id), "in a run: {run}");
+        assert!(app.channel_ui.is_deleting(source));
+
+        deliver(&mut app, vec![transfer, echo], run);
+        assert!(deleted_here(&app, source), "in a run: {run}");
+        assert!(is_open(&app, moved.id), "in a run: {run}");
+        assert!(holds(&app, destination, moved.id));
+        assert!(!app.channel_ui.deleted_cards.contains(&moved.id));
+        assert!(!is_open(&app, stays.id));
+        // The channel the window went to may have opened a pane of its own.
+        let published = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| {
+                matches!(edit, ModelEdit::ChangeView { change, .. }
+                    if change.pane_id() == moved.id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(published, [], "in a run: {run}");
+    }
+}
+
+/// The registry that deleted the channel is replaced before the window
+/// handles its receipt, the only answer it will get. The deletion is done,
+/// unless the new registry lists the channel, which is then asked as well,
+/// once it takes changes.
+#[test]
+fn a_deletion_a_replaced_registry_answered_is_settled() {
+    for (listed, held) in [(false, false), (true, false), (true, true)] {
+        let (mut app, source, _, [first, second]) = two_panes(0);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let asked = || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|edit| matches!(edit, ModelEdit::DeleteChannel { id } if *id == source))
+                .count()
+        };
+        drop(app.delete_channel(source));
+        assert_eq!(asked(), 1);
+        let answer = test_server::channel_deleted(&app.workspace_model, source);
+        let mut replacement = app.workspace_model.clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        if !listed {
+            replacement.channels.retain(|row| row.id != source);
+            replacement
+                .views
+                .retain(|view| view.scope != Scope::Channel(source));
+        }
+        deliver(&mut app, vec![test_server::connected(replacement)], false);
+        assert!(app.channel_ui.is_deleting(source), "listed: {listed}");
+        assert_eq!(asked(), 0);
+        if held {
+            drop(observe_reopening(&mut app));
+        }
+
+        deliver(&mut app, vec![answer], false);
+        if held {
+            assert!(app.channel_ui.is_deleting(source));
+            assert!(is_open(&app, first.id) && is_open(&app, second.id));
+            assert_eq!(asked(), 0, "a registry still starting takes no changes");
+            let ready = test_server::connected(app.workspace_model.clone());
+            deliver(&mut app, vec![ready], false);
+        }
+        if listed {
+            assert!(app.channel_ui.is_deleting(source));
+            assert!(is_open(&app, first.id) && is_open(&app, second.id));
+            assert_eq!(asked(), 1, "the new registry is asked");
+            let answer = test_server::channel_deleted(&app.workspace_model, source);
+            deliver(&mut app, vec![answer], false);
+        }
+        assert!(deleted_here(&app, source), "listed: {listed}");
+        assert!(!is_open(&app, first.id) && !is_open(&app, second.id));
+        assert_eq!(asked(), 0, "listed: {listed}");
+    }
+}
+
+/// The connection drops while the registry is still to answer a deletion,
+/// which it either made or never received. The publisher sends the deletion
+/// again on the next connection, and that answer finishes it.
+#[test]
+fn a_deletion_waiting_through_a_lost_connection_is_settled() {
+    for received in [false, true] {
+        let (mut app, source, _, [first, second]) = two_panes(0);
+        let (tx, _rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        Arc::make_mut(&mut app.durable).workspace_model_identity =
+            Some(app.workspace_model.identity);
+        drop(app.delete_channel(source));
+        let mut registry = app.workspace_model.clone();
+        registry.sequence += 1;
+        if received {
+            registry.channels.retain(|row| row.id != source);
+            registry
+                .views
+                .retain(|view| view.scope != Scope::Channel(source));
+        }
+        let mut answer = test_server::channel_deleted(&registry, source);
+        if received && let ModelUpdate::Committed { receipt, views, .. } = &mut answer {
+            // Deleting it again changes nothing.
+            receipt.sequence = registry.sequence;
+            views.sequence = registry.sequence;
+        }
+        deliver(&mut app, vec![test_server::connected(registry)], false);
+        assert!(app.channel_ui.is_deleting(source), "received: {received}");
+
+        deliver(&mut app, vec![answer], false);
+        assert!(deleted_here(&app, source), "received: {received}");
+        assert!(!is_open(&app, first.id) && !is_open(&app, second.id));
+    }
+}
