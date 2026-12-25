@@ -1281,3 +1281,32 @@ fn a_wake_left_by_the_last_daemon_keeps_its_age() {
         );
     }
 }
+
+/// The phone still shows it, and the last daemon ended before it saw it read.
+#[test]
+fn a_notice_read_as_the_daemon_ended_still_leaves_the_phone() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let notice = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    let mut wakes = restarted(&wakes);
+    fixture.journal.acknowledge(notice.id).unwrap();
+    let later = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    let due = later + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, [Wake::Clear]);
+
+    // Once is enough.
+    let mut wakes = restarted(&wakes);
+    let later = due + MIN_INTERVAL;
+    fixture.poll(&mut wakes, later, false, ok);
+    fixture.poll(&mut wakes, later, false, ok);
+    let quiet = later + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, quiet, false, ok).0, []);
+}

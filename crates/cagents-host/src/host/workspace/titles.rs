@@ -480,7 +480,7 @@ pub(super) fn refresh(
         title,
         source,
     };
-    let applied = apply_title(host, &mut registry, &edit, replaces)?;
+    let applied = apply_title(host, &mut registry, &edit, replaces, false)?;
     named.remove(&id);
     if applied.changed {
         host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
@@ -510,7 +510,7 @@ fn name_from_terminal(
     // The commit checks the view's revision, and with it that this terminal
     // still leads the channel.
     let applied = registry
-        .apply_title_delta(&edit, |_| {
+        .apply_title_delta(&edit, false, |_| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.is_shutting_down() {
                 return Err(super::TitleAdmission(ProtocolError::new(
@@ -644,7 +644,7 @@ fn suggest_dormant(
         source: Prompt,
     };
     let applied = registry
-        .apply_title_delta(&edit, |sql| {
+        .apply_title_delta(&edit, false, |sql| {
             let expected = super::Registry::title_conversation_at(sql, id, card, expected_revision)
                 .map_err(super::TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());

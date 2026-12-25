@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::{Forgone, Led, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
+    torture_fault,
     unfinished::Who,
 };
 use crate::{
@@ -928,6 +929,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     if accepted.created {
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
+        torture_fault::hit(torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START);
         dispatch_accepted_in_directory(host, accepted.clone(), directory)
             .map_err(|error| invalid(unstarted(host, &accepted, error)))?;
     }
@@ -1145,6 +1147,10 @@ fn accept_with_acknowledgment(
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
+    torture_fault::hit_if(
+        accepted.created,
+        torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+    );
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     let accepted = without_slot_taken(&registry, accepted);
     Ok((accepted, start))
@@ -2689,6 +2695,7 @@ fn dispatch(
             })?
             .handle()
             .clone();
+        torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND);
         let binding = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4585,12 +4592,7 @@ fn close_as(
                 };
                 if let Some(target) = hosted {
                     note_closer()?;
-                    // Its process can end long before this has closed it.
-                    super::unfinished::ask_agent_to_stop(host, session.id, true);
-                    super::chat::close_captured(host, target).map_err(|error| {
-                        super::unfinished::ask_agent_to_stop(host, session.id, false);
-                        error.message
-                    })?;
+                    super::chat::close_for_good(host, target).map_err(|error| error.message)?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     note_closer()?;
                     super::chat::close_retained_native(host, session)?;
@@ -5754,6 +5756,7 @@ fn control(
                 handle.command(command)?;
             }
             if let Some(synchronization) = synchronization {
+                torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
                 synchronization.complete(host).map_err(|error| format!(
                     "The answer was accepted, but its durable run state is unconfirmed: {error}. Do not repeat the answer."
                 ))?;
@@ -6203,6 +6206,10 @@ fn operate_console(
                 Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
             };
             super::unfinished::wrote(host, terminal.id, who, stops);
+            torture_fault::hit_if(
+                accepted.created,
+                torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+            );
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
