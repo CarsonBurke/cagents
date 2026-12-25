@@ -307,6 +307,28 @@ mod tests {
         ));
     }
 
+    /// The commit a worktree was left showing is open again on return, once.
+    #[test]
+    fn an_open_commit_waits_for_its_worktree_to_be_shown_again() {
+        let (mut app, key, first, _) = fixture();
+        drop(app.open_history_commit(key.clone(), first.clone()));
+        let generation = app.history_ui.generation;
+        drop(app.update_commit_ui(Action::Loaded {
+            key: key.clone(),
+            oid: first.clone(),
+            generation,
+            result: Ok(vec![]),
+        }));
+        let left = app.sidebar_model.source_control.take().unwrap();
+        app.inspector_sources.store_demoted(key.clone(), left);
+        app.inspector_sources
+            .retain_only(&std::collections::HashSet::new());
+
+        let back = app.unread_source(&key).commit_changes.expect("open again");
+        assert_eq!(back.commit.oid, first);
+        assert!(app.unread_source(&key).commit_changes.is_none());
+    }
+
     #[test]
     fn an_abandoned_history_error_cannot_replace_a_new_page_request() {
         let (mut app, key, head, _) = fixture();

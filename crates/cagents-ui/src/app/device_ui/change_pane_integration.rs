@@ -161,15 +161,71 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
             Some(WorkspaceView::SourceControl)
         );
     }
+
+    // The panel's reads tell a pane that its checkout changed, and an
+    // unchanged digest says it did not.
+    app.workspace.resize_viewport(2400.0);
+    let pane = app
+        .cards
+        .iter()
+        .find_map(|(&card, runtime)| matches!(runtime, CardRuntime::Repository(_)).then_some(card))
+        .unwrap();
+    let moved = |digest| {
+        let previous = sidebar::SourceControlModel::ready(key.clone(), &snapshot).built_from(
+            Arc::new(snapshot.clone()),
+            Some(crate::repository::SnapshotDigest::fixture(1)),
+        );
+        source_control_ui::checkout_moved(
+            Some(&previous),
+            &Ok(SourceControlRead::Unchanged {
+                digest: Some(crate::repository::SnapshotDigest::fixture(digest)),
+            }),
+        )
+    };
+    assert!(!moved(1));
+    assert!(moved(2));
+    assert!(app.mark_changed_panes(|changed| *changed == key));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane) else {
+        panic!("the pane that showed the change");
+    };
+    let reading = runtime.file_list_read_outstanding();
+    drop(app.refresh_changed_panes());
+    assert_eq!(
+        app.refresh_ui.changed_panes.contains(&pane),
+        reading,
+        "read now, or once the read that may have missed it lands"
+    );
+
     app.cancel_source_read();
     app.refresh_ui.source_reload = Default::default();
-    let started = Instant::now();
-    let request = app.refresh_ui.source_generation;
-    drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
-    let due = app
-        .refresh_ui
-        .source_reload
-        .due()
-        .expect("a failed device read is tried again");
-    assert!(due >= started + Duration::from_secs(20), "after a while");
+    let mut failed = || {
+        app.refresh_ui.source_reload = Default::default();
+        let started = Instant::now();
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        let due = app.refresh_ui.source_reload.due();
+        due.expect("a failed device read is tried again") - started
+    };
+    assert!(failed() < Duration::from_secs(20), "soon at first");
+    assert!(failed() >= Duration::from_secs(20), "then after a while");
+    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    assert_eq!(source.failure(), Some("unreachable"));
+    assert_eq!(
+        source.data_state,
+        sidebar::SidebarDataState::Ready,
+        "over the rows it had"
+    );
+
+    // Coming into view, a diff has its worktree read with the panel closed.
+    for card in app.workspace.order().collect::<Vec<_>>() {
+        drop(app.set_pane_inspector_open(card, false));
+    }
+    app.settle_pane_inspectors();
+    drop(app.workspace.hide_card(pane));
+    drop(app.catch_up_shown_changes());
+    drop(app.schedule_device_source_read());
+    assert_eq!(app.refresh_ui.source_reload.due(), None);
+    drop(app.workspace.show_card(pane));
+    assert!(app.catch_up_shown_changes().is_some());
+    assert!(app.refresh_ui.source_reload.due().is_some());
 }

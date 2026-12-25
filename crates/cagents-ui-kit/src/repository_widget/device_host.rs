@@ -431,9 +431,8 @@ pub(super) fn resolve_basis(
                 }),
             }
         }
-        CommittedChoice::LastCommit => {
-            history(session, worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
-        }
+        CommittedChoice::LastCommit => history(session, worktree, HistoryRevision::Head, None)
+            .map(|page| last_commit(page.first())),
     }
 }
 

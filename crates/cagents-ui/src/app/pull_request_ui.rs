@@ -2017,8 +2017,9 @@ pub(super) mod tests {
             path: fix.canonical_path.clone(),
         };
         drop(app.handle_pull_request_ui(open()));
-        app.sidebar_model.source_control =
-            Some(SourceControlModel::failed(fix.clone(), "No such device"));
+        let mut unread = SourceControlModel::loading(fix.clone());
+        unread.read_failed("No such device");
+        app.sidebar_model.source_control = Some(unread);
         let failed = app.review_read_changes(&fix);
         assert_eq!(opened_change(failed, chat), None);
         assert_eq!(app.pull_request_inspector.unread_review, None);

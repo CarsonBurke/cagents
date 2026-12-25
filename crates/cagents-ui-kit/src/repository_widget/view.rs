@@ -3784,15 +3784,14 @@ fn hunk_controls<'a>(
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let offers = runtime.hunk_offers();
-    let withheld = runtime.hunks_withheld();
     let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>,
-                     reason: &'static str| {
-        if withheld {
-            button.disabled_reason(reason)
-        } else {
-            button
+                     reason: Option<&'static str>| {
+        match reason {
+            Some(reason) => button.disabled_reason(reason),
+            None => button,
         }
     };
+    let withheld = runtime.hunks_withheld();
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if offers.revert {
         actions.push(
@@ -3801,7 +3800,7 @@ fn hunk_controls<'a>(
                     Icon::Undo,
                     "Revert this change in the file · Undo restores it",
                 ),
-                "Show whitespace to revert one change",
+                withheld.then_some("Show whitespace to revert one change"),
             )
             .compact()
             .on_press_maybe(
@@ -3816,7 +3815,10 @@ fn hunk_controls<'a>(
         );
     }
     if let Some(stage) = offers.stage {
-        let (icon, label, reason) = if stage {
+        let moved = runtime.index_change_moved();
+        // The button stays what it was before an agent did it, as the file's
+        // does.
+        let (icon, label, reason) = if stage != moved.is_some() {
             (
                 Icon::Plus,
                 "Stage this change",
@@ -3830,18 +3832,21 @@ fn hunk_controls<'a>(
             )
         };
         actions.push(
-            explained(icon_button(icon, label), reason)
-                .compact()
-                .on_press_maybe(
-                    runtime
-                        .can_stage_hunks()
-                        .then(|| RepositoryAction::StageHunk {
-                            card,
-                            hunk: hunk.clone(),
-                            stage,
-                        }),
-                )
-                .into(),
+            explained(
+                icon_button(icon, label),
+                moved.or(withheld.then_some(reason)),
+            )
+            .compact()
+            .on_press_maybe(
+                runtime
+                    .can_stage_hunks()
+                    .then(|| RepositoryAction::StageHunk {
+                        card,
+                        hunk: hunk.clone(),
+                        stage,
+                    }),
+            )
+            .into(),
         );
     }
     if actions.is_empty() {

@@ -1663,10 +1663,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         page: u32,
         path: Option<&RepoPath>,
     ) -> CommandSpec {
+        let skip = u64::from(page) * u64::from(HISTORY_PAGE_SIZE);
+        self.log_command(worktree, start, skip, HISTORY_PAGE_SIZE, path)
+    }
+
+    fn log_command(
+        &self,
+        worktree: &Path,
+        start: &Oid,
+        skip: u64,
+        count: u32,
+        path: Option<&RepoPath>,
+    ) -> CommandSpec {
         let mut arguments = log_arguments();
         arguments.extend([
-            format!("--skip={}", u64::from(page) * u64::from(HISTORY_PAGE_SIZE)).into(),
-            format!("--max-count={HISTORY_PAGE_SIZE}").into(),
+            format!("--skip={skip}").into(),
+            format!("--max-count={count}").into(),
             OsString::from(start.as_str()),
         ]);
         if let Some(path) = path {
@@ -1711,6 +1723,23 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_history(&output.stdout);
         invalid_output(parsed, output)
+    }
+
+    /// The commit `HEAD` names, or with `path` the newest one it reaches that
+    /// changed the path. The walk stops there.
+    pub fn last_commit(
+        &self,
+        worktree: &Path,
+        path: Option<&RepoPath>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<CommitSummary>, RepositoryError> {
+        let Some(start) = self.resolve_head(worktree, cancellation)? else {
+            return Ok(None);
+        };
+        let command = self.log_command(worktree, &start, 0, 1, path);
+        let output = self.run_checked(&command, cancellation)?;
+        let commits: Vec<CommitSummary> = invalid_output(parse_history(&output.stdout), output)?;
+        Ok(commits.into_iter().next())
     }
 
     /// What `head` adds to `base`: the commits it reaches and `base` doesn't,

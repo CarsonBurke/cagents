@@ -25,7 +25,7 @@ use crate::{
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
-        HistoryRevision, Oid, PullRequestGit, RepoPath, ValidatedRefName,
+        HistoryRevision, Oid, PullRequestGit, RepoPath, RepositoryService, ValidatedRefName,
     },
 };
 
@@ -199,20 +199,51 @@ impl FileHost {
         worktree: &Path,
         revision: HistoryRevision,
         path: &Path,
+        cancellation: &CancellationToken,
     ) -> Result<Vec<CommitSummary>, String> {
         let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
         match self {
-            Self::Local => read_history(worktree, revision, path),
+            Self::Local => read_history(worktree, revision, path, cancellation),
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
                 device_host::history(session.as_mut(), worktree, revision, path)
             }),
         }
     }
 
-    /// Whether the repository still has the commit `oid`.
-    pub(super) fn has_commit(&self, worktree: &Path, oid: &Oid) -> Result<bool, String> {
+    /// The last of the commits `HEAD` reaches that changed `path`.
+    pub(super) fn last_commit_of(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<CommitSummary>, String> {
+        let path = RepoPath::parse(path).map_err(|error| error.to_string())?;
         match self {
-            Self::Local => has_commit(worktree, oid),
+            Self::Local => RepositoryService::system("git")
+                .last_commit(worktree, Some(&path), cancellation)
+                .map_err(|error| error.to_string()),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| {
+                    device_host::history(
+                        session.as_mut(),
+                        worktree,
+                        HistoryRevision::Head,
+                        Some(path),
+                    )
+                })
+                .map(|page| page.into_iter().next()),
+        }
+    }
+
+    /// Whether the repository still has the commit `oid`.
+    pub(super) fn has_commit(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Local => has_commit(worktree, oid, cancellation),
             Self::Device(device) => Self::connect(device)
                 .and_then(|mut session| device_host::has_commit(session.as_mut(), worktree, oid)),
         }

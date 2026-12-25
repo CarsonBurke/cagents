@@ -243,7 +243,7 @@ impl RepositoryRuntime {
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
                 let rebase = self.refresh_head_basis(identity.card);
-                if self.search_failed() {
+                if self.search_due() {
                     return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
                 }
                 rebase
@@ -301,7 +301,7 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                    (self.mutation_refresh_pending || background_changed || self.search_due())
                         && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);

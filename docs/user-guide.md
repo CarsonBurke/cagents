@@ -449,7 +449,17 @@ is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file*
 
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
-the first one there is to review.
+the first one there is to review. These work in any diff in view, even while
+**Source control** shows another worktree.
+
+An open file or diff follows its checkout as agents change it. A device whose
+cagents is older can't report changes: there an open file says so, and a diff is
+read again every few seconds. If a refresh fails, the last list stays, with the
+reason and **Try again** above it.
+
+**Source control** and **Files** keep how you left each worktree while the window
+is open: the tab you chose, what you folded and opened, the filter, and the commit
+you were reading.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
@@ -459,7 +469,14 @@ on to the new one, and if it is undone, back to the staged or unstaged change. I
 says **Not on this branch** while the branch that's checked out doesn't have the
 commit, as after a switch to another one or while a rebase waits for a conflict
 to be resolved. A file opened from **Branch** goes on to the branch's new commits.
-If the change is discarded, the pane says **No changes left**.
+If the change is discarded, the pane says **No changes left**. **Not checked**
+means that Git failed to say where the change is now; cagents asks again. A file
+you come back to opens on the line you left it at, even when lines were added or
+removed above it meanwhile.
+
+An edit you press in a chat opens as a diff once its worktree's changes are read.
+If the file has no uncommitted changes, or reading them takes more than a few
+seconds, the file itself opens and a notice says why.
 
 The Source control, Files and Search views:
 

@@ -240,6 +240,8 @@ struct Sample {
     /// When a key or a mouse button was last pressed, or an input method
     /// last changed what it is composing.
     pressed: Option<Instant>,
+    /// When a wheel or touchpad last scrolled.
+    scrolled: Option<Instant>,
     /// Whether an input method holds uncommitted text, which moving keyboard
     /// focus would take out from under the person writing it.
     composing: bool,
@@ -273,6 +275,9 @@ impl InputTrace {
             }
             Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                 sample.pressed = Some(Instant::now());
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                sample.scrolled = Some(Instant::now());
             }
             Event::Keyboard(press @ keyboard::Event::KeyPressed { .. }) => {
                 sample.pressed = Some(Instant::now());
@@ -349,6 +354,15 @@ impl InputTrace {
             .get()
             .pressed
             .is_some_and(|pressed| pressed >= instant)
+    }
+
+    /// Whether anything in the window was scrolled at or after `instant`.
+    #[must_use]
+    pub fn scrolled_since(&self, instant: Instant) -> bool {
+        self.0
+            .get()
+            .scrolled
+            .is_some_and(|scrolled| scrolled >= instant)
     }
 }
 
@@ -865,6 +879,18 @@ mod tests {
         )));
         assert!(trace.pressed_since(before));
         assert!(!trace.pressed_since(Instant::now() + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn scrolling_is_timed_apart_from_presses() {
+        let trace = InputTrace::default();
+        let before = Instant::now();
+        assert!(!trace.scrolled_since(before));
+        trace.record(&Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -12.0 },
+        }));
+        assert!(trace.scrolled_since(before));
+        assert!(!trace.pressed_since(before));
     }
 
     #[test]

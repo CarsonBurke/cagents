@@ -67,24 +67,37 @@ impl SourceControlModel {
         Self::empty(key, SidebarDataState::Loading, true)
     }
 
-    /// The panel after its Git load failed. The reason is shown with a retry;
-    /// the panel is never silently blank.
-    pub fn failed(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), false)
+    /// Records that reading the worktree or folder failed. The reason is shown
+    /// with a retry, above whatever rows were read before.
+    pub fn read_failed(&mut self, reason: impl Into<String>) {
+        self.set_reloading(false);
+        let reason = reason.into();
+        // What an earlier filter found doesn't answer the one that failed.
+        let searched = self
+            .listing
+            .take_if(|listing| !listing.query.is_empty())
+            .is_some();
+        if matches!(self.data_state, SidebarDataState::Ready) && !searched {
+            self.read_error = Some(reason);
+        } else {
+            self.data_state = SidebarDataState::Error(reason);
+        }
+    }
+
+    /// Records that a read, whose answers hashed to `digest`, found what these
+    /// rows show.
+    pub fn read_unchanged(&mut self, digest: Option<SnapshotDigest>) {
+        self.set_reloading(false);
+        self.read_error = None;
+        self.set_source_digest(digest);
     }
 
     /// Why the last load failed, while nothing has loaded since.
     pub fn failure(&self) -> Option<&str> {
         match &self.data_state {
             SidebarDataState::Error(reason) => Some(reason),
-            SidebarDataState::Loading | SidebarDataState::Ready => None,
+            SidebarDataState::Loading | SidebarDataState::Ready => self.read_error.as_deref(),
         }
-    }
-
-    /// A folder project's panel after its listing failed, which names the
-    /// folder rather than a worktree.
-    pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), true)
     }
 
     /// Whether this panel shows a folder that is not a Git checkout: it has
@@ -162,6 +175,7 @@ impl SourceControlModel {
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -287,6 +301,7 @@ impl SourceControlModel {
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -322,7 +337,7 @@ impl SourceControlModel {
 
     /// Records that a read whose snapshot equalled this model's hashed to
     /// `digest`, as a touched but unedited file does.
-    pub fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
+    fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
         if self.source_snapshot.is_some() {
             self.source_digest = digest;
         }
@@ -430,6 +445,17 @@ impl SourceControlModel {
         self.history_error = None;
         self.history_loading = true;
         self.history_requested = true;
+    }
+
+    /// Forgets the history page and the commit's files that were being read,
+    /// so that they are asked for again rather than waited for.
+    pub fn reads_cancelled(&mut self) {
+        if self.history_loading {
+            self.history_loading = false;
+            self.history_requested = self.history_loaded;
+        }
+        self.commit_changes
+            .take_if(|commit| commit.result.is_none());
     }
 
     /// Marks the panel as re-reading Git. The rows already on screen stay:

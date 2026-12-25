@@ -333,6 +333,32 @@ fn text(runtime: &RepositoryRuntime) -> String {
     document.content.text()
 }
 
+/// On a device that can't watch its files, the pane reads its file again when
+/// it is told the checkout changed, and never over what was typed into it.
+#[tokio::test]
+async fn a_file_that_changed_on_the_device_is_read_again() {
+    let device = FixtureDevice::with(&[("notes.md", "# Plan\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    device.put("notes.md", "# Agreed plan\n");
+    let changed = runtime.refresh_changed(card);
+    settle(&mut runtime, changed).await;
+    assert_eq!(text(&runtime), "# Agreed plan\n");
+    assert!(!runtime.is_dirty());
+
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let typed = text(&runtime);
+    device.put("notes.md", "# Another plan\n");
+    let changed = runtime.refresh_changed(card);
+    settle(&mut runtime, changed).await;
+    assert_eq!(text(&runtime), typed);
+    assert!(runtime.is_dirty());
+}
+
 /// A device pane reads and saves its file on the device, and takes none
 /// of what only this computer's files have: no directory lease, no
 /// filesystem watch and no language server.
@@ -938,6 +964,11 @@ async fn an_open_device_file_follows_changes_on_the_device() {
         device.state().asked.len(),
         reads + 1,
         "one read for one change"
+    );
+    drop(runtime.refresh_changed(card));
+    assert!(
+        !runtime.document_reload_pending && !runtime.document_reading,
+        "hearing of the checkout as well does not read it again"
     );
 
     // The link drops as the change is read.

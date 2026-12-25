@@ -148,6 +148,9 @@ pub struct DiffModel {
     pub before: Arc<str>,
     /// Exact compared text, as exact as [`Self::before`].
     pub after: Arc<str>,
+    /// Digest of both texts and how they were compared: comparisons with the
+    /// same one have the same rows.
+    pub rows_digest: u64,
     /// Every change region, in file order: hunk `i` is the one whose rows
     /// start at `change_starts(mode)[i]`.
     pub hunks: Vec<DiffHunk>,
@@ -2743,6 +2746,15 @@ pub fn build_diff(before: &str, after: &str) -> DiffModel {
     model
 }
 
+fn rows_digest(before: &str, after: &str, ignore_whitespace: bool) -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one((
+        before,
+        after,
+        ignore_whitespace,
+    ))
+}
+
 fn build_diff_rows(
     before: &Arc<str>,
     after: &Arc<str>,
@@ -2765,6 +2777,7 @@ fn build_diff_rows(
             line_counts: [ranges.len(); 2],
             before: Arc::clone(before),
             after: Arc::clone(before),
+            rows_digest: rows_digest(before, after, ignore_whitespace),
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -3033,6 +3046,7 @@ fn build_diff_rows(
         line_counts: [before_lines.len(), after_lines.len()],
         before: Arc::clone(before),
         after: Arc::clone(after),
+        rows_digest: rows_digest(before, after, ignore_whitespace),
         hunks,
         absent: [false; 2],
         executable: [false; 2],

@@ -2696,6 +2696,10 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
         !runtime.can_stage_hunks(),
         "a press meant to stage a change must not unstage it"
     );
+    assert_eq!(
+        runtime.index_change_moved(),
+        Some("This change is already staged")
+    );
 
     git(root, &["commit", "-qm", "two"]);
     refresh(&mut runtime, card).await;
@@ -3142,29 +3146,53 @@ async fn refresh_unanswered(runtime: &mut RepositoryRuntime, card: CardId) -> us
 }
 
 /// Git failing to say where the change went doesn't make it a discarded one.
-/// The rows stay, and the next status asks again.
+/// The rows stay, the pane says so, and it is asked again once a commit lands or
+/// after a while.
 #[tokio::test]
 async fn a_failed_search_for_the_change_being_read_is_tried_again() {
+    for commits in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        git(root, &["commit", "-qam", "two"]);
+        for asked in [1, 0] {
+            assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
+            assert!(runtime.search_failed() && !runtime.lost_change());
+            assert_eq!(tests::top_text(&runtime), "line 120");
+        }
+        let change = if commits {
+            git(root, &["commit", "-qm", "three", "--allow-empty"]);
+            head_change(root, "HEAD~1")
+        } else {
+            runtime.departed.as_mut().unwrap().search = Search::Failed {
+                retry_at: Instant::now(),
+            };
+            head_change(root, "HEAD")
+        };
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &change);
+    }
+}
+
+/// A commit is on screen as it was. When Git fails to say what became of it, it
+/// is searched for with the next lists, but not with each of them until `HEAD`
+/// moves.
+#[tokio::test]
+async fn a_failed_search_for_the_commit_being_read_is_tried_again() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let (card, mut runtime) = reading_change(root, false).await;
     git(root, &["commit", "-qam", "two"]);
-    assert_eq!(refresh_unanswered(&mut runtime, card).await, 1);
-    assert!(runtime.finds_change() && !runtime.lost_change());
-    assert_eq!(tests::top_text(&runtime), "line 120");
-
     refresh(&mut runtime, card).await;
     let committed = head_change(root, "HEAD");
     assert_reading(&runtime, &committed);
 
-    // A commit is on screen as it was. It is searched for with the next lists,
-    // but not with each of them until `HEAD` moves.
     git(root, &["commit", "-qm", "reworded", "--amend"]);
     for asked in [1, 1, 1, 0, 0] {
         assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
     }
     assert_reading(&runtime, &committed);
-    assert!(!runtime.finds_change());
+    assert!(!runtime.finds_change() && !runtime.search_failed());
     git(root, &["commit", "-qm", "reworded again", "--amend"]);
     refresh(&mut runtime, card).await;
     assert_reading(&runtime, &head_change(root, "HEAD"));
