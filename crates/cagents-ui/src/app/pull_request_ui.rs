@@ -1215,15 +1215,23 @@ impl Cagents {
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         // Another device's work isn't this computer's checkout, and while
         // another device's channel is open the panel shows none.
-        if self
-            .durable
-            .active_channel
-            .is_some_and(|channel| self.channel_elsewhere(channel))
+        if !self.slots_shown()
+            && self
+                .durable
+                .active_channel
+                .is_some_and(|channel| self.channel_elsewhere(channel))
         {
             return None;
         }
+        let slot_channel_elsewhere = |card: CardId| {
+            self.slots_shown()
+                && channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_some_and(|channel| self.channel_elsewhere(channel.id))
+        };
         if let Some(focused) = self.workspace.focused()
             && !self.card_elsewhere(focused)
+            && !slot_channel_elsewhere(focused)
             && matches!(
                 self.card_state(focused).map(|card| &card.kind),
                 Some(CardKind::Repository(_))
@@ -1238,7 +1246,7 @@ impl Cagents {
             return Some(directory.to_path_buf());
         }
         let owner = self.pane_inspectors.source_control()?;
-        if self.card_elsewhere(owner) {
+        if self.card_elsewhere(owner) || slot_channel_elsewhere(owner) {
             return None;
         }
         let editor = matches!(

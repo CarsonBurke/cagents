@@ -831,6 +831,30 @@ impl NativeContinuity {
 }
 
 impl Session {
+    /// Whether both name one conversation of one provider process, on one
+    /// account.
+    ///
+    /// A helper and a daemon of another version may each know something of a
+    /// chat that the other doesn't, and leaves out when it repeats a
+    /// descriptor or saves it. So a field added to one of these types later is
+    /// not compared here, unless the chat would be another without it; then an
+    /// absent one must match.
+    pub fn names_same_chat(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.session_id == other.launch.session_id
+            && self.launch.recipe.starts_the_same(&other.launch.recipe)
+            && self.owned_codex_listener == other.owned_codex_listener
+            && self.native_continuity == other.native_continuity
+    }
+
+    /// Whether this names the chat that one of `known` names; see
+    /// [`Self::names_same_chat`].
+    pub fn names_one_of<'a>(&self, known: impl IntoIterator<Item = &'a Self>) -> bool {
+        known.into_iter().any(|known| known.names_same_chat(self))
+    }
+
     /// A holder or listener outside the daemon's actors can answer a close of
     /// this session. Anything else has only a lost actor, which proves nothing.
     pub fn closes_without_hosted_actor(&self) -> bool {
@@ -4239,6 +4263,49 @@ impl Request {
                         subject: None,
                         ..self.clone()
                     }
+    }
+
+    /// Each field paired with the key to display or suggest for it and
+    /// whether that key came from `field.label` rather than `field.id`.
+    ///
+    /// Prefers a shorter, unambiguous `label` when `id` needs shell quoting
+    /// (such as Claude's full-sentence question keys) or contains `=` (which
+    /// `--field KEY=VALUE` cannot pass by ID), so callers can write
+    /// `--field Style=…` instead of quoting the whole question.
+    pub fn displayed_field_keys(&self) -> impl Iterator<Item = (&Field, &str, bool)> {
+        self.fields.iter().enumerate().map(move |(index, field)| {
+            let (key, used_label) = self.displayed_field_key(index, field);
+            (field, key, used_label)
+        })
+    }
+
+    fn displayed_field_key<'a>(&self, index: usize, field: &'a Field) -> (&'a str, bool) {
+        let label = field.label.trim();
+        let prefer_label = field.id.contains('=')
+            || (crate::process::shell_quote(&field.id) != field.id && label.len() < field.id.len());
+        if prefer_label
+            && !label.is_empty()
+            && !label.contains('=')
+            && !label.chars().any(char::is_control)
+            && self.label_is_unique_field_alias(index, label)
+        {
+            (label, true)
+        } else {
+            (&field.id, false)
+        }
+    }
+
+    fn label_is_unique_field_alias(&self, index: usize, label: &str) -> bool {
+        let mut matches = 0usize;
+        for (other_index, other) in self.fields.iter().enumerate() {
+            if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                return false;
+            }
+            if other.label.trim().eq_ignore_ascii_case(label) {
+                matches += 1;
+            }
+        }
+        matches == 1
     }
 }
 

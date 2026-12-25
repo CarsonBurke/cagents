@@ -1303,9 +1303,10 @@ fn unpushed(
 /// its worktree's path when the branch is another card's or there is none,
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
-/// unless open, check outcome and review, `unpushed` when the local head is
-/// not in it and, while it is open, `unpulled` when it has commits the
-/// local head lacks; neither is said while Git has not answered. Its
+/// unless open, `conflicts` when open with merge conflicts, check outcome
+/// and review, `unpushed` when the local head is not in it and, while it is
+/// open, `unpulled` when it has commits the local head lacks; neither is
+/// said while Git has not answered. Its
 /// `holder` is the session that last opened the pull request, pushed to its
 /// branch or edited files there, wherever it works; `sent_back` says what became
 /// of the pull request's problems, as the text listing does, and whether they
@@ -1338,6 +1339,10 @@ fn card_json(
                 pull.state == PullRequestState::Open,
             )
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull_request_conflicts(pull.state, pull.mergeable),
+            )
             .put("checks", pull.checks.and_then(|checks| checks.outcome()))
             .put("review", pull.review)
             .put("unpushed", unpushed(pull, item.head_comparison))
@@ -1723,13 +1728,25 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     human
 }
 
-/// How a pull request stands: "open, checks pass, review required".
+/// Whether a pull request has merge conflicts with its base branch:
+/// `Some(true)` / `Some(false)` when open and GitHub has answered, `None`
+/// while open and unknown, and `Some(false)` once closed or merged.
+fn pull_request_conflicts(state: PullRequestState, mergeable: Option<bool>) -> Option<bool> {
+    match state {
+        PullRequestState::Open => mergeable.map(|clean| !clean),
+        PullRequestState::Closed | PullRequestState::Merged => Some(false),
+    }
+}
+
+/// How a pull request stands: "open, conflicts, checks pass, review required".
 fn pull_request_standing(
     state: PullRequestState,
     draft: bool,
+    mergeable: Option<bool>,
     checks: Option<CheckOutcome>,
     review: Option<Review>,
 ) -> String {
+    let conflicts = (pull_request_conflicts(state, mergeable) == Some(true)).then_some("conflicts");
     let state = match (state, draft) {
         (PullRequestState::Open, true) => "draft",
         (PullRequestState::Open, false) => "open",
@@ -1750,6 +1767,7 @@ fn pull_request_standing(
         Review::Required => "review required",
     });
     std::iter::once(state)
+        .chain(conflicts)
         .chain(checks)
         .chain(review)
         .collect::<Vec<_>>()
@@ -1798,6 +1816,7 @@ fn row(
             let mut standing = pull_request_standing(
                 pull_request.state,
                 pull_request.draft,
+                pull_request.mergeable,
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );

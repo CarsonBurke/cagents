@@ -690,11 +690,15 @@ impl Headline {
         }
     }
 
-    /// Hover tooltip text for the headline, if any (e.g. a file's full
-    /// absolute path).
+    /// Hover tooltip text for the headline, if any: a file's full absolute
+    /// path, where it says more than the path shown.
     pub(super) fn tooltip(&self) -> Option<&str> {
         match self {
-            Self::Path { full_path, .. } => full_path.as_deref().filter(|path| !path.is_empty()),
+            Self::Path {
+                path, full_path, ..
+            } => full_path
+                .as_deref()
+                .filter(|full| !full.is_empty() && full != path),
             Self::Text(_) | Self::Line { .. } => None,
         }
     }
