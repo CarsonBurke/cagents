@@ -676,7 +676,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -1274,6 +1274,26 @@ macro_rules! delivery_notice {
     };
 }
 
+/// Said when a reader goes to messages that nothing kept as their chat ended.
+/// Those that were kept can still be read, so nothing failed.
+pub const HISTORY_NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// [`HISTORY_NOT_KEPT`] of a chat that is only paused, whose agent has those
+/// messages once a message resumes it.
+pub const HISTORY_NOT_KEPT_PAUSED: &str =
+    "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
+
+/// Whether a reader was refused with `reason` only because those messages
+/// were not kept.
+pub fn history_not_kept(reason: &str) -> bool {
+    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+}
+
+/// Answers a reader whose window has no page before it. A pane knows this
+/// refusal by its text, as older ones do, and says nothing of it.
+pub const NO_EARLIER_TRANSCRIPT: &str = "No earlier transcript is available";
+
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.
 pub const COMMAND_UNACKNOWLEDGED: &str =
@@ -1504,7 +1524,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.

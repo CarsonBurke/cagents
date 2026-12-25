@@ -122,6 +122,7 @@ fn listing(limit: usize, placed: bool) -> Listing<'static> {
     Listing {
         column: None,
         limit,
+        width: super::super::budget::LINE_WIDTH,
         program: "cagents",
         project: None,
         all: false,
@@ -229,6 +230,155 @@ fn rows_name_every_fact_a_card_carries() {
     detached.pinned = false;
     let cells = row(&detached, None, None, Some(Path::new("/repo")), NOW);
     assert_eq!([&cells[0], &cells[9]], ["(detached)", ".worktrees/login"]);
+}
+
+#[test]
+fn board_human_shows_unpushed_and_unpulled_pull_request_state() {
+    use cagents::work::HeadComparison;
+
+    let mut unpushed_open = card("local-ahead", Column::InReview);
+    unpushed_open.head_comparison = Some(HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
+    let mut unpulled_open = card("remote-ahead", Column::InReview);
+    unpulled_open.pull_request.as_mut().unwrap().number = 43;
+    unpulled_open.head_comparison = Some(HeadComparison {
+        unpushed: Some(false),
+        unpulled: Some(true),
+    });
+    let mut diverged = card("diverged", Column::InReview);
+    diverged.pull_request.as_mut().unwrap().number = 44;
+    diverged.head_comparison = Some(HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(true),
+    });
+    let mut merged_ahead = card("merged-ahead", Column::InReview);
+    merged_ahead.pull_request.as_mut().unwrap().number = 45;
+    merged_ahead.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    merged_ahead.pull_request.as_mut().unwrap().checks = None;
+    merged_ahead.pull_request.as_mut().unwrap().review = None;
+    merged_ahead
+        .pull_request
+        .as_mut()
+        .unwrap()
+        .contains_local_head = false;
+    let mut merged_clean = card("merged-clean", Column::Landed);
+    merged_clean.pull_request.as_mut().unwrap().number = 46;
+    merged_clean.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    merged_clean.pull_request.as_mut().unwrap().checks = None;
+    merged_clean.pull_request.as_mut().unwrap().review = None;
+    merged_clean
+        .pull_request
+        .as_mut()
+        .unwrap()
+        .contains_local_head = true;
+
+    let board = board(
+        vec![project("repo")],
+        vec![
+            unpushed_open,
+            unpulled_open,
+            diverged,
+            merged_ahead,
+            merged_clean,
+        ],
+    );
+    let human = board_human(&board, &listing(DEFAULT_LIMIT, false), NOW);
+    let line_for = |number: &str| human.lines().find(|line| line.contains(number)).unwrap();
+    assert!(
+        line_for("#42 ").contains("#42 open, checks fail, approved, unpushed"),
+        "{human}"
+    );
+    assert!(!line_for("#42 ").contains("unpulled"), "{human}");
+    assert!(
+        line_for("#43 ").contains("#43 open, checks fail, approved, unpulled"),
+        "{human}"
+    );
+    assert!(!line_for("#43 ").contains("unpushed"), "{human}");
+    assert!(
+        line_for("#44 ").contains("#44 open, checks fail, approved, unpushed, unpulled"),
+        "{human}"
+    );
+    assert!(line_for("#45 ").contains("#45 merged, unpushed"), "{human}");
+    assert!(line_for("#46 ").contains("#46 merged"), "{human}");
+    assert!(!line_for("#46 ").contains("unpushed"), "{human}");
+}
+
+#[test]
+fn board_human_fits_twenty_long_worktree_rows_within_width() {
+    use cagents::work::HeadComparison;
+
+    let items: Vec<Item> = (0..20)
+        .map(|index| {
+            let mut entry = card(
+                &format!("feat/morning-review-very-long-branch-name-{index:02}"),
+                Column::InReview,
+            );
+            entry.dirty = Some(Dirty {
+                paths: 0,
+                conflicted: 0,
+                newest_modified_at_unix_ms: None,
+            });
+            entry.worktree = Some(Worktree {
+                path: format!("/repo/.worktrees/morning-review-very-long-directory-{index:02}")
+                    .into(),
+                primary: false,
+                locked: false,
+                created_at_unix_ms: None,
+            });
+            let pull_request = entry.pull_request.as_mut().unwrap();
+            pull_request.number = 1000 + index;
+            pull_request.checks = Some(Checks {
+                passed: 3,
+                failed: 0,
+                pending: 0,
+                ..Default::default()
+            });
+            pull_request.review = None;
+            entry.head_comparison = Some(HeadComparison {
+                unpushed: Some(true),
+                unpulled: None,
+            });
+            entry
+        })
+        .collect();
+    let board = board(vec![project("repo")], items);
+
+    let human = board_human(&board, &listing(0, false), NOW);
+    let table_lines: Vec<&str> = human
+        .lines()
+        .skip_while(|line| !line.starts_with("CARD"))
+        .take_while(|line| !line.starts_with("(project"))
+        .collect();
+    assert_eq!(table_lines.len(), 21, "{human}");
+    assert!(
+        table_lines
+            .iter()
+            .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= 120),
+        "{human}"
+    );
+    for (index, row) in table_lines[1..].iter().enumerate() {
+        assert!(
+            row.contains(&format!("#{} open, checks pass, unpushed", 1000 + index)),
+            "{row}"
+        );
+        assert!(row.ends_with(&format!("-{index:02}")), "{row}");
+    }
+
+    let wide = board_human(
+        &board,
+        &Listing {
+            width: 240,
+            ..listing(0, false)
+        },
+        NOW,
+    );
+    assert!(!wide.contains('…'), "{wide}");
+    assert!(
+        wide.contains("feat/morning-review-very-long-branch-name-19"),
+        "{wide}"
+    );
 }
 
 #[test]
@@ -1067,7 +1217,12 @@ fn work_show_takes_one_pull_request_or_card() {
     let Ok(Cli {
         command:
             TopCommand::Work {
-                command: Some(WorkCommand::Show { subject, project }),
+                command:
+                    Some(WorkCommand::Show {
+                        subject,
+                        project,
+                        limit,
+                    }),
                 ..
             },
         ..
@@ -1077,6 +1232,19 @@ fn work_show_takes_one_pull_request_or_card() {
     };
     assert_eq!(subject, "#7");
     assert_eq!(project, Some("app".into()));
+    assert_eq!(limit, None);
+    let Ok(Cli {
+        command:
+            TopCommand::Work {
+                command: Some(WorkCommand::Show { limit, .. }),
+                ..
+            },
+        ..
+    }) = parse(&["show", "7", "--limit", "0"])
+    else {
+        panic!("`work show --limit` should parse");
+    };
+    assert_eq!(limit, Some(0));
     // An unquoted `#7` never arrives, as a shell reads it as a comment, so
     // the refusal says what does.
     let error = parse(&["show"]).unwrap_err().to_string();
