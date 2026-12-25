@@ -4,7 +4,7 @@ fn app() -> Cagents {
     super::super::tests::context_inspector_test_app(false)
 }
 
-fn offer(app: &mut Cagents, device: &str, need: Need) {
+pub(in crate::app) fn offer(app: &mut Cagents, device: &str, need: Need) {
     let _ = app.update_device_update(Action::Offer {
         device: device.into(),
         need,
@@ -386,6 +386,28 @@ fn an_update_does_not_retry_after_the_destination_has_opened() {
     assert!(!app.device_ui.busy());
     assert!(app.window_exit.exit.is_none());
     assert!(app.device_update_ui.offer.is_none());
+}
+
+/// What was wrong with a device before it was changed or removed isn't said of
+/// it any more, nor what came of updating it. Another device's offer stays, and
+/// so does an update under way.
+#[test]
+fn a_changed_device_takes_its_offer_along() {
+    let mut app = app();
+    offer(&mut app, "rr", Need::Install);
+    app.withdraw_device_offer("rr-by-its-other-name");
+    assert!(app.device_update_ui.offer.is_some());
+
+    running(&mut app, "rr", Need::Install);
+    app.withdraw_device_offer("rr");
+    assert!(app.device_update_ui.offer.is_some());
+    assert_eq!(app.device_update_running(), Some("rr"));
+
+    let _ = app.update_device_update(Action::Finished(outcome(false, "", Vec::new())));
+    app.withdraw_device_offer("rr");
+    assert_eq!(app.device_update_ui.offer, None);
+    assert!(app.device_update_ui.run.is_none());
+    assert!(app.device_update_banner().is_none());
 }
 
 #[test]

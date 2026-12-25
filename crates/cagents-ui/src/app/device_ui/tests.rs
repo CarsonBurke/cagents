@@ -6714,6 +6714,7 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_saved_device_can_be_edited_and_removed() {
+    use super::super::device_update_ui::tests::offer;
     const CHILD: &str = "CAGENTS_TEST_EDIT_DEVICE";
     const TEST: &str = "app::device_ui::tests::a_saved_device_can_be_edited_and_removed";
     if std::env::var_os(CHILD).is_none() {
@@ -6755,8 +6756,11 @@ fn a_saved_device_can_be_edited_and_removed() {
     };
 
     let studio = at(&app, "studio");
+    // What it was refused for as it was saved goes with what is changed.
+    offer(&mut app, "studio", device_update_ui::Need::Install);
     drop(app.update(Message::Device(Action::EditDevice(studio))));
     assert_eq!(app.device_ui.config_host, "me@10.0.0.4");
+    assert!(app.device_update_banner().is_some());
     let texts = shown(&app);
     assert!(texts.iter().any(|text| text == "Edit studio"), "{texts:?}");
     assert!(!texts.iter().any(|text| text == "Name"), "{texts:?}");
@@ -6771,7 +6775,9 @@ fn a_saved_device_can_be_edited_and_removed() {
     drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
     assert!(!app.device_ui.open && !app.device_ui.busy);
     assert_eq!(app.device_ui.host("studio"), Some("me@10.0.0.9"));
+    assert!(app.device_update_banner().is_none());
 
+    offer(&mut app, "studio", device_update_ui::Need::Install);
     drop(app.update(Message::Device(Action::EditDevice(studio))));
     drop(app.update(Message::Device(Action::RemoveDevice)));
     assert!(!app.device_ui.busy, "nobody was asked yet");
@@ -6789,10 +6795,12 @@ fn a_saved_device_can_be_edited_and_removed() {
     )))));
     assert!(app.device_ui.open && !app.device_ui.busy);
     assert_eq!(app.device_ui.notice.as_deref(), Some("no answer"));
+    assert!(app.device_update_banner().is_some());
     crate::device::remove(&device("studio", "me@10.0.0.9")).unwrap();
     drop(app.update(Message::Device(Action::DeviceRemoved(Ok(())))));
     assert!(!app.device_ui.open);
     assert_eq!(app.device_ui.devices, ["local", "here"]);
+    assert!(app.device_update_banner().is_none());
 
     let here = at(&app, "here");
     drop(app.update(Message::Device(Action::EditDevice(here))));

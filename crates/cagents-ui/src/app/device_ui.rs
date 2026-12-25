@@ -3894,6 +3894,9 @@ impl Cagents {
     /// Closes the page a saved device was changed or removed on, with the
     /// device list as it is now.
     fn saved_devices_changed(&mut self) -> Task<Message> {
+        if let Some(edited) = self.device_ui.editing.clone() {
+            self.withdraw_device_offer(&edited.name);
+        }
         self.device_mirrors.relist();
         match crate::device::list() {
             Ok(devices) => self.device_ui.set_devices(devices),

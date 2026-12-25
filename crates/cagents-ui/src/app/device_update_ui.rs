@@ -143,6 +143,22 @@ impl Cagents {
         }
     }
 
+    /// Forgets that `device` couldn't be opened, once it was changed or removed:
+    /// that was said of how it was saved before. An update under way stays.
+    pub(super) fn withdraw_device_offer(&mut self, device: &str) {
+        if self.device_update_running() == Some(device) {
+            return;
+        }
+        let state = &mut self.device_update_ui;
+        if state
+            .offer
+            .take_if(|offer| offer.device == device)
+            .is_some()
+        {
+            state.run = state.run.take().filter(|run| run.device != device);
+        }
+    }
+
     fn device_update_subject(&self) -> Option<Subject<'_>> {
         let state = &self.device_update_ui;
         if let Some(offer) = &state.offer {
@@ -784,4 +800,4 @@ pub(super) fn mismatch(output: &str) -> Option<u16> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
