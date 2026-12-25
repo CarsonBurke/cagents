@@ -512,7 +512,7 @@ beside the daemon that runs, and terminals and chats go on in the processes they
 described here from a version the installer put beside the running one, or if the daemon
 can't be replaced while it runs.
 
-Given that option, the installer first checks, before switching any executable,
+Given `--restart-daemon`, the installer first checks, before switching any executable,
 that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
