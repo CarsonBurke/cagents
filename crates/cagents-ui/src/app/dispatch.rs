@@ -2807,8 +2807,12 @@ impl Cagents {
             Message::PullRequestCreated {
                 mut dialog,
                 generation,
+                published,
                 result,
             } => {
+                if published {
+                    dialog.found_branch();
+                }
                 let saved = self.pull_request_answered(&dialog, &result);
                 // Takes the place of the notice that it is under way.
                 let key =
@@ -2837,7 +2841,12 @@ impl Cagents {
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     let missing = crate::github::CreationRefusal::of(&failure)
                         == Some(crate::github::CreationRefusal::HeadMissing);
-                    let notice = if missing && dialog.lost_branch() {
+                    let notice = if published {
+                        super::pull_request_cards::published_not_created_notice(
+                            &dialog.branch,
+                            &failure,
+                        )
+                    } else if missing && dialog.lost_branch() {
                         TransientNotice::failure(
                             Raised::Asked,
                             format!(
@@ -2856,7 +2865,15 @@ impl Cagents {
                     self.status = Some(
                         TransientNotice::warning(
                             Raised::Asked,
-                            super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN,
+                            if published {
+                                format!(
+                                    "{} is on GitHub now. {}",
+                                    dialog.branch,
+                                    super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN
+                                )
+                            } else {
+                                super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN.to_owned()
+                            },
                         )
                         .with_cause(failure)
                         .with_key(key),
@@ -2865,7 +2882,11 @@ impl Cagents {
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
-                    self.status = Some(not_sent.notice().with_key(key));
+                    let mut notice = not_sent.notice();
+                    if published {
+                        notice = super::pull_request_cards::though_published(&dialog.branch, notice);
+                    }
+                    self.status = Some(notice.with_key(key));
                     self.restore_pull_request_dialog(dialog, generation)
                 }
                 };

@@ -23,6 +23,8 @@ pub struct PullRequestBranch {
     pub sends: Sends,
     /// What is sent, or why nothing is, for the person.
     pub line: Option<String>,
+    /// `line` for a base other than `base`, which the count in it is about.
+    pub uncounted: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -65,7 +67,11 @@ struct Destination {
     at: Option<Oid>,
     /// It is the repository the pull request goes to.
     same: bool,
-    /// The remote, or the fork's repository, for the person.
+    /// It is, or may be under another name. A renamed repository still takes
+    /// what is pushed to its old address, so only a remote with the name the
+    /// pull request goes by shows that this one, of someone else, is a fork.
+    may_be_same: bool,
+    /// The repository as the address names it, for the person.
     shown: String,
     head: String,
 }
@@ -155,7 +161,15 @@ pub fn read_pull_request_branch(
                 commit: commit.clone(),
             })?
             .into_push_preview()?;
-            destination(&snapshot, repository, place, preview, gone).map(|to| (request, to))
+            destination(
+                &snapshot,
+                repository,
+                listed.as_deref(),
+                place,
+                preview,
+                gone,
+            )
+            .map(|to| (request, to))
         }
     };
 
@@ -219,9 +233,19 @@ pub fn read_pull_request_branch(
         .filter_map(|head| remote_branch(&snapshot.remotes, head))
         .map(|(_, branch)| branch)
         .collect();
-    if to.same && (defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master"))
+    if to.may_be_same
+        && (defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master"))
     {
-        return Ok(found.kept(name, "it is the branch work lands on"));
+        let why = if to.same {
+            "it is the branch work lands on".to_owned()
+        } else {
+            format!(
+                "{} may be another name of {}/{}, where work may land on {}. If it is a fork, \
+                 push it in Changes first",
+                to.shown, repository.owner, repository.name, to.branch
+            )
+        };
+        return Ok(found.kept(name, &why));
     }
 
     let push = BranchPush {
@@ -238,16 +262,16 @@ pub fn read_pull_request_branch(
             return Ok(found.kept(name, &why));
         }
         // The first branch a repository gets becomes its default.
-        if to.same
+        if to.may_be_same
             && !snapshot
                 .remote_refs
                 .iter()
                 .any(|known| known.remote == to.remote)
         {
             let why = format!(
-                "no branch of {}/{} is known here. Publish its main branch from Changes first, or \
+                "no branch of {} is known here. Publish its main branch from Changes first, or \
                  fetch",
-                repository.owner, repository.name
+                to.shown
             );
             return Ok(found.kept(name, &why));
         }
@@ -258,11 +282,14 @@ pub fn read_pull_request_branch(
             ),
             None => (None, " How many commits that sends isn't known.".to_owned()),
         };
-        found.line = Some(format!(
-            "{name} isn't on GitHub yet. This publishes {} to {} first.{more}",
-            what.as_deref().unwrap_or("it"),
-            to.shown,
-        ));
+        let line = |what: &str| {
+            format!(
+                "{name} isn't on GitHub yet. This publishes {what} to {} first.{more}",
+                to.shown
+            )
+        };
+        found.line = Some(line(what.as_deref().unwrap_or("it")));
+        found.uncounted = Some(line("it"));
         found.sends = Sends::Publish(push);
         return Ok(found);
     };
@@ -274,7 +301,7 @@ pub fn read_pull_request_branch(
         }
         Some(ahead) if ahead.merge_base == *at => {
             // A branch GitHub lacks can't be its default; one it has can.
-            if to.same && defaults.is_empty() {
+            if to.may_be_same && defaults.is_empty() {
                 return Ok(found.kept(
                     name,
                     "cagents can't tell whether it is the branch work lands on. Push it in \
@@ -287,13 +314,16 @@ pub fn read_pull_request_branch(
                 }
                 None => String::new(),
             };
-            found.line = Some(format!(
-                "GitHub doesn't have the newest commits of {name}. This pushes {} to {} first.{more}",
-                count(&ahead, own.as_ref().map(|(_, range)| range))
-                    .as_deref()
-                    .unwrap_or("them"),
-                to.shown,
-            ));
+            let line = |what: &str| {
+                format!(
+                    "GitHub doesn't have the newest commits of {name}. This pushes {what} to {} \
+                     first.{more}",
+                    to.shown
+                )
+            };
+            let what = count(&ahead, own.as_ref().map(|(_, range)| range));
+            found.line = Some(line(what.as_deref().unwrap_or("them")));
+            found.uncounted = Some(line("them"));
             found.sends = Sends::More(push);
         }
         _ => {
@@ -321,10 +351,12 @@ fn no_place(why: NoPushPlace) -> &'static str {
 }
 
 /// What a push to `place` meets; `Err` says why there is none. The address
-/// itself is never said, as it may hold a password.
+/// itself is never said, as it may hold a password. `listed` is the remote
+/// that is spelled as `repository`.
 fn destination(
     snapshot: &RepositorySnapshot,
     repository: &GitHubRepoKey,
+    listed: Option<&str>,
     place: PushPlace,
     preview: PushPreview,
     gone: bool,
@@ -337,10 +369,11 @@ fn destination(
     let Some(key) = remote_repository_key(&address) else {
         return Err(elsewhere);
     };
-    // An alias counts only where no remote is spelled as GitHub does.
+    // An alias counts where no remote is spelled as GitHub does, or where Git
+    // makes this one's spelling into the alias, to fetch from it too.
     let same = key.same_repository(repository)
-        || (remote_for_repository(&snapshot.remotes, repository).is_none()
-            && is_ssh_alias(&address, repository));
+        || (is_ssh_alias(&address, repository)
+            && listed.is_none_or(|listed| listed == remote && !preview.elsewhere));
     if !same && key.authority() != repository.authority() {
         return Err(elsewhere);
     }
@@ -357,13 +390,11 @@ fn destination(
             return Err(format!("{remote} didn't say whether it has this branch"));
         }
     };
-    let (shown, head) = if same {
-        (remote.clone(), branch.clone())
+    let may_be_same = same || listed.is_none() || key.owner.eq_ignore_ascii_case(&repository.owner);
+    let head = if same {
+        branch.clone()
     } else {
-        (
-            format!("{}/{}", key.owner, key.name),
-            format!("{}:{branch}", key.owner),
-        )
+        format!("{}:{branch}", key.owner)
     };
     Ok(Destination {
         remote,
@@ -371,7 +402,8 @@ fn destination(
         address,
         at,
         same,
-        shown,
+        may_be_same,
+        shown: format!("{}/{}", key.owner, key.name),
         head,
     })
 }

@@ -5805,6 +5805,7 @@ pub(super) fn pull_request_completion(
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
         generation: app.dialogs.pull_request_generation,
+        published: false,
         result,
     }
 }
@@ -6830,6 +6831,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
         generation,
+        published: false,
         result: not_created(),
     };
 

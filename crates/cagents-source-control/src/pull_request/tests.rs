@@ -150,7 +150,7 @@ fn a_branch_github_lacks_is_published_as_it_was_shown() {
     let found = fixture.read("topic");
     assert_eq!(
         found.line.as_deref(),
-        Some("topic isn't on GitHub yet. This publishes its 3 commits to origin first.")
+        Some("topic isn't on GitHub yet. This publishes its 3 commits to o/r first.")
     );
     assert_eq!(
         (
@@ -161,6 +161,11 @@ fn a_branch_github_lacks_is_published_as_it_was_shown() {
         ("topic", "main", "one")
     );
     assert_eq!(found.body, "- one\n- two\n- three");
+    assert_eq!(
+        found.uncounted.as_deref(),
+        Some("topic isn't on GitHub yet. This publishes it to o/r first."),
+        "another base would have another count"
+    );
     let push = published(found);
     assert_eq!(push.commit.as_str(), fixture.head());
     assert_eq!(push.address, REPOSITORY);
@@ -170,6 +175,9 @@ fn a_branch_github_lacks_is_published_as_it_was_shown() {
     let found = fixture.read("topic");
     assert_eq!(found.sends, Sends::Nothing);
     assert_eq!(found.line, None, "nothing is left to say");
+    commit(&fixture.work, "four");
+    let push = pushed(fixture.read("topic"));
+    assert_eq!(push.commit.as_str(), fixture.head(), "until the next one");
     // GitHub says it lacks the branch, whatever is noted here.
     let gone = fixture.read_as("topic", true, None);
     assert_eq!(published(gone).commit.as_str(), fixture.head());
@@ -181,7 +189,7 @@ fn newer_commits_are_pushed_and_what_was_merged_in_is_not_counted() {
     fixture.online(&["push", "--set-upstream", "origin", "topic"]);
     commit(&fixture.work, "two");
     commit(&fixture.work, "three");
-    let line = "GitHub doesn't have the newest commits of topic. This pushes 2 commits to origin \
+    let line = "GitHub doesn't have the newest commits of topic. This pushes 2 commits to o/r \
                 first.";
     let found = fixture.read("topic");
     assert_eq!(found.line.as_deref(), Some(line));
@@ -219,6 +227,84 @@ fn a_branch_work_lands_on_is_never_pushed() {
     fixture.git(&["remote", "add", "mirror", "git@github.com:o/r.git"]);
     fixture.git(&["config", "remote.pushDefault", "mirror"]);
     fixture.assert_kept("develop", lands);
+}
+
+/// GitHub names a renamed or transferred repository by its new name, and
+/// still takes what is pushed to the address it had.
+#[test]
+fn a_renamed_repository_s_own_branches_are_never_pushed() {
+    let fixture = Fixture::new();
+    commit(&fixture.work, "ahead");
+    fixture.git(&["checkout", "--no-track", "-b", "develop", "origin/main"]);
+    fixture.online(&["push", "--set-upstream", "origin", "develop"]);
+    fixture.git(&["remote", "set-head", "origin", "develop"]);
+    commit(&fixture.work, "develops");
+    let assert_kept = |name: &str, old: &str| {
+        fixture.git(&["checkout", name]);
+        let why = format!(
+            "{old} may be another name of o/r, where work may land on {name}. If it is a fork, \
+             push it in Changes first"
+        );
+        fixture.assert_kept(name, &why);
+    };
+    for old in ["o/old", "me/r"] {
+        fixture.address("origin", &format!("https://github.com/{old}"));
+        assert_kept("main", old);
+        assert_kept("develop", old);
+    }
+
+    // Its own branches still go there.
+    fixture.address("origin", "https://github.com/o/old");
+    fixture.git(&["checkout", "--no-track", "-b", "topic", "origin/develop"]);
+    commit(&fixture.work, "one");
+    let found = fixture.read("topic");
+    assert_eq!(found.head, "o:topic");
+    assert_eq!(
+        found.line.as_deref(),
+        Some("topic isn't on GitHub yet. This publishes its 1 commit to o/old first.")
+    );
+    published(found);
+
+    // Both names here don't make one of them a fork.
+    fixture.git(&["remote", "add", "renamed", REPOSITORY]);
+    assert_kept("main", "o/old");
+    assert_kept("develop", "o/old");
+}
+
+#[test]
+fn an_address_git_makes_into_an_ssh_alias_is_the_same_repository() {
+    let fixture = Fixture::topic(&["one"]);
+    fixture.git(&[
+        "config",
+        "url.git@github-work:.insteadOf",
+        "https://github.com/",
+    ]);
+    let found = fixture.read("topic");
+    assert_eq!(found.head, "topic");
+    assert_eq!(
+        found.line.as_deref(),
+        Some("topic isn't on GitHub yet. This publishes its 1 commit to o/r first.")
+    );
+    assert_eq!(published(found).address, "git@github-work:o/r");
+    fixture.git(&["checkout", "main"]);
+    commit(&fixture.work, "ahead");
+    fixture.assert_kept("main", "it is the branch work lands on");
+
+    // An alias it only pushes to may be any host.
+    let preview = PushPreview {
+        address: Some("git@github-work:o/r".into()),
+        elsewhere: true,
+        branch: RemoteBranch::Absent,
+        unpushed_submodules: Vec::new(),
+    };
+    fixture.git(&["checkout", "topic"]);
+    assert_eq!(
+        fixture
+            .read_as("topic", false, Some(&preview))
+            .line
+            .as_deref(),
+        Some("This doesn't publish topic: origin isn't on github.com.")
+    );
 }
 
 #[test]
@@ -308,7 +394,7 @@ fn another_branch_s_commits_that_go_along_are_said() {
     ]);
     let line = |commits: &str| {
         Some(format!(
-            "topic isn't on GitHub yet. This publishes its {commits} to origin first. That \
+            "topic isn't on GitHub yet. This publishes its {commits} to o/r first. That \
              includes commits from feature-a that aren't on GitHub."
         ))
     };
@@ -332,7 +418,7 @@ fn another_branch_s_commits_that_go_along_are_said() {
     assert_eq!(found.base, "feature-a");
     assert_eq!(
         found.line.as_deref(),
-        Some("topic isn't on GitHub yet. This publishes its 1 commit to origin first.")
+        Some("topic isn't on GitHub yet. This publishes its 1 commit to o/r first.")
     );
 }
 
@@ -375,7 +461,7 @@ fn commits_github_has_and_this_checkout_lacks_are_said() {
     fixture.git(&["commit", "--amend", "-m", "amended"]);
     fixture.assert_kept(
         "topic",
-        "origin has commits of it that aren't here, and the pull request is made from those. To \
+        "o/r has commits of it that aren't here, and the pull request is made from those. To \
          send yours, pull in Changes first",
     );
 }
@@ -406,14 +492,14 @@ fn a_remote_that_can_t_be_published_to_is_said() {
 #[test]
 fn a_worktree_that_isn_t_on_the_branch_publishes_nothing() {
     let fixture = Fixture::topic(&["one", "two"]);
-    fixture.git(&[
-        "-c",
-        "sequence.editor=sed -i -e 1s/^pick/edit/",
-        "rebase",
-        "--quiet",
-        "-i",
-        "HEAD~2",
-    ]);
+    let service = service();
+    // The variable comes before `sequence.editor`, so it is what is set.
+    let rebase = service
+        .git_read(&fixture.work, ["rebase", "--quiet", "-i", "HEAD~2"])
+        .env("GIT_SEQUENCE_EDITOR", "sed -i -e 1s/^pick/edit/");
+    service
+        .run_checked(&rebase, &CancellationToken::new())
+        .unwrap();
     fixture.assert_kept("topic", "a rebase is under way. Finish it first");
     fixture.git(&["rebase", "--abort"]);
     fixture.git(&["checkout", "main"]);
@@ -492,7 +578,7 @@ fn a_branch_someone_else_published_meanwhile_is_not_replaced() {
     assert_eq!(fixture.published("refs/heads/topic"), theirs);
     fixture.assert_kept(
         "topic",
-        "origin has commits of it that aren't here, and the pull request is made from those. To \
+        "o/r has commits of it that aren't here, and the pull request is made from those. To \
          send yours, pull in Changes first",
     );
 }

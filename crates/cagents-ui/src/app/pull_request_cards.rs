@@ -730,44 +730,43 @@ impl Cagents {
         };
         self.pull_request_sending(&dialog);
         let push = dialog.push().cloned();
+        let check = dialog.check();
+        let publishes = push.is_some();
         let branch = dialog.branch.clone();
         self.report_notice(TransientNotice::progress(
             Raised::Asked,
             NoticeKey::PullRequestCreate(dialog.project_id, dialog.worktree.clone()),
-            if push.is_some() {
+            if publishes {
                 format!("Publishing {branch}, then creating the pull request…")
             } else {
                 "Creating the pull request…".to_owned()
             },
         ));
         let creation = cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                // Without its new commits, GitHub would make it from old ones.
-                if let Some(push) = push {
-                    cagents_source_control::publish_branch(
-                        push,
-                        &CancellationToken::default(),
-                        pull_request_branch::ask_checkout,
-                    )
-                    .map_err(|why| PullRequestNotSent::NotPublished {
-                        branch,
-                        why,
-                        device: crate::device::selected().map(|device| device.name.clone()),
-                    })?;
-                }
-                match device_request {
-                    Some(device_request) => device_github::create_on_device(device_request),
-                    // gh never ran: every failure after it starts is an outcome.
-                    None => GitHubService::system("gh")
-                        .create(&request, &CancellationToken::default())
-                        .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
-                }
-            })
-            .await;
-            let result = joined_creation(result);
+            // Without its new commits, GitHub would make it from old ones.
+            let ready = match (push, check) {
+                (Some(push), _) => pull_request_branch::publish(push, branch).await,
+                (None, Some(check)) => check.run().await,
+                (None, None) => Ok(()),
+            };
+            let published = publishes && ready.is_ok();
+            let result = match ready {
+                Ok(()) => joined_creation(
+                    tokio::task::spawn_blocking(move || match device_request {
+                        Some(device_request) => device_github::create_on_device(device_request),
+                        // gh never ran: every failure after it starts is an outcome.
+                        None => GitHubService::system("gh")
+                            .create(&request, &CancellationToken::default())
+                            .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
+                    })
+                    .await,
+                ),
+                Err(not_sent) => Err(not_sent),
+            };
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
                 generation,
+                published,
                 result,
             }
         });
@@ -864,7 +863,14 @@ pub enum PullRequestNotSent {
         why: NotPublished,
         device: Option<String>,
     },
+    /// Its branch would send something the dialog didn't show.
+    BranchChanged { branch: String },
+    /// Its branch couldn't be read again, so it may.
+    BranchUnread { branch: String, cause: String },
 }
+
+/// How a notice begins when it says no more of why there is no pull request.
+const NOT_CREATED: &str = "Couldn't create the pull request. ";
 
 impl PullRequestNotSent {
     /// What happened and what to do, with what refused it beneath. The
@@ -873,7 +879,7 @@ impl PullRequestNotSent {
         match self {
             Self::Refused(cause) => TransientNotice::failure(
                 Raised::Asked,
-                "Couldn't create the pull request. Your title and description are kept, so you can try again.",
+                format!("{NOT_CREATED}Your title and description are kept, so you can try again."),
                 cause,
             ),
             Self::DeviceOutdated(device) => {
@@ -940,6 +946,19 @@ impl PullRequestNotSent {
                 ),
                 cause,
             ),
+            Self::BranchChanged { branch } => TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "{branch} has changed since this was shown, so no pull request was created. Your title and description are kept, so check what this sends and try again."
+                ),
+            ),
+            Self::BranchUnread { branch, cause } => TransientNotice::failure(
+                Raised::Asked,
+                format!(
+                    "Couldn't check {branch} for new commits, so no pull request was created. Your title and description are kept, so you can try again."
+                ),
+                cause,
+            ),
         }
     }
 }
@@ -977,6 +996,37 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
     } else {
         PullRequestNotSent::Refused(failure.to_string()).notice()
     }
+}
+
+/// [`not_created_notice`] once `branch` was published for the pull request.
+/// GitHub can take a moment to find a branch it was just sent.
+pub(super) fn published_not_created_notice(
+    branch: &str,
+    failure: &crate::process::ProcessFailure,
+) -> TransientNotice {
+    use crate::github::CreationRefusal;
+    let notice = if CreationRefusal::of(failure) == Some(CreationRefusal::HeadMissing) {
+        TransientNotice::failure(
+            Raised::Asked,
+            "GitHub didn't find the branch yet. Wait a moment, then try again.",
+            failure,
+        )
+    } else {
+        not_created_notice(failure)
+    };
+    though_published(branch, notice)
+}
+
+/// `notice`, of why there is no pull request, once `branch` was published for
+/// it.
+pub(super) fn though_published(branch: &str, mut notice: TransientNotice) -> TransientNotice {
+    let why = notice
+        .message
+        .strip_prefix(NOT_CREATED)
+        .unwrap_or(&notice.message);
+    notice.message =
+        format!("{branch} is on GitHub now, but the pull request wasn't created. {why}");
+    notice
 }
 
 /// The creator's result once its worker is joined. A worker that panicked

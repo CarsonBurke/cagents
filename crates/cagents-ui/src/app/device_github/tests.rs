@@ -727,6 +727,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     drop(device.app.update(Message::PullRequestCreated {
         dialog: Box::new(submitted),
         generation,
+        published: false,
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));
     let restored = device.app.dialogs.pull_request.as_ref().expect("restored");

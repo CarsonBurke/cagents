@@ -2,7 +2,7 @@
 //! would be sent to GitHub first, and what can be filled in from it.
 
 use super::*;
-use cagents_source_control::{BranchPush, PullRequestBranch, Sends};
+use cagents_source_control::{BranchPush, NotPublished, PullRequestBranch, Sends};
 
 /// How long a checkout may take to say what its branch would send.
 const BRANCH_READ: Duration = Duration::from_secs(20);
@@ -15,6 +15,19 @@ pub(super) struct BranchState {
     pub(super) gone: bool,
     pub(super) filled: Filled,
     pub(super) read: BranchRead,
+}
+
+/// A branch with nothing to send first, to be read again before the pull
+/// request is made from what GitHub has.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BranchCheck {
+    worktree: PathBuf,
+    name: String,
+    repository: GitHubRepoKey,
+    gone: bool,
+    /// What the dialog showed.
+    sends: Sends,
+    line: Option<String>,
 }
 
 /// What was last put in each field for the person, and `None` for one they
@@ -35,22 +48,20 @@ pub(super) enum BranchRead {
 }
 
 impl BranchState {
-    /// Before the first read of `dialog`'s branch; `None` for a dialog that
-    /// has no checkout on one.
+    /// Before the first read of `dialog`'s branch, and before what the person
+    /// wrote is put back; `None` for a dialog that has no checkout on one.
     pub(super) fn of(dialog: &PullRequestDialog) -> Option<Box<Self>> {
         if dialog.worktree.is_none() || dialog.branch.is_empty() {
             return None;
         }
-        // What was put back is the person's, also where they left it empty.
-        let theirs = dialog.edited;
         Some(Box::new(Self {
             read_id: 0,
             gone: false,
             filled: Filled {
                 head: Some(dialog.branch.clone()),
-                base: (!theirs || dialog.base.trim().is_empty()).then(|| dialog.base.clone()),
-                title: (!theirs).then(String::new),
-                body: (!theirs).then(String::new),
+                base: Some(dialog.base.clone()),
+                title: Some(String::new()),
+                body: Some(String::new()),
             },
             read: BranchRead::Reading,
         }))
@@ -67,6 +78,12 @@ fn fill_field(field: &mut String, filled: &mut Option<String>, new: String) {
     }
 }
 
+/// Whether `body` is still what was put in it. An editor may give its text
+/// back otherwise than it was put in.
+pub(super) fn untouched(body: &PullRequestDescription, filled: Option<&str>) -> bool {
+    filled.is_some_and(|filled| *body == PullRequestDescription::from(filled))
+}
+
 impl PullRequestDialog {
     /// What Create sends first. A head the person typed is used as written.
     pub(super) fn push(&self) -> Option<&BranchPush> {
@@ -74,6 +91,23 @@ impl PullRequestDialog {
             Sends::Publish(push) | Sends::More(push) => Some(push),
             Sends::Nothing | Sends::Blocked => None,
         }
+    }
+
+    /// What Create reads again first, as it sends nothing: a commit made since
+    /// would be left out without a word.
+    pub(super) fn check(&self) -> Option<BranchCheck> {
+        let read = self.read_of_head()?;
+        if self.push().is_some() {
+            return None;
+        }
+        Some(BranchCheck {
+            worktree: self.worktree.clone()?,
+            name: self.branch.clone(),
+            repository: self.repository.clone(),
+            gone: self.reading.as_ref()?.gone,
+            sends: read.sends.clone(),
+            line: read.line.clone(),
+        })
     }
 
     /// What was read of the branch, while the head is that branch.
@@ -121,6 +155,9 @@ impl PullRequestDialog {
                 if read.sends == Sends::Blocked && !self.held() {
                     return None;
                 }
+                if read.uncounted.is_some() && self.base.trim() != read.base {
+                    return read.uncounted.clone();
+                }
                 read.line.clone()
             }
             BranchRead::Failed => (self.head.trim() == self.branch).then(|| {
@@ -150,12 +187,7 @@ impl PullRequestDialog {
         let body = std::mem::take(&mut read.body);
         let mut described = false;
         if !dictating {
-            // An editor may give its text back otherwise than it was put in.
-            let untouched = filled
-                .body
-                .as_deref()
-                .is_some_and(|ours| self.body == PullRequestDescription::from(ours));
-            if !untouched {
+            if !untouched(&self.body, filled.body.as_deref()) {
                 filled.body = None;
             } else if !body.is_empty() && filled.body.as_ref() != Some(&body) {
                 self.body = body.as_str().into();
@@ -171,16 +203,94 @@ impl PullRequestDialog {
     /// Returns false where that is nothing the next read could help with:
     /// the branch wasn't to be published, or the head is another one.
     pub(super) fn lost_branch(&mut self) -> bool {
-        let known = self.read_of_head().is_some_and(|read| match read.sends {
-            Sends::Publish(_) | Sends::More(_) => true,
-            Sends::Nothing => read.line.is_none(),
-            Sends::Blocked => false,
-        });
+        let known = self
+            .read_of_head()
+            .is_some_and(|read| read.sends == Sends::Nothing && read.line.is_none());
         if known && let Some(state) = &mut self.reading {
             state.gone = true;
         }
         known
     }
+
+    /// Notes that GitHub has the branch now, as it was just pushed there.
+    pub(super) fn found_branch(&mut self) {
+        if let Some(state) = &mut self.reading {
+            state.gone = false;
+        }
+    }
+}
+
+impl BranchCheck {
+    /// Reads the branch again; `Err` where that shows anything the dialog
+    /// didn't.
+    pub(super) async fn run(self) -> Result<(), PullRequestNotSent> {
+        let now = read_branch(
+            self.worktree.clone(),
+            self.name.clone(),
+            self.repository.clone(),
+            self.gone,
+        )
+        .await;
+        self.compare(now)
+    }
+
+    fn compare(self, now: Result<PullRequestBranch, String>) -> Result<(), PullRequestNotSent> {
+        let branch = self.name;
+        match now {
+            Ok(now) if now.sends == Sends::Nothing && now.line.is_none() => Ok(()),
+            Ok(now) if now.sends == self.sends && now.line == self.line => Ok(()),
+            Ok(_) => Err(PullRequestNotSent::BranchChanged { branch }),
+            Err(cause) => Err(PullRequestNotSent::BranchUnread { branch, cause }),
+        }
+    }
+}
+
+/// Reads what `name`, checked out in `worktree`, would send, where that is.
+async fn read_branch(
+    worktree: PathBuf,
+    name: String,
+    repository: GitHubRepoKey,
+    gone: bool,
+) -> Result<PullRequestBranch, String> {
+    let cancellation = CancellationToken::new();
+    let stopped = cancellation.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        cagents_source_control::read_pull_request_branch(
+            worktree,
+            &name,
+            &repository,
+            gone,
+            &stopped,
+            ask_checkout,
+        )
+    });
+    match tokio::time::timeout(BRANCH_READ, read).await {
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            cancellation.cancel();
+            Err("it took too long".into())
+        }
+    }
+}
+
+/// Pushes `branch` as the dialog showed it.
+pub(super) async fn publish(push: BranchPush, branch: String) -> Result<(), PullRequestNotSent> {
+    let pushed = tokio::task::spawn_blocking(move || {
+        cagents_source_control::publish_branch(push, &CancellationToken::default(), ask_checkout)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(NotPublished::Unknown {
+            cause: error.to_string(),
+            timed_out: false,
+        })
+    });
+    pushed.map_err(|why| PullRequestNotSent::NotPublished {
+        branch,
+        why,
+        device: crate::device::selected().map(|device| device.name.clone()),
+    })
 }
 
 impl Cagents {
@@ -199,27 +309,11 @@ impl Cagents {
         let gone = state.gone;
         let (name, repository) = (dialog.branch.clone(), dialog.repository.clone());
         cosmic::task::future(async move {
-            let cancellation = CancellationToken::new();
-            let stopped = cancellation.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                cagents_source_control::read_pull_request_branch(
-                    worktree,
-                    &name,
-                    &repository,
-                    gone,
-                    &stopped,
-                    ask_checkout,
-                )
-            });
-            let result = match tokio::time::timeout(BRANCH_READ, read).await {
-                Ok(Ok(read)) => read.map(Box::new),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => {
-                    cancellation.cancel();
-                    Err("it took too long".into())
-                }
-            };
-            Message::PullRequestBranchRead { read_id, result }
+            let result = read_branch(worktree, name, repository, gone).await;
+            Message::PullRequestBranchRead {
+                read_id,
+                result: result.map(Box::new),
+            }
         })
     }
 
@@ -259,7 +353,7 @@ impl Cagents {
 
 /// Answers where the dialog's worktree is. Nobody can cancel this, so a hook
 /// here has the usual time limit.
-pub(super) fn ask_checkout(
+fn ask_checkout(
     request: RepositoryRequest,
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {

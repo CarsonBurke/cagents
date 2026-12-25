@@ -6,7 +6,6 @@ use crate::app::tests::{
 };
 use crate::process::ProcessFailure;
 use crate::repository::{MutationFailure, Oid, PushTarget, ValidatedBranchName};
-use cagents_source_control::NotPublished;
 
 /// A dialog as it opens on a worktree whose branch is `topic`.
 fn blank() -> PullRequestDialog {
@@ -55,6 +54,7 @@ fn found(sends: Sends, line: Option<&str>) -> PullRequestBranch {
         body: "- First\n- Second".into(),
         sends,
         line: line.map(str::to_owned),
+        uncounted: None,
     }
 }
 
@@ -242,15 +242,178 @@ fn a_read_fills_only_what_the_person_has_not_written() {
 }
 
 #[test]
-fn a_dialog_put_back_keeps_what_was_left_empty() {
+fn a_dialog_put_back_keeps_what_was_written_and_fills_the_rest() {
     let (mut app, dialog) = opened();
     title(&mut app, "Mine");
     drop(app.update(Message::CancelDialog));
     drop(app.open_pull_request_dialog(dialog));
     answer(&mut app, Ok(found(Sends::Publish(push()), None)));
     assert_eq!(open(&app).title, "Mine");
-    assert_eq!(open(&app).body, "".into());
+    assert_eq!(open(&app).body, "- First\n- Second".into());
     assert_eq!(open(&app).base, "main", "it was never written");
+}
+
+/// What a press sends is saved until GitHub answers, but what cagents wrote
+/// isn't the person's for that.
+#[test]
+fn what_was_filled_in_is_filled_anew_after_a_failed_press() {
+    let newer = || PullRequestBranch {
+        base: "develop".into(),
+        title: "Second".into(),
+        body: "- Third".into(),
+        ..found(Sends::Publish(push()), None)
+    };
+    let fields = |app: &Cagents| {
+        let dialog = open(app);
+        (
+            dialog.base.clone(),
+            dialog.title.clone(),
+            dialog.body.0.text().trim_end().to_owned(),
+        )
+    };
+    let (mut app, blank) = opened();
+    answer(&mut app, Ok(found(Sends::Publish(push()), None)));
+    let sent = open(&app).clone();
+    drop(app.update(Message::SubmitPullRequest));
+    // Whatever becomes of cagents now, it asks before a second one.
+    assert!(app.unsent_text().pull_requests[0].sent);
+    let refused = pull_request_completion(&app, &sent, Err(moved()));
+    drop(app.update(refused));
+    assert!(app.unsent_text().is_empty());
+    drop(app.update(Message::CancelDialog));
+    drop(app.open_pull_request_dialog(blank.clone()));
+    assert_eq!(open(&app).retry_confirmation, None);
+    answer(&mut app, Ok(newer()));
+    assert_eq!(
+        fields(&app),
+        ("develop".into(), "Second".into(), "- Third".into())
+    );
+
+    // A base alone is the person's too, also where it is what opens there.
+    drop(app.update(Message::PullRequestBaseChanged("release".into())));
+    let sent = open(&app).clone();
+    drop(app.update(Message::SubmitPullRequest));
+    let refused = pull_request_completion(&app, &sent, Err(moved()));
+    drop(app.update(refused));
+    drop(app.update(Message::CancelDialog));
+    drop(app.open_pull_request_dialog(PullRequestDialog {
+        base: "release".into(),
+        ..blank
+    }));
+    answer(&mut app, Ok(found(Sends::Publish(push()), None)));
+    assert_eq!(
+        fields(&app),
+        ("release".into(), "First".into(), "- First\n- Second".into())
+    );
+}
+
+#[test]
+fn a_count_is_shown_only_for_the_base_it_was_made_for() {
+    let (mut app, _) = opened();
+    let read = PullRequestBranch {
+        uncounted: Some("This publishes it.".into()),
+        ..found(
+            Sends::Publish(push()),
+            Some("This publishes its 3 commits."),
+        )
+    };
+    answer(&mut app, Ok(read));
+    let line = |app: &Cagents| open(app).branch_line();
+    assert_eq!(line(&app).as_deref(), Some("This publishes its 3 commits."));
+    drop(app.update(Message::PullRequestBaseChanged("release".into())));
+    assert_eq!(line(&app).as_deref(), Some("This publishes it."));
+    assert_eq!(open(&app).create_label(), "Publish and create");
+    drop(app.update(Message::PullRequestBaseChanged("main".into())));
+    assert_eq!(line(&app).as_deref(), Some("This publishes its 3 commits."));
+}
+
+#[test]
+fn a_branch_with_nothing_to_send_is_read_again_before_it_is_used() {
+    let (mut app, _) = opened();
+    assert_eq!(open(&app).check(), None, "it is still being read");
+    answer(&mut app, Ok(found(Sends::Publish(push()), None)));
+    assert_eq!(open(&app).check(), None, "the push looks for itself");
+
+    let kept = Some("This doesn't publish topic.");
+    let changed = || {
+        Err(PullRequestNotSent::BranchChanged {
+            branch: "topic".into(),
+        })
+    };
+    for (shown, now, result) in [
+        (None, found(Sends::Nothing, None), Ok(())),
+        (None, found(Sends::More(push()), kept), changed()),
+        (None, found(Sends::Nothing, kept), changed()),
+        (kept, found(Sends::Nothing, kept), Ok(())),
+        (kept, found(Sends::Nothing, None), Ok(())),
+        (kept, found(Sends::Publish(push()), None), changed()),
+    ] {
+        let (mut app, _) = opened();
+        answer(&mut app, Ok(found(Sends::Nothing, shown)));
+        let check = open(&app).check().expect("a check");
+        assert_eq!(check.compare(Ok(now)), result);
+    }
+
+    let (mut app, _) = opened();
+    answer(&mut app, Ok(found(Sends::Nothing, None)));
+    let unread = open(&app).check().unwrap().compare(Err("gone".into()));
+    assert_eq!(
+        unread,
+        Err(PullRequestNotSent::BranchUnread {
+            branch: "topic".into(),
+            cause: "gone".into(),
+        })
+    );
+    drop(app.update(Message::PullRequestHeadChanged("other".into())));
+    assert_eq!(open(&app).check(), None, "what is read isn't about it");
+}
+
+/// `dialog`'s current submission failing after its branch was pushed.
+fn published(app: &mut Cagents, result: Result<PullRequestCreationOutcome, PullRequestNotSent>) {
+    let mut sent = open(app).clone();
+    sent.reading.as_mut().unwrap().gone = true;
+    drop(app.update(Message::SubmitPullRequest));
+    let failed = Message::PullRequestCreated {
+        dialog: Box::new(sent),
+        generation: app.dialogs.pull_request_generation,
+        published: true,
+        result,
+    };
+    drop(app.update(failed));
+}
+
+#[test]
+fn a_branch_that_was_published_is_said_to_be_when_creating_fails() {
+    let failure = || pull_request_test_failure(1);
+    let created = "topic is on GitHub now, but the pull request wasn't created. ";
+    for (result, message) in [
+        (
+            head_missing(),
+            format!("{created}GitHub didn't find the branch yet. Wait a moment, then try again."),
+        ),
+        (
+            Ok(PullRequestCreationOutcome::NotCreated { failure: failure() }),
+            format!("{created}Your title and description are kept, so you can try again."),
+        ),
+        (
+            Err(PullRequestNotSent::Refused("rate limited".into())),
+            format!("{created}Your title and description are kept, so you can try again."),
+        ),
+        (
+            Ok(PullRequestCreationOutcome::OutcomeUnknown { failure: failure() }),
+            "topic is on GitHub now. GitHub may or may not have created the pull request. Check \
+             GitHub before creating it again, so it isn't created twice."
+                .to_owned(),
+        ),
+    ] {
+        let (mut app, _) = opened();
+        answer(&mut app, Ok(found(Sends::Publish(push()), None)));
+        published(&mut app, result);
+        assert_eq!(told(&app), (message, false));
+        let state = open(&app).reading.as_ref().unwrap();
+        assert!(!state.gone, "it isn't denied by the next read");
+        assert_eq!(state.read, BranchRead::Reading);
+    }
 }
 
 #[test]
@@ -335,7 +498,7 @@ fn moved() -> PullRequestNotSent {
 }
 
 #[test]
-fn every_way_a_push_fails_says_what_became_of_it() {
+fn everything_that_stops_it_before_github_is_said() {
     let unknown = |timed_out: bool, device: Option<&str>| PullRequestNotSent::NotPublished {
         branch: "topic".into(),
         why: NotPublished::Unknown {
@@ -352,6 +515,13 @@ fn every_way_a_push_fails_says_what_became_of_it() {
         device: None,
     };
     for (not_sent, message) in [
+        (
+            PullRequestNotSent::BranchChanged {
+                branch: "topic".into(),
+            },
+            "topic has changed since this was shown, so no pull request was created. Your title \
+             and description are kept, so check what this sends and try again.",
+        ),
         (
             moved(),
             "topic has other commits than the ones shown. Nothing was published. Your title and \

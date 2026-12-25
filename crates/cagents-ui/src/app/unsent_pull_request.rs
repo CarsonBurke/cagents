@@ -13,35 +13,65 @@ impl PullRequestDialog {
             && self.branch == unsent.branch
     }
 
+    /// What the person wrote here. What was filled in from the branch, and
+    /// that they left as it was, is empty: it is filled in anew next time.
     fn unsent(&self, sent: bool) -> UnsentPullRequest {
+        let filled = self.reading.as_ref().map(|state| &state.filled);
+        let written = |field: &String, ours: Option<&String>| {
+            if ours == Some(field) {
+                String::new()
+            } else {
+                field.clone()
+            }
+        };
+        let body = filled.and_then(|filled| filled.body.as_deref());
         UnsentPullRequest {
             project: self.project_id,
             worktree: self.worktree.clone(),
             branch: self.branch.clone(),
-            base: self.base.clone(),
-            head: self.head.clone(),
-            title: self.title.clone(),
-            body: self.body.0.text(),
+            base: written(&self.base, filled.and_then(|filled| filled.base.as_ref())),
+            head: written(&self.head, filled.and_then(|filled| filled.head.as_ref())),
+            title: written(&self.title, filled.and_then(|filled| filled.title.as_ref())),
+            body: if pull_request_branch::untouched(&self.body, body) {
+                String::new()
+            } else {
+                self.body.0.text()
+            },
             draft: self.draft,
             candidate: self.candidate,
             sent,
         }
     }
 
+    /// Whether `unsent`, written for this dialog, holds anything to keep. A
+    /// dialog without a branch to read always has a head, and maybe a base,
+    /// that the person didn't write.
+    fn wrote(&self, unsent: &UnsentPullRequest) -> bool {
+        let written = |field: &str| !field.trim().is_empty();
+        written(&unsent.title)
+            || written(&unsent.body)
+            || (self.reading.is_some()
+                && (unsent.draft || written(&unsent.base) || written(&unsent.head)))
+    }
+
     fn put_back(&mut self, unsent: UnsentPullRequest) {
         // A branch that wasn't known yet when it was written may be now.
         if !unsent.base.trim().is_empty() {
             self.base = unsent.base;
+            if let Some(state) = &mut self.reading {
+                state.filled.base = None;
+            }
         }
         if !unsent.head.trim().is_empty() {
             self.head = unsent.head;
         }
+        // Neither was written where cagents or GitHub went before the answer.
+        self.edited = !unsent.title.is_empty() || !unsent.body.is_empty();
         self.title = unsent.title;
         self.body = unsent.body.into();
         self.draft = unsent.draft;
         self.candidate = unsent.candidate;
         self.retry_confirmation = unsent.sent.then_some(false);
-        self.edited = true;
     }
 }
 
@@ -52,11 +82,11 @@ impl Cagents {
         &mut self,
         mut dialog: PullRequestDialog,
     ) -> Task<Message> {
+        dialog.reading = pull_request_branch::BranchState::of(&dialog);
         let unsent = &self.dialogs.unsent_pull_requests;
         if let Some(unsent) = unsent.iter().find(|unsent| dialog.takes_back(unsent)) {
             dialog.put_back(unsent.clone());
         }
-        dialog.reading = pull_request_branch::BranchState::of(&dialog);
         self.dialogs.pull_request_generation = self.dialogs.pull_request_generation.wrapping_add(1);
         self.dialogs.pull_request = Some(dialog);
         let focus =
@@ -71,11 +101,12 @@ impl Cagents {
         };
         dialog.edited = true;
         let sent = dialog.retry_confirmation.is_some();
-        let written = !dialog.title.trim().is_empty() || !dialog.body.0.text().trim().is_empty();
         let dialog = dialog.clone();
+        let unsent = dialog.unsent(sent);
         self.forget_pull_request(&dialog);
-        if written {
-            self.keep_pull_request(&dialog, sent);
+        // One that may exist asks to check GitHub first, whatever it says.
+        if sent || dialog.wrote(&unsent) {
+            self.keep_pull_request(unsent);
         }
         self.save_unsent_text_soon()
     }
@@ -84,7 +115,7 @@ impl Cagents {
     /// GitHub answers, it comes back asking to check GitHub first.
     pub(super) fn pull_request_sending(&mut self, dialog: &PullRequestDialog) {
         self.forget_pull_request(dialog);
-        self.keep_pull_request(dialog, true);
+        self.keep_pull_request(dialog.unsent(true));
         self.persist();
     }
 
@@ -125,6 +156,9 @@ impl Cagents {
                 unsent.sent = unknown;
             }
         }
+        self.dialogs
+            .unsent_pull_requests
+            .retain(|unsent| unsent.sent || !dialog.takes_back(unsent) || dialog.wrote(unsent));
         if let Some(open) = &mut self.dialogs.pull_request
             && dialog.takes_back(&open.unsent(unknown))
         {
@@ -139,14 +173,14 @@ impl Cagents {
             .retain(|unsent| !dialog.takes_back(unsent));
     }
 
-    fn keep_pull_request(&mut self, dialog: &PullRequestDialog, sent: bool) {
+    fn keep_pull_request(&mut self, unsent: UnsentPullRequest) {
         // JSON, which keeps them, can't name any other path.
-        if dialog
+        if unsent
             .worktree
             .as_deref()
             .is_none_or(|path| path.to_str().is_some())
         {
-            self.dialogs.unsent_pull_requests.push(dialog.unsent(sent));
+            self.dialogs.unsent_pull_requests.push(unsent);
         }
     }
 }

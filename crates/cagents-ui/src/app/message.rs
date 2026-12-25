@@ -783,6 +783,8 @@ pub enum Message {
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         generation: u64,
+        /// Whether its branch was pushed for it first.
+        published: bool,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     /// Opens the page of a pull request that was just created, once no dialog
