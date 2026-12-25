@@ -3,29 +3,34 @@
 //! Git makes `NAME.lock` beside a file it is about to replace and removes it
 //! when done. A computer that stops in between keeps the lock, and Git then
 //! refuses every push, fetch or commit that needs the file until someone
-//! deletes it by hand. Only what was in the middle of being written is in a
-//! lock file: the file it stands beside still has its last whole contents.
+//! deletes it by hand, or skips automatic maintenance for good when an empty
+//! `objects/maintenance.lock` stays behind. Only what was in the middle of
+//! being written is in a lock file: the file it stands beside still has its
+//! last whole contents.
 //!
 //! Two locks are proven to have no owner. One made before the computer started,
-//! since no process outlives that, if it is on a disk of this computer: on a
+//! since no process outlives that, if it is on a disk of this computer, no
+//! process holds it, and it is still the same file right before removal: on a
 //! network disk it can be another computer's, and stays. And one that [this
 //! program made](git_lock), once nobody holds it: that is looked for on every
 //! scan, as the app or the daemon can be killed at any time. A lock that is
 //! merely old stays, as `git commit` holds one for as long as its editor is
 //! open.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs, io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
     fs_safety::{self, FileRevision, Root},
-    git_lock, project_location,
+    git_lock,
+    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    project_location,
 };
 
 /// How long before the computer started a lock has to have been made. It is
@@ -38,11 +43,18 @@ const MARGIN: Duration = Duration::from_secs(2);
 /// every branch was looked through, the next scan looks again.
 const AGAIN: Duration = Duration::from_secs(60);
 
+/// Git's automatic maintenance lock. Removed only when empty and proven dead;
+/// when the loose-object backlog is large, loose objects are packed without
+/// pruning unreachable commits before the lock is removed.
+const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
+
+/// Loose objects at or above which dead `objects/maintenance.lock` recovery
+/// packs objects without pruning before removing the lock. Git's default
+/// `gc.auto` threshold is 6,700 loose objects; packing from 2,000 keeps
+/// automatic maintenance from triggering a pruning pass right after unlock.
+const LARGE_LOOSE_OBJECT_BACKLOG: usize = 2_000;
+
 /// Locks on files that every worktree of a repository shares.
-///
-/// `objects/maintenance.lock` is not among them. Without it Git's automatic
-/// maintenance starts again, and that deletes commits no branch has held for
-/// two weeks. Someone who lost a branch in the crash may still want those.
 const SHARED: &[&str] = &[
     "config.lock",
     "packed-refs.lock",
@@ -67,17 +79,45 @@ const MOST_REFERENCES: usize = 50_000;
 struct Computer<'a> {
     started: SystemTime,
     processes: &'a Path,
+    local_disk: fn(&fs::File) -> io::Result<bool>,
+    backlog_threshold: usize,
+    #[cfg(test)]
+    before_verify: Option<&'a dyn Fn(&Path)>,
+}
+
+impl<'a> Computer<'a> {
+    fn real(started: SystemTime, processes: &'a Path) -> Self {
+        Self {
+            started,
+            processes,
+            local_disk: on_local_disk,
+            backlog_threshold: LARGE_LOOSE_OBJECT_BACKLOG,
+            #[cfg(test)]
+            before_verify: None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Held {
     /// The repositories whose locks were kept for a process that may hold them.
-    kept: Mutex<HashMap<PathBuf, Instant>>,
+    kept: Arc<Mutex<HashMap<PathBuf, Instant>>>,
     /// When the locks on single branches were last looked for.
     walked: Mutex<HashMap<PathBuf, Instant>>,
+    /// Common directories currently running a background non-pruning repack
+    /// before removing a dead `objects/maintenance.lock`.
+    repacking: Arc<Mutex<HashSet<PathBuf>>>,
+    cancellation: CancellationToken,
 }
 
 impl Held {
+    pub(super) fn with_cancellation(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            ..Self::default()
+        }
+    }
+
     /// Removes the locks in the repository of `checkout` that a killed cagents
     /// left, and those that were made before this computer started. Whatever
     /// cannot be proven stays, for Git to report. A scan that isn't the `first`
@@ -97,16 +137,69 @@ impl Held {
             .ok()
             .and_then(|uptime| SystemTime::now().checked_sub(uptime));
         let Some(started) = started else { return };
-        let computer = Computer {
-            started,
-            processes: Path::new("/proc"),
-        };
-        let kept = matches!(clear_on(&computer, checkout), Outcome::Held(_));
+        let processes = Path::new("/proc");
+        if !is_procfs(processes) {
+            tracing::warn!("Git lock files were kept: /proc is not procfs");
+            return;
+        }
+        let computer = Computer::real(started, processes);
+        let step = clear_step(&computer, checkout);
+        let kept = matches!(step.outcome, Outcome::Held(_));
         let mut held = held();
         if kept {
             held.insert(checkout.to_owned(), Instant::now());
         } else {
             held.remove(checkout);
+        }
+        drop(held);
+        if let Some(pending) = step.maintenance {
+            self.spawn_maintenance_repack(checkout.to_owned(), started, pending);
+        }
+    }
+
+    fn spawn_maintenance_repack(
+        &self,
+        checkout: PathBuf,
+        started: SystemTime,
+        pending: PendingMaintenance,
+    ) {
+        {
+            let mut repacking = self.repacking.lock().unwrap_or_else(|p| p.into_inner());
+            if !repacking.insert(pending.common.clone()) {
+                return;
+            }
+        }
+        let repacking = Arc::clone(&self.repacking);
+        let kept = Arc::clone(&self.kept);
+        let cancellation = self.cancellation.clone();
+        let common_for_err = pending.common.clone();
+        let spawn = std::thread::Builder::new()
+            .name("cagents-repack".to_owned())
+            .spawn(move || {
+                let _guard = RepackingGuard {
+                    repacking,
+                    common: pending.common.clone(),
+                };
+                let computer = Computer::real(started, Path::new("/proc"));
+                let outcome = finish_maintenance(&computer, &pending, |common| {
+                    pack_without_pruning(common, &cancellation)
+                });
+                if matches!(outcome, MaintenanceOutcome::Held(_)) {
+                    kept.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(checkout, Instant::now());
+                }
+            });
+        if let Err(error) = spawn {
+            self.repacking
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&common_for_err);
+            tracing::warn!(
+                repository = %common_for_err.display(),
+                %error,
+                "could not start background repack for a dead Git maintenance lock"
+            );
         }
     }
 
@@ -136,6 +229,20 @@ impl Held {
     }
 }
 
+struct RepackingGuard {
+    repacking: Arc<Mutex<HashSet<PathBuf>>>,
+    common: PathBuf,
+}
+
+impl Drop for RepackingGuard {
+    fn drop(&mut self) {
+        self.repacking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.common);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Removed(Vec<PathBuf>),
@@ -143,19 +250,77 @@ enum Outcome {
     Held(u32),
 }
 
+#[derive(Clone, Debug)]
+struct Candidate {
+    path: PathBuf,
+    revision: FileRevision,
+    identity: (u64, u64),
+    maintenance: bool,
+}
+
+struct PendingMaintenance {
+    common: PathBuf,
+    lock: Candidate,
+}
+
+struct ClearStep {
+    outcome: Outcome,
+    maintenance: Option<PendingMaintenance>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MaintenanceOutcome {
+    Removed,
+    Held(u32),
+    Kept,
+}
+
+#[cfg(test)]
 fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
-    let Some(common) = project_location::find_common_directory(checkout) else {
-        return Outcome::Removed(Vec::new());
+    let step = clear_step(computer, checkout);
+    match (step.outcome, step.maintenance) {
+        (Outcome::Removed(mut removed), Some(pending)) => {
+            if finish_maintenance(computer, &pending, |common| {
+                pack_without_pruning(common, &CancellationToken::new())
+            }) == MaintenanceOutcome::Removed
+            {
+                removed.push(pending.lock.path);
+            }
+            Outcome::Removed(removed)
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
+    let empty = || ClearStep {
+        outcome: Outcome::Removed(Vec::new()),
+        maintenance: None,
     };
-    let mut dead = candidates(&common)
+    let Some(common) = project_location::find_common_directory(checkout) else {
+        return empty();
+    };
+    let maintenance_path = common.join(MAINTENANCE_LOCK);
+    let dead = candidates(&common)
         .into_iter()
         .chain(on_branches(&common))
-        .filter(|path| {
-            fs::symlink_metadata(path).is_ok_and(|metadata| computer.made_before(&metadata))
+        .chain(maintenance_candidate(&common))
+        .filter_map(|path| {
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            let maintenance = path == maintenance_path;
+            if !computer.made_before(&metadata) || (maintenance && metadata.len() != 0) {
+                return None;
+            }
+            Some(Candidate {
+                path,
+                revision: FileRevision::from_metadata(&metadata),
+                identity: (metadata.dev(), metadata.ino()),
+                maintenance,
+            })
         })
         .collect::<Vec<_>>();
     if dead.is_empty() {
-        return Outcome::Removed(dead);
+        return empty();
     }
     // The clock may have been set far ahead since the computer started, as
     // when it started without knowing the time. A lock made in between then
@@ -168,24 +333,204 @@ fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
                 pid,
                 "Git lock files from before the computer started were kept: a process may hold them"
             );
-            return Outcome::Held(pid);
+            return ClearStep {
+                outcome: Outcome::Held(pid),
+                maintenance: None,
+            };
         }
         Err(error) => {
-            tracing::warn!(repository = %common.display(), %error, "Git lock files were kept: the running processes cannot be read");
-            return Outcome::Removed(Vec::new());
+            tracing::warn!(
+                repository = %common.display(),
+                %error,
+                "Git lock files were kept: the running processes cannot be read"
+            );
+            return empty();
         }
     }
-    dead.retain(|path| match remove(computer, path) {
-        Ok(()) => {
-            tracing::info!(path = %path.display(), "removed a Git lock file from before the computer started");
-            true
+    let mut removed = Vec::new();
+    let mut pending_maintenance = None;
+    for candidate in dead {
+        if candidate.maintenance
+            && has_large_loose_object_backlog(&common, computer.backlog_threshold)
+        {
+            match verify_candidate(computer, &candidate) {
+                Ok(_) => {
+                    pending_maintenance = Some(PendingMaintenance {
+                        common: common.clone(),
+                        lock: candidate,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %candidate.path.display(),
+                        %error,
+                        "a Git maintenance lock from before the computer started was kept"
+                    );
+                }
+            }
+            continue;
+        }
+        match remove(computer, &candidate) {
+            Ok(()) => {
+                tracing::info!(
+                    path = %candidate.path.display(),
+                    "removed a Git lock file from before the computer started"
+                );
+                removed.push(candidate.path);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %candidate.path.display(),
+                    %error,
+                    "a Git lock file from before the computer started was kept"
+                );
+            }
+        }
+    }
+    ClearStep {
+        outcome: Outcome::Removed(removed),
+        maintenance: pending_maintenance,
+    }
+}
+
+/// Packs loose objects without pruning unreachable commits while the dead
+/// `objects/maintenance.lock` still holds off Git's automatic maintenance, then
+/// re-verifies and removes the lock only once packing succeeds.
+fn finish_maintenance(
+    computer: &Computer<'_>,
+    pending: &PendingMaintenance,
+    pack: impl FnOnce(&Path) -> io::Result<()>,
+) -> MaintenanceOutcome {
+    if let Err(error) = pack(&pending.common) {
+        tracing::warn!(
+            repository = %pending.common.display(),
+            path = %pending.lock.path.display(),
+            %error,
+            "could not pack loose objects before removing a dead Git maintenance lock; lock was kept"
+        );
+        return MaintenanceOutcome::Kept;
+    }
+    match holder(
+        computer.processes,
+        &pending.common,
+        std::slice::from_ref(&pending.lock),
+    ) {
+        Ok(None) => {}
+        Ok(Some(pid)) => {
+            tracing::info!(
+                repository = %pending.common.display(),
+                pid,
+                "a Git maintenance lock from before the computer started was kept after packing: a process may hold it"
+            );
+            return MaintenanceOutcome::Held(pid);
         }
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "a Git lock file from before the computer started was kept");
-            false
+            tracing::warn!(
+                repository = %pending.common.display(),
+                %error,
+                "a Git maintenance lock was kept after packing: the running processes cannot be read"
+            );
+            return MaintenanceOutcome::Kept;
         }
-    });
-    Outcome::Removed(dead)
+    }
+    match remove(computer, &pending.lock) {
+        Ok(()) => {
+            tracing::info!(
+                path = %pending.lock.path.display(),
+                "packed loose objects without pruning and removed a dead Git maintenance lock"
+            );
+            MaintenanceOutcome::Removed
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %pending.lock.path.display(),
+                %error,
+                "a Git maintenance lock from before the computer started was kept after packing"
+            );
+            MaintenanceOutcome::Kept
+        }
+    }
+}
+
+/// Packs loose objects into a packfile while keeping unreachable objects so
+/// commits held only by a lost branch are not pruned when automatic maintenance
+/// resumes.
+fn pack_without_pruning(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
+    let mut command = CommandSpec::new("git")
+        .args([OsStr::new("-C"), common.as_os_str()])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "repack",
+            "-a",
+            "-d",
+            "-l",
+            "-k",
+            "-n",
+            "-q",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .without_timeout();
+    for variable in project_location::GIT_REPOSITORY_ENVIRONMENT {
+        command = command.env_remove(variable);
+    }
+    let output = SystemProcessExecutor
+        .execute(&command, cancellation)
+        .map_err(io::Error::other)?;
+    if output.success {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::other(format!(
+            "git repack failed: {}",
+            stderr.trim()
+        )))
+    }
+}
+
+/// Whether `common/objects` holds at least `threshold` loose objects.
+///
+/// Walks the two-hex-digit fanout directories (`00`..`ff`) and stops as soon
+/// as `threshold` is reached, so even a repository with hundreds of thousands
+/// of loose objects reads at most a few directories.
+fn has_large_loose_object_backlog(common: &Path, threshold: usize) -> bool {
+    if threshold == 0 {
+        return true;
+    }
+    let objects = common.join("objects");
+    if !fs::symlink_metadata(&objects).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    let mut count = 0usize;
+    for bucket in 0u8..=u8::MAX {
+        let dir = objects.join(format!("{bucket:02x}"));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            // SHA-1 loose objects have 38-char names; SHA-256 have 62-char names.
+            if matches!(bytes.len(), 38 | 62) && bytes.iter().all(u8::is_ascii_hexdigit) {
+                count += 1;
+                if count >= threshold {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl Computer<'_> {
@@ -195,19 +540,28 @@ impl Computer<'_> {
         let Some(limit) = self.started.checked_sub(MARGIN) else {
             return false;
         };
-        let before = |seconds: i64| {
-            u64::try_from(seconds)
-                .ok()
-                .and_then(|seconds| {
-                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
-                })
+        let before = |seconds: i64, nanos: i64| {
+            if seconds <= 0 {
+                return false;
+            }
+            let Ok(seconds) = u64::try_from(seconds) else {
+                return false;
+            };
+            let Ok(nanos) = u32::try_from(nanos) else {
+                return false;
+            };
+            if nanos >= 1_000_000_000 {
+                return false;
+            }
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::new(seconds, nanos))
                 .is_some_and(|at| at < limit)
         };
         metadata.is_file()
             && metadata.nlink() == 1
             && metadata.uid() == crate::daemon::current_uid()
-            && before(metadata.mtime())
-            && before(metadata.ctime())
+            && before(metadata.mtime(), metadata.mtime_nsec())
+            && before(metadata.ctime(), metadata.ctime_nsec())
     }
 }
 
@@ -232,6 +586,16 @@ fn candidates(common: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// `objects/maintenance.lock` when `objects` is a real directory (never a
+/// symlink) and the lock entry exists.
+fn maintenance_candidate(common: &Path) -> Option<PathBuf> {
+    if !fs::symlink_metadata(common.join("objects")).is_ok_and(|metadata| metadata.is_dir()) {
+        return None;
+    }
+    let path = common.join(MAINTENANCE_LOCK);
+    fs::symlink_metadata(&path).is_ok().then_some(path)
 }
 
 /// Every lock file on a single branch or another reference.
@@ -264,13 +628,18 @@ fn on_branches(common: &Path) -> Vec<PathBuf> {
     found
 }
 
+fn is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// A process that has one of `locks` open, or a Git command that may be
 /// working in the repository. Git closes a lock it has written and keeps it
 /// until it is done, so an open file alone is not enough to go by.
 ///
 /// Only this user's processes count: the locks are this user's, so nobody
 /// else's process made them.
-fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Option<u32>> {
+fn holder(processes: &Path, common: &Path, locks: &[Candidate]) -> io::Result<Option<u32>> {
+    let uid = crate::daemon::current_uid();
     for entry in fs::read_dir(processes)? {
         let entry = entry?;
         let Some(pid) = entry
@@ -282,32 +651,55 @@ fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Opti
         };
         let process = entry.path();
         // A process that has ended since holds nothing.
-        if !entry
-            .metadata()
-            .is_ok_and(|metadata| metadata.uid() == crate::daemon::current_uid())
-        {
-            continue;
+        match entry.metadata() {
+            Ok(metadata) if metadata.uid() == uid => {}
+            Ok(_) => continue,
+            Err(error) if is_gone(&error) => continue,
+            Err(_) => return Ok(Some(pid)),
         }
-        let Ok(name) = fs::read(process.join("comm")) else {
-            continue;
+        let name = match fs::read(process.join("comm")) {
+            Ok(name) => name,
+            Err(error) if is_gone(&error) => continue,
+            Err(_) => return Ok(Some(pid)),
         };
-        if is_git(&name) {
+        let git_process = is_git(&name);
+        if git_process {
             match fs::read_link(process.join("cwd")) {
                 Ok(directory) if !works_elsewhere(&directory, common) => return Ok(Some(pid)),
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if is_gone(&error) => continue,
                 Err(_) => return Ok(Some(pid)),
             }
         }
-        let Ok(descriptors) = fs::read_dir(process.join("fd")) else {
-            continue;
+        let descriptors = match fs::read_dir(process.join("fd")) {
+            Ok(descriptors) => descriptors,
+            Err(error) if is_gone(&error) => continue,
+            // Non-dumpable system daemons owned by this user (such as
+            // `(sd-pam)` or `sshd-session`) refuse `/proc/<pid>/fd`; a Git
+            // process with an unreadable descriptor table still fails closed.
+            Err(error) if !git_process && error.kind() == io::ErrorKind::PermissionDenied => {
+                continue;
+            }
+            Err(_) => return Ok(Some(pid)),
         };
-        if descriptors
-            .flatten()
-            .filter_map(|descriptor| fs::read_link(descriptor.path()).ok())
-            .any(|target| locks.contains(&target))
-        {
-            return Ok(Some(pid));
+        for descriptor in descriptors {
+            let descriptor = match descriptor {
+                Ok(descriptor) => descriptor,
+                Err(error) if is_gone(&error) => continue,
+                Err(_) => return Ok(Some(pid)),
+            };
+            let path = descriptor.path();
+            let same_inode = fs::metadata(&path).ok().is_some_and(|metadata| {
+                let id = (metadata.dev(), metadata.ino());
+                locks.iter().any(|lock| lock.identity == id)
+            });
+            if same_inode
+                || fs::read_link(&path)
+                    .ok()
+                    .is_some_and(|target| locks.iter().any(|lock| lock.path == target))
+            {
+                return Ok(Some(pid));
+            }
         }
     }
     Ok(None)
@@ -331,15 +723,29 @@ fn works_elsewhere(directory: &Path, common: &Path) -> bool {
             .is_some_and(|found| found.common != common)
 }
 
-/// Removes the lock at `path` if it is still one from before the start.
-fn remove(computer: &Computer<'_>, path: &Path) -> io::Result<()> {
+struct VerifiedLock {
+    parent: Root,
+    name: OsString,
+    /// Held open so the exclusive `flock` stays held until after `unlink_within`.
+    _file: fs::File,
+}
+
+/// Verifies every safety invariant on `candidate` right before removal (or
+/// before starting a non-pruning repack): pinned parent without symlink
+/// traversal, local disk, exclusive non-blocking flock, unchanged file
+/// identity, pre-boot timestamps, emptiness for `objects/maintenance.lock`,
+/// and current parent directory.
+fn verify_candidate(computer: &Computer<'_>, candidate: &Candidate) -> io::Result<VerifiedLock> {
     let changed = || io::Error::other("it changed while it was looked at");
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name().map(OsString::from)) else {
+    let (Some(parent), Some(name)) = (
+        candidate.path.parent(),
+        candidate.path.file_name().map(OsString::from),
+    ) else {
         return Err(changed());
     };
     let parent = Root::open(parent)?;
     let file = fs_safety::open_beneath(&parent, Path::new(&name)).map_err(io::Error::other)?;
-    if !on_local_disk(&file)? {
+    if !(computer.local_disk)(&file)? {
         return Err(io::Error::other(
             "it may be on another computer's disk, so that one may hold it",
         ));
@@ -351,23 +757,38 @@ fn remove(computer: &Computer<'_>, path: &Path) -> io::Result<()> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(test)]
+    if let Some(hook) = computer.before_verify {
+        hook(&candidate.path);
+    }
+    let opened = FileRevision::of(&file)?;
     let named = fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(io::Error::other)?;
-    if FileRevision::of(&file)? != FileRevision::from_metadata(&named)
+    if opened != candidate.revision
+        || opened != FileRevision::from_metadata(&named)
         || !computer.made_before(&named)
+        || (candidate.maintenance && named.len() != 0)
         || !parent.is_current()
     {
         return Err(changed());
     }
-    fs_safety::unlink_within(&parent, &name).map_err(io::Error::other)
+    Ok(VerifiedLock {
+        parent,
+        name,
+        _file: file,
+    })
+}
+
+/// Removes the lock `candidate` if it is still the same file from before the
+/// computer started.
+fn remove(computer: &Computer<'_>, candidate: &Candidate) -> io::Result<()> {
+    let verified = verify_candidate(computer, candidate)?;
+    fs_safety::unlink_within(&verified.parent, &verified.name).map_err(io::Error::other)
 }
 
 /// Whether `file` is on a file system of this computer. One not known to be is
 /// taken to be another's. A computer that serves its own disk to others can't
 /// tell that one of them holds a lock there.
 fn on_local_disk(file: &fs::File) -> io::Result<bool> {
-    const F2FS: u64 = 0xF2F5_2010;
-    const ZFS: u64 = 0x2FC1_2FC1;
-    const BCACHEFS: u64 = 0xCA45_1A4E;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: the descriptor is held open, and stats is writable.
     if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
@@ -375,7 +796,14 @@ fn on_local_disk(file: &fs::File) -> io::Result<bool> {
     }
     // SAFETY: fstatfs initialized the struct on success.
     let kind = unsafe { stats.assume_init() }.f_type as u64;
-    Ok([
+    Ok(is_local_filesystem_magic(kind))
+}
+
+fn is_local_filesystem_magic(magic: u64) -> bool {
+    const F2FS: u64 = 0xF2F5_2010;
+    const ZFS: u64 = 0x2FC1_2FC1;
+    const BCACHEFS: u64 = 0xCA45_1A4E;
+    [
         libc::BTRFS_SUPER_MAGIC as u64,
         libc::EXT4_SUPER_MAGIC as u64,
         libc::XFS_SUPER_MAGIC as u64,
@@ -384,7 +812,20 @@ fn on_local_disk(file: &fs::File) -> io::Result<bool> {
         ZFS,
         BCACHEFS,
     ]
-    .contains(&kind))
+    .contains(&magic)
+}
+
+fn is_procfs(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is held open, and stats is writable.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: fstatfs initialized the struct on success.
+    unsafe { stats.assume_init() }.f_type == libc::PROC_SUPER_MAGIC
 }
 
 #[cfg(test)]
