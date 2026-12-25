@@ -2963,6 +2963,7 @@ impl Runtime {
     /// The draft as a saved command starts from it. The names of its images go
     /// with them, since a command holds neither.
     pub(in crate::app) fn written_instructions(&self) -> crate::command_ui::Written {
+        let provider = self.session.launch.provider;
         crate::command_ui::Written {
             prompt: attachment_inserts::without_references(
                 &self.composer.words(),
@@ -2970,8 +2971,10 @@ impl Runtime {
             )
             .trim()
             .to_owned(),
-            provider: self.session.launch.provider,
-            permission: self.chosen_permission_mode().map(str::to_owned),
+            provider,
+            permission: self
+                .chosen_permission_mode()
+                .map(|mode| chat::permission_mode::spec_mode(provider, mode).to_owned()),
             leaves_attachments: !self.attachments.is_empty() || !self.composer.quotes().is_empty(),
         }
     }

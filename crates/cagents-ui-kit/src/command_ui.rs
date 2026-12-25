@@ -68,7 +68,7 @@ pub enum Field {
 pub struct Written {
     pub prompt: String,
     pub provider: Provider,
-    /// What the agent it was written to may do, as its provider names it.
+    /// What the agent it was written to may do, as a launch names it.
     pub permission: Option<String>,
     /// Whether files or quotes stood beside them, which a command can't hold.
     pub leaves_attachments: bool,
@@ -1034,6 +1034,7 @@ impl State {
                 None
             }
             (Pending::Save, Response::Command(command)) => {
+                self.error = None;
                 self.notice = Some(
                     if self
                         .draft
@@ -1053,11 +1054,13 @@ impl State {
             }
             // A window an agent runs in proposes rather than saves.
             (Pending::Save, Response::Proposal(_)) => {
+                self.error = None;
                 self.draft = None;
                 self.notice = Some("Sent to the user for approval.".into());
                 None
             }
             (Pending::Remove, Response::Removed) => {
+                self.error = None;
                 self.removing = false;
                 self.open = Open::Nothing;
                 self.notice = Some("Command removed. Its past runs keep their history.".into());

@@ -223,7 +223,7 @@ fn a_command_starts_from_a_message_written_in_a_chat() {
     let written = |leaves_attachments| Written {
         prompt: "Look for flaky tests".into(),
         provider: Provider::Codex,
-        permission: Some("read-only".into()),
+        permission: Some("on-request/read-only".into()),
         leaves_attachments,
     };
     let mut state = State::default();
@@ -246,7 +246,7 @@ fn a_command_starts_from_a_message_written_in_a_chat() {
     assert_eq!(definition.variants[0].provider, Provider::Codex);
     assert_eq!(
         definition.variants[0].permission_mode.as_deref(),
-        Some("read-only"),
+        Some("on-request/read-only"),
         "it may do no more than there"
     );
     // While that is being saved, nothing takes its place unsaid.

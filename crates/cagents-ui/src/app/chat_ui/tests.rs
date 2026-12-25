@@ -43679,6 +43679,29 @@ fn a_draft_is_saved_as_a_command_and_stays() {
     assert!(app.commands.pane.is_writing());
 }
 
+/// A command saved from a chat may do what the chat may, by the name a launch
+/// has for it, which isn't always the one the chat's own picker uses.
+#[test]
+fn a_command_saved_from_a_chat_takes_its_permission_as_a_launch_names_it() {
+    let (mut app, _, target) = live_app(Some("save-command-permission"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Antigravity,
+        Provider::Muse,
+    ] {
+        runtime.session.launch.provider = provider;
+        for mode in chat::permission_mode::draft_modes(provider) {
+            Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
+            let permission = runtime.written_instructions().permission.unwrap();
+            provider
+                .check_permission_mode(&permission)
+                .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        }
+    }
+}
+
 /// Fork, and the fork points it lists, are offered on the terms a press on
 /// them is taken: not while the fork points are still being asked for.
 #[test]
