@@ -22298,6 +22298,39 @@ fn an_edited_copy_keeps_the_permissions_and_model_chosen_since_the_launch() {
     assert!(!arguments.iter().any(|argument| argument == "opus"));
 }
 
+/// Clearing the chat forgets the copy it made before, which is not the one
+/// that was asked for since.
+#[test]
+fn a_chat_cleared_while_a_second_copy_is_made_still_opens_it() {
+    let (mut app, card, target) = editable_claude_chat();
+    let first = "22222222-2222-4222-8222-222222222222";
+    let second = "33333333-3333-4333-8333-333333333333";
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let live = finish_parked_resume(&mut app, card, true);
+    let target = acknowledge_edited_copy(&mut app, card);
+    app.chat_runtime_mut(target).unwrap().fork_seen = Some(first.into());
+
+    let opened = |app: &Cagents, id: &str| {
+        app.durable.cards.iter().any(|state| {
+            matches!(&state.kind, CardKind::Chat(session)
+                if session.launch.session_id.as_deref() == Some(id))
+        })
+    };
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.forked = None;
+    live.publish_snapshot_for_test(snapshot.clone());
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(chat_runtime(&app, card).fork_requested);
+
+    snapshot.generation += 1;
+    snapshot.forked = Some(second.into());
+    live.publish_snapshot_for_test(snapshot);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(opened(&app, second));
+    assert!(!opened(&app, first));
+}
+
 #[test]
 fn a_copy_that_fails_again_for_the_same_reason_says_so_again() {
     let (mut app, card, target) = editable_claude_chat();

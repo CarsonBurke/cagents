@@ -389,6 +389,11 @@ impl Cagents {
                     None
                 };
                 let edit_failed = runtime.settle_failed_copy();
+                if runtime.snapshot.forked.is_none() {
+                    // A cleared chat forgets its last copy. The one asked for
+                    // is still to come.
+                    runtime.fork_seen = None;
+                }
                 let fork = if runtime.fork_requested && runtime.snapshot.forked != runtime.fork_seen
                 {
                     runtime.fork_requested = false;
