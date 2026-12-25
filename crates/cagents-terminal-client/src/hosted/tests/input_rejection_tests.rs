@@ -183,7 +183,7 @@ impl MockHost {
     }
     /// Says that the daemon leaves, and returns as [`Self::drop_connection`].
     pub(super) fn leave(&mut self) {
-        let leaving = Leaving::envelope(self.proof.clone()).unwrap();
+        let leaving = Leaving::envelope(PROTOCOL_VERSION, self.proof.clone()).unwrap();
         write_frame(&mut self.stream, &leaving.wire()).unwrap();
         self.drop_connection();
     }

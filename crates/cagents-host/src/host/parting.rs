@@ -127,9 +127,10 @@ pub(super) fn shut_out() -> ! {
 /// What a client hears last: whatever this daemon hasn't answered, it hasn't
 /// done. One that doesn't know the name for that hears that the daemon ends,
 /// which earlier daemons also said with work still in hand.
-pub(super) fn last_word(proof: HostSessionProof, by_name: bool) -> Outbound {
-    if by_name {
-        match Leaving::envelope(proof.clone()) {
+/// `by_name` is the protocol of a connection whose client knows that name.
+pub(super) fn last_word(proof: HostSessionProof, by_name: Option<u16>) -> Outbound {
+    if let Some(protocol) = by_name {
+        match Leaving::envelope(protocol, proof.clone()) {
             Ok(leaving) => return Outbound::named(leaving),
             Err(error) => tracing::warn!(%error, "can't name the last word to a client"),
         }
@@ -526,7 +527,9 @@ fn helper_lives(id: TerminalId) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        host::{control_gate::ControlGate, delivery::DeliveryQueue},
+        host::{
+            client::older_clients::OlderClient, control_gate::ControlGate, delivery::DeliveryQueue,
+        },
         model::{BootId, HostIncarnation, HostSessionId},
         terminal_ipc::{
             FrameCodec, MAX_FRAME_BYTES,
@@ -629,7 +632,21 @@ mod tests {
 
         assert!(matches!(
             read(&queue.pop().unwrap()),
-            Frame::Named(word) if Leaving::is_said_by(&word)
+            Frame::Named(word) if Leaving::is_said_by(&word) && word.version == PROTOCOL_VERSION
+        ));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn an_older_client_hears_the_last_word_in_its_own_protocol() {
+        let queue = queue();
+        queue.speak_older(OlderClient::knowing(7, 7, 2));
+        queue.knows_last_word();
+        queue.part(&proof());
+
+        assert!(matches!(
+            read(&queue.pop().unwrap()),
+            Frame::Named(word) if Leaving::is_said_by(&word) && word.version == 7
         ));
         assert!(queue.pop().is_none());
     }

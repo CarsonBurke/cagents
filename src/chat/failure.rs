@@ -975,6 +975,78 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
     said
 }
 
+/// What happened and what to do next, where `message` is cagents' own report
+/// of its workings rather than anything a provider said. Such a report is
+/// written for whoever fixes cagents, and stays under Details.
+pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'static str)> {
+    /// Words only cagents' own reports use. Each is a phrase, as a provider
+    /// can say "native", "daemon" or "protocol" of something of its own.
+    const OURS: &[&str] = &[
+        "chat client command capacity",
+        "closed its protocol stream",
+        "command acknowledgement",
+        "daemon identity",
+        "daemon proof",
+        "exact chat",
+        "exact closed chat",
+        "exact conversation",
+        "exact native",
+        "exact reattachment",
+        "exact replacement",
+        "exact reservation",
+        "exact session",
+        "exact source",
+        "file changes request capacity",
+        "native chat protocol",
+        "native chat teardown",
+        "native chat worker",
+        "native holder",
+        "native ownership",
+        "native restart",
+        "native startup",
+        "native writer",
+        "ownership acknowledgement",
+        "provider actor",
+        "provider stdin",
+        "provider stdout",
+        "search request capacity",
+        "starting another writer",
+        "terminal handoff",
+        "text copy request capacity",
+    ];
+    // An envelope marks the provider's own words.
+    if reported_text(message) != message
+        || message.trim_start().starts_with(['{', '['])
+        || message.trim_start().starts_with("API Error:")
+    {
+        return None;
+    }
+    let (_, name) = provider_marker(provider);
+    let said = headline(message);
+    if [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| said.ends_with(lost))
+    {
+        return Some((
+            format!("{name} hasn't confirmed this."),
+            "It may still go through, so check the chat before trying again.",
+        ));
+    }
+    let said = said.to_ascii_lowercase();
+    if said == "chat command queue is full" {
+        return Some((
+            format!("{name} is still busy with earlier requests, so this wasn't done."),
+            "Try again in a moment.",
+        ));
+    }
+    if said.contains("already owns work") {
+        return Some(("This chat is already running.".into(), ""));
+    }
+    OURS.iter()
+        .any(|phrase| said.contains(phrase))
+        .then(|| ("Something went wrong with this chat.".into(), ""))
+}
+
 /// The first sentence of a provider's prose, without a parenthesis that
 /// only holds a link: the details keep the whole of it.
 fn first_sentence(prose: &str) -> String {
@@ -1423,21 +1495,21 @@ delivery_outcomes! {
     /// while it finished another operation. The conversation stayed on its
     /// account, and the message is still in the composer, so sending again
     /// is the retry.
-    refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon was busy finishing something else, so it couldn't move the conversation to another account.",
-        "Send again in a moment.";
+    refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
+        "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
     /// the connection but never answered it. Nothing was asked of it, so the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
-    refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",
+        "Send it again.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
-    refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNREACHED: "Couldn't switch accounts, so your message wasn't sent.",
+        "Send it again.";
 }
 
 impl DeliveryOutcome {
@@ -1822,6 +1894,54 @@ mod tests {
             ),
         ] {
             assert_eq!(connection_cause(provider, message), cause);
+        }
+    }
+
+    #[test]
+    fn only_reports_of_our_own_workings_are_put_in_plain_words() {
+        let said = |message: &str| internal_failure(Provider::Claude, message);
+        for lost in [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED] {
+            assert_eq!(
+                said(lost),
+                Some((
+                    "Claude hasn't confirmed this.".into(),
+                    "It may still go through, so check the chat before trying again."
+                ))
+            );
+        }
+        for (message, summary) in [
+            (
+                "Chat command queue is full",
+                "Claude is still busy with earlier requests, so this wasn't done.",
+            ),
+            (
+                "Chat already owns work; attach instead of starting another writer",
+                "This chat is already running.",
+            ),
+            (
+                "Native ownership update was not acknowledged",
+                "Something went wrong with this chat.",
+            ),
+            (
+                "Provider stdin stalled for 30 seconds",
+                "Something went wrong with this chat.",
+            ),
+        ] {
+            assert_eq!(said(message).unwrap().0, summary, "{message}");
+        }
+        // What a provider says, and a sentence that only quotes ours further
+        // down, stay as they are.
+        for message in [
+            "",
+            "Codex RPC error: the thread is closed",
+            "Claude Code native binary not installed",
+            "Provider returned error: model is overloaded",
+            "Unsupported protocol version 7",
+            "The model has reached its request capacity",
+            "API Error: 400 {\"error\":{\"message\":\"exact conversation id required\"}}",
+            "The first message arrived.\n\nChat command queue is full",
+        ] {
+            assert_eq!(said(message), None, "{message}");
         }
     }
 

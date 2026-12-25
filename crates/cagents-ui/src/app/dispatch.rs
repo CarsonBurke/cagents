@@ -1525,7 +1525,7 @@ impl Cagents {
                     };
                     let drafts = self.flush_settings_drafts();
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
@@ -1587,7 +1587,7 @@ impl Cagents {
                         return Task::none();
                     }
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self
                         .window_exit
                         .begin_update_commit_flush()

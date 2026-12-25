@@ -1841,15 +1841,10 @@ impl NamedEnvelope {
 pub struct Leaving;
 
 impl Leaving {
-    /// The frame that says it, which answers no request.
-    pub fn envelope(proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
-        NamedEnvelope::new(
-            super::PROTOCOL_VERSION,
-            0,
-            proof,
-            Capability::DaemonLeaving,
-            Self,
-        )
+    /// The frame that says it, which answers no request, on a connection that
+    /// speaks `protocol`.
+    pub fn envelope(protocol: u16, proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(protocol, 0, proof, Capability::DaemonLeaving, Self)
     }
 
     pub fn is_said_by(frame: &NamedEnvelope) -> bool {
@@ -1936,10 +1931,7 @@ mod tests {
             host_incarnation: "incarnation".into(),
         };
         assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
-        let leaving = NamedEnvelope {
-            version: 331,
-            ..Leaving::envelope(proof.clone()).unwrap()
-        };
+        let leaving = Leaving::envelope(331, proof.clone()).unwrap();
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &leaving.wire()).unwrap();
         assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());

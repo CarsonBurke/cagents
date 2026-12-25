@@ -250,14 +250,18 @@ pub(crate) fn plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b".+-_~".contains(&byte)
 }
 
-/// The version in a [`FileList::tree_name`], or the whole name: before there
-/// were lists, the folder was named after its version.
-pub(crate) fn version_in(name: &str) -> &str {
+/// The version in a [`FileList::tree_name`], or the whole name: the installers
+/// name the folder after its version. This is for a folder that may be gone;
+/// for one that is there, ask [`Tree::version`](crate::Tree::version).
+pub fn version_in(name: &str) -> &str {
     name.strip_suffix(BASE_ONLY)
         .unwrap_or(name)
         .rsplit_once('-')
         .filter(|(_, hash)| {
-            hash.len() == HASH_IN_NAME && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            hash.len() == HASH_IN_NAME
+                && hash
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
         .map_or(name, |(version, _)| version)
 }
