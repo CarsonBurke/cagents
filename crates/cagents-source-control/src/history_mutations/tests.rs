@@ -1157,3 +1157,91 @@ fn restoring_an_abort_snapshot_does_not_overwrite_edits_made_since() {
     assert!(detail.contains("unstaged.txt"), "{detail}");
     assert!(detail.contains(&snapshot.refname), "{detail}");
 }
+
+/// Without `AUTO_MERGE` (for example `git merge -s resolve` or older Git
+/// state), aborting and restoring still recovers staged and unstaged edits
+/// without writing conflict markers back into the cleanly aborted file.
+#[test]
+fn aborting_without_auto_merge_does_not_restore_conflict_markers() {
+    let directory = conflicted_checkout(OperationKind::Merge, &["merge", "--no-edit", "side"]);
+    let work = directory.path();
+    let auto_merge = work.join(".git/AUTO_MERGE");
+    if auto_merge.exists() {
+        fs::remove_file(&auto_merge).unwrap();
+    }
+    fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+    git(work, &["add", "staged.txt"]);
+    fs::write(work.join("unstaged.txt"), "user unstaged\n").unwrap();
+
+    let svc = service();
+    let history = HistoryMutations::new(&svc);
+    let cancel = CancellationToken::new();
+    let aborted = history
+        .abort_operation_with_snapshot(work, OperationKind::Merge, &cancel)
+        .unwrap();
+    assert!(matches!(aborted.outcome, MutationOutcome::Applied { .. }));
+    let snapshot = aborted.snapshot.expect("abort saves a snapshot");
+    assert_eq!(
+        fs::read_to_string(work.join("conflict.txt")).unwrap(),
+        "main\n"
+    );
+
+    let restored = history
+        .restore_abort_snapshot(work, &snapshot.refname, &cancel)
+        .unwrap();
+    assert!(
+        matches!(restored, MutationOutcome::Applied { .. }),
+        "{restored:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("staged.txt")).unwrap(),
+        "user staged\n"
+    );
+    assert_eq!(git_output(work, &["show", ":staged.txt"]), b"user staged\n");
+    assert_eq!(
+        fs::read_to_string(work.join("unstaged.txt")).unwrap(),
+        "user unstaged\n"
+    );
+    // Conflict markers must not be written back onto the cleanly aborted file.
+    assert_eq!(
+        fs::read_to_string(work.join("conflict.txt")).unwrap(),
+        "main\n"
+    );
+}
+
+/// Replacing a tracked file with a directory and file inside it before
+/// aborting is restored cleanly once the aborted file is deleted first.
+#[test]
+fn restoring_an_abort_snapshot_handles_file_to_directory_replacement() {
+    let directory = conflicted_checkout(OperationKind::Rebase, &["rebase", "--merge", "side"]);
+    let work = directory.path();
+    git(work, &["rm", "--quiet", "staged_del.txt"]);
+    fs::create_dir(work.join("staged_del.txt")).unwrap();
+    fs::write(work.join("staged_del.txt/nested.txt"), "nested content\n").unwrap();
+    git(work, &["add", "staged_del.txt/nested.txt"]);
+
+    let svc = service();
+    let history = HistoryMutations::new(&svc);
+    let cancel = CancellationToken::new();
+    let aborted = history
+        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .unwrap();
+    let snapshot = aborted.snapshot.expect("abort saves a snapshot");
+    assert!(work.join("staged_del.txt").is_file());
+
+    let restored = history
+        .restore_abort_snapshot(work, &snapshot.refname, &cancel)
+        .unwrap();
+    assert!(
+        matches!(restored, MutationOutcome::Applied { .. }),
+        "{restored:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("staged_del.txt/nested.txt")).unwrap(),
+        "nested content\n"
+    );
+    assert_eq!(
+        git_output(work, &["show", ":staged_del.txt/nested.txt"]),
+        b"nested content\n"
+    );
+}

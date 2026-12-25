@@ -152,6 +152,7 @@ pub(crate) fn save<E: ProcessExecutor>(
     // `base_tree` (or remove them if absent there) so every stage-0 staged
     // change stays intact in `index_tree`.
     let mut unmerged_absent_from_base = Vec::new();
+    let mut unmerged_reset_updates = Vec::new();
     if !unmerged.is_empty() {
         let base_entries = parse_ls_tree_raw(&indexed.read([
             "ls-tree",
@@ -161,20 +162,19 @@ pub(crate) fn save<E: ProcessExecutor>(
             &base_tree,
         ])?)?;
         let zeros = "0".repeat(head.len());
-        let mut updates = Vec::new();
         for path in &unmerged {
-            updates.extend_from_slice(b"0 ");
-            updates.extend_from_slice(zeros.as_bytes());
-            updates.push(b'\t');
-            updates.extend_from_slice(path);
-            updates.push(0);
+            unmerged_reset_updates.extend_from_slice(b"0 ");
+            unmerged_reset_updates.extend_from_slice(zeros.as_bytes());
+            unmerged_reset_updates.push(b'\t');
+            unmerged_reset_updates.extend_from_slice(path);
+            unmerged_reset_updates.push(0);
             if let Some((mode, oid)) = base_entries.get(path) {
-                updates.extend_from_slice(mode);
-                updates.push(b' ');
-                updates.extend_from_slice(oid);
-                updates.push(b'\t');
-                updates.extend_from_slice(path);
-                updates.push(0);
+                unmerged_reset_updates.extend_from_slice(mode);
+                unmerged_reset_updates.push(b' ');
+                unmerged_reset_updates.extend_from_slice(oid);
+                unmerged_reset_updates.push(b'\t');
+                unmerged_reset_updates.extend_from_slice(path);
+                unmerged_reset_updates.push(0);
             } else {
                 unmerged_absent_from_base.push(path.clone());
             }
@@ -182,35 +182,48 @@ pub(crate) fn save<E: ProcessExecutor>(
         indexed.checked(
             &indexed
                 .command(["update-index", "-z", "--index-info"])
-                .stdin(updates),
+                .stdin(unmerged_reset_updates.clone()),
         )?;
     }
 
     let index_tree = indexed.line(["write-tree"])?;
     indexed.read(["add", "-u", "--sparse"])?;
-    // An unmerged path absent from `base_tree` (for example a both-deleted
-    // conflict recreated on disk) was removed from the temporary index above,
-    // so `add -u` skips it; add regular files and symlinks back explicitly.
-    let present_unmerged: Vec<Vec<u8>> = unmerged_absent_from_base
-        .into_iter()
-        .filter(|path| {
-            worktree
-                .join(OsStr::from_bytes(path))
-                .symlink_metadata()
-                .is_ok_and(|metadata| !metadata.is_dir())
-        })
-        .collect();
-    if !present_unmerged.is_empty() {
+    if !has_auto_merge && !unmerged.is_empty() {
+        // Without `AUTO_MERGE`, `base_tree` is `HEAD^{tree}` and `add -u`
+        // just captured unmerged files' conflict markers. Reset them back to
+        // `base_tree` so restoring never writes conflict markers back onto disk.
         indexed.checked(
             &indexed
-                .literal_command([
-                    "add",
-                    "--sparse",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ])
-                .stdin(nul_joined(&present_unmerged)),
+                .command(["update-index", "-z", "--index-info"])
+                .stdin(unmerged_reset_updates),
         )?;
+    } else {
+        // An unmerged path absent from `base_tree` (for example a both-deleted
+        // conflict recreated on disk) was removed from the temporary index above,
+        // so `add -u` skips it; add regular files and symlinks back explicitly.
+        // `-f` ensures an ignored unmerged path never fails snapshotting.
+        let present_unmerged: Vec<Vec<u8>> = unmerged_absent_from_base
+            .into_iter()
+            .filter(|path| {
+                worktree
+                    .join(OsStr::from_bytes(path))
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| !metadata.is_dir())
+            })
+            .collect();
+        if !present_unmerged.is_empty() {
+            indexed.checked(
+                &indexed
+                    .literal_command([
+                        "add",
+                        "-f",
+                        "--sparse",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ])
+                    .stdin(nul_joined(&present_unmerged)),
+            )?;
+        }
     }
     let work_tree = indexed.line(["write-tree"])?;
 
@@ -233,8 +246,10 @@ pub(crate) fn save<E: ProcessExecutor>(
             .stdin(pathspecs),
     )?;
     let full_tree = indexed.line(["write-tree"])?;
-    let untracked_paths =
+    let mut untracked_paths =
         indexed.diff_tree_names(&work_tree, &full_tree, Some("--diff-filter=A"))?;
+    // Unmerged index paths (e.g. AA/UA without `AUTO_MERGE`) are never untracked.
+    untracked_paths.retain(|path| !unmerged.contains(path));
     let untracked_tree = if untracked_paths.is_empty() {
         None
     } else {
@@ -517,6 +532,7 @@ pub(crate) fn restore<E: ProcessExecutor>(
     let mut conflicts = Vec::<RepoPath>::new();
     let mut idx_updates = Vec::<(RepoPath, Option<TreeObj>)>::new();
     let mut wt_writes = Vec::<(RepoPath, WtWrite)>::new();
+    let mut deleted_wt_paths = BTreeSet::<PathBuf>::new();
 
     for path in &tracked_paths {
         let base = base_map.get(path);
@@ -528,7 +544,7 @@ pub(crate) fn restore<E: ProcessExecutor>(
         let mut wt_action = None;
 
         if work_paths.contains(path) && !is_submodule(work) && !is_submodule(base) {
-            match read_disk(worktree, path) {
+            match read_disk(worktree, path, &deleted_wt_paths) {
                 Ok(disk) => {
                     if disk_matches(&helper, &mut blobs, &disk, work).map_err(snapshot_error)? {
                         // Already matches the saved working-tree state.
@@ -629,6 +645,9 @@ pub(crate) fn restore<E: ProcessExecutor>(
             continue;
         }
         if let Some(write) = wt_action {
+            if matches!(write, WtWrite::Delete) {
+                deleted_wt_paths.insert(path.as_path().to_path_buf());
+            }
             wt_writes.push((path.clone(), write));
         }
         if let Some(update) = idx_action {
@@ -640,7 +659,7 @@ pub(crate) fn restore<E: ProcessExecutor>(
     }
 
     for (path, obj) in &untracked_entries {
-        match read_disk(worktree, path) {
+        match read_disk(worktree, path, &deleted_wt_paths) {
             Ok(disk) => {
                 if disk_matches(&helper, &mut blobs, &disk, Some(obj)).map_err(snapshot_error)? {
                     continue;
@@ -656,7 +675,13 @@ pub(crate) fn restore<E: ProcessExecutor>(
         }
     }
 
-    for (path, write) in wt_writes {
+    // Remove deleted files first so file-to-directory replacements (e.g.
+    // deleting `foo` and creating `foo/bar`) clear the file before writing
+    // under the new directory.
+    let (deletes, creates): (Vec<_>, Vec<_>) = wt_writes
+        .into_iter()
+        .partition(|(_, write)| matches!(write, WtWrite::Delete));
+    for (path, write) in deletes.into_iter().chain(creates) {
         apply_wt_write(&helper, &mut blobs, worktree, &path, write).map_err(snapshot_error)?;
     }
     if !idx_updates.is_empty() {
@@ -1010,16 +1035,32 @@ fn parse_repo_paths(raw: &[Vec<u8>]) -> BTreeSet<RepoPath> {
         .collect()
 }
 
-fn ensure_no_symlink_ancestors(worktree: &Path, path: &RepoPath) -> io::Result<()> {
+/// Verifies no ancestor folder inside `worktree` is an unexpected symlink or
+/// non-directory. Returns `Ok(true)` if an ancestor is a non-directory that is
+/// scheduled for deletion in `deleted_paths` (meaning `path` cannot currently
+/// exist on disk and will become writable once that file is deleted).
+fn check_ancestors(
+    worktree: &Path,
+    path: &RepoPath,
+    deleted_paths: &BTreeSet<PathBuf>,
+) -> io::Result<bool> {
     let mut cursor = worktree.to_path_buf();
+    let mut relative = PathBuf::new();
     if let Some(parent) = path.as_path().parent() {
         for component in parent.components() {
             cursor.push(component);
+            relative.push(component);
             match fs::symlink_metadata(&cursor) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
+                    if deleted_paths.contains(&relative) {
+                        return Ok(true);
+                    }
                     return Err(io::Error::other("a symlink stands in the path's folder"));
                 }
                 Ok(metadata) if !metadata.is_dir() => {
+                    if deleted_paths.contains(&relative) {
+                        return Ok(true);
+                    }
                     return Err(io::Error::other("a file stands in the path's folder"));
                 }
                 Ok(_) => {}
@@ -1028,11 +1069,17 @@ fn ensure_no_symlink_ancestors(worktree: &Path, path: &RepoPath) -> io::Result<(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-fn read_disk(worktree: &Path, path: &RepoPath) -> io::Result<DiskEntry> {
-    ensure_no_symlink_ancestors(worktree, path)?;
+fn read_disk(
+    worktree: &Path,
+    path: &RepoPath,
+    deleted_paths: &BTreeSet<PathBuf>,
+) -> io::Result<DiskEntry> {
+    if check_ancestors(worktree, path, deleted_paths)? {
+        return Ok(DiskEntry::Absent);
+    }
     let full = worktree.join(path.as_path());
     let metadata = match fs::symlink_metadata(&full) {
         Ok(metadata) => metadata,
@@ -1132,7 +1179,7 @@ fn apply_wt_write<E: ProcessExecutor>(
     path: &RepoPath,
     write: WtWrite,
 ) -> Result<(), String> {
-    ensure_no_symlink_ancestors(worktree, path).map_err(|error| error.to_string())?;
+    check_ancestors(worktree, path, &BTreeSet::new()).map_err(|error| error.to_string())?;
     let full = worktree.join(path.as_path());
     match write {
         WtWrite::Delete => {

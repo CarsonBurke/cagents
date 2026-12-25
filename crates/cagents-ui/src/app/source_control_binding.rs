@@ -1505,7 +1505,8 @@ impl Cagents {
     }
 
     /// Starts restoring the uncommitted changes saved in `offer`'s pre-abort
-    /// snapshot.
+    /// snapshot, holding the worktree's mutation slot until restore finishes
+    /// so concurrent Git commands cannot race on the index or working files.
     pub(super) fn restore_abort_snapshot(&mut self, offer: uuid::Uuid) -> Task<Message> {
         let Some(data) = self.abort_restores.get(&offer) else {
             return Task::none();
@@ -1513,6 +1514,9 @@ impl Cagents {
         if self
             .source_control_mutations
             .contains_key(&data.key.canonical_path)
+            || self
+                .source_control_model(&data.key)
+                .is_some_and(SourceControlModel::busy)
         {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -1523,6 +1527,28 @@ impl Cagents {
         let Some(data) = self.abort_restores.remove(&offer) else {
             return Task::none();
         };
+        let operation = uuid::Uuid::new_v4();
+        let cancellation = CancellationToken::default();
+        self.source_control_mutations.insert(
+            data.key.canonical_path.clone(),
+            SourceControlMutation {
+                id: operation,
+                kind: MutationKind::RestoreDiscarded,
+                during: None,
+                commit_revision: None,
+                cancellation: cancellation.clone(),
+                wait: sidebar::MutationWait::Brief,
+                queue: IndexQueue::default(),
+            },
+        );
+        self.show_mutation(&data.key.canonical_path);
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && runtime.descriptor.worktree == data.key.canonical_path
+            {
+                runtime.index_mutation_started();
+            }
+        }
         self.status = Some(TransientNotice::progress(
             Raised::Asked,
             NoticeKey::AbortRestore(offer),
@@ -1540,12 +1566,13 @@ impl Cagents {
         let restore = cosmic::task::future(async move {
             let result = ask_repository(
                 RepositoryRequest::RestoreAbortSnapshot { worktree, snapshot },
-                CancellationToken::default(),
+                cancellation,
             )
             .await
             .and_then(RepositoryReply::into_mutation);
             Message::AbortSnapshotRestored {
                 offer,
+                operation,
                 data: Box::new(data),
                 result,
             }
@@ -1553,14 +1580,32 @@ impl Cagents {
         Task::batch([keyboard, restore])
     }
 
-    /// Settles a pre-abort snapshot restore, refreshing the worktree and
-    /// keeping the offer available if anything could not be restored.
+    /// Settles a pre-abort snapshot restore, releasing the worktree's mutation
+    /// slot, refreshing the worktree, and keeping the offer available if
+    /// anything could not be restored.
     pub(super) fn abort_snapshot_restored(
         &mut self,
         offer: uuid::Uuid,
+        operation: uuid::Uuid,
         data: AbortRestoreOffer,
         result: Result<crate::repository::MutationOutcome, String>,
     ) -> Task<Message> {
+        if self
+            .source_control_mutations
+            .get(&data.key.canonical_path)
+            .is_some_and(|mutation| mutation.id == operation)
+        {
+            self.source_control_mutations
+                .remove(&data.key.canonical_path);
+            self.show_mutation(&data.key.canonical_path);
+            for runtime in self.cards.values_mut() {
+                if let CardRuntime::Repository(runtime) = runtime
+                    && runtime.descriptor.worktree == data.key.canonical_path
+                {
+                    runtime.index_mutation_finished();
+                }
+            }
+        }
         match result {
             Ok(crate::repository::MutationOutcome::Applied { .. }) => {
                 self.status = Some(

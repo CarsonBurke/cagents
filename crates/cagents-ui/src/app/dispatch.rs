@@ -3889,9 +3889,10 @@ impl Cagents {
             Message::RestoreAbortSnapshot(offer) => self.restore_abort_snapshot(offer),
             Message::AbortSnapshotRestored {
                 offer,
+                operation,
                 data,
                 result,
-            } => self.abort_snapshot_restored(offer, *data, result),
+            } => self.abort_snapshot_restored(offer, operation, *data, result),
             Message::StageNeedsConfirmation {
                 key,
                 operation,

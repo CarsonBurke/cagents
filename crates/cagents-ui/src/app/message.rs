@@ -131,6 +131,7 @@ pub enum Message {
     /// Restoring a pre-abort snapshot finished.
     AbortSnapshotRestored {
         offer: uuid::Uuid,
+        operation: uuid::Uuid,
         data: Box<source_control_binding::AbortRestoreOffer>,
         result: Result<crate::repository::MutationOutcome, String>,
     },
