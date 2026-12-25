@@ -133,6 +133,43 @@ pub(in crate::app) mod tests {
         assert_eq!(beside(&[ChannelId::new()]), None, "one not listed");
     }
 
+    /// The row beside them takes the keyboard from the row of a worktree that
+    /// goes with others.
+    #[test]
+    fn worktrees_deleted_together_hand_the_keyboard_to_the_row_beside_them() {
+        let (mut app, _directory) = select_worktrees();
+        let rows = app.sidebar_state.selected_rows(&app.visible_sidebar_rows());
+        assert_eq!(rows.len(), 2);
+        let beside = app.sidebar_row_beside(&rows).expect("the project stays");
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        window.focus(&sidebar::selection_row_focus_id(rows[1]));
+        drop(window.app.begin_sidebar_group_delete());
+        for row in &rows {
+            let SelectionRow::Worktree(_, id) = *row else {
+                panic!("{row:?} is not a worktree");
+            };
+            window
+                .app
+                .project_ui
+                .answer_deletion_check(id, worktree_deletion::Answer::clean());
+        }
+        let dialog = window
+            .app
+            .sidebar_selection_ui
+            .dialog
+            .take()
+            .expect("the question");
+        let (deletions, focus) = window.app.delete_confirmed_rows(dialog, None);
+        drop(deletions);
+        assert!(window.app.project_ui.deletion_running());
+        window.run(focus);
+        assert_eq!(
+            window.focused(),
+            Some(sidebar::selection_row_focus_id(beside))
+        );
+    }
+
     /// It goes on from the row that leaves, or from nowhere, and never from
     /// where it was moved meanwhile.
     #[test]
@@ -1413,6 +1450,18 @@ impl Cagents {
             self.sidebar_selection_ui.resolving = Some(dialog);
             return self.begin_dirty_close(DirtyCloseIntent::SelectedChannels, unsaved);
         }
+        let (deletions, focus) = self.delete_confirmed_rows(dialog, confirmation);
+        // First, so a deletion that asks something keeps the keyboard.
+        Task::batch([focus, deletions])
+    }
+
+    /// Deletes every member of `dialog`, and with that returns where the
+    /// keyboard goes from there.
+    fn delete_confirmed_rows(
+        &mut self,
+        dialog: Dialog,
+        confirmation: Option<settings::Confirmation>,
+    ) -> (Task<Message>, Task<Message>) {
         let mut tasks = Vec::new();
         let mut started = false;
         // Channels hand the keyboard on themselves, and a project does once it
@@ -1463,8 +1512,7 @@ impl Cagents {
                 beside,
             )
         };
-        // First, so a deletion that asks something keeps the keyboard.
-        Task::batch([self.focus_after_dialog().chain(next), Task::batch(tasks)])
+        (Task::batch(tasks), self.focus_after_dialog().chain(next))
     }
 
     /// Whether a selected worktree's review is still due or refused, so there

@@ -389,7 +389,7 @@ impl State {
     }
 
     /// Whether the deletion of `worktree` is under way.
-    fn is_deleting(&self, worktree: WorktreeId) -> bool {
+    pub(super) fn is_deleting(&self, worktree: WorktreeId) -> bool {
         self.deletions
             .get(&worktree)
             .is_some_and(|deletion| deletion.failure.is_none())
