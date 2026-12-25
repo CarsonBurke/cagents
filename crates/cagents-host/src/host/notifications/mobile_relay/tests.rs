@@ -230,7 +230,7 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
 }
 
 #[test]
-fn bounds_retries_rechecks_acknowledgement_and_expires_a_rate_limited_batch() {
+fn bounds_retries_rechecks_acknowledgement_and_waits_out_a_rate_limit() {
     let mut fixture = Fixture::new();
     let now = Instant::now();
     let mut delivery = Delivery::default();
@@ -294,7 +294,12 @@ fn bounds_retries_rechecks_acknowledgement_and_expires_a_rate_limited_batch() {
     assert_eq!(delivery.ready_at(completed, &settings.server), retry_at);
     let new_notice = fixture.record(Kind::Failed);
     delivery
-        .poll(|| at + MAX_AGE, &mut fixture.journal, &settings, never)
+        .poll(
+            || completed + Duration::from_secs(30),
+            &mut fixture.journal,
+            &settings,
+            never,
+        )
         .unwrap();
     delivery
         .poll(
@@ -353,6 +358,59 @@ fn bounds_retries_rechecks_acknowledgement_and_expires_a_rate_limited_batch() {
             never,
         )
         .unwrap();
+}
+
+#[test]
+fn an_alert_outlasts_a_lost_network_and_is_sent_once() {
+    let mut fixture = Fixture::new();
+    let start = Instant::now();
+    let settings = fixture.settings.clone();
+    let mut delivery = Delivery::default();
+    let http = local_http();
+    // Nothing listens there any more, so no connection is made.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    drop(listener);
+    delivery
+        .poll(
+            || start,
+            &mut fixture.journal,
+            &settings,
+            |_| panic!("unexpected delivery"),
+        )
+        .unwrap();
+    fixture.record(Kind::Waiting);
+    let tried = Cell::new(0);
+    // The network is away for ten minutes.
+    for second in 0..600 {
+        delivery
+            .poll(
+                || start + Duration::from_secs(second),
+                &mut fixture.journal,
+                &settings,
+                |alert| {
+                    tried.set(tried.get() + 1);
+                    http.post(&nowhere, "fixture", alert)
+                },
+            )
+            .unwrap();
+    }
+    assert!((10..20).contains(&tried.get()), "{} tries", tried.get());
+    let sent = Cell::new(0);
+    for second in 600..1200 {
+        delivery
+            .poll(
+                || start + Duration::from_secs(second),
+                &mut fixture.journal,
+                &settings,
+                |_| {
+                    sent.set(sent.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(sent.get(), 1);
 }
 
 #[test]
@@ -556,6 +614,7 @@ fn an_opt_out_and_reenable_discards_a_pending_retry() {
                 return Err(Failure {
                     message: "fixture outage",
                     retry: Some(Duration::ZERO),
+                    unreached: false,
                 });
             }
             Ok(())

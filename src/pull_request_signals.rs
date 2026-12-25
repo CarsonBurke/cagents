@@ -535,7 +535,10 @@ pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
             let script = if working_directory.is_empty() {
                 command.clone()
             } else {
-                format!("cd {} && {command}", shell_quote(working_directory))
+                format!(
+                    "cd {} && {command}",
+                    crate::process::shell_quote(working_directory)
+                )
             };
             let succeeded = match status {
                 ToolStatus::Succeeded => Some(exit_code.is_none_or(|code| code == 0)),
@@ -558,19 +561,6 @@ pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
             tool(name, input, output, succeeded)
         }),
         _ => None,
-    }
-}
-
-/// `word` as one shell word.
-pub fn shell_quote(word: &str) -> String {
-    if !word.is_empty()
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte))
-    {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
     }
 }
 

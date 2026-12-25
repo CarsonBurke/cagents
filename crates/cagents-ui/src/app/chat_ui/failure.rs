@@ -747,18 +747,7 @@ impl State {
             return None;
         }
         let (key, summary, guidance, kind, reason, explained) =
-            if chat::failure::account_switch_refusal_reason(text).is_some() {
-                // Before any provider wording: the daemon's reason after the
-                // summary is not a provider's report, and is kept for Details.
-                (
-                    diagnostic_key(text),
-                    chat::failure::ACCOUNT_SWITCH_REFUSED.to_owned(),
-                    chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-                    None,
-                    None,
-                    false,
-                )
-            } else if let Some(failure) = Failure::parse(provider, text) {
+            if let Some(failure) = Failure::parse(provider, text) {
                 (
                     diagnostic_key(failure.key.as_ref()),
                     failure.summary,
@@ -2216,11 +2205,10 @@ impl Runtime {
         .view();
         let heading = if let Some(reopen) = blocked_start {
             if self.is_draft() {
-                reopen.draft_headline()
+                reopen.draft_headline().to_owned()
             } else {
-                reopen.headline()
+                reopen.headline(&self.computer()).into_owned()
             }
-            .to_owned()
         } else {
             summary
         };

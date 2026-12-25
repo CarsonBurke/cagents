@@ -110,7 +110,7 @@ pub fn listener_census(named: &[Process]) -> Result<Vec<Survivor>, String> {
 /// permits signalling it. Its `/proc` directory's owner is no proof: a
 /// process that made itself undumpable, as ssh does, shows root there.
 fn owned_by(process: &Path, uid: u32) -> Result<bool, String> {
-    let status = match std::fs::read_to_string(process.join("status")) {
+    let status = match crate::process::stat::read_lossy(process.join("status")) {
         Ok(status) => status,
         // Gone since it was listed: nothing to prove or end.
         Err(error)
@@ -163,7 +163,7 @@ fn scan(
 }
 
 fn survivor(process: &Path, pid: i32, stat: Stat, proved: bool) -> Survivor {
-    let name = std::fs::read_to_string(process.join("comm"))
+    let name = crate::process::stat::read_lossy(process.join("comm"))
         .map(|name| name.trim_end().to_owned())
         .unwrap_or_default();
     let command = std::fs::read(process.join("cmdline"))
@@ -261,6 +261,14 @@ mod tests {
         );
         assert_eq!(found[0].name, "odd ) name");
         assert_eq!(found[0].command, "tool --flag");
+
+        // Linux cut a tool's name inside a character.
+        let uid = crate::daemon::current_uid();
+        let mut status = b"Name:\tabc\xd0\n".to_vec();
+        status.extend(format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n").bytes());
+        std::fs::write(root.path().join("201/status"), status).unwrap();
+        let found = census_in(root.path(), &helper, &provider).unwrap();
+        assert!(found.iter().find(|s| s.pid == 201).unwrap().proved);
 
         // Something that started before the provider can't be its child.
         stat(root.path(), 202, 101, 202, 55);

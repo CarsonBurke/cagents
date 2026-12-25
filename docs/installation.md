@@ -342,9 +342,12 @@ Agents that are working stop and carry on after the update; `--wait-for-idle` le
 finish first. `--yes` skips the question. Without `--version`, it finishes an update
 that is already downloaded.
 
-On Linux, running the installer again also updates. Your background service and
-terminals keep running. If the new version needs a new service, the installer says so
-and leaves the running one until you use `cagents daemon upgrade` or the update notice.
+On Linux, running the installer again also updates. If cagents is
+running, your chats and terminals keep running and the background service stays on the
+earlier version. Run
+`cagents daemon upgrade` to update it too; it shows what that affects and asks first.
+If the new version needs a new service, the installer says so, and the update notice
+offers the same.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:
@@ -352,6 +355,43 @@ chat and terminal, quit cagents, and stop the background service before you run 
 ```sh
 "$HOME/.local/bin/cagents" --no-start daemon stop --require-empty
 ```
+
+If an earlier update was interrupted, for example because the computer restarted during
+it, the installer asks once whether to set it aside and go on. Your chats are kept, and
+agents that were cut off can be continued (Codex agents once you open cagents again).
+Any answer but `y` or `yes` changes nothing.
+Without a terminal to ask in, the installer changes nothing. To answer yes there, add
+`--set-aside-interrupted-update` at the end of the line that runs the installer, which is
+`sh "$download_dir/install.sh" --version "$version"` in the commands above and
+`install-macos.sh` on a Mac:
+
+```sh
+    sh "$download_dir/install.sh" --version "$version" --set-aside-interrupted-update
+```
+
+After a restart of the computer, the old version's background service can still hold the
+interrupted update. That service can't be stopped with `daemon stop`. The installer asks
+whether to end it, along with any Codex it started for your chats, so skip stopping the
+background service yourself. If Codex is in the middle of a turn, that turn is cut off.
+Commands that Codex started there, such as a dev server, usually end too. The installer asks this only in a terminal, also with
+`--set-aside-interrupted-update`: without one, it ends nothing and changes nothing.
+Quit cagents before you answer `y`, so that it doesn't start the service again.
+
+The installer doesn't ask about an interrupted update that the new version can finish
+itself. If the new version fails to, the installer says so; run it again with
+`--set-aside-interrupted-update`, which sets such an update aside too.
+
+The new version takes over agents that cagents kept running. For any other agent that
+could still be working in one of your chats, that option isn't enough: the installer asks
+you to restart the computer, or, if you already did, to end the program it names.
+If it can't tell whether a program is an agent in one of your chats, or if the check for
+running agents fails, it says so and changes nothing. When the check fails, it gives the
+reason and names no program. If you restarted the computer and are sure that no agent is
+still working in any of your chats, also add `--ignore-running-agents`: it covers both
+cases, but not an agent that is known to run one of your chats.
+
+If the installation fails after a yes, the interrupted update stays set aside, and
+running the installer again doesn't ask about it.
 
 ## Uninstall or purge
 

@@ -204,6 +204,7 @@ impl Cagents {
             .dirty_repository_close
             .as_ref()
             .map(|close| close.card);
+        let holds_keyboard = self.card_holds_keyboard(card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -218,9 +219,31 @@ impl Cagents {
             // from a fetched range, so the working-tree bookkeeping
             // below (source-control reloads, dirty closes) has
             // nothing to do for it.
-            Some(CardRuntime::PullRequests(pane)) => repository_task(pane.runtime.update(action)),
+            Some(CardRuntime::PullRequests(pane)) => {
+                let updated = repository_task(pane.runtime.update(action));
+                let read = pane
+                    .review
+                    .changes_read(card, &pane.runtime)
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App);
+                // Someone typing in another pane, a web page included, goes
+                // on there.
+                if holds_keyboard {
+                    Task::batch([updated, read])
+                } else {
+                    updated
+                }
+            }
             _ => Task::none(),
         };
+        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+            && let Some(reverted) = runtime.take_reverted()
+        {
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!("Reverted {reverted}"),
+            ));
+        }
         // Every buffer transition the action caused is recorded on the
         // runtime and has so far reached nothing. Draining here rather
         // than at the individual actions is what makes that true of all

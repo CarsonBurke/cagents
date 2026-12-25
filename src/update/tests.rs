@@ -1219,7 +1219,9 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     };
     let discovery_connect = postcard::to_stdvec(&connect).unwrap();
     let authenticated_connect = postcard::to_stdvec(
-        &Capabilities::only(Capability::UpdateInterruptionImpact).with_frame(connect),
+        &Capabilities::only(Capability::UpdateInterruptionImpact)
+            .with(Capability::ChatReopens)
+            .with_frame(connect),
     )
     .unwrap();
     let current_reply = postcard::to_stdvec(&ServerEnvelope {
@@ -1577,17 +1579,20 @@ fn staged_update_always_uses_the_candidate_worker() {
         "new"
     );
     // Preserve no-op refusal once both window and daemon are already served.
-    for (owner, proof) in [(None, None), (Some(&new), Some(&proof))] {
-        assert!(
-            installed_candidate_version(
-                &new,
-                &new.version_root,
-                owner,
-                crate::terminal_ipc::PROTOCOL_VERSION,
-                proof
-            )
-            .is_err()
-        );
+    for (owner, proof, refusal) in [
+        (None, None, "background service isn't running"),
+        (Some(&new), Some(&proof), "already running"),
+    ] {
+        let error = installed_candidate_version(
+            &new,
+            &new.version_root,
+            owner,
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            proof,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(refusal), "{error}");
     }
     let error = installed_candidate_version(&new, &new.version_root, Some(&old), 127, Some(&proof))
         .unwrap_err()

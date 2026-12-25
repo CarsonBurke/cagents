@@ -23,8 +23,8 @@ impl MergeMethod {
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
-    /// Answers `request` for the person. Whoever calls it has made sure that
-    /// it is theirs.
+    /// Answers `request` for the person, or for an agent with Full approvals.
+    /// Whoever calls it has made sure that it is theirs.
     /// `asked` is when it was asked for, from which [`SEND_WITHIN`] counts.
     pub fn merging(
         &self,

@@ -298,7 +298,7 @@ pub(in crate::host) fn guard_predecessor_removal(
     };
     let starting = state
         .chat_spawning
-        .values()
+        .owners()
         .chain(
             state
                 .native_actor_startups
@@ -604,6 +604,15 @@ pub(in crate::host) fn validate_edit(
             (claimed, resident)
         };
         let explicitly_claimed = claimed.is_some();
+        // The chat already handed the pane to this terminal and runs on behind
+        // it under the same ID, as Codex does. What the terminal reports of
+        // itself replaces no launch.
+        if !explicitly_claimed
+            && let CardKind::Terminal(desired) = &pane.kind
+            && matches!(current.map(|current| &current.kind), Some(CardKind::Terminal(current)) if current.same_terminal(desired))
+        {
+            continue;
+        }
         let source = claimed
             .or(resident)
             .or_else(|| {

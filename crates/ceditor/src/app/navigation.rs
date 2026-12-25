@@ -30,8 +30,51 @@ impl Tab {
         self.opened_symlinks.clear();
         self.deleted = false;
         self.pending_file = None;
+        self.leaving_for_folder = None;
         self.clear_pending_view();
         self.sync_file_selection();
+    }
+
+    /// What to compare for the change listed at `path` in `area`.
+    pub(super) fn working_diff_target(
+        &self,
+        path: &RepoPath,
+        area: ChangeArea,
+    ) -> Option<(RepositoryFile, DiffBasis)> {
+        self.sidebar
+            .source_control
+            .as_ref()?
+            .working_diff_target(path, area)
+    }
+
+    /// Shows a change's diff in place of what the tab shows, which must have
+    /// nothing left to save.
+    pub(super) fn show_working_change(
+        &mut self,
+        file: RepositoryFile,
+        basis: DiffBasis,
+    ) -> Task<Message> {
+        self.title = file
+            .path
+            .file_name()
+            .unwrap_or(file.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        // The row may not exist on disk. Record it anyway, so the session and
+        // the language-server document follow this change rather than the
+        // file that was open before the click.
+        self.owned_file = Some(self.runtime.descriptor.worktree.join(&file.path));
+        self.opened_symlinks.clear();
+        self.deleted = false;
+        self.pending_file = None;
+        self.clear_pending_view();
+        let task = repository_task(self.runtime.update(RepositoryAction::OpenWorkingDiff {
+            card: self.id,
+            file,
+            basis,
+        }));
+        self.sync_file_selection();
+        task
     }
 
     pub(super) fn sync_file_selection(&mut self) {
@@ -193,7 +236,7 @@ impl Editor {
         let id = tab.id;
         let current = tab.location();
         if current.path != target.path {
-            if tab.pending_file.is_some() {
+            if tab.pending_file.is_some() || self.leaves_for_folder(tab) {
                 return Task::none();
             }
             if tab.runtime.blocks_navigation() && !tab.runtime.save_releases_navigation() {
@@ -203,27 +246,28 @@ impl Editor {
                 ));
                 return Task::none();
             }
-            if let Some(path) = target.path {
-                // A deleted change has no file to canonicalize. Reuse the live
-                // change row, including its comparison and rename metadata.
-                if let Some(area) = target.change
-                    && tab.has_change(&path, area)
-                    && let Ok(path) = RepoPath::parse(&path)
-                {
-                    return self.open_working_change(
-                        id,
-                        &path,
-                        area,
-                        OpenOrigin::History(direction, self.selection_epoch),
-                    );
-                }
-                let task = self.request_file(id, path);
-                let epoch = self.selection_epoch;
-                if let Some(pending) = self.tab_mut(id).and_then(|tab| tab.pending_file.as_mut()) {
-                    pending.origin = OpenOrigin::History(direction, epoch);
-                }
-                return task;
+            let Some(path) = target.path else {
+                return self.travel_to_folder(id, direction);
+            };
+            // A deleted change has no file to canonicalize. Reuse the live
+            // change row, including its comparison and rename metadata.
+            if let Some(area) = target.change
+                && tab.has_change(&path, area)
+                && let Ok(path) = RepoPath::parse(&path)
+            {
+                return self.open_working_change(
+                    id,
+                    &path,
+                    area,
+                    OpenOrigin::History(direction, self.selection_epoch),
+                );
             }
+            let task = self.request_file(id, path);
+            let epoch = self.selection_epoch;
+            if let Some(pending) = self.tab_mut(id).and_then(|tab| tab.pending_file.as_mut()) {
+                pending.origin = OpenOrigin::History(direction, epoch);
+            }
+            return task;
         }
         let Some(from) = self.current().map(Tab::location) else {
             return Task::none();
@@ -232,14 +276,52 @@ impl Editor {
         // The visit already moved between stacks. Skip recording it again.
         self.active = Some(id);
         let select = self.select_tab(id);
-        if current.path != target.path {
-            let tab = self.tab_mut(id).unwrap();
-            let task = tab
-                .runtime
-                .update(RepositoryAction::BackToFiles { card: id });
-            tab.show_folder();
-            return Task::batch([select, repository_task(task), self.drain(id)]);
-        }
         Task::batch([select, self.focus_active_editor()])
+    }
+
+    /// Whether a step to `tab`'s folder still waits for its file's save.
+    pub(super) fn leaves_for_folder(&self, tab: &Tab) -> bool {
+        tab.leaving_for_folder
+            .is_some_and(|(_, epoch)| epoch == self.selection_epoch)
+    }
+
+    /// Takes the step `direction` leads to, `id`'s folder. The file there
+    /// must be left with nothing to save, so a save still owed starts now
+    /// and [`Editor::resume_pending_files`] takes the step once it lands.
+    pub(super) fn travel_to_folder(&mut self, id: CardId, direction: Direction) -> Task<Message> {
+        if self
+            .tab(id)
+            .is_some_and(|tab| tab.runtime.blocks_navigation())
+        {
+            // Supersedes an open already in flight, as choosing a file does.
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            let epoch = self.selection_epoch;
+            if let Some(tab) = self.tab_mut(id) {
+                tab.leaving_for_folder = Some((direction, epoch));
+            }
+            return self.save_now(id);
+        }
+        // Closing a tab in the meantime can take the place with it.
+        if !self
+            .history
+            .stack(direction)
+            .last()
+            .is_some_and(|place| place.card == id && place.path.is_none())
+        {
+            return Task::none();
+        }
+        let Some(from) = self.current().map(Tab::location) else {
+            return Task::none();
+        };
+        self.history.depart(from, Some(direction));
+        // The visit already moved between stacks. Skip recording it again.
+        self.active = Some(id);
+        let select = self.select_tab(id);
+        let tab = self.tab_mut(id).unwrap();
+        let task = tab
+            .runtime
+            .update(RepositoryAction::BackToFiles { card: id });
+        tab.show_folder();
+        Task::batch([select, repository_task(task), self.drain(id)])
     }
 }

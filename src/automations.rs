@@ -26,6 +26,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -363,13 +367,13 @@ impl LifecycleCause {
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -771,6 +775,65 @@ pub struct Precheck {
     /// authorized command, not a read-only predicate that may be retried.
     pub command: String,
     pub timeout_seconds: u32,
+}
+
+/// What a person wrote in the form of an automation and has not saved, as
+/// their window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAutomation {
+    /// The automation it changes and the revision that was read; none for a
+    /// new one.
+    pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
+    /// The built-in it began as.
+    pub builtin: Option<builtin::Reference>,
+    pub name: String,
+    pub prompt: String,
+    pub agent: crate::commands::UnsentAgent,
+    /// The account chosen or saved; none under Auto.
+    pub account: Option<crate::account::AccountId>,
+    pub account_chosen: bool,
+    /// Where it runs, unless its path can't be saved.
+    pub target: Option<crate::agent_execution::Target>,
+    /// What starts it, and how often, as the form names them, so that a
+    /// version with other choices takes none for another.
+    pub trigger: String,
+    pub schedule: String,
+    pub scope: PromptScope,
+    pub at_once: u32,
+    pub timezone: String,
+    pub time: String,
+    pub minute: String,
+    pub cron: String,
+    pub weekday: usize,
+    pub visibility: Visibility,
+    pub reuse: bool,
+    pub reuse_minutes: Option<u32>,
+    /// Whether a command decides if it runs, which, and for how long at most.
+    pub precheck: bool,
+    pub shell: String,
+    pub timeout: String,
+}
+
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
 /// Whether the automation's agent should appear automatically at its destination.
@@ -1276,7 +1339,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }
@@ -1457,11 +1520,13 @@ impl RunAccount {
 /// What a firing reads as while it waits for an agent slot.
 pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
 /// What a firing reads as while its account has no usage left, is signed out,
-/// or its provider has no capacity for its model. Its diagnostic opens with
-/// the same words, and goes on with which account and until when.
+/// its provider has no capacity for its model, or it can't reach its provider.
+/// Its diagnostic opens with the same words, and goes on with which account
+/// and until when.
 pub const AWAITING_USAGE: &str = "Waiting for usage";
 pub const AWAITING_SIGN_IN: &str = "Waiting for a sign-in";
 pub const AWAITING_CAPACITY: &str = "Waiting for the model";
+pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 /// What a firing reads as while its run could not start, with nothing sent
 /// yet, and is tried again. Its diagnostic goes on with why.
 pub const AWAITING_RETRY: &str = "Trying again";
@@ -1484,6 +1549,39 @@ impl Firing {
         self.state == FiringState::Accepted && self.run.is_none()
     }
 
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
+    }
+
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
+    }
+
+    /// What its run's `result` reports besides, which its note often repeats:
+    /// as it is, or after saying that its subagents are at work.
+    pub fn also_reported<'a>(&self, result: &'a agent_execution::ResultSummary) -> Option<&'a str> {
+        let reported = result.diagnostic.as_deref()?;
+        let repeated = self.note().is_some_and(|note| note.ends_with(reported));
+        (!repeated).then_some(reported)
+    }
+
     /// Why this firing waits, where it does for something other than its turn:
     /// to start, or to go on after its account or model stopped it.
     pub fn waits_for(&self) -> Option<&'static str> {
@@ -1499,11 +1597,16 @@ impl Firing {
     }
 
     /// As [`waits_for`](Self::waits_for), for a wait that ends with its
-    /// account or model rather than with a free slot.
+    /// account, model or network rather than with a free slot.
     pub fn waits_for_account(&self) -> Option<&'static str> {
-        [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
-            .into_iter()
-            .find(|label| self.state == FiringState::Accepted && self.says(label))
+        [
+            AWAITING_USAGE,
+            AWAITING_SIGN_IN,
+            AWAITING_CAPACITY,
+            AWAITING_CONNECTION,
+        ]
+        .into_iter()
+        .find(|label| self.state == FiringState::Accepted && self.says(label))
     }
 
     /// Which account its run went to, named as `name` has it, and why.

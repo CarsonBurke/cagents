@@ -160,7 +160,9 @@ impl Lifecycle {
         // Process inspection and completion callbacks must run outside HostState.
         for handle in pending {
             match handle.settle_lost_native_owner() {
-                NativeExit::Waiting(process) => self.waiting.push(Arc::new(process)),
+                NativeExit::Waiting(process) | NativeExit::HolderLeft(process) => {
+                    self.waiting.push(Arc::new(process))
+                }
                 NativeExit::Pending => {
                     self.settlement_retry
                         .get_or_insert_with(|| Instant::now() + RETENTION_RETRY);

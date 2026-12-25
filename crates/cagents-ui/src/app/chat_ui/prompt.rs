@@ -63,7 +63,7 @@ impl ProviderQueue {
                     continue;
                 }
                 if message.text.len()
-                    > chat::QueuedMessage::PREVIEW_BYTES + "\n[Queue preview truncated]".len()
+                    > chat::QueuedMessage::PREVIEW_BYTES + chat::QueuedMessage::CUT.len()
                 {
                     self.sources.remove(&message.id);
                     continue;

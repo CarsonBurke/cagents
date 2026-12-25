@@ -15,7 +15,7 @@
           <h1 id="page-title">An editor for the code your agents are changing</h1>
           <p class="lede">
             Open any file your agent touches and edit it beside the
-            conversation, or review the working tree as diffs you can edit.
+            conversation, or review the changes in the working tree as diffs.
             On Linux, Ceditor also runs on its own as a native code editor.
           </p>
           <!--feature-actions-->
@@ -45,11 +45,12 @@
 
       <section class="section feature" aria-labelledby="diffs-title">
         <div class="feature-copy">
-          <h2 id="diffs-title">Review changes as diffs you can edit</h2>
+          <h2 id="diffs-title">Review changes, then edit the file</h2>
           <p>
-            Working-tree diffs edit the real file, with unchanged regions
-            folded around each change. Fix a line in place, stage a file or a
-            single change, and commit from the source control panel beside it.
+            Diffs fold the unchanged regions around each change. Right-click a
+            line and choose Open in editor to fix it in the file. Stage a file,
+            a single change or just the lines you select, and commit from the
+            source control panel beside it.
           </p>
           <p>
             Step through hunks with
@@ -77,7 +78,7 @@
         </header>
         <ul class="points">
           <li><h3>Diagnostics</h3><p>Errors are marked in the gutter and underlined in the text. <kbd>F8</kbd> jumps to the next one.</p></li>
-          <li><h3>Hover and completion</h3><p>Hover a symbol for its details<span class="keys" data-platform="linux">, and press <kbd>Ctrl</kbd>+<kbd>Space</kbd> for completions</span>.</p></li>
+          <li><h3>Hover and completion</h3><p>Hover a symbol for its details, and press <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>Space</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Control Space">⌃Space</kbd> or <kbd aria-label="Option Escape">⌥⎋</kbd></span> for completions.</p></li>
           <li><h3>Definitions and references</h3><p><kbd>F12</kbd> or <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+click</span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command">⌘</kbd>-click</span> for a definition, <kbd>Shift</kbd>+<kbd>F12</kbd> for references.</p></li>
         </ul>
       </section>
