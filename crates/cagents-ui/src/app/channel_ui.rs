@@ -1037,7 +1037,7 @@ pub(in crate::app) enum Removal {
 
 impl Removal {
     /// The reason recorded with the panes that close with the channel.
-    fn reason(self) -> &'static str {
+    pub(in crate::app) fn reason(self) -> &'static str {
         match self {
             Self::Here | Self::Elsewhere => "channel deleted by user",
             Self::Unused => "empty channel removed by cagents",

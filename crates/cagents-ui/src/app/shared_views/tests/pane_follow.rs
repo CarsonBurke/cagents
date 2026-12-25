@@ -763,3 +763,185 @@ fn a_run_deleting_a_channel_keeps_the_pane_moved_out_of_it() {
     );
     assert_eq!(outcome(true), (false, true, true));
 }
+
+/// An older edge on `channel` whose view the observer had to read, and read
+/// at `read`: the channel as it stands in `views`, without the others.
+fn channel_read_ahead(app: &Cagents, views: &[View], channel: ChannelId, read: u64) -> ModelUpdate {
+    let scope = Scope::Channel(channel);
+    let view = views.iter().find(|view| view.scope == scope).unwrap();
+    ModelUpdate::Changed {
+        sequence: read - 1,
+        edit: ModelEdit::AgentsChanged,
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            views: ViewChanges {
+                sequence: read - 1,
+                observed: HashMap::from([(scope, read)]),
+                views: vec![view.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }
+}
+
+fn is_open(app: &Cagents, card: CardId) -> bool {
+    app.cards.contains_key(&card)
+        && app
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+}
+
+fn said(app: &Cagents) -> Vec<String> {
+    app.status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.to_string())
+        .collect()
+}
+
+/// A channel read on its own can show a move half done: the pane gone from
+/// the channel it left, or in the one it went to and still in the other. The
+/// window keeps the one pane it has through both, says nothing about it
+/// closing and publishes no move of its own.
+#[test]
+fn a_moved_pane_stays_open_whichever_of_its_channels_is_read_first() {
+    for source_first in [true, false] {
+        let (mut app, source, destination, [moved, _]) = two_panes(1);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let before = said(&app);
+        let sequence = app.workspace_model.sequence + 2;
+        let (edge, views) = transfer_over(
+            app.workspace_model.identity,
+            sequence,
+            app.workspace_model.views.clone(),
+            moved.id,
+            source,
+            destination,
+            uuid::Uuid::new_v4(),
+        );
+        let first = if source_first { source } else { destination };
+        let read = channel_read_ahead(&app, &views, first, sequence);
+        deliver(&mut app, vec![read], false);
+        assert!(is_open(&app, moved.id), "source first: {source_first}");
+        assert_eq!(holds(&app, source, moved.id), source_first);
+        assert_eq!(holds(&app, destination, moved.id), !source_first);
+        assert_eq!(said(&app), before, "source first: {source_first}");
+
+        deliver(&mut app, vec![edge], false);
+        assert!(is_open(&app, moved.id), "source first: {source_first}");
+        assert!(!holds(&app, source, moved.id));
+        assert!(holds(&app, destination, moved.id));
+        assert!(!app.shared_views.retained.contains(&moved.id));
+        assert_eq!(
+            notice(&app),
+            source_first.then_some("example.com moved to Release notes")
+        );
+        let published = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(published, [], "source first: {source_first}");
+    }
+}
+
+/// A close another window made looks the same in a channel read on its own,
+/// so the pane closes here once the edit that closed it says so.
+#[test]
+fn a_close_read_ahead_of_its_edit_closes_the_pane_when_the_edit_arrives() {
+    let (mut app, source, _, [closed, stays]) = two_panes(1);
+    let before = said(&app);
+    let sequence = app.workspace_model.sequence + 2;
+    let mut views = app.workspace_model.views.clone();
+    let scope = Scope::Channel(source);
+    let view = views.iter_mut().find(|view| view.scope == scope).unwrap();
+    let revision = view.revision;
+    let change = Change::Remove { id: closed.id };
+    assert!(view.apply(&change).unwrap());
+    view.revision += 1;
+    let emptied = view.clone();
+    let read = channel_read_ahead(&app, &views, source, sequence);
+    deliver(&mut app, vec![read], false);
+    assert!(is_open(&app, closed.id), "nothing says it closed yet");
+    assert!(holds(&app, source, closed.id));
+    assert_eq!(said(&app), before);
+
+    let edge = ModelUpdate::Changed {
+        sequence,
+        edit: ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: uuid::Uuid::new_v4(),
+            change,
+        },
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(revision),
+                    after: Some(revision + 1),
+                }],
+                closed: vec![closed.id],
+                ..Default::default()
+            },
+            views: ViewChanges {
+                sequence,
+                views: vec![emptied],
+                ..Default::default()
+            },
+        },
+    };
+    deliver(&mut app, vec![edge], false);
+    assert!(!app.card_state(closed.id).unwrap().existence.is_open());
+    assert!(!holds(&app, source, closed.id));
+    assert!(is_open(&app, stays.id));
+}
+
+/// The window stops after reading only the channel a pane left. Started
+/// again, it offers its views to the registry, which closes in every window
+/// what they name closed: never the pane that only moved.
+#[test]
+fn a_restart_after_half_a_move_closes_the_pane_nowhere() {
+    let (mut app, source, destination, [moved, _]) = two_panes(1);
+    let sequence = app.workspace_model.sequence + 2;
+    let (_, views) = transfer_over(
+        app.workspace_model.identity,
+        sequence,
+        app.workspace_model.views.clone(),
+        moved.id,
+        source,
+        destination,
+        uuid::Uuid::new_v4(),
+    );
+    let read = channel_read_ahead(&app, &views, source, sequence);
+    deliver(&mut app, vec![read], false);
+    app.workspace_model.views = views;
+    assert_eq!(
+        super::removal_tests::seeded_closes_after_a_restart(&mut app),
+        []
+    );
+}
+
+/// A window can hold the tombstone of a pane it once took for closed because
+/// a view had stopped listing it. A registry that lists the pane knows better,
+/// so only a close someone made goes out with the seed.
+#[test]
+fn a_seed_names_only_panes_someone_closed() {
+    for (reason, asked) in [
+        ("pane closed in another client", false),
+        ("empty channel removed by cagents", false),
+        ("channel no longer exists", false),
+        ("closed by user", true),
+    ] {
+        let (mut app, _, _, [closed, _]) = two_panes(1);
+        app.card_state_mut(closed.id).unwrap().existence =
+            crate::app::project_ui::removed_existence(reason);
+        let expected = if asked { vec![closed.id] } else { vec![] };
+        assert_eq!(
+            super::removal_tests::seeded_closes_after_a_restart(&mut app),
+            expected,
+            "{reason}"
+        );
+    }
+}

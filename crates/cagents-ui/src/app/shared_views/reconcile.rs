@@ -529,6 +529,12 @@ impl Cagents {
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
                 .collect::<HashSet<_>>()
         };
+        // A view read on its own can show where a pane went before the edit
+        // that took it out of the view it left. Shown in both, the pane would
+        // be published as moving back.
+        if !presentation && views.iter().map(|view| view.panes.len()).sum::<usize>() > owned.len() {
+            self.keep_newest_placements(&mut views);
+        }
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
@@ -713,6 +719,31 @@ impl Cagents {
         tasks.push(self.attach_next_restored_agent());
         phase.mark(stage("selected_postlude", "shared_postlude"));
         Task::batch(tasks)
+    }
+
+    /// Leaves a pane that several `views` list only in the newest, when that
+    /// one was read after the last complete model. Every view's revision comes
+    /// from the registry's one clock.
+    fn keep_newest_placements(&self, views: &mut [View]) {
+        let mut newest = HashMap::new();
+        for view in views
+            .iter()
+            .filter(|view| self.shared_views.view_sequences.contains_key(&view.scope))
+        {
+            for pane in &view.panes {
+                newest
+                    .entry(pane.id)
+                    .and_modify(|held| *held = u64::max(*held, view.revision))
+                    .or_insert(view.revision);
+            }
+        }
+        for view in views {
+            view.panes.retain(|pane| {
+                newest
+                    .get(&pane.id)
+                    .is_none_or(|held| *held <= view.revision)
+            });
+        }
     }
 
     #[cfg(test)]

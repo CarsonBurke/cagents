@@ -3414,8 +3414,9 @@ impl Cagents {
                 if self.shared_views.seeding.insert(scope.clone()) {
                     // Only close IDs belonging to this host view. The window
                     // store also records omissions, which are not deliberate
-                    // closes. Other views' tombstones and utility panes are
-                    // unrelated client state.
+                    // closes, and closes it only inferred from an older model
+                    // the registry's listing disproves. Other views' tombstones
+                    // and utility panes are unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
                     // A pane given another terminal or conversation since it
                     // closed here isn't what closed.
@@ -3432,6 +3433,7 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
+                                                        && !Self::closed_for_absence(tombstone)
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
                                             ) && holds_what_closed(&card.kind, &pane.kind)
