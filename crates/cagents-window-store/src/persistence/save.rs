@@ -142,28 +142,51 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:agent_updates"),
         &to_json(&state.agent_updates)?,
     )?;
+    let existing = existing_cards(transaction, &workspace_id)?;
+    let incoming_ids = state
+        .cards
+        .iter()
+        .map(|card| card.id)
+        .collect::<BTreeSet<_>>();
+    // A card the window could not restore was never in its snapshot to leave
+    // out, so its absence closes nothing and takes back nothing written in it.
+    let unrestored = existing
+        .iter()
+        .filter(|(id, stored)| {
+            !incoming_ids.contains(*id)
+                && offered_cards
+                    .unrestored
+                    .get(*id)
+                    .is_some_and(|unrestored| unrestored.holds(state.id, stored))
+        })
+        .map(|(id, _)| *id)
+        .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts"),
-        &ordered_map_json(folded.drafts.as_ref())?,
+        folded.drafts.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
-        &ordered_map_json(folded.attachments.as_ref())?,
+        folded.attachments.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
-        &ordered_map_json(folded.deliveries.as_ref())?,
+        folded.deliveries.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
-        &ordered_map_json(folded.sending.as_ref())?,
+        folded.sending.as_ref(),
+        &unrestored,
     )?;
     let models = state
         .chat_draft_models
@@ -175,10 +198,11 @@ pub(super) fn save_workspace_transaction(
         })
         .map(|(id, model)| (*id, model.clone()))
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_models"),
-        &ordered_map_json(&models)?,
+        &models,
+        &unrestored,
     )?;
     let waiting = state
         .chat_waiting_messages
@@ -191,20 +215,23 @@ pub(super) fn save_workspace_transaction(
             (!queue.is_empty()).then(|| (*id, StoredWaitingQueue::for_save(queue)))
         })
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
-        &ordered_map_json(&waiting)?,
+        &waiting,
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_update_held"),
-        &ordered_map_json(&folded.held)?,
+        &folded.held,
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_reader_held"),
-        &ordered_map_json(&folded.reader_held)?,
+        &folded.reader_held,
+        &unrestored,
     )?;
     let unconfirmed = state
         .chat_unconfirmed
@@ -212,10 +239,11 @@ pub(super) fn save_workspace_transaction(
         .filter(|(id, messages)| open_chats.contains_key(*id) && !messages.is_empty())
         .map(|(id, messages)| (*id, messages.clone()))
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_unconfirmed"),
-        &ordered_map_json(&unconfirmed)?,
+        &unconfirmed,
+        &unrestored,
     )?;
     set_metadata(
         transaction,
@@ -340,12 +368,6 @@ pub(super) fn save_workspace_transaction(
     )?;
     let mut changed = prior_changes || before_navigation != transaction.total_changes();
 
-    let existing = existing_cards(transaction, &workspace_id)?;
-    let incoming_ids = state
-        .cards
-        .iter()
-        .map(|card| card.id)
-        .collect::<BTreeSet<_>>();
     let mut card_generations = BTreeMap::new();
     let mut refused = Vec::new();
 
@@ -421,14 +443,9 @@ pub(super) fn save_workspace_transaction(
         if incoming_ids.contains(card_id) {
             continue;
         }
-        // A card the window could not restore was never in its snapshot to
-        // leave out, so its absence closes nothing. It keeps its row, open and
-        // unchanged, for a later offer of the card to replace.
-        if offered_cards
-            .unrestored
-            .get(card_id)
-            .is_some_and(|unrestored| unrestored.holds(state.id, stored))
-        {
+        // It keeps its row, open and unchanged, for a later offer of the card
+        // to replace.
+        if unrestored.contains(card_id) {
             card_generations.insert(*card_id, stored.generation);
             continue;
         }
@@ -520,6 +537,47 @@ pub(super) fn save_workspace_transaction(
         card_generations,
         refused,
     })
+}
+
+/// Stores what the window holds for each chat under `key`, and leaves what is
+/// stored there for the cards in `unrestored`, which the window never showed.
+fn set_chat_metadata<V: Serialize>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    entries: &HashMap<CardId, V>,
+    unrestored: &BTreeSet<CardId>,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Entry<'a, V> {
+        Shown(&'a V),
+        Stored(Value),
+    }
+
+    if unrestored.is_empty() {
+        return set_metadata(transaction, key, &ordered_map_json(entries)?);
+    }
+    let stored = match metadata(transaction, key)? {
+        Some(value) => from_json::<HashMap<CardId, Value>>("chat navigation", &value)
+            .unwrap_or_else(|error| {
+                // Failing here would leave every other pane unsaved as well.
+                tracing::warn!(key, %error, "could not keep what is stored for unrestored chats");
+                HashMap::new()
+            }),
+        None => HashMap::new(),
+    };
+    let entries = entries
+        .iter()
+        .filter(|(id, _)| !unrestored.contains(*id))
+        .map(|(id, entry)| (*id, Entry::Shown(entry)))
+        .chain(
+            stored
+                .into_iter()
+                .filter(|(id, _)| unrestored.contains(id))
+                .map(|(id, entry)| (id, Entry::Stored(entry))),
+        )
+        .collect::<BTreeMap<_, _>>();
+    set_metadata(transaction, key, &to_json(&entries)?)
 }
 
 /// Runs a savepoint statement. Every card of every flush passes through one,

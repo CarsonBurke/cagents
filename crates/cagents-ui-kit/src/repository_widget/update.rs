@@ -118,6 +118,21 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Takes a reader in the source view to the comparison, the only place
+    /// that shows discussions.
+    fn show_diff_surface(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if self.source_surface == SourceSurface::Diff {
+            return Task::none();
+        }
+        self.capture_native_viewport();
+        self.set_source_surface(SourceSurface::Diff);
+        self.restore_native_viewport();
+        Task::batch([
+            self.ensure_current_diff(card),
+            self.trigger_diff_surface_working_diff(card),
+        ])
+    }
+
     pub(super) fn update_inner(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         if matches!(
             &action,
@@ -125,6 +140,8 @@ impl RepositoryRuntime {
                 | RepositoryAction::DiscardEdits { .. }
                 | RepositoryAction::StageSelected { .. }
                 | RepositoryAction::StageHunk { .. }
+                | RepositoryAction::StageLines { .. }
+                | RepositoryAction::RevertLines { .. }
                 | RepositoryAction::RevertHunk { .. }
                 | RepositoryAction::ApplySourceSurface { .. }
                 | RepositoryAction::ApplyMarkdownMode { .. }
@@ -189,6 +206,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
+            | RepositoryAction::OpenInDeviceFiles { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
@@ -204,9 +222,11 @@ impl RepositoryRuntime {
                     action: text_editor::Action::Edit(text_editor::Edit::Paste(text)),
                 })
             }
-            RepositoryAction::StageSelected { .. } | RepositoryAction::StageHunk { .. } => {
-                Task::none()
-            }
+            RepositoryAction::StageSelected { .. }
+            | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::StageLines { .. }
+            | RepositoryAction::LinesRefused { .. } => Task::none(),
+            RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
             RepositoryAction::RevertHunk { card, hunk } => self.revert_hunk(card, &hunk),
             RepositoryAction::FileListUnchanged { identity } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -1209,7 +1229,15 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            return self.restore_visible_scroll();
+                            let scroll = self.restore_visible_scroll();
+                            if self.followed().is_some() {
+                                // Gone back to, a commit may have been
+                                // rewritten since. Its rows tell what to look
+                                // for.
+                                let recheck = self.refresh_head_basis(identity.card);
+                                return Task::batch([scroll, recheck]);
+                            }
+                            return scroll;
                         }
                     }
                 }
@@ -2067,15 +2095,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                let task = self.open_file_entry(card, file);
-                self.set_source_surface(SourceSurface::Diff);
-                self.diff_basis = basis;
-                self.start_opened_comparison();
-                Task::batch([
-                    task,
-                    self.ensure_current_diff(card),
-                    self.trigger_diff_surface_working_diff(card),
-                ])
+                self.open_comparison(card, file, basis, None)
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2165,7 +2185,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
-                if !previous.is_immutable() {
+                if !previous.is_immutable()
+                    || (self.departed.as_ref()).is_some_and(|departed| departed.basis == previous)
+                {
                     return self.settle_departed_change(&identity, &previous, result);
                 }
                 // A comparison that cannot be named for this `HEAD` is
@@ -2365,23 +2387,30 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
+            RepositoryAction::RevealDiffLine { card, side, line } => {
+                if self.selected.is_none()
+                    || (self.source_surface != SourceSurface::Diff && !self.can_show_diff())
+                {
+                    return Task::none();
+                }
+                let surface = self.show_diff_surface(card);
+                self.pending_diff_source = Some(SourceLineAnchor {
+                    side,
+                    line,
+                    fraction: 0.0,
+                    horizontal: self.live_diff_horizontal(),
+                });
+                // The number may name another line in the rows on screen.
+                if !self.shows_earlier_rows() {
+                    self.settle_pending_diff_source();
+                }
+                Task::batch([surface, self.restore_visible_scroll()])
+            }
             RepositoryAction::RevealDiffTop { card } => {
                 if self.is_saving() || self.selected.is_none() || !self.can_show_diff() {
                     return Task::none();
                 }
-                // File discussions exist only above a diff, so a reader in
-                // the source view is taken to it.
-                let surface = if self.source_surface == SourceSurface::Diff {
-                    Task::none()
-                } else {
-                    self.capture_native_viewport();
-                    self.set_source_surface(SourceSurface::Diff);
-                    self.restore_native_viewport();
-                    Task::batch([
-                        self.ensure_current_diff(card),
-                        self.trigger_diff_surface_working_diff(card),
-                    ])
-                };
+                let surface = self.show_diff_surface(card);
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
                 // there when its height arrives, rather than preserving the

@@ -596,6 +596,29 @@ where
         }
     }
 
+    #[cfg(feature = "a11y")]
+    /// The cells' accessibility nodes, in reading order, as a grid's are.
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &widget::Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        iced_accessibility::A11yTree::join(
+            self.cells
+                .iter()
+                .zip(&tree.children)
+                .zip(layout.children())
+                .map(|((cell, state), c_layout)| {
+                    cell.as_widget().a11y_nodes(
+                        c_layout.with_virtual_offset(layout.virtual_offset()),
+                        state,
+                        cursor,
+                    )
+                }),
+        )
+    }
+
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut widget::Tree,
