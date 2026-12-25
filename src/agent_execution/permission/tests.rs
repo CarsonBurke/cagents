@@ -1776,7 +1776,10 @@ fn a_terminal_launch_names_its_mode() {
     };
     for (arguments, tier) in [
         (&[][..], Tier::Full),
-        (&["--bare"][..], Tier::Ask),
+        // Neither switch leaves out the account's settings.
+        (&["--bare"][..], Tier::Full),
+        (&["--safe-mode"][..], Tier::Full),
+        (&["--bare", "--setting-sources", ""][..], Tier::Ask),
         (&["--setting-sources", ""][..], Tier::Ask),
         (&["--settings", "strict.json"][..], Tier::Ask),
         (
@@ -1814,7 +1817,18 @@ fn a_terminal_launch_names_its_mode() {
                 "observed dontAsk must keep its stricter refusal of default"
             );
         }
+        // `--bare` reads the same mode, and is capped the same.
+        assert_eq!(
+            Ceiling::observed_terminal(&account(&["--bare"]), "observed-session").tier(),
+            expected_tier,
+            "--bare: {default_mode}"
+        );
     }
+    // The last of them, `plan`, limits a launch with `--bare` too.
+    assert_eq!(
+        Ceiling::launched(&account(&["--bare"])).tier(),
+        Tier::ReadOnly
+    );
     std::fs::write(
         config.path().join("settings.json"),
         r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,

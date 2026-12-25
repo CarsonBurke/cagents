@@ -1555,8 +1555,9 @@ fn launched_mode(
                 .map(str::to_owned)
                 .or_else(|| environment("CLAUDE_CODE_PERMISSION_MODE"));
             // Settings the command line names or leaves out decide the rest,
-            // which the account's own settings then do not show.
-            if named.is_none() && switch(&["--bare", "--settings", "--setting-sources"]) {
+            // which the account's own settings then do not show. `--bare` and
+            // `--safe-mode` leave none out.
+            if named.is_none() && switch(&["--settings", "--setting-sources"]) {
                 return None;
             }
             let (named, from_settings) = match named {
