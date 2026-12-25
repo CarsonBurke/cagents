@@ -1097,7 +1097,11 @@ impl RepositoryRuntime {
         if left.rows == model.rows_digest {
             return;
         }
-        let line = left.find(&model.after);
+        let Some(line) = left.find(&model.after) else {
+            self.viewports.clear_diff();
+            *anchor = DiffViewportAnchor::FIRST_CHANGE;
+            return;
+        };
         let found = if left.deleted {
             model.row_at_new_line(mode, line)
         } else {
@@ -1875,8 +1879,9 @@ impl LeftLine {
 
     /// The number the line has in `text`, going by where most of the lines from
     /// it down are, in order, and by the nearest such place when there are
-    /// several. Its old number when none of them are left.
-    fn find(&self, text: &str) -> u32 {
+    /// several. Its old number when none of them are left, or `None` when the
+    /// text now ends above that.
+    fn find(&self, text: &str) -> Option<u32> {
         /// How far apart edits may have moved lines that were together.
         const REACH: usize = 24;
         let now: Vec<u64> = text.lines().map(line_digest).collect();
@@ -1899,7 +1904,8 @@ impl LeftLine {
                 Some((kept, std::cmp::Reverse(self.line.abs_diff(line)), line))
             })
             .max()
-            .map_or(self.line, |(.., line)| line)
+            .map(|(.., line)| line)
+            .or_else(|| (self.line as usize <= now.len()).then_some(self.line))
     }
 }
 
