@@ -538,7 +538,7 @@ impl Cagents {
     /// The keyboard after a press that took away its own control, unless it
     /// was the pointer's.
     fn leave_phone_control(&self) -> Task<Message> {
-        crate::interaction::return_focus(self.phone_resting_control()).map(cosmic::Action::App)
+        crate::ui_controls::return_focus(self.phone_resting_control()).map(cosmic::Action::App)
     }
 
     /// Asks devices that may still let in a phone removed here to remove it.
