@@ -2948,6 +2948,7 @@ impl<'a> Attempt<'a> {
                 if let Some(moving) = &mut self.continuations.state().moving {
                     moving.successor = Some(session.id);
                 }
+                self.host.held_followups().carry_over(chat, session.id);
                 if let Err(error) = self
                     .handle(&session)
                     .and_then(|handle| self.restore(session.id, &handle, given))

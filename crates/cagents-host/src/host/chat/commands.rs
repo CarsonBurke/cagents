@@ -1432,6 +1432,7 @@ pub(super) fn process_inner(
                 (closed, _) => closed,
             }?;
             if for_good {
+                host.held_followups().closed(chat_id);
                 super::super::schedules::closed(host, chat_id);
             }
             Ok(closed)
