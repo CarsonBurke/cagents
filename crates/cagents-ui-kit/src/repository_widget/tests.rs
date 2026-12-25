@@ -6184,6 +6184,11 @@ fn review_line_anchor_clears_after_cancel_post_and_refusal() {
     let _ = review.apply_action(card, cancel, &mut runtime);
     let file_comment = review.review_action(discussion_ui::Action::BeginFile("file.rs".into()));
     let _ = review.apply_action(card, file_comment, &mut runtime);
+    // Unwritten, it would make way.
+    let typed = review.review_action(discussion_ui::Action::Composer(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
+    ));
+    let _ = review.apply_action(card, typed, &mut runtime);
     assert!(review.line_composer_anchor().is_none());
 
     let refused = dispatch_line(&mut runtime, &mut review, 10, 10, false);
@@ -7151,6 +7156,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         height: 200.0,
     };
     let visible = visible_diff_rows(&rows, viewport);
+    let by_hand = Cell::new(0);
     let make = |pending_anchor, current_change, change_offsets: Vec<f32>| {
         let scrollable = widget::scrollable(
             iced::widget::Space::new()
@@ -7165,21 +7171,24 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         .width(300.0);
         Element::new(DiffScrollObserver {
             content: scrollable.into(),
-            policy: Some(DiffScrollPolicy::new(
-                &seen,
-                &rows,
-                &visible,
-                viewport.height,
-                20.0,
-                0.0,
-                300.0,
-                Some(DiffViewportReport {
-                    card,
-                    pending_anchor,
-                    current_change,
-                    change_offsets,
-                }),
-            )),
+            policy: Some(
+                DiffScrollPolicy::new(
+                    &seen,
+                    &rows,
+                    &visible,
+                    viewport.height,
+                    20.0,
+                    0.0,
+                    300.0,
+                    Some(DiffViewportReport {
+                        card,
+                        pending_anchor,
+                        current_change,
+                        change_offsets,
+                    }),
+                )
+                .counting(&by_hand),
+            ),
         })
     };
 
@@ -7213,6 +7222,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
     assert!(messages.is_empty());
     assert!(!layout_invalid);
     assert!(seen.get().is_none());
+    assert_eq!(by_hand.get(), 0);
 
     // Scrolling within the mounted overscan band (without crossing change #1 at y=1200)
     // updates `seen` with ZERO DiffViewport messages and ZERO layout invalidation.
@@ -7240,6 +7250,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         "scrolling within overscan must not invalidate layout"
     );
     assert!(seen.get().unwrap().offset >= 39.0);
+    assert_eq!(by_hand.get(), 1, "a small scroll counts without a message");
 
     // Scrolling horizontally triggers a local layout invalidation with ZERO messages.
     let mut messages = Vec::new();
@@ -7266,6 +7277,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         "horizontal scrolling must invalidate layout locally"
     );
     assert!(seen.get().unwrap().horizontal >= 49.0);
+    assert_eq!(by_hand.get(), 1);
 
     // Crossing the hunk boundary at y=1200 emits exactly one user-initiated DiffViewport.
     let mut messages = Vec::new();
@@ -17295,6 +17307,7 @@ fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
         Some(DiffReview {
             stepper: None,
             action: None,
+            files: [false; 2],
         }),
         std::convert::identity,
     );
@@ -18006,8 +18019,9 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
     let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime);
-        [320.0_f32, 400.0, one_line - 1.0, one_line, 1400.0].map(|width| (width, width >= one_line))
+        let one_line = super::view::diff_header_one_line(runtime, true, true);
+        let wide = (one_line + 120.0).max(1400.0);
+        [320.0_f32, 400.0, one_line - 1.0, one_line, wide].map(|width| (width, width >= one_line))
     };
     let cases = [&plain, &noted]
         .into_iter()
@@ -18034,6 +18048,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
                 disabled_reason: None,
                 chord: None,
             }),
+            files: [false; 2],
         };
         let mut header = diff_header(
             card,
@@ -18090,6 +18105,168 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "{names:?}"
         );
     }
+}
+
+/// At default and wide widths the diff header labels every comparison control
+/// directly in the toolbar, reports toggle state on Wrap and Ignore whitespace,
+/// and surfaces a single-line labelled header for pull-request reviews (#1129).
+#[test]
+fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Operation, widget::Tree};
+    use cosmic::iced::{Rectangle, Size};
+    use iced_accessibility::accesskit::{Role, Toggled};
+
+    struct CollectText(Vec<String>);
+    impl Operation for CollectText {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _id: Option<&widget::Id>, _bounds: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.set_diff_ignore_whitespace(true);
+    let renderer = headless_renderer();
+
+    let mut header = diff_header(
+        card,
+        &runtime,
+        DiffReview {
+            stepper: None,
+            action: None,
+            files: [false; 2],
+        },
+        &crate::shortcut_hints::EditorChords::default(),
+        std::convert::identity,
+    );
+    let mut tree = Tree::new(header.as_widget());
+    let node = header.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0)),
+    );
+    let mut visitor = CollectText(Vec::new());
+    header
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut visitor);
+    let texts = visitor.0;
+    for expected in [
+        "Unstaged",
+        "Staged",
+        "Branch",
+        "Commit",
+        "Unified",
+        "Split",
+        "Wrap",
+        "Ignore whitespace",
+        "Prev",
+        "Next",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "expected visible label {expected:?} in diff header: {texts:?}"
+        );
+    }
+    let nodes =
+        header
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let toggled = |label: &str| {
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .and_then(|node| node.node().toggled())
+    };
+    assert_eq!(toggled("Ignore whitespace"), Some(Toggled::True));
+    assert_eq!(toggled("Wrap long lines"), Some(Toggled::False));
+
+    // Pull-request review diffs omit the local basis tabs and fit on one line
+    // at desktop widths while keeping Next change enabled across files.
+    let mut pr_runtime = RepositoryRuntime::shown_diff_fixture(card);
+    pr_runtime.source_surface = SourceSurface::Diff;
+    pr_runtime.diff_basis = DiffBasis::PullRequest {
+        number: 7,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(2),
+        merge_base: fixture_oid(1),
+    };
+    pr_runtime.set_diff_state(
+        pr_runtime.diff_basis.clone(),
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            "old\n", "new\n",
+        ))),
+    );
+    assert!(pr_runtime.reviews_pull_request());
+    let one_line = super::view::diff_header_one_line(&pr_runtime, false, false);
+    assert!(
+        one_line <= 720.0,
+        "PR diff header should fit on one line at desktop width, got {one_line}"
+    );
+    let mut pr_header = diff_header(
+        card,
+        &pr_runtime,
+        DiffReview {
+            stepper: None,
+            action: None,
+            files: [false, true],
+        },
+        &crate::shortcut_hints::EditorChords::default(),
+        std::convert::identity,
+    );
+    let mut pr_tree = Tree::new(pr_header.as_widget());
+    let pr_node = pr_header.as_widget_mut().layout(
+        &mut pr_tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(one_line, 400.0)),
+    );
+    assert!(
+        pr_node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
+        "PR diff header should fit on one line at {one_line}px, got {}",
+        pr_node.bounds().height
+    );
+    let mut pr_visitor = CollectText(Vec::new());
+    pr_header.as_widget_mut().operate(
+        &mut pr_tree,
+        Layout::new(&pr_node),
+        &renderer,
+        &mut pr_visitor,
+    );
+    let pr_texts = pr_visitor.0;
+    assert!(!pr_texts.iter().any(|text| text == "Unstaged"));
+    for expected in [
+        "Unified",
+        "Split",
+        "Wrap",
+        "Ignore whitespace",
+        "Prev",
+        "Next",
+    ] {
+        assert!(
+            pr_texts.iter().any(|text| text == expected),
+            "expected visible PR diff label {expected:?}: {pr_texts:?}"
+        );
+    }
+    let pr_nodes = pr_header.as_widget().a11y_nodes(
+        Layout::new(&pr_node),
+        &pr_tree,
+        mouse::Cursor::Unavailable,
+    );
+    let pr_disabled = |label: &str| {
+        pr_nodes
+            .root()
+            .iter()
+            .chain(pr_nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .map(|node| node.node().is_disabled())
+    };
+    assert_eq!(pr_disabled("Previous change"), Some(true));
+    assert_eq!(pr_disabled("Next change"), Some(false));
 }
 
 /// Runs a measurement as the pane does, without a runtime to run its task.
@@ -19857,8 +20034,8 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
     // Toggle comment follows the 6 commands, with 2 dividers.
     assert_eq!(without_lsp.len(), 9);
 
-    // With an attached LSP document, Go to definition, Find references and
-    // Format file follow, targeting the recorded context-menu position.
+    // With an attached LSP document, Go to definition, Find references,
+    // Rename symbol, Quick fix and Format file follow, targeting the recorded context-menu position.
     runtime.set_lsp_document(Some(LspDocumentId(1)));
     let clicked = LspPosition::new(1, 4);
     drop(runtime.update(RepositoryAction::ContextMenuAt {
@@ -19876,7 +20053,7 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         runtime.lsp_document().is_some(),
         runtime.language.context_menu_at,
     );
-    assert_eq!(with_lsp.len(), 12);
+    assert_eq!(with_lsp.len(), 14);
 
     // Any normal editor action clears the stale right-click anchor.
     drop(runtime.update(RepositoryAction::EditorAction {

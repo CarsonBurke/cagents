@@ -8,7 +8,9 @@ use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
 use crate::agent::background::{Task, Tasks};
-use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
+use crate::agent::claude::attribution::{
+    launch_attribution_argument, managed_attribution, write_attribution_file,
+};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
@@ -146,6 +148,29 @@ pub fn create_unread(
     create_inner(launch, prepared, false, Reading::None)
 }
 
+/// Whether [nothing is saved](crate::agent::claude_transcript_is_gone) any more
+/// of the conversation that `launch` resumes.
+pub fn history_is_gone(launch: &Launch) -> bool {
+    launch.session_id.as_deref().is_some_and(|id| {
+        History::locate(launch, id)
+            .is_ok_and(|(config, _)| crate::agent::claude_transcript_is_gone(&config, id))
+    })
+}
+
+/// The launch of a conversation whose [history is gone](history_is_gone),
+/// which begins anew under the ID it had, so that whatever names it still
+/// does. Claude Code takes an ID again once it has nothing saved under it.
+pub fn create_anew(
+    launch: &Launch,
+    settings: Option<ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    let prepared = PreparedIdentity {
+        resumed: false,
+        ..PreparedIdentity::resuming(launch, settings.unwrap_or_default())?
+    };
+    create_inner(launch, Some(prepared), false, Reading::None)
+}
+
 pub(super) fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
@@ -271,6 +296,10 @@ pub struct PreparedIdentity {
     resumed: bool,
     #[serde(default)]
     settings: ResumeSettings,
+    /// What the original adapter was [restricted](super::Adapter::restrict) to.
+    /// The helper builds its own adapter, which knows of it from here only.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    limits: serde_json::Map<String, Value>,
 }
 impl PreparedIdentity {
     fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
@@ -282,11 +311,12 @@ impl PreparedIdentity {
             session_id,
             resumed: true,
             settings,
+            limits: serde_json::Map::new(),
         })
     }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
         validate_id(&self.session_id)?;
-        if self.resumed != launch.session_id.is_some()
+        if (self.resumed && launch.session_id.is_none())
             || launch
                 .session_id
                 .as_deref()
@@ -312,6 +342,16 @@ pub struct ResumeSettings {
 impl ResumeSettings {
     pub(crate) fn is_empty(&self) -> bool {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
+    }
+
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub fn in_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// These with `limits` added to the lists they replace, which would
@@ -414,10 +454,14 @@ pub fn create_with_resume_settings(
 
 pub(crate) fn create_prepared(
     launch: &Launch,
-    identity: PreparedIdentity,
+    mut identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
+    let limits = std::mem::take(&mut identity.limits);
+    let (spec, mut adapter) = create_inner(launch, Some(identity), false, Reading::Whole)
+        .map_err(|error| error.to_string())?;
+    adapter.restrict(&limits);
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -448,6 +492,10 @@ fn create_inner(
     spec.stdout_noise = Some(embedded_protocol_frame);
     spec.arguments = arguments(launch).map_err(super::SetupError::Invalid)?;
     let history_only = forced_history || launch.needs_read_only_history();
+    let resumed = prepared
+        .as_ref()
+        .map_or(launch.session_id.is_some(), |identity| identity.resumed);
+    let begins_anew = !resumed && launch.session_id.is_some();
     // A conversation whose saved history cannot be shown still resumes: the
     // provider keeps its own copy. Only a reader with no provider needs it.
     // An unresolvable launch fails here; only reading the transcript it
@@ -455,6 +503,7 @@ fn create_inner(
     let transcript = launch
         .session_id
         .as_deref()
+        .filter(|_| resumed)
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let saved_root = saved::root();
@@ -463,8 +512,9 @@ fn create_inner(
             .session_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        resumed: launch.session_id.is_some(),
+        resumed,
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     let session_id = identity.session_id.clone();
     let transcripts = match &transcript {
@@ -475,7 +525,7 @@ fn create_inner(
         .as_ref()
         .and(transcripts.clone())
         .map(|(config, cwd)| saved::Source::claude(config, cwd));
-    let (history, history_error) = match transcript
+    let (history, history_missing) = match transcript
         .map(|((config, cwd), id)| {
             let saved_root = saved_root.as_deref();
             let ending = match reading {
@@ -494,10 +544,24 @@ fn create_inner(
         })
         .transpose()
     {
-        Ok(history) => (history.flatten(), None),
+        Ok(history) => (
+            history.flatten(),
+            begins_anew.then(|| {
+                history_notice(
+                    "Earlier messages in this conversation were lost",
+                    "Claude Code had nothing saved of this conversation when the computer started again, so it begins anew here.".into(),
+                )
+            }),
+        ),
         Err(HistoryUnavailable::Unreadable(error)) if !history_only => {
             tracing::warn!(%error, "Resuming a Claude conversation without its saved history");
-            (None, Some(error.to_string()))
+            let notice = history_notice(
+                "Earlier messages in this conversation could not be shown",
+                format!(
+                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
+                ),
+            );
+            (None, Some(notice))
         }
         Err(HistoryUnavailable::Missing(diagnostic)) => {
             return Err(super::SetupError::Unavailable(
@@ -521,7 +585,9 @@ fn create_inner(
     {
         spec.arguments.extend(restart::bypass_arguments());
     }
-    if launch.session_id.is_none() {
+    if !resumed {
+        let resumes = restart::session_argument(true, &session_id);
+        spec.arguments.retain(|argument| *argument != resumes);
         spec.arguments
             .push(restart::session_argument(false, &session_id));
     }
@@ -537,8 +603,10 @@ fn create_inner(
             restore_settings: identity.settings.controls(),
             prepared_identity: Some(identity),
             session_id: Some(session_id),
-            resumed: launch.session_id.is_some(),
-            restore_durable_schedule: !owned_schedule
+            resumed,
+            begins_anew,
+            restore_durable_schedule: resumed
+                && !owned_schedule
                 && identity_resumes_schedule(launch, history_only),
             own_schedule_allowed: !history_only && schedule_allowed(launch),
             owned_schedule,
@@ -552,7 +620,7 @@ fn create_inner(
             login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
-            history_error,
+            history_missing,
             saved_root,
             saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
@@ -725,29 +793,9 @@ fn apply_spawn_attribution_with(
     directory: impl FnOnce() -> std::io::Result<PathBuf>,
     attribution: impl FnOnce(&crate::model::LaunchRecipe, &str) -> Option<Value>,
 ) {
-    use crate::chat::fresh::{ArgumentArity, claude_arity};
-
-    let mut settings = None;
-    let mut sources = "user,project,local";
-    let mut args = arguments.iter().enumerate().peekable();
-    while let Some((_, flag)) = args.next() {
-        match claude_arity(flag) {
-            Some(ArgumentArity::Value) => {
-                let Some((index, value)) = args.next() else {
-                    break;
-                };
-                match flag.as_str() {
-                    "--settings" => settings = Some(index),
-                    "--setting-sources" => sources = value,
-                    _ => {}
-                }
-            }
-            Some(ArgumentArity::Values) => {
-                while args.next_if(|(_, value)| !value.starts_with('-')).is_some() {}
-            }
-            _ => {}
-        }
-    }
+    let (settings, sources) = settings_options(arguments);
+    // Claude Code goes by the last.
+    let settings = settings.last().copied();
     if let Some(value) = launch_attribution_argument(
         settings.map(|index| arguments[index].as_str()),
         || attribution(recipe, sources),
@@ -759,6 +807,57 @@ fn apply_spawn_attribution_with(
             arguments.extend(["--settings".into(), value]);
         }
     }
+}
+
+/// Hands the settings over in a private file in the conversation's own
+/// `directory`. Other programs can read a process's options, and one of them
+/// can't be as long as settings may get.
+pub(crate) fn hide_settings(
+    spec: &mut ProcessSpec,
+    directory: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let mut settings = settings_options(&spec.arguments).0;
+    settings.retain(|index| spec.arguments[*index].trim_start().starts_with('{'));
+    if settings.is_empty() {
+        return Ok(());
+    }
+    let directory = directory()?;
+    for index in settings {
+        spec.arguments[index] = write_attribution_file(&directory, &spec.arguments[index])
+            .map_err(|error| {
+                format!("Cannot keep the chat's settings in a private file: {error}")
+            })?;
+    }
+    Ok(())
+}
+
+/// Where in `arguments` settings are handed over, and which files of settings
+/// Claude Code reads.
+fn settings_options(arguments: &[String]) -> (Vec<usize>, &str) {
+    use crate::chat::fresh::{ArgumentArity, claude_arity};
+
+    let mut settings = Vec::new();
+    let mut sources = "user,project,local";
+    let mut args = arguments.iter().enumerate().peekable();
+    while let Some((_, flag)) = args.next() {
+        match claude_arity(flag) {
+            Some(ArgumentArity::Value) => {
+                let Some((index, value)) = args.next() else {
+                    break;
+                };
+                match flag.as_str() {
+                    "--settings" => settings.push(index),
+                    "--setting-sources" => sources = value,
+                    _ => {}
+                }
+            }
+            Some(ArgumentArity::Values) => {
+                while args.next_if(|(_, value)| !value.starts_with('-')).is_some() {}
+            }
+            _ => {}
+        }
+    }
+    (settings, sources)
 }
 
 fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
@@ -1470,6 +1569,9 @@ struct Claude {
     /// Whether this process was launched to resume `session_id`, as opposed
     /// to being handed a new one that names nothing until its first prompt.
     resumed: bool,
+    /// Whether this process was handed the ID of a conversation that is
+    /// [gone](history_is_gone), which goes on under that name.
+    begins_anew: bool,
     cwd: PathBuf,
     /// What this process's calls did to the folder its Bash runs in.
     shell_place: shell_place::ShellPlace,
@@ -1861,9 +1963,9 @@ struct Claude {
     context_usage_stale: bool,
     history: Option<History>,
     history_rest: history_rest::HistoryRest,
-    /// Why a resumed conversation's saved history could not be read. The
-    /// provider still resumes it; the transcript says what is missing.
-    history_error: Option<String>,
+    /// What the transcript says of a conversation whose saved history could
+    /// not be read, which the provider still resumes, or was lost.
+    history_missing: Option<Item>,
     /// A saved directory is gone; only its exact persisted history is readable.
     history_only: bool,
     forced_history: bool,

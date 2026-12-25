@@ -10,6 +10,7 @@ use std::{
     os::fd::{AsFd, OwnedFd},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     time::{Duration, Instant},
@@ -691,9 +692,7 @@ pub fn post(request: Option<Request>) {
 
 /// Releases what the panes hold once the loop has stopped.
 pub fn stop() {
-    if has_exceptions() {
-        clear_exceptions();
-    }
+    clear_exceptions_on_stop();
     // Released outside the borrow: a held dialog's callback calls back into
     // its handler.
     let dialogs: Vec<_> = with_host(|host| {
@@ -1676,13 +1675,214 @@ fn dismiss(pane: PaneId, dialog: HeldDialog, closing: bool) {
 }
 
 /// What the person let stand of the certificates of servers on this
-/// computer. Read on CEF's IO thread too.
-static EXCEPTIONS: LazyLock<Mutex<Exceptions>> = LazyLock::new(Default::default);
+/// computer, together with callbacks waiting for Chromium to finish forgetting
+/// its own host-wide exceptions. Read on CEF's IO thread too.
+#[derive(Default)]
+struct ExceptionState {
+    exceptions: Exceptions,
+    waiters: Vec<ClearWaiter>,
+}
 
-fn exceptions() -> std::sync::MutexGuard<'static, Exceptions> {
+enum ClearWaiter {
+    Request {
+        url: String,
+        callback: Callback,
+    },
+    Allow {
+        place: Place,
+        certificate: Vec<u8>,
+        callback: Callback,
+    },
+    Reload {
+        browser: Browser,
+        url: String,
+    },
+}
+
+static EXCEPTIONS: LazyLock<Mutex<ExceptionState>> = LazyLock::new(Default::default);
+
+fn exception_state() -> std::sync::MutexGuard<'static, ExceptionState> {
     EXCEPTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ClearGuardInner(AtomicBool);
+
+impl Drop for ClearGuardInner {
+    fn drop(&mut self) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            finish_clear(true);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClearGuard(Arc<ClearGuardInner>);
+
+impl ClearGuard {
+    fn new() -> Self {
+        Self(Arc::new(ClearGuardInner(AtomicBool::new(false))))
+    }
+
+    fn take(&self) -> bool {
+        !self.0.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+wrap_completion_callback! {
+    struct ClearedBuilder {
+        guard: ClearGuard,
+    }
+
+    impl CompletionCallback {
+        fn on_complete(&self) {
+            if self.guard.take() {
+                finish_clear(false);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct StartClearBuilder {
+        guard: ClearGuard,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if self.guard.take() {
+                dispatch_clear();
+            }
+        }
+    }
+}
+
+fn dispatch_clear() {
+    if let Some(context) = request_context_get_global_context() {
+        context.clear_certificate_exceptions(Some(&mut ClearedBuilder::new(ClearGuard::new())));
+    } else {
+        finish_clear(false);
+    }
+}
+
+fn cancel_waiters(waiters: Vec<ClearWaiter>) {
+    for waiter in waiters {
+        match waiter {
+            ClearWaiter::Request { callback, .. } | ClearWaiter::Allow { callback, .. } => {
+                callback.cancel();
+            }
+            ClearWaiter::Reload { .. } => {}
+        }
+    }
+}
+
+fn finish_clear(cancelled: bool) {
+    let waiters = {
+        let mut state = exception_state();
+        if !state.exceptions.finish_clear() {
+            return;
+        }
+        std::mem::take(&mut state.waiters)
+    };
+    if cancelled {
+        cancel_waiters(waiters);
+        return;
+    }
+    let mut allows = VecDeque::new();
+    let mut requests = Vec::new();
+    let mut reloads = Vec::new();
+    for waiter in waiters {
+        match waiter {
+            ClearWaiter::Allow {
+                place,
+                certificate,
+                callback,
+            } => allows.push_back((place, certificate, callback)),
+            ClearWaiter::Request { url, callback } => requests.push((url, callback)),
+            ClearWaiter::Reload { browser, url } => reloads.push((browser, url)),
+        }
+    }
+    let mut allowed = Vec::new();
+    let mut restart_clear = false;
+    if !allows.is_empty() {
+        let mut state = exception_state();
+        while let Some((place, certificate, callback)) = allows.pop_front() {
+            if state.exceptions.crowds(&place, &certificate) {
+                state.exceptions.begin_clear();
+                state.waiters.push(ClearWaiter::Allow {
+                    place,
+                    certificate,
+                    callback,
+                });
+                for (place, certificate, callback) in allows {
+                    state.waiters.push(ClearWaiter::Allow {
+                        place,
+                        certificate,
+                        callback,
+                    });
+                }
+                for (url, callback) in requests.drain(..) {
+                    state.waiters.push(ClearWaiter::Request { url, callback });
+                }
+                for (browser, url) in reloads.drain(..) {
+                    state.waiters.push(ClearWaiter::Reload { browser, url });
+                }
+                restart_clear = true;
+                break;
+            }
+            state.exceptions.allow(place, certificate);
+            allowed.push(callback);
+        }
+    }
+    for callback in &allowed {
+        callback.cont();
+    }
+    if !allowed.is_empty() {
+        tell_cut_off();
+    }
+    let mut ready_requests = Vec::new();
+    let mut ready_reloads = Vec::new();
+    if !requests.is_empty() || !reloads.is_empty() {
+        let mut state = exception_state();
+        let mut blocked_requests = Vec::new();
+        for (url, callback) in requests {
+            if state.exceptions.waits_for_clear(&url) {
+                blocked_requests.push((url, callback));
+            } else {
+                ready_requests.push(callback);
+            }
+        }
+        let mut blocked_reloads = Vec::new();
+        for (browser, url) in reloads {
+            if state.exceptions.waits_for_clear(&url) {
+                blocked_reloads.push((browser, url));
+            } else {
+                ready_reloads.push((browser, url));
+            }
+        }
+        if !blocked_requests.is_empty() || !blocked_reloads.is_empty() {
+            if !state.exceptions.clearing() {
+                state.exceptions.begin_clear();
+                restart_clear = true;
+            }
+            for (url, callback) in blocked_requests {
+                state.waiters.push(ClearWaiter::Request { url, callback });
+            }
+            for (browser, url) in blocked_reloads {
+                state.waiters.push(ClearWaiter::Reload { browser, url });
+            }
+        }
+    }
+    if restart_clear {
+        dispatch_clear();
+    }
+    for callback in ready_requests {
+        callback.cont();
+    }
+    for (browser, url) in ready_reloads {
+        load_anew_url(&browser, url);
+    }
 }
 
 /// Has Chromium forget the exceptions it keeps itself, which are for any
@@ -1690,8 +1890,21 @@ fn exceptions() -> std::sync::MutexGuard<'static, Exceptions> {
 /// open under one still loads more on the connections it has, and asks no
 /// one when it is reloaded.
 pub fn clear_exceptions() {
-    exceptions().cleared();
-    if let Some(context) = request_context_get_global_context() {
+    exception_state().exceptions.begin_clear();
+    dispatch_clear();
+}
+
+/// Best-effort clear once CEF's message loop has stopped and no completion
+/// callback will run.
+fn clear_exceptions_on_stop() {
+    let (should_clear, waiters) = {
+        let mut state = exception_state();
+        let should_clear = state.exceptions.recorded() || state.exceptions.clearing();
+        state.exceptions.cleared();
+        (should_clear, std::mem::take(&mut state.waiters))
+    };
+    cancel_waiters(waiters);
+    if should_clear && let Some(context) = request_context_get_global_context() {
         context.clear_certificate_exceptions(None);
     }
 }
@@ -1709,17 +1922,41 @@ fn let_stand(place: Place, certificate: Vec<u8>, callback: &Callback) {
         callback.cancel();
         return;
     }
-    if exceptions().crowds(&place, &certificate) {
-        clear_exceptions();
+    let start_clear = {
+        let mut state = exception_state();
+        let crowds = state.exceptions.crowds(&place, &certificate);
+        if state.exceptions.clearing() || crowds {
+            if crowds {
+                state.exceptions.begin_clear();
+            }
+            state.waiters.push(ClearWaiter::Allow {
+                place,
+                certificate,
+                callback: callback.clone(),
+            });
+            Some(crowds)
+        } else {
+            state.exceptions.allow(place, certificate);
+            None
+        }
+    };
+    match start_clear {
+        Some(true) => dispatch_clear(),
+        Some(false) => {}
+        None => {
+            callback.cont();
+            tell_cut_off();
+        }
     }
-    exceptions().allow(place, certificate);
-    callback.cont();
-    tell_cut_off();
 }
 
 /// The names of servers an agent's new profile must refuse for itself.
 pub fn excepted_names() -> Vec<String> {
-    exceptions().names().map(str::to_owned).collect()
+    exception_state()
+        .exceptions
+        .names()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Tells the UI of each of the person's pages whose server Chromium no longer
@@ -1738,12 +1975,12 @@ pub fn tell_cut_off() {
         if unsettled || host.quitting {
             return Vec::new();
         }
-        let exceptions = exceptions();
+        let state_guard = exception_state();
         host.panes
             .iter_mut()
             .filter_map(|(pane, state)| {
                 let place = state.stands_at.as_ref()?;
-                let cut_off = !exceptions.reaches(place);
+                let cut_off = !state_guard.exceptions.reaches(place);
                 let told = std::mem::replace(&mut state.cut_off, cut_off);
                 (told != cut_off).then_some((*pane, cut_off))
             })
@@ -1756,22 +1993,63 @@ pub fn tell_cut_off() {
 
 /// Whether Chromium has an exception for a server on this computer.
 pub fn has_exceptions() -> bool {
-    exceptions().recorded()
+    exception_state().exceptions.recorded()
 }
 
 /// Whether Chromium might load `url` from a server with a certificate the
 /// person let stand only at another port of its name.
 pub fn overreaching(url: &str) -> bool {
-    exceptions().overreach(url)
+    exception_state().exceptions.overreach(url)
+}
+
+/// Whether a main-frame navigation to `url` must wait for Chromium to finish
+/// clearing certificate exceptions before the request goes out.
+pub fn waits_for_clear(url: &str) -> bool {
+    exception_state().exceptions.waits_for_clear(url)
+}
+
+/// Holds a main-frame loopback navigation on CEF's IO thread until Chromium's
+/// `clear_certificate_exceptions` completion callback has run.
+pub fn wait_for_clear(url: String, callback: &Callback) -> ReturnValue {
+    let start = {
+        let mut state = exception_state();
+        if !state.exceptions.waits_for_clear(&url) {
+            return ReturnValue::CONTINUE;
+        }
+        let start = !state.exceptions.clearing() || state.exceptions.has_uncleared();
+        if start {
+            state.exceptions.begin_clear();
+        }
+        state.waiters.push(ClearWaiter::Request {
+            url,
+            callback: callback.clone(),
+        });
+        start
+    };
+    if start {
+        let mut task = StartClearBuilder::new(ClearGuard::new());
+        post_task(ThreadId::UI, Some(&mut task));
+    }
+    ReturnValue::CONTINUE_ASYNC
 }
 
 /// Whether the person's page may go to `url`, in its main frame or another.
 /// Only a main frame can ask about a certificate, which Chromium does once
 /// it has forgotten the exceptions it would take to cover it.
 pub fn may_browse(url: &str, main: bool) -> bool {
-    let overreaching = overreaching(url);
-    if overreaching && main {
-        clear_exceptions();
+    let (overreaching, start) = {
+        let mut state = exception_state();
+        let overreaching = state.exceptions.overreach(url);
+        let start = overreaching
+            && main
+            && (!state.exceptions.clearing() || state.exceptions.has_uncleared());
+        if start {
+            state.exceptions.begin_clear();
+        }
+        (overreaching, start)
+    };
+    if start {
+        dispatch_clear();
     }
     main || !overreaching
 }
@@ -1817,12 +2095,19 @@ pub fn certificate_refused(
     if !persons {
         return false;
     }
-    exceptions().asks(&place);
-    if exceptions().allows(&place, &certificate) {
+    let (allowed, changed) = {
+        let mut state = exception_state();
+        state.exceptions.asks(&place);
+        if state.exceptions.allows(&place, &certificate) {
+            (true, false)
+        } else {
+            (false, state.exceptions.changed(&place, &certificate))
+        }
+    };
+    if allowed {
         let_stand(place, certificate, callback);
         return true;
     }
-    let changed = exceptions().changed(&place, &certificate);
     ask(
         pane,
         Question {
@@ -2100,25 +2385,43 @@ pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
         .filter(|entry| CefString::from(&entry.url()).to_string() == url)
         .and_then(|entry| der(&entry.sslstatus()?.x509_certificate()?));
     let Some(certificate) = certificate else {
-        return exceptions().known(&place);
+        return exception_state().exceptions.known(&place);
     };
-    if !exceptions().slipped(&place, &certificate) {
-        let allowed = exceptions().allows(&place, &certificate);
-        if allowed {
-            with_host(|host| {
-                if let Some(state) = host.panes.get_mut(&pane) {
-                    state.stands_at = Some(place);
-                }
-            });
+    let slipped = {
+        let mut state = exception_state();
+        if !state.exceptions.slipped(&place, &certificate) {
+            let allowed = state.exceptions.allows(&place, &certificate);
+            drop(state);
+            if allowed {
+                with_host(|host| {
+                    if let Some(state) = host.panes.get_mut(&pane) {
+                        state.stands_at = Some(place);
+                    }
+                });
+            }
+            return allowed;
         }
-        return allowed;
-    }
-    if !exceptions().ask_again(&place) {
+        state.exceptions.ask_again(&place)
+    };
+    if !slipped {
         return true;
     }
     eprintln!("cagents-browser: pane {pane:?} loads again to ask about its certificate");
-    clear_exceptions();
-    load_anew(browser);
+    let start = {
+        let mut state = exception_state();
+        let start = !state.exceptions.clearing() || state.exceptions.has_uncleared();
+        if start {
+            state.exceptions.begin_clear();
+        }
+        state.waiters.push(ClearWaiter::Reload {
+            browser: browser.clone(),
+            url,
+        });
+        start
+    };
+    if start {
+        dispatch_clear();
+    }
     true
 }
 
@@ -2139,10 +2442,16 @@ fn reload(pane: PaneId, past_cache: bool) {
 /// Loads the page of the person's `browser` again over new connections, as
 /// one that is already open has its server's certificate looked at no more.
 fn load_anew(browser: &Browser) {
-    let url = browser
+    if let Some(url) = browser
         .main_frame()
-        .map(|frame| CefString::from(&frame.url()).to_string());
-    if let (Some(url), Some(context)) = (url, request_context_get_global_context()) {
+        .map(|frame| CefString::from(&frame.url()).to_string())
+    {
+        load_anew_url(browser, url);
+    }
+}
+
+fn load_anew_url(browser: &Browser, url: String) {
+    if let Some(context) = request_context_get_global_context() {
         context.close_all_connections(Some(&mut AskAgainBuilder::new(browser.clone(), url)));
     }
 }

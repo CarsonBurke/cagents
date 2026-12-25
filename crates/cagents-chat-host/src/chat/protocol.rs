@@ -91,6 +91,12 @@ pub fn save_facts_in_this_test() {
     saved::IN_THIS_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a server that answered a request with `error` answers it the same
+/// however often it is asked. Any other error can hold only for now.
+fn refuses_for_good(error: &Value) -> bool {
+    matches!(error["code"].as_i64(), Some(-32602..=-32600))
+}
+
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
@@ -196,11 +202,23 @@ pub struct ProcessSpec {
 }
 impl std::fmt::Debug for ProcessSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let arguments: Vec<_> = self
+            .arguments
+            .iter()
+            .map(|argument| {
+                // Settings or servers handed over whole may hold a key.
+                if argument.trim_start().starts_with('{') {
+                    "<redacted>"
+                } else {
+                    argument
+                }
+            })
+            .collect();
         formatter
             .debug_struct("ProcessSpec")
             .field("transport", &self.transport)
             .field("program", &self.program)
-            .field("arguments", &self.arguments)
+            .field("arguments", &arguments)
             .field("working_directory", &self.working_directory)
             .field("environment", &"<redacted>")
             .finish()
@@ -899,6 +917,10 @@ pub enum ProviderMetadata {
         login_version: Option<String>,
         prepared: Option<acp::Prepared>,
     },
+    Omp {
+        /// The approval mode its process holds, where it is known.
+        approval_mode: Option<&'static str>,
+    },
 }
 
 impl ProviderMetadata {
@@ -939,6 +961,13 @@ impl ProviderMetadata {
         }
     }
 
+    fn omp_approval_mode(&self) -> Option<&'static str> {
+        match self {
+            Self::Omp { approval_mode } => *approval_mode,
+            _ => None,
+        }
+    }
+
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
             Self::Antigravity { login_version, .. } => login_version.as_deref(),
@@ -971,6 +1000,7 @@ impl Prepared {
         use crate::agent::Provider;
         let metadata = adapter.provider_metadata();
         let claude = metadata.prepared_claude_identity();
+        let omp_mode = metadata.omp_approval_mode();
         let acp = metadata.into_prepared_acp();
         let complete = match launch.provider {
             Provider::Claude => claude.is_some(),
@@ -984,8 +1014,15 @@ impl Prepared {
                 launch.provider.label()
             ));
         }
+        let mut launch = launch.clone();
+        // The mode Oh My Pi's settings gave when it was prepared holds for the
+        // session, so the helper is told it. The last one named counts.
+        if let Some(mode) = omp_mode {
+            let arguments = &mut launch.recipe.arguments;
+            arguments.extend(["--approval-mode".into(), mode.into()]);
+        }
         Ok(Self {
-            launch: launch.clone(),
+            launch,
             claude,
             acp,
         })
@@ -1012,8 +1049,9 @@ pub(crate) fn create_prepared(
             &launch,
             acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
         ),
-        // Its command line says all that was decided.
-        Provider::Omp => omp::create(&launch),
+        // Its command line says all that was decided. Its settings, which may
+        // have changed since, are not asked again.
+        Provider::Omp => omp::create_unread(&launch),
         Provider::Codex => Err(
             "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
                 .into(),
@@ -1029,6 +1067,7 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    Codex(codex::ThreadPolicy),
 }
 
 impl StoppedContinuity {
@@ -1042,6 +1081,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
+        match self {
+            Self::Codex(policy) => Some(policy.clone()),
             _ => None,
         }
     }
@@ -1076,10 +1122,23 @@ pub trait Adapter: Send {
         ProviderMetadata::None
     }
 
+    /// Whether the provider runs the conversation, and doesn't only show what
+    /// is saved of it.
+    fn thread_loaded(&self) -> bool {
+        true
+    }
+
     /// Provider-specific continuity evidence captured when the local actor
     /// stops.
     fn stopped_continuity(&self) -> StoppedContinuity {
         StoppedContinuity::None
+    }
+
+    /// Whether the mode the provider last reported is the one the person last
+    /// chose. False while a choice waits or is unanswered: a provider that
+    /// stops then must not be started again in the mode it had before.
+    fn permission_mode_settled(&self) -> bool {
+        true
     }
 
     /// The permission mode the person last chose, where the provider hasn't
@@ -1101,6 +1160,10 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Says that the person's settings were read and turn off neither the
+    /// conversation's project nor one around it. Called before
+    /// [`Self::initialize`].
+    fn project_is_on(&mut self) {}
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].
@@ -1157,6 +1220,35 @@ pub trait Adapter: Send {
     fn mode_pending(&self) -> bool {
         false
     }
+    /// The process is gone. What to show where a mode it had taken only waited
+    /// for a turn in the one before to end, or was still to follow that.
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    /// The conversation is to have `mode`, which this process is still to be
+    /// given. So nothing goes on there by itself before that. Said before the
+    /// adapter is initialized.
+    fn await_permission_mode(&mut self, _mode: &str) {}
+    /// An agent or an automation started the conversation, in `mode` where one
+    /// was named. That is no more than its starter had then. Said before the
+    /// adapter is initialized.
+    fn started_by_agent(&mut self, _mode: Option<&str>) {}
+    /// Nobody chose the mode just [awaited](Self::await_permission_mode): only
+    /// the provider's own record of the conversation names it. So nothing is
+    /// refused for want of it, unless the thread allows more than it was opened
+    /// with.
+    fn awaited_mode_is_recorded(&mut self) {}
+    /// The conversation is to have no more than the mode just
+    /// [awaited](Self::await_permission_mode). So nothing waits for it where the
+    /// thread opens with less.
+    fn awaited_mode_is_most(&mut self) {}
+    /// The conversation had `mode` under the account it leaves, and this
+    /// process isn't given it, since nobody is known to have chosen it. Said
+    /// before the adapter is initialized.
+    fn left_permission_mode(&mut self, _mode: &str) {}
+    /// The conversation's last process left this to finish, as its
+    /// [`Event::LeftToDo`] said. Also said before the adapter is initialized.
+    fn take_over(&mut self, _left: &str) {}
     /// What such a mode waits for, and what the person can do about it, where
     /// that can take long: a sentence that goes on with what it then allows.
     fn mode_wait(&self) -> Option<String> {
@@ -1289,6 +1381,12 @@ pub trait Adapter: Send {
     fn courier_steers(&self) -> bool {
         false
     }
+    /// Whether the provider takes the courier's messages into its running
+    /// turns at all, whatever stands in the way at this moment. While it
+    /// does, a message waits for the turn instead of for its end.
+    fn takes_courier_steers(&self) -> bool {
+        false
+    }
     /// Starts a turn with the courier's `command`, a [`Command::Prompt`]
     /// that another agent wrote and not the person.
     fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
@@ -1328,6 +1426,12 @@ pub trait Adapter: Send {
     /// message is answered as the provider closes.
     fn busy_only_for_courier(&self) -> bool {
         false
+    }
+    /// The conversation is closing. Ends the wait for a prompt that was
+    /// stopped before its turn started, in case it starts after all: closing
+    /// ends the provider, so it no longer can.
+    fn leave_stopped_prompt(&mut self) -> Option<Step> {
+        None
     }
 
     /// An earlier provider operation can still start work before this
@@ -1560,6 +1664,14 @@ pub fn create_unread_claude(
     settings: Option<claude::ResumeSettings>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
+/// See [`claude::create_anew`].
+pub fn create_claude_anew(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_anew(launch, settings).map(|created| pinned(launch, created))
 }
 
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a

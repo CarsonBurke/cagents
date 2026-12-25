@@ -63,7 +63,8 @@ mod execution_deltas;
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
 pub(super) use execution::{
-    AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
+    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PreLaunchClaim, ResidentRelease,
+    Retained, same_authenticated_terminal,
 };
 mod late_sync;
 mod limit_waits;
@@ -71,12 +72,16 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY,
-    Selection, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, PromptAtRisk,
+    RESUMED_SIGN_IN_KEY, Selection, UNNAMED_CODEX_TURN, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
-pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
-pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use limit_waits::{
+    AutomationWait, KeptSettings, LimitWait, Moved, Unsaid, WaitPhase, WaitsFor,
+};
+pub(super) use mailbox::{
+    ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff, OrphanedConversationClaim,
+};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(in crate::host) use mailbox::{
     delivered_frames_beside, try_delivered_frames, try_writing_delivered_frames,
@@ -90,8 +95,8 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement, PreparedNativeActorOwnership,
-    unknown_providers_owner,
+    ActorCensus, ActorMutationError, NativeActorOwnership, NativeActorRetirement,
+    PreparedNativeActorOwnership, unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{

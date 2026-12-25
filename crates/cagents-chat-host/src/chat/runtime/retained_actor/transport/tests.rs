@@ -5148,20 +5148,15 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
         InputPayload::IdlePrompt { steer: true, .. }
     ));
 
-    // And a helper that predates the field is never asked to steer.
+    // And a helper that predates either field is never asked to steer, nor
+    // taken for one whose turns take messages.
     let mut resident = serde_json::to_value(RemoteActor::fixture().state().as_ref()).unwrap();
-    assert!(
-        resident
-            .as_object_mut()
-            .unwrap()
-            .remove("steers_courier")
-            .is_some()
-    );
-    assert!(
-        !serde_json::from_value::<Resident>(resident)
-            .unwrap()
-            .steers_courier
-    );
+    for field in ["steers_courier", "takes_courier_steers"] {
+        let known = resident.as_object_mut().unwrap().remove(field);
+        assert!(known.is_some(), "{field}");
+    }
+    let older = serde_json::from_value::<Resident>(resident).unwrap();
+    assert!(!older.steers_courier && !older.takes_courier_steers);
 }
 
 /// The helper sends how its provider reads each pending request, so a
@@ -5198,9 +5193,15 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     resident.requests = vec![request.clone()];
     resident.request_readings =
         std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    resident.request_declines =
+        std::collections::BTreeMap::from([(request.id.clone(), vec!["deny".to_owned()])]);
     let sent = serde_json::to_value(&resident).unwrap();
     let received: Resident = serde_json::from_value(sent.clone()).unwrap();
     assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    assert_eq!(
+        received.request_declines.get("toolu_1"),
+        Some(&vec!["deny".to_owned()])
+    );
     let summary = request
         .summary(None, received.request_readings.get("toolu_1"))
         .unwrap();
@@ -5208,8 +5209,10 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
 
     let mut old = sent;
     old.as_object_mut().unwrap().remove("request_readings");
+    old.as_object_mut().unwrap().remove("request_declines");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+    assert!(received.request_declines.is_empty());
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone
@@ -5521,7 +5524,7 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
     let mut claude_identity = None;
     for (provider, program) in [
         (Provider::Claude, "claude"),
-        (Provider::Omp, "omp"),
+        (Provider::Omp, "/fixture/omp"),
         (Provider::Antigravity, "agy"),
         (Provider::Muse, "muse"),
     ] {

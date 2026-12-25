@@ -305,6 +305,11 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Action IDs the provider reads as declining each pending request; see
+    /// [`chat::Snapshot::request_declines`]. A helper that predates it omits
+    /// the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_declines: BTreeMap<String, Vec<String>>,
     /// Whether the helper shows and takes its requests under ids cagents
     /// makes. One that predates them reports false and uses its provider's
     /// own, which the attachment replaces before anyone reads them.
@@ -337,6 +342,11 @@ pub struct Resident {
     /// helper that predates it reports false, so it is never asked to.
     #[serde(default)]
     pub steers_courier: bool,
+    /// See [`Handle::takes_courier_steers`](super::super::Handle::takes_courier_steers).
+    /// A helper that predates it reports false, and gives a message no way
+    /// into a turn that answers a run either.
+    #[serde(default)]
+    pub takes_courier_steers: bool,
     /// Absent on helpers without the idle-checked compaction command.
     #[serde(default)]
     pub compact: Option<bool>,
@@ -1079,6 +1089,7 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
+            request_declines: Default::default(),
             binds_requests: true,
             raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
@@ -1101,6 +1112,7 @@ impl RemoteActor {
             idle: true,
             queued_input: false,
             steers_courier: false,
+            takes_courier_steers: false,
             compact: Some(false),
             failure: None,
             finished_at: None,
@@ -1735,6 +1747,7 @@ impl RemoteActor {
             usage: state.usage.clone(),
             requests: state.requests.clone(),
             request_readings: state.request_readings.clone(),
+            request_declines: state.request_declines.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,

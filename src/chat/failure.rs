@@ -188,6 +188,202 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// What an ACP conversation reports of a setting its agent didn't take. The
+/// sentences are the same for a model, a reasoning level and a mode, which
+/// `what` names.
+pub mod setting {
+    pub(super) const NOT_CHANGED: &str = "did not change its";
+    pub(super) const NOT_CONFIRMED: &str = "did not confirm";
+    pub(super) const NOT_OFFERED: &str = "does not offer the";
+    /// What [`not_changed`] and [`not_offered`] call a permission mode.
+    pub const MODE: &str = "mode";
+    /// What [`not_confirmed`] calls one.
+    pub const PERMISSION_MODE: &str = "permission mode";
+
+    /// The agent refused the change, saying `why`.
+    pub fn not_changed(agent: &str, what: &str, value: &str, why: &str) -> String {
+        format!("{agent} {NOT_CHANGED} {what} to {value:?}: {why}")
+    }
+
+    /// The agent answered without the new value.
+    pub fn not_confirmed(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_CONFIRMED} {what} {value:?}.")
+    }
+
+    /// The agent lists no such value.
+    pub fn not_offered(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_OFFERED} {what} {value:?} in this conversation.")
+    }
+}
+
+/// What a chat reports of its permissions. cagents words it all, around what
+/// the provider said, so the window can tell it from a failure of a turn. That
+/// holds in a window that didn't ask for the change, and for a daemon older
+/// than the window, so an opening once used stays recognized.
+///
+/// Codex's own refusal of a mode is not among them: it opens as its refusal
+/// of any request does, and only the window that asked knows it.
+pub mod permission {
+    use super::{provider_marker, setting};
+    use crate::agent::Provider;
+    use std::fmt::Display;
+
+    const CHANGE_FAILED: &str = "Claude couldn't change its permission settings";
+    const READ_FAILED: &str = "Claude couldn't report its permission settings";
+    const CHANGE_UNCONFIRMED: &str = "Claude didn't confirm the permission settings change";
+    const CHANGE_UNREAD: &str =
+        "Claude took the permission settings change but couldn't confirm it";
+    const NOT_APPLIED: &str = "Claude did not apply the";
+    const NOT_REMOVED: &str = "Claude did not remove the";
+    const MODE_REFUSED: &str = "Claude set_permission_mode";
+    const MODE_NOT_ENTERED: &str = "Claude can't switch to";
+    const MODE_NOT_SAVED: &str = "Antigravity could not save its current permission mode";
+    const MODE_UNSAFE: &str =
+        "Antigravity stopped because its saved permission mode could not be updated safely";
+    const MODE_UNPROTECTED: &str = "Could not protect Antigravity's saved permission mode";
+    const MODE_NOT_PRESERVED: &str = "Cannot preserve Antigravity's chosen permission mode";
+    const ACCOUNT_SETTINGS_UNREAD: &str = "Antigravity's account settings could not be read safely";
+    /// As [`mode_not_preserved`], with no account directory to start it from.
+    pub const NO_ACCOUNT_DIRECTORY: &str =
+        "Antigravity needs an absolute account directory to keep the chosen permission mode.";
+    /// An Antigravity conversation that came without the rules it had.
+    pub const RULES_MISSING: &str =
+        "Antigravity's chosen permission rules are missing. The conversation was not started.";
+    const MODE_NOT_CHANGED: &str = "The permission mode wasn't changed.";
+    const OPENINGS: [&str; 16] = [
+        CHANGE_FAILED,
+        READ_FAILED,
+        CHANGE_UNCONFIRMED,
+        CHANGE_UNREAD,
+        NOT_APPLIED,
+        NOT_REMOVED,
+        MODE_REFUSED,
+        MODE_NOT_ENTERED,
+        MODE_NOT_SAVED,
+        MODE_UNSAFE,
+        MODE_UNPROTECTED,
+        MODE_NOT_PRESERVED,
+        ACCOUNT_SETTINGS_UNREAD,
+        NO_ACCOUNT_DIRECTORY,
+        RULES_MISSING,
+        MODE_NOT_CHANGED,
+    ];
+
+    /// Claude refused a change to its settings, or one was no longer possible.
+    pub fn change_failed(why: impl Display) -> String {
+        format!("{CHANGE_FAILED}: {why}")
+    }
+
+    /// Claude didn't say what its settings are.
+    pub fn read_failed(why: impl Display) -> String {
+        format!("{READ_FAILED}: {why}")
+    }
+
+    /// Claude never answered a change to its settings.
+    pub fn change_unconfirmed() -> String {
+        format!("{CHANGE_UNCONFIRMED}; the panel shows the settings it reports now")
+    }
+
+    /// Claude took a change to its settings, and the read that was to confirm
+    /// it failed.
+    pub fn change_unread(why: impl Display) -> String {
+        format!("{CHANGE_UNREAD}: {why}")
+    }
+
+    /// Claude took a new `entry` and then didn't list it.
+    pub fn not_applied(entry: &str) -> String {
+        format!(
+            "{NOT_APPLIED} {entry}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude took the removal of `entry` and then still listed it.
+    pub fn not_removed(entry: &str) -> String {
+        format!(
+            "{NOT_REMOVED} {entry}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude refused a mode.
+    pub fn mode_refused(why: impl Display) -> String {
+        format!("{MODE_REFUSED}: {why}")
+    }
+
+    /// Claude Code can't be started in `mode`, which it takes only at launch.
+    pub fn mode_not_entered(mode: &str, why: impl Display) -> String {
+        format!("{MODE_NOT_ENTERED} {mode}: {why}")
+    }
+
+    /// The mode an Antigravity conversation is in wasn't saved for reopening it.
+    pub fn mode_not_saved(why: impl Display) -> String {
+        format!("{MODE_NOT_SAVED}: {why}. The conversation will reopen in a safer mode.")
+    }
+
+    /// As [`mode_not_saved`], where a broader mode may still be saved.
+    pub fn mode_unsafe(why: impl Display) -> String {
+        format!(
+            "{MODE_UNSAFE}: {why}. Repair access to cagents' local data before reopening the conversation."
+        )
+    }
+
+    /// The saved mode could not be narrowed ahead of a change, so the change
+    /// was not made.
+    pub fn mode_unprotected(why: impl Display) -> String {
+        format!("{MODE_UNPROTECTED}: {why}. The mode change was not made.")
+    }
+
+    /// Antigravity's process could not be given its mode to start in.
+    pub fn mode_not_preserved(why: impl Display) -> String {
+        format!("{MODE_NOT_PRESERVED}: {why}. The conversation was not started.")
+    }
+
+    /// As [`mode_not_preserved`], for the account's own rules.
+    pub fn account_settings_unread(why: impl Display) -> String {
+        format!("{ACCOUNT_SETTINGS_UNREAD}: {why}. The conversation was not started.")
+    }
+
+    /// The conversation stays in the mode it was in, and `why`.
+    pub fn mode_not_changed(why: &str) -> String {
+        format!("{MODE_NOT_CHANGED} {why}")
+    }
+
+    /// `message` after `opening`, where that ends with a whole word of it:
+    /// "its mode" does not open "its model".
+    fn after<'a>(message: &'a str, opening: &str) -> Option<&'a str> {
+        message
+            .strip_prefix(opening)
+            .filter(|rest| !rest.starts_with(char::is_alphanumeric))
+    }
+
+    /// Whether `message` reports that permissions could not be changed, read
+    /// or saved, rather than a failure of a turn or of the conversation.
+    pub fn is_reported(message: &str) -> bool {
+        OPENINGS
+            .iter()
+            .any(|opening| after(message, opening).is_some())
+            || Provider::ALL
+                .into_iter()
+                .filter(|provider| provider.speaks_acp())
+                .filter_map(|provider| after(message, provider_marker(provider).1))
+                .any(|report| {
+                    [
+                        (setting::NOT_CHANGED, setting::MODE),
+                        (setting::NOT_OFFERED, setting::MODE),
+                        (setting::NOT_CONFIRMED, setting::PERMISSION_MODE),
+                    ]
+                    .into_iter()
+                    .any(|(fault, what)| {
+                        report
+                            .strip_prefix(' ')
+                            .and_then(|report| after(report, fault))
+                            .and_then(|report| report.strip_prefix(' '))
+                            .and_then(|report| after(report, what))
+                            .is_some()
+                    })
+                })
+    }
+}
+
 /// A Stop made Oh My Pi drop the exact message before reading it.
 pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
 
@@ -243,7 +439,79 @@ pub mod actor_transport {
 /// conversation. It still gets its notice in the transcript, but the
 /// conversation's state does not become an error.
 pub fn is_notice(message: &str) -> bool {
-    reports_command_out_of_memory(message.trim_start()) || answers_one_send(message)
+    without_mode_notice(message).is_none_or(|message| {
+        reports_command_out_of_memory(message.trim_start())
+            || answers_one_send(message)
+            || says_mode_set(message)
+    })
+}
+
+/// How a report begins that the chat has the permission mode chosen, though
+/// not all that goes with it.
+pub const MODE_SET: &str = "The permission mode is set, but";
+
+/// Whether `message` is a [`MODE_SET`] report, which is why nothing failed.
+pub fn says_mode_set(message: &str) -> bool {
+    message.starts_with(MODE_SET)
+}
+
+/// How the daemon's word that a chat has yet to get its permission mode ends.
+/// It is the last line of the chat's error, under what the provider reported,
+/// and goes once the mode is there.
+pub const MODE_UNTAKEN: &str = "Nothing new starts until it is. Choose a permission mode to go on.";
+
+/// The two parts of [`mode_unconfirmed`] around the first mode it names.
+const MODE_UNCONFIRMED: &str = " didn't confirm ";
+const MODE_KEPT: &str = ", so this chat still has ";
+
+/// The daemon's word that a chat goes on in the mode `in_force`, since its
+/// provider refused `asked`, or didn't answer. It stands where the
+/// [`MODE_UNTAKEN`] line does, until the chat has another mode or process.
+pub fn mode_unconfirmed(provider: Provider, asked: &str, in_force: &str) -> String {
+    let asked = super::permission_mode::label(provider, asked);
+    let in_force = super::permission_mode::label(provider, in_force);
+    let provider = provider.label();
+    format!(
+        "{provider}{MODE_UNCONFIRMED}{asked}{MODE_KEPT}{in_force}. To clear this, choose any permission mode."
+    )
+}
+
+/// The two parts of [`mode_used_last`] that name no mode.
+const MODE_USED_LAST: &str = "This chat was last used with ";
+const MODE_GO_BACK: &str = ", so it has that now. To go back to ";
+
+/// The daemon's word that a chat has the mode `in_force`, which allows less than
+/// `before`, since it was given that outside cagents. `None` where no mode
+/// stands for what it may do. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub fn mode_used_last(provider: Provider, in_force: Option<&str>, before: &str) -> String {
+    let in_force = in_force.map_or_else(
+        || super::permission_mode::own(provider),
+        |mode| super::permission_mode::label(provider, mode).to_owned(),
+    );
+    let before = super::permission_mode::label(provider, before);
+    format!("{MODE_USED_LAST}{in_force}{MODE_GO_BACK}{before}, choose it.")
+}
+
+/// The daemon's word that a fork couldn't get what the chat it was made from may
+/// do, for which no mode stands. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub const FORK_WITH_LESS: &str = "This fork couldn't get the permissions of the chat it was made from, so it has Read only. To allow more, choose a permission mode.";
+
+/// The error in `message` that the provider reported, without the daemon's
+/// [`MODE_UNTAKEN`], [`mode_unconfirmed`], [`mode_used_last`] or
+/// [`FORK_WITH_LESS`] line, which says nothing of a turn or a message sent.
+pub fn without_mode_notice(message: &str) -> Option<&str> {
+    let last = message.rsplit('\n').next().unwrap_or(message);
+    let unconfirmed = last
+        .split_once(MODE_UNCONFIRMED)
+        .is_some_and(|(_, modes)| modes.contains(MODE_KEPT));
+    let used_last = last.starts_with(MODE_USED_LAST) && last.contains(MODE_GO_BACK);
+    let untaken = message.ends_with(MODE_UNTAKEN);
+    if !untaken && !unconfirmed && !used_last && last != FORK_WITH_LESS {
+        return Some(message);
+    }
+    message.rsplit_once('\n').map(|(reported, _)| reported)
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
@@ -1226,15 +1494,15 @@ pub fn account_wide_limit(summary: &str) -> bool {
 
 /// The name of the limit a classified usage-limit `summary` says was reached,
 /// such as "weekly" or "Opus", where it says more than that usage ran out.
-/// The summary may go on with when it resets.
 pub fn named_limit(summary: &str) -> Option<&str> {
-    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
-    reached_limit_name(reached).filter(|name| *name != "usage")
+    reached_limit_name(summary).filter(|name| *name != "usage")
 }
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
+/// The summary may go on with when it resets.
 pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
-    summary
+    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
+    reached
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
         .filter(|name| !name.is_empty())
@@ -1527,6 +1795,58 @@ impl DeliveryOutcome {
 mod tests {
     use super::*;
 
+    /// Every report of permissions is told as one, and what else the same
+    /// adapters report in nearly the same words is not.
+    #[test]
+    fn only_reports_of_permissions_are_told_as_such() {
+        let why = "not now";
+        let mut of_permissions = vec![
+            permission::change_failed(why),
+            permission::read_failed(why),
+            permission::change_unconfirmed(),
+            permission::change_unread(why),
+            permission::not_applied("permission rule"),
+            permission::not_removed("Auto context entry"),
+            permission::mode_refused(why),
+            permission::mode_not_entered("YOLO", why),
+            permission::mode_not_saved(why),
+            permission::mode_unsafe(why),
+            permission::mode_unprotected(why),
+            permission::mode_not_preserved(why),
+            permission::account_settings_unread(why),
+            permission::NO_ACCOUNT_DIRECTORY.to_owned(),
+            permission::RULES_MISSING.to_owned(),
+            permission::mode_not_changed(why),
+        ];
+        let mut of_others = vec![
+            "Claude set_model: not now".to_owned(),
+            "API Error: 529 overloaded_error".to_owned(),
+            // Of the message that wasn't sent.
+            "The permission mode wasn't changed, so this wasn't sent.".to_owned(),
+            format!("{}{why}", super::super::CODEX_REFUSED_PREFIX),
+        ];
+        for agent in ["Antigravity", "Muse"] {
+            of_permissions.extend([
+                setting::not_changed(agent, setting::MODE, "plan", why),
+                setting::not_offered(agent, setting::MODE, "plan"),
+                setting::not_confirmed(agent, setting::PERMISSION_MODE, "plan"),
+            ]);
+            for what in ["model", "reasoning level"] {
+                of_others.extend([
+                    setting::not_changed(agent, what, "high", why),
+                    setting::not_offered(agent, what, "high"),
+                    setting::not_confirmed(agent, what, "high"),
+                ]);
+            }
+        }
+        for message in of_permissions {
+            assert!(permission::is_reported(&message), "{message}");
+        }
+        for message in of_others {
+            assert!(!permission::is_reported(&message), "{message}");
+        }
+    }
+
     #[test]
     fn missing_transcript_diagnostic_round_trips_without_claiming_unrelated_messages() {
         let details = "No file exists at the saved path.\n\nCheck the original account.";
@@ -1643,6 +1963,44 @@ mod tests {
             connection_cause(Provider::Claude, &claude),
             "Claude Code isn't installed."
         );
+    }
+
+    /// The provider's report above it still counts as it did alone.
+    #[test]
+    fn a_permission_mode_still_to_come_is_no_failure_of_the_conversation() {
+        let unconfirmed = mode_unconfirmed(Provider::Codex, "readOnly", "yolo");
+        assert_eq!(
+            unconfirmed,
+            "Codex didn't confirm Read only, so this chat still has YOLO. To clear this, choose any permission mode."
+        );
+        let untaken = format!("This chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        let used_last = mode_used_last(Provider::Codex, Some("readOnly"), "workspaceWrite");
+        assert_eq!(
+            used_last,
+            "This chat was last used with Read only, so it has that now. To go back to Workspace write, choose it."
+        );
+        let own = mode_used_last(Provider::Codex, None, "yolo");
+        for says in [untaken, unconfirmed, used_last, own, FORK_WITH_LESS.into()] {
+            assert_eq!(without_mode_notice(&says), None);
+            assert!(is_notice(&says));
+            let both = format!("It broke\nbadly\n{says}");
+            assert_eq!(without_mode_notice(&both), Some("It broke\nbadly"));
+            assert!(!is_notice(&both));
+        }
+        assert_eq!(without_mode_notice("It broke"), Some("It broke"));
+    }
+
+    #[test]
+    fn a_permission_mode_that_is_set_is_no_failure_of_the_conversation() {
+        let set = format!("{MODE_SET} a part of it isn't applied (one\ntwo). Choose it again.");
+        assert!(says_mode_set(&set) && is_notice(&set));
+        assert!(!answers_one_send(&set));
+        // Another one is to come since.
+        let both = format!("{set}\nThis chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        assert_eq!(without_mode_notice(&both), Some(set.as_str()));
+        assert!(is_notice(&both));
+        assert!(!is_notice("The permission mode wasn't changed."));
+        assert!(!is_notice(&format!("Codex said: {set}")));
     }
 
     /// The message stays in the composer, and the answer above it is as
@@ -2109,6 +2467,15 @@ mod tests {
         ] {
             assert_eq!(named_limit(summary), name, "{summary}");
             assert_eq!(name.is_some_and(model_limit), model, "{summary}");
+        }
+        // Also while the summary still says when the limit resets.
+        for (summary, account_wide) in [
+            ("Claude weekly limit reached · resets 3pm", true),
+            ("Codex usage limit reached · resets 3pm", true),
+            ("Claude Opus limit reached · resets 3pm", false),
+            ("Claude isn't signed in", false),
+        ] {
+            assert_eq!(account_wide_limit(summary), account_wide, "{summary}");
         }
     }
 

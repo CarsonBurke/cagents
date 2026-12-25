@@ -106,6 +106,7 @@ mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;
+mod pull_request_branch;
 mod pull_request_cards;
 use pull_request_cards::PullRequestNotSent;
 mod repository_load;
@@ -150,6 +151,8 @@ pub use window_state::{PullRequestDialog, SettingsSaved, Startup};
 pub(crate) use worktree_pr_refresh::worktree_pr_pushed;
 use worktree_pr_refresh::*;
 pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepository};
+#[cfg(any(target_os = "macos", test))]
+mod macos_termination;
 #[cfg(target_os = "macos")]
 mod macos_window;
 mod merge_pull_request;
@@ -2180,6 +2183,8 @@ impl Application for Cagents {
             part!("update", self.update_subscription()),
             part!("succession", self.succession.subscription()),
             part!("window moves", self.window_moves_subscription()),
+            #[cfg(target_os = "macos")]
+            Subscription::run(macos_window::quit_requests).map(|()| Message::MacOsQuitRequested),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             #[cfg(target_os = "linux")]
@@ -2842,6 +2847,8 @@ impl Application for Cagents {
         self.note_shell();
         if self.dispatching == 0 {
             self.carry_changes();
+            #[cfg(target_os = "macos")]
+            macos_window::reconcile_after_update(self.quit_readiness());
         }
         key_filter::publish(self.key_interest());
         if key_arrived {

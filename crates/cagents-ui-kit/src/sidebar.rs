@@ -100,9 +100,9 @@ pub use project_list::{
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
-    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, push_focus_id,
-    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, pane_attention_indicator,
+    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
+    push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
@@ -550,7 +550,6 @@ impl SidebarModel {
             primary: false,
             known_pull_request: false,
             unborn: false,
-            default_remote: None,
             steward: self.steward_queue,
         }
     }
@@ -885,10 +884,6 @@ pub struct SidebarProject {
     /// Why new pull requests can't be opened, where the project is on GitHub
     /// and the person can fix it or wait it out.
     pub github_refusal: Option<&'static str>,
-    /// The repository's preferred configured remote (`origin` if configured,
-    /// otherwise the first remote), used when suggesting a fetch on an unborn
-    /// branch.
-    pub default_remote: Option<String>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -936,7 +931,6 @@ impl SidebarProject {
             panes,
             github_ready,
             github_refusal,
-            default_remote,
             operations,
             avatar,
             unreachable,
@@ -959,7 +953,6 @@ impl SidebarProject {
             && *primary == other.primary
             && *github_ready == other.github_ready
             && *github_refusal == other.github_refusal
-            && *default_remote == other.default_remote
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -973,16 +966,6 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
-    }
-}
-
-/// Why "New worktree from this branch…" cannot start from an unborn branch.
-/// Matches the repository service's empty-repository errors: suggest fetching
-/// when a remote is configured, otherwise making an initial commit.
-pub(crate) fn unborn_worktree_reason(remote: Option<&str>) -> String {
-    match remote {
-        Some(remote) => format!("Fetch from {remote} or commit something first"),
-        None => "Commit something first".to_owned(),
     }
 }
 
@@ -1544,7 +1527,6 @@ impl SidebarProject {
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
             github_refusal: None,
-            default_remote: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,

@@ -28,7 +28,7 @@ word:
   edits       one edit across several files (a two-hunk change, a new file and
               a deleted one), then a long rewrite of a single file
   permission  an edit that asks for approval first; refusing fails the edit,
-              stopping the turn cancels it
+              stopping the turn cancels it. Muse in allowAll doesn't ask
   hold        thinks until the turn is stopped (at most 60 seconds)
   background  starts a command in the background and waits, silent, for it
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
@@ -170,6 +170,7 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   no-images       advertises no inline images; files still go as links
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
+  hold-mode       never answers a request to set the mode
   legacy-models   Muse advertises models through the dedicated model setter
   model-reply     reject, ignore, or empty: refuses, keeps its model, or
                   returns an empty settings response
@@ -891,6 +892,8 @@ class Agent:
             if behavior == "empty":
                 return reply(id, {})
         if option == "mode":
+            if marked("hold-mode"):
+                return
             if marked("reject-mode"):
                 return fail(id, -32603, "Mode change refused by fixture")
             if not marked("ignore-mode"):
@@ -925,6 +928,8 @@ class Agent:
         session = self.sessions.get(params.get("sessionId"))
         if session is None:
             return fail(id, -32002, "Unknown session")
+        if marked("hold-mode"):
+            return
         session.mode = params["modeId"]
         reply(id, {})
         session.update({"sessionUpdate": "current_mode_update", "currentModeId": session.mode},
@@ -1288,7 +1293,7 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and (
+        if SHAPE == "muse" and session.mode == "allowAll" or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
         ) and (session.mode == "accept-edits" or not marked("organisation-account")):

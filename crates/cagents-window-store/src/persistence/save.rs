@@ -73,6 +73,33 @@ impl CarriedMark {
     }
 }
 
+/// Which save of the window's view had which of the changes that its window
+/// carries beside the database; see `Carried`. Every save with them writes
+/// one, so a view stored with another value was last saved without them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct WindowViewMark {
+    /// The SHA-256 hex digest of `window_view_v1`, or empty when none is stored.
+    pub(super) digest: String,
+    pub(super) changes: u64,
+}
+
+impl WindowViewMark {
+    const KEY: &str = "window_view_v1:carried";
+
+    pub(super) fn digest_of(value: Option<&str>) -> String {
+        value.map_or_else(String::new, |value| sha256_hex(value.as_bytes()))
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection) -> Result<Option<Self>> {
+        Ok(metadata(connection, Self::KEY)?.and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(&self, transaction: &Transaction<'_>) -> Result<()> {
+        set_metadata(transaction, Self::KEY, &to_json(self)?)
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.

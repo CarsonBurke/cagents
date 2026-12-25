@@ -2554,6 +2554,16 @@ fn a_draft_mode_allows_no_more_than_itself_and_the_freer_ones() {
 }
 
 #[test]
+fn a_chat_goes_on_only_without_a_mode_that_allows_more() {
+    let goes_on = |asked, in_force| goes_on_without(Provider::Codex, asked, in_force);
+    assert!(goes_on("yolo", Some("workspaceWrite")));
+    assert!(!goes_on("readOnly", Some("workspaceWrite")));
+    assert!(!goes_on("yolo", None));
+    assert!(!goes_on("yolo", Some("future")));
+    assert!(!goes_on("future", Some("readOnly")));
+}
+
+#[test]
 fn within_picks_stricter_mode_within_the_same_tier() {
     let default = Ceiling::confirmed(Provider::Claude, Some("default"));
     let dont_ask = Ceiling::confirmed(Provider::Claude, Some("dontAsk"));
