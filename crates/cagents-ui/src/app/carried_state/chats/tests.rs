@@ -7,7 +7,7 @@ use chat_ui::{
     kept_draft_tests::{close, close_confirmed, saved, switch_to_terminal},
     tests::{
         attach_start, chat_runtime, draft_chat, hold_for_the_next_turn, live_chat,
-        live_chat_for_provider, settle, starting_chat_in, submit, write,
+        live_chat_for_provider, live_chat_in, settle, starting_chat_in, submit, write,
     },
 };
 use cosmic::widget::text_editor;
@@ -444,27 +444,46 @@ fn what_goes_to_the_pane_that_takes_the_place_of_another_is_in_one_place() {
 /// which the window's store has as the terminal for a second more.
 #[test]
 fn a_message_sent_from_a_chat_that_was_a_terminal_is_known() {
-    let mut window = Window::new();
-    let mut app = window.open();
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
-    let (chat, _) = switch_to_terminal(&mut app, card);
-    window.save(&mut app);
-    // What another pane held for the conversation comes along.
-    let from = live_chat_for_provider(&mut app, Provider::Claude, Some("a thread"));
-    write(&mut app, from, "do this");
-    submit(&mut app, from);
-    app.card_state_mut(card).unwrap().kind = CardKind::Chat(chat);
-    app.move_unsent_chat(from, card);
-    let sent = vec!["do this".to_owned()];
-    assert_eq!(shown(&app, card).1, sent);
-    for _ in 0..2 {
-        window = window.killed(&mut app);
-        app = window.open();
-        assert!(!matches!(
-            app.card_state(card).unwrap().kind,
-            CardKind::Chat(_)
-        ));
-        assert_eq!(shown(&app, card).1, sent);
+    use crate::chat::failure::delivery;
+    const TEXT: &str = "do this";
+    // Whether it is still on its way as it moves, or the answer got lost.
+    for lost in [false, true] {
+        let mut window = Window::new();
+        let mut app = window.open();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+        let (chat, _) = switch_to_terminal(&mut app, card);
+        window.save(&mut app);
+        // What another pane held for the conversation comes along.
+        let from = live_chat_for_provider(&mut app, Provider::Claude, Some("a thread"));
+        write(&mut app, from, TEXT);
+        submit(&mut app, from);
+        if lost {
+            let answer = Err(delivery::LOST_DELIVERY_OUTCOME.into());
+            settle(&mut app, from, answer);
+        }
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(chat);
+        app.move_unsent_chat(from, card);
+        let known = |app: &Cagents| {
+            let unsent = app.unsent_in_pane(card);
+            let unconfirmed = unsent.unconfirmed.first().map(|sent| sent.text.clone());
+            (unsent.text, unsent.sending.is_some(), unconfirmed)
+        };
+        let expected = if lost {
+            (String::new(), false, Some(TEXT.to_owned()))
+        } else {
+            // It is shown with word that it may have arrived.
+            (TEXT.to_owned(), true, None)
+        };
+        assert_eq!(known(&app), expected);
+        for _ in 0..2 {
+            window = window.killed(&mut app);
+            app = window.open();
+            assert!(!matches!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(_)
+            ));
+            assert_eq!(known(&app), expected);
+        }
     }
 }
 
@@ -482,9 +501,10 @@ fn what_a_chat_takes_back_as_it_reopens_is_in_one_place() {
                 .count(),
         )
     }
+    let project = tempfile::tempdir().unwrap();
     let mut window = Window::new();
     let mut app = window.open();
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("kept"));
+    let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
     write(&mut app, card, "written");
     close(&mut app, card);
     window.save(&mut app);

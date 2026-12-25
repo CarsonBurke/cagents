@@ -254,9 +254,10 @@ impl FoundDraft {
         waiting.returning.retain(|id| ids.contains(id));
         waiting.messages = taken.waiting;
         waiting.restored = taken.restored_queue;
-        // Whether closing it still stopped what held them is unknown, and what
-        // holds them tells if it is the same.
-        waiting.stopped = waiting.host.is_none() && !waiting.messages.is_empty();
+        // Closing it stops what held them, and the daemon that hosted that can
+        // still be there. If it goes on after all, what it lists or has sent
+        // isn't put back a second time.
+        waiting.stopped = !waiting.messages.is_empty();
         let mut unsent = UnsentInPane {
             text: taken.text,
             attachments: taken.attachments,
