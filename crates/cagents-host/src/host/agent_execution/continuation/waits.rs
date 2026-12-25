@@ -508,7 +508,13 @@ impl Continuations {
                 let Some(turn) = Turn::of(host, chat) else {
                     return Ok(Look::At(Some(after(now, RETRY))));
                 };
+                let phase = wait.phase;
                 match self.at_the_stop(host, &mut wait, chat, turn, availability, &handle)? {
+                    Some(true) if wait.phase != phase => {
+                        // The windows still say that it goes on by itself.
+                        self.stops_giving_way(wait.lineage);
+                        courier.plan_changed(sessions(host, &wait)?);
+                    }
                     Some(true) => {}
                     Some(false) => return Ok(Look::Over(wait.into(), None)),
                     None => return Ok(Look::At(Some(after(now, RETRY)))),
