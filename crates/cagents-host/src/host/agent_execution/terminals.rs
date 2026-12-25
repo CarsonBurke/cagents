@@ -64,6 +64,9 @@ enum Access<'a> {
     /// Changes the person's workspace, daemon or another session's work
     /// rather than the caller's own: an agent with Full approvals may.
     Shared,
+    /// As [`Access::Shared`], but admission doesn't log it: it is a read, or
+    /// an [`Act`] that its handler logs once it knows what came of it.
+    SharedUnlogged,
     /// The person's alone, whatever the agent's approvals.
     Person(Guardrail),
 }
@@ -101,10 +104,6 @@ pub(in crate::host) enum Guardrail {
     Attention,
     /// The person's review of a candidate and their go-ahead to land it.
     CandidateReview,
-    /// Merging a pull request, or asking what a merge would do.
-    Merging,
-    /// Accepting what removing a worktree from the Work board would lose.
-    WorkRemoval,
     /// Operating a cagents agent from its conversation, which takes it over
     /// from the session that started it and records the person as having
     /// done so.
@@ -112,8 +111,6 @@ pub(in crate::host) enum Guardrail {
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
-    /// Approving the commands a project runs in each new worktree.
-    WorktreeSetup,
     /// Which projects chats trust, so that they start with what those bring.
     ProjectTrust,
 }
@@ -161,14 +158,6 @@ impl Guardrail {
                 "Only the person reviews a candidate and gives the go-ahead to land it",
                 "Comment on the candidate with `cagents candidates comment` instead.",
             ),
-            Self::Merging => (
-                "Only the person merges a pull request from cagents",
-                "Ask the person to merge it, from its page or its Work row.",
-            ),
-            Self::WorkRemoval => (
-                "Only the person accepts what removing a worktree would lose",
-                "Ask the person to remove it from the Work board.",
-            ),
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
                 "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
@@ -176,10 +165,6 @@ impl Guardrail {
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
                 "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
-            ),
-            Self::WorktreeSetup => (
-                "Only the person approves the setup commands of `.cagents/worktree.toml`",
-                "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
             ),
             Self::ProjectTrust => (
                 "Only the person says which projects chats trust",
@@ -315,7 +300,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatVisibility { .. }
         | R::ChatAcknowledge { .. }
         | R::ChatHoldsFollowups { .. } => Access::Person(G::Attention),
-        R::Work(crate::work::Request::Remove(_)) => Access::Person(G::WorkRemoval),
         R::ReserveTerminalIds
         | R::RetryPendingTerminalSave { .. }
         | R::ProviderUpdate { .. }
@@ -338,7 +322,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ReadChatClose { .. }
         | R::AcknowledgeChatClose { .. }
         | R::ChatLostProcesses { .. }
-        | R::ChatCapacityInspect
         | R::ChatCapacitySet { .. }
         | R::ChatReleaseInspect { .. }
         | R::ChatRelease { .. }
@@ -349,6 +332,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::WatchDeviceStats
         | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::PinCard { .. }) => {
             Access::Shared
+        }
+        R::ChatCapacityInspect | R::Work(crate::work::Request::Remove(_)) => {
+            Access::SharedUnlogged
         }
     }
 }
@@ -709,13 +695,31 @@ pub(in crate::host) fn admit_person_only(
     client_id: ClientId,
     guardrail: Guardrail,
 ) -> Result<(), ProtocolError> {
+    admit_named(host, client_id, Access::Person(guardrail))
+}
+
+/// [`admit`] for a named operation the person and an agent with Full
+/// approvals may ask for, as a baseline request classified
+/// [`Access::SharedUnlogged`] does: one that changes something is an [`Act`].
+pub(in crate::host) fn admit_person_or_full(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<(), ProtocolError> {
+    admit_named(host, client_id, Access::SharedUnlogged)
+}
+
+fn admit_named(
+    host: &SharedHost,
+    client_id: ClientId,
+    access: Access<'_>,
+) -> Result<(), ProtocolError> {
     let standing = connection_authority(host, client_id)?;
     let dummy = ClientRequest::DaemonStatus;
     admit_access(
         host,
         client_id,
         standing,
-        Access::Person(guardrail),
+        access,
         &dummy,
         OwnWorkMode::Refuse,
         || false,
@@ -744,13 +748,11 @@ pub(in crate::host) enum Reach {
     Full,
 }
 
-/// What a linked computer's session is told, as before Full approvals
-/// reached further.
-const PEER_REFUSAL: &str =
-    "An agent session's connection may only read terminals and change its own";
+/// What a linked computer's session is told.
+const PEER_REFUSAL: &str = "An agent session's connection may only read terminals and change its own. Ask the person to do this in cagents.";
 
 fn limited_refusal() -> String {
-    "This agent can't change other sessions, projects, channels or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
+    "This agent can't change other sessions, projects, channels or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person to do this, or to give this agent Full approvals, such as YOLO in its chat's permissions menu.".into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -788,10 +790,12 @@ fn admit_access(
             Reach::Limited => Err(denied(limited_refusal())),
             Reach::Peer => Err(denied(PEER_REFUSAL)),
         },
-        Access::Shared => match reach(host, client_id)? {
+        Access::Shared | Access::SharedUnlogged => match reach(host, client_id)? {
             Reach::Full => {
                 shared(lineage)?;
-                attribute(lineage, request(), None);
+                if matches!(access, Access::Shared) {
+                    attribute(lineage, request(), None);
+                }
                 Ok(AdmissionOutcome::Admitted)
             }
             Reach::Limited => Err(denied(limited_refusal())),
@@ -971,6 +975,86 @@ pub(in crate::host) fn attribute(lineage: Lineage, request: &str, terminal: Opti
             "an agent with Full approvals acted beyond its own sessions"
         ),
     }
+}
+
+/// Something an agent with Full approvals does as the person may, which the
+/// daemon's log names once, with what came of it. The person's own isn't
+/// logged.
+pub(in crate::host) struct Act {
+    lineage: Option<Lineage>,
+    request: &'static str,
+    subject: String,
+}
+
+/// What came of an [`Act`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum Outcome {
+    Done,
+    /// It was refused or it failed, and the agent was told why.
+    Refused,
+    /// It may have been done: the answer to it was lost.
+    Unknown,
+}
+
+impl Act {
+    /// The act `client_id` was admitted for, taken before it starts: its
+    /// connection may be gone when it ends. `subject` is the pull request,
+    /// worktree or project it is about.
+    pub(in crate::host) fn begin(
+        host: &SharedHost,
+        client_id: ClientId,
+        request: &'static str,
+        subject: String,
+    ) -> Self {
+        Self {
+            lineage: connection_authority(host, client_id)
+                .ok()
+                .and_then(|(lineage, _)| lineage),
+            request,
+            subject,
+        }
+    }
+
+    /// Names `subject` instead, once more is known than when it began.
+    pub(in crate::host) fn about(self, subject: String) -> Self {
+        Self { subject, ..self }
+    }
+
+    pub(in crate::host) fn end(self, outcome: Outcome) {
+        let Some(lineage) = self.lineage else {
+            return;
+        };
+        let outcome = match outcome {
+            Outcome::Done => "done",
+            Outcome::Refused => "refused",
+            Outcome::Unknown => "unknown",
+        };
+        tracing::info!(
+            agent_lineage = %lineage.0,
+            request = self.request,
+            subject = self.subject,
+            outcome,
+            "an agent with Full approvals acted as the person may"
+        );
+    }
+
+    /// [`Self::end`] for an act that is done, or else wasn't.
+    pub(in crate::host) fn end_with<T, E>(self, result: &Result<T, E>) {
+        self.end(if result.is_ok() {
+            Outcome::Done
+        } else {
+            Outcome::Refused
+        });
+    }
+}
+
+/// How the log names the worktree or project at `path`: by its folder, not by
+/// where the person keeps it.
+pub(in crate::host) fn folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// How far the agent connection `client_id` reaches, from its session's
