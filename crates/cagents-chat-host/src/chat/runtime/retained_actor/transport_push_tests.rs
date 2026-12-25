@@ -50,7 +50,7 @@ impl Proxy {
 }
 fn settled(proxy: &Proxy) {
     let deadline = Instant::now() + TIMEOUT;
-    while proxy.reads.load(Ordering::Acquire) < 2 {
+    while proxy.reads.load(Ordering::Acquire) < 1 {
         assert!(Instant::now() < deadline, "observer did not initialize");
         thread::yield_now();
     }
@@ -79,6 +79,76 @@ fn idle_retained_proxies_wait_for_a_publication() {
             proxy.reads.load(Ordering::Acquire),
             before,
             "an idle proxy performed state RPCs"
+        );
+    });
+}
+
+#[test]
+fn startup_performs_one_state_read_and_catches_pre_watch_changes() {
+    isolated("CAGENTS_RETAINED_STARTUP_SINGLE_STATE_READ_TEST", || {
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+
+        // Idle startup drains `watch`'s initial readiness byte before its first
+        // state read, so it issues exactly one state RPC instead of two.
+        let idle = Proxy::start(&proof, |_| {});
+        settled(&idle);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            idle.reads.load(Ordering::Acquire),
+            1,
+            "startup should perform one state read before parking"
+        );
+        drop(idle);
+
+        // A publication emitted between `attach` and `watch` is still observed
+        // on that single startup state read.
+        let (mut server, root) = tests::resident_server(None);
+        server.proof = proof.clone();
+        server.installed = false;
+        let local = server.actor.clone();
+        let reads = server.state_reads.clone();
+        let fail_reads = server.fail_state_reads.clone();
+        let updates: Arc<dyn Fn(Update) + Send + Sync> = Arc::new(server.notifier());
+        let socket = server.socket.clone();
+        let (control, startup) = UnixStream::pair().unwrap();
+        let helper = thread::spawn(move || server.serve(control, None));
+        let attached = receive::<Result<Attached, String>>(&startup, TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let generation_before = attached.resident.generation;
+        {
+            let mut state = local.0.state.lock().unwrap();
+            state.generation += 1;
+        }
+        updates(Update::Presentation);
+        let (sent, received) = crossbeam_channel::unbounded();
+        let actor =
+            RemoteActor::from_attached_at(attached, proof.clone(), None, socket, move |update| {
+                if matches!(update, Update::Presentation) {
+                    let _ = sent.send(());
+                }
+            })
+            .unwrap();
+        let proxy = Proxy {
+            actor,
+            local,
+            startup,
+            helper: Some(helper),
+            updates,
+            reads,
+            fail_reads,
+            _root: root,
+        };
+        received
+            .recv_timeout(TIMEOUT)
+            .expect("startup missed a publication emitted between attach and watch");
+        assert_eq!(proxy.actor.state().generation, generation_before + 1);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            proxy.reads.load(Ordering::Acquire),
+            1,
+            "catching a pre-watch change should still take one startup state read"
         );
     });
 }

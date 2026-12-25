@@ -71,7 +71,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn, ProviderState};
+pub use handle::{Handle, InteractiveTurn, ProviderState, RetainedLiveState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -87,8 +87,9 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
-    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
+    ActorIdentity, ActorInspection, RetirementInspection, RetirementUnconfirmed,
+    VerifiedRetirement, requires_uuid_session_id, retained_continuity,
+    supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
