@@ -3610,6 +3610,23 @@ impl Cagents {
             return Task::none();
         }
 
+        // What the agent running now still has queued, it will take up by
+        // itself.
+        let queued: Vec<String> = runtime
+            .filter(|runtime| {
+                current_attached && !runtime.disconnected && runtime.reopening.is_none()
+            })
+            .map(|runtime| runtime.latest_snapshot())
+            .filter(|snapshot| !snapshot.exited)
+            .map(|snapshot| {
+                snapshot
+                    .queued_messages
+                    .iter()
+                    .map(|message| message.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
         let mut messages = Vec::new();
         let mut releases = Vec::new();
@@ -3618,6 +3635,16 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
+            // The daemon keeps this copy, and offers it again the next time
+            // the chat is shown.
+            if !receipt.current
+                && receipt
+                    .messages
+                    .iter()
+                    .any(|message| queued.contains(&message.id))
+            {
+                continue;
+            }
             let ids: Vec<_> = receipt
                 .messages
                 .iter()

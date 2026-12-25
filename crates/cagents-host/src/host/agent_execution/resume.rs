@@ -495,7 +495,8 @@ pub(super) fn resume(
         if retry_refused_initial_prompt(host, &registry, authority, &origin, resumed.session)
             .is_err()
         {
-            resumed.note = Some(
+            add_note(
+                &mut resumed.note,
                 "The conversation reopened, but its original prompt could not be submitted.".into(),
             );
         }
@@ -902,11 +903,22 @@ fn describe_agent_binding(
         .filter(|agent| !agent.closed);
     resumed.agent = bound.map(|agent| agent.id);
     if let Some(id) = expected.filter(|_| resumed.agent.is_none()) {
-        resumed.note.get_or_insert_with(|| format!(
-            "Its agent {id} did not take the reopened conversation over, so prompts for that agent still cannot reach it"
-        ));
+        add_note(
+            &mut resumed.note,
+            format!(
+                "Its agent {id} did not take the reopened conversation over, so prompts for that agent still cannot reach it"
+            ),
+        );
     }
     Ok(())
+}
+
+/// Adds to what a resume already has to say.
+fn add_note(note: &mut Option<String>, more: String) {
+    *note = Some(match note.take() {
+        Some(said) => format!("{} {more}", said.trim_end()),
+        None => more,
+    });
 }
 
 pub(super) struct Reopened {
@@ -1063,8 +1075,45 @@ fn reopen_at(
             boot: None,
         });
     }
+    let crashed = (basis != Basis::Boot)
+        .then(|| super::super::chat::crash_resume(host, source))
+        .flatten();
+    let agent = bound
+        .as_ref()
+        .filter(|agent| !agent.closed)
+        .map(|agent| agent.id);
+    let or_close = |reason: String| match agent {
+        Some(agent) => format!(
+            "{reason}. Whoever started this agent can instead run `cagents agent close {agent}`, then start another"
+        ),
+        None => reason,
+    };
+    if let Some(super::super::chat::CrashResume::Refused(reason)) = &crashed {
+        return Err(or_close(reason.clone()));
+    }
+    let queued = match crashed {
+        Some(super::super::chat::CrashResume::Queued(queued)) => Some(queued),
+        _ => None,
+    };
+    if queued.is_some() && !matches!(basis, Basis::Explicit(_)) {
+        return Err(format!(
+            "{} stopped with messages still queued, so it was not started again. Resuming keeps them for the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            source.launch.provider.label(),
+            source.id
+        ));
+    }
+    if crashed == Some(super::super::chat::CrashResume::Repeated)
+        && !matches!(basis, Basis::Explicit(_))
+    {
+        return Err(format!(
+            "{} stopped again before it finished a turn, so it was not started once more. Run `cagents resume {}`, then send the message again",
+            source.launch.provider.label(),
+            source.id
+        ));
+    }
     if basis != Basis::Boot
-        && (super::super::chat::can_resume_stopped_login(host, source)
+        && (crashed.is_some()
+            || super::super::chat::can_resume_stopped_login(host, source)
             || super::super::chat::can_resume_parked_direct(host, source))
     {
         let response = super::super::chat::resume_direct(
@@ -1078,14 +1127,25 @@ fn reopen_at(
             },
             pane_origin,
         )
-        .map_err(|error| error.message)?;
+        .map_err(|error| {
+            if queued.is_some() && !error.retryable {
+                or_close(error.message)
+            } else {
+                error.message
+            }
+        })?;
         let ServerResponse::ChatAttached { session, .. } = response else {
             return Err("The daemon did not attach the reopened conversation".into());
         };
         save_pane(host, &registry, expected_pane, &session);
         return Ok(Reopened {
             session,
-            note: None,
+            note: queued.map(|queued| match queued {
+                1 => "The message still queued is kept for the chat's draft, unsent.".to_owned(),
+                _ => format!(
+                    "The {queued} messages still queued are kept for the chat's draft, unsent."
+                ),
+            }),
             starting: Some(false),
             boot: None,
         });

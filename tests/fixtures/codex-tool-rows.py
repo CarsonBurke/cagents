@@ -84,7 +84,13 @@ agent mid-task, such as a test run still going.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
-A choice made since with thread/settings/update is reported instead of either.
+A choice made since with thread/settings/update is reported instead of either,
+by later servers too with CODEX_HOME/fixture-rollouts, unless the file's
+"forgetsPermissions" is true: only the server that took the choice has it then.
+A resume that names an approvalPolicy or sandbox gets that instead, unless the
+file's "ignoresResume" is true. A workspace-write sandbox takes what it allows
+from the resume's config.sandbox_workspace_write, and what that leaves out from
+the file's own "sandbox_workspace_write", as from the account's config.toml.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -118,6 +124,10 @@ thread/goal/set, get and clear, as Codex does; without it those calls are
 unknown, as to an older Codex. A thread idle with an active goal starts its
 next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
 complete the goal. Resuming the thread reports the goal, or that there is none.
+With CODEX_HOME/fixture-queue.json present, an array, thread/queue/add and
+delete change it and thread/queue/list reads it. As Codex does, a server that
+resumes a thread runs what is still queued: that is moved to
+CODEX_HOME/fixture-queue-ran.json.
 """
 
 import sys
@@ -448,6 +458,29 @@ def fail_handoff_on_close(codex_home, thread):
         history.write('{"type":"fixture_shutdown"}\n')
     with open_fixture_write("alternate Codex home", destination, "w") as history:
         history.write('{"fixture_conflict":true}\n')
+
+
+def workspace_sandbox(allowed):
+    """The sandbox Codex reports for `allowed`, a sandbox_workspace_write table."""
+    return {"type": "workspaceWrite", "writableRoots": allowed.get("writable_roots", []),
+            "networkAccess": allowed.get("network_access", False),
+            "excludeTmpdirEnvVar": allowed.get("exclude_tmpdir_env_var", False),
+            "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
+
+
+def resumed_sandbox(params, configured):
+    """The sandbox a thread/resume names, with what its config leaves out from
+    `configured`, the account's own table."""
+    kind = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+    if kind != "workspaceWrite":
+        return {"type": kind}
+    return workspace_sandbox({**configured, **params.get("config", {}).get("sandbox_workspace_write", {})})
+
+
+def forgets_permissions(codex_home):
+    path = Path(codex_home) / "fixture-permissions.json"
+    return path.is_file() and json.loads(path.read_text()).get("forgetsPermissions", False)
 
 
 def saved_state_path(codex_home, thread):
@@ -1031,6 +1064,7 @@ class Scenario:
         settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
         settled_reply = self._many_settled(method, params) if settled else None
         idle_goal = Path(codex_home) / "fixture-idle-goal.json"
+        queue = Path(codex_home) / "fixture-queue.json"
         if method == "initialize":
             user_agent = "cagents-offline-tool-rows"
             if (Path(codex_home) / "fixture-command-pid").is_file():
@@ -1065,6 +1099,8 @@ class Scenario:
                 saved = saved_state(codex_home, thread)
                 if saved:
                     self._restore(saved)
+                    if forgets_permissions(codex_home):
+                        self.permissions = {}
                 else:
                     self.thread, self.latest, self.earlier = thread, None, []
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
@@ -1110,11 +1146,23 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+            else:
+                chosen = {}
             result.update(copy.deepcopy(self.permissions))
+            if method == "thread/resume" and not chosen.get("ignoresResume"):
+                if "approvalPolicy" in params:
+                    result["approvalPolicy"] = params["approvalPolicy"]
+                if "sandbox" in params:
+                    result["sandbox"] = resumed_sandbox(params, chosen.get("sandbox_workspace_write", {}))
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
                 with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
                     audit.write(thread + "\n")
+            if method == "thread/resume" and queue.is_file() and json.loads(queue.read_text()):
+                with atomic_fixture_write("CODEX_HOME", queue.with_name("fixture-queue-ran.json")) as output:
+                    output.write(queue.read_text())
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write("[]")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
             if method == "thread/resume" and thread == self.thread \
@@ -1128,12 +1176,16 @@ class Scenario:
             result = {}
         elif method == "thread/settings/update" \
                 and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
-            self.permissions = {"approvalPolicy": params["approvalPolicy"],
-                                "sandbox": params["sandboxPolicy"]}
+            sandbox = params["sandboxPolicy"]
+            if sandbox["type"] == "workspaceWrite":
+                sandbox = {**workspace_sandbox({}), **sandbox}
+            self.permissions = {"approvalPolicy": params["approvalPolicy"], "sandbox": sandbox}
+            if (Path(codex_home) / "fixture-rollouts").is_file():
+                save_state(codex_home, self.state())
             result = {}
             after = [{"method": "thread/settings/updated", "params": {
                 "threadId": params["threadId"], "threadSettings": {
-                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": params["sandboxPolicy"],
+                    "approvalPolicy": params["approvalPolicy"], "sandboxPolicy": sandbox,
                     "model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
@@ -1147,7 +1199,12 @@ class Scenario:
             # Like Codex: the configured model and effort, which model/list's
             # isDefault ignores.
             config = self.config(codex_home)
-            result = {"config": {key: config.get(key) for key in ("model", "model_reasoning_effort")}}
+            read = {key: config.get(key)
+                    for key in ("model", "model_reasoning_effort", "default_permissions")}
+            result = {"config": read}
+            if params.get("includeLayers"):
+                # The home's config.toml is the only layer here.
+                result["layers"] = [{"config": config, "disabledReason": None}]
         elif method == "thread/list" and self.v2:
             # Newest first, each once its turn has started.
             result = {"data": [self._metadata(thread) for thread in (self.second, self.child)
@@ -1178,6 +1235,20 @@ class Scenario:
             after = [{"method": "thread/prediction/updated", "params": {
                 "threadId": params["threadId"], "sourceTurnId": params["sourceTurnId"],
                 "result": {"type": "completed", "text": None}}}]
+        elif method in ("thread/queue/add", "thread/queue/delete", "thread/queue/list") and queue.is_file():
+            queued = json.loads(queue.read_text())
+            if method == "thread/queue/list":
+                result = {"data": queued, "nextCursor": None}
+            else:
+                if method == "thread/queue/add":
+                    entry = {"id": str(uuid.uuid4()), "input": params["input"],
+                             "clientUserMessageId": params.get("clientUserMessageId")}
+                    result, left = {"queuedSubmission": entry}, [*queued, entry]
+                else:
+                    left = [entry for entry in queued if entry["id"] != params["queuedSubmissionId"]]
+                    result = {"deleted": len(left) < len(queued)}
+                with atomic_fixture_write("CODEX_HOME", queue) as output:
+                    output.write(json.dumps(left))
         elif method in ("skills/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
         elif method == "account/read":

@@ -307,6 +307,7 @@ impl LocalHandle {
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let stopped_mode_settled = Arc::new(AtomicBool::new(false));
         let unanswered_mode = Arc::new(Mutex::new(None));
         let may_begin = Arc::new(AtomicBool::new(false));
         let server_gone = Arc::new(AtomicBool::new(false));
@@ -374,6 +375,7 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            stopped_mode_settled: stopped_mode_settled.clone(),
             unanswered_mode: unanswered_mode.clone(),
             may_begin: may_begin.clone(),
             server_gone: server_gone.clone(),
@@ -909,9 +911,12 @@ impl LocalHandle {
                 if matches!(
                     continuity,
                     super::super::protocol::StoppedContinuity::Antigravity(_)
+                        | super::super::protocol::StoppedContinuity::Codex(_)
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                stopped_mode_settled
+                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
@@ -2025,7 +2030,7 @@ impl LocalHandle {
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(failure);
             error
         });
-        let generation = {
+        {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
             stop_snapshot_subagents(&mut state);
@@ -2033,13 +2038,18 @@ impl LocalHandle {
             if let Some(error) = error {
                 state.error = Some(error);
             }
-            state.generation += 1;
-            state.generation
-        };
+        }
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
+        // As after the worker's own exit: whoever read the chat before those
+        // flags reads it once more.
+        let generation = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.generation += 1;
+            state.generation
+        };
         drop(worker);
         (self.0.notify)(Update::Observed { generation });
         if self.0.visible.load(Ordering::Acquire) {
@@ -2096,6 +2106,10 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(super) fn stopped_mode_settled(&self) -> bool {
+        self.is_completed() && self.0.stopped_mode_settled.load(Ordering::Acquire)
     }
 
     pub(super) fn unanswered_permission_mode(&self) -> Option<String> {

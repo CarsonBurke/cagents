@@ -23,6 +23,13 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn stopped_continuity(&self) -> super::super::StoppedContinuity {
+        self.confirmed_policy.stopped().map_or(
+            super::super::StoppedContinuity::None,
+            super::super::StoppedContinuity::Codex,
+        )
+    }
+
     fn unanswered_permission_mode(&self) -> Option<String> {
         let asked = self
             .pending
@@ -573,7 +580,8 @@ impl Adapter for Codex {
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode { mode })?;
+                }), Pending::PermissionMode { mode: mode.clone() })?;
+                self.confirmed_policy.ask(approval, sandbox);
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {

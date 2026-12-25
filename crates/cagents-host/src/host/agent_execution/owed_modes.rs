@@ -108,7 +108,7 @@ impl OwedModes {
         !self.state().owed.is_empty()
     }
 
-    pub(super) fn get(&self, conversation: &str) -> Option<String> {
+    pub(in crate::host) fn get(&self, conversation: &str) -> Option<String> {
         self.state().owed.get(conversation).cloned()
     }
 

@@ -1,6 +1,6 @@
 //! Exact recovery admission for a stopped direct ACP writer whose login failed.
 
-use super::{DirectResume, HostState, ResumeExecution, Session, TerminalId, chat};
+use super::{DirectResume, HostState, ResumeBasis, ResumeExecution, Session, TerminalId, chat};
 use crate::host::{agent_execution, model::Registry};
 
 pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
@@ -44,8 +44,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
-        login_refusal: true,
-        parked_settings: None,
+        basis: ResumeBasis::SignIn,
         pane: None,
     })
 }
@@ -53,7 +52,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
 pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Session> {
     let record = state.chats.get(&id)?;
     let resume = state.direct_chat_resumes.get(&id)?;
-    if !resume.login_refusal
+    if !resume.signs_in()
         || resume.source.launch.session_id.is_some()
         || resume.execution != ResumeExecution::Reopened(record.execution_instance())
         || !record.provider_running()

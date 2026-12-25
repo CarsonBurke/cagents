@@ -947,6 +947,7 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    Codex(codex::ThreadPolicy),
 }
 
 impl StoppedContinuity {
@@ -960,6 +961,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
+        match self {
+            Self::Codex(policy) => Some(policy.clone()),
             _ => None,
         }
     }
@@ -989,6 +997,13 @@ pub trait Adapter: Send {
     /// stops.
     fn stopped_continuity(&self) -> StoppedContinuity {
         StoppedContinuity::None
+    }
+
+    /// Whether the mode the provider last reported is the one the person last
+    /// chose. False while a choice waits or is unanswered: a provider that
+    /// stops then must not be started again in the mode it had before.
+    fn permission_mode_settled(&self) -> bool {
+        true
     }
 
     /// The permission mode the person last chose, where the provider hasn't

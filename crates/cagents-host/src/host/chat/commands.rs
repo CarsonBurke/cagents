@@ -823,15 +823,41 @@ pub(super) fn queue_recipient_scope(
 }
 
 pub(super) fn capture_exited_queue(handle: &Handle) -> Option<chat::ExitedQueue> {
-    let messages = handle.exited_recovery_queue()?;
-    Some(chat::ExitedQueue {
+    Some(exited_queue(handle, handle.exited_recovery_queue()?))
+}
+
+fn exited_queue(handle: &Handle, messages: Vec<chat::QueuedMessage>) -> chat::ExitedQueue {
+    chat::ExitedQueue {
         messages,
         confirmed_session: handle.confirmed_session_id(),
         account_scope: handle
             .launch_account_scope()
             .ok()
             .map(crate::account::scope::LaunchAccountScope::queue_fingerprint),
-    })
+    }
+}
+
+/// Saves what a crashed Codex still had queued before its next server takes
+/// it out of Codex's own queue, for the next window that shows the chat to put
+/// in its draft. Unless this succeeds, that server must not start.
+pub(super) fn archive_crashed_queue(
+    host: &SharedHost,
+    stopped: &CloseTarget,
+    current: Session,
+) -> Result<(), ProtocolError> {
+    let queue = exited_queue(&stopped.handle, stopped.handle.stopped_queue());
+    if queue.messages.is_empty() {
+        return Ok(());
+    }
+    host.exited_queue_archive()
+        .retain_after_earlier(stopped.source.clone(), current, stopped.instance, queue)
+        .map_err(|mut failure| {
+            failure.message = format!(
+                "The queued messages could not be saved, so nothing was started and they stay queued: {}",
+                failure.message
+            );
+            failure
+        })
 }
 
 pub(super) fn archive_completed_queue(
