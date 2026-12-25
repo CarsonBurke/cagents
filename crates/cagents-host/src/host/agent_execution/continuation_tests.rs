@@ -571,12 +571,18 @@ impl Limited {
         for _ in 0..3 {
             self.scan();
         }
-        assert!(!self.continuations().continuations().moving());
+        // A look at what it waits for counts as moving until it ends.
+        eventually("the look ending", || {
+            !self.continuations().continuations().moving()
+        });
         let home = self.accounts.default.resolved_home().unwrap();
         assert_eq!(
             self.running(),
             [(self.chat.id, home.to_str().unwrap().to_owned())]
         );
+        // One asked to go on where it is notes the prompt within its turn.
+        let handle = self.handle(self.chat.id);
+        eventually("its turn ending", || !handle.turn_accepted());
         assert_eq!(self.prompts().len(), prompts);
     }
 
