@@ -3490,7 +3490,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart { .. }))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -3739,7 +3739,7 @@ fn a_queued_message_codex_started_first_is_no_error() {
             adapter
                 .pending
                 .iter()
-                .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+                .find(|(_, pending)| matches!(pending, Pending::QueueStart { .. }))
                 .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
                 .unwrap()
         };
@@ -4409,12 +4409,15 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        held_stop_target: None,
         interrupted: Default::default(),
         stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),
         compaction_starting: false,
+        queue_starting: false,
+        disconnected: false,
         compaction_item: None,
         tracked_compaction: None,
         compaction_attribution_lost: false,
@@ -17073,5 +17076,766 @@ fn permissions_no_mode_stands_for_are_known_to_allow_no_more_than_some() {
         };
         let known = policy.allows_no_more_than(mode);
         assert_eq!(known, within, "{:?} {sandbox} {mode}", policy.approval);
+    }
+}
+
+/// Projects status events from `step` onto `snapshot` using the same
+/// `suppress_current_notification` / `released_reservation` / dropped-stop
+/// rules `Actor` uses, so tests verify `Snapshot::stopping()` end to end.
+fn apply_status_step(snapshot: &mut chat::Snapshot, adapter: &Codex, step: &Step) {
+    let mut cleared_stopping_detail = None;
+    for event in &step.events {
+        if step.suppress_current_notification && matches!(event, Event::Status { .. }) {
+            if let Event::Status { busy: true, detail } = event
+                && detail != chat::TURN_STOPPING
+            {
+                cleared_stopping_detail = Some(detail.clone());
+            }
+            continue;
+        }
+        if let Event::Status { busy, detail } = event {
+            snapshot.busy = *busy;
+            snapshot.detail = detail.clone();
+        }
+    }
+    if let Some(detail) = &step.released_reservation {
+        snapshot.busy = false;
+        snapshot.detail = detail.clone();
+    } else if let Some(detail) = cleared_stopping_detail
+        && adapter.held_stop() == HeldStop::Dropped
+        && snapshot.stopping()
+    {
+        snapshot.busy = true;
+        snapshot.detail = detail;
+    }
+}
+
+fn interrupts_written(step: &Step) -> Vec<String> {
+    step.writes
+        .iter()
+        .filter(|frame| frame["method"] == "turn/interrupt")
+        .filter_map(|frame| frame["params"]["turnId"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn unready_resumed_adapter() -> (Codex, Value) {
+    let mut adapter = adapter();
+    let init = adapter.initialize().unwrap();
+    let init_id = init.writes[0]["id"].clone();
+    let initialized = adapter
+        .receive(json!({
+            "id": init_id,
+            "result": {
+                "codexHome": adapter.expected_home.to_string_lossy(),
+                "userAgent": "codex-test/1.0"
+            }
+        }))
+        .unwrap();
+    // Skip left-goal read to reach thread/resume (`Pending::Attach`).
+    let goal_id = initialized
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/goal/get")
+        .unwrap()["id"]
+        .clone();
+    let attaching = adapter
+        .receive(json!({
+            "id": goal_id,
+            "error": {"code": -32601, "message": "Method not found"}
+        }))
+        .unwrap();
+    let attach_id = if let Some(frame) = attaching
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+    {
+        frame["id"].clone()
+    } else {
+        let config_id = attaching
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "config/read")
+            .expect("config/read should be sent before thread/resume")["id"]
+            .clone();
+        let resumed = adapter
+            .receive(json!({"id": config_id, "result": {"config": {}}}))
+            .unwrap();
+        resumed
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .expect("thread/resume should follow config/read")["id"]
+            .clone()
+    };
+    assert!(!adapter.ready);
+    assert!(!adapter.attached);
+    (adapter, attach_id)
+}
+
+#[test]
+fn held_stop_while_not_ready_interrupts_adopted_turn_once() {
+    for with_initial_page in [true, false] {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty(), "turn ID is not known yet");
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        assert!(stop.events.iter().any(|event| matches!(
+            event,
+            Event::Status { busy: true, detail } if detail == chat::TURN_STOPPING
+        )));
+
+        // A repeat Stop while still connecting stays idempotent.
+        let repeat = adapter.interrupt_by_reader().unwrap();
+        assert!(repeat.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let attach_result = if with_initial_page {
+            json!({
+                "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true},
+                "initialTurnsPage": {"data": [{"id": "adopted-1", "status": "inProgress", "items": []}], "nextCursor": null}
+            })
+        } else {
+            json!({
+                "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}
+            })
+        };
+        let attached = adapter
+            .receive(json!({"id": attach_id, "result": attach_result}))
+            .unwrap();
+
+        if with_initial_page {
+            assert_eq!(interrupts_written(&attached), vec!["adopted-1"]);
+            assert_eq!(adapter.held_stop(), HeldStop::Sent);
+        } else {
+            assert!(interrupts_written(&attached).is_empty());
+            assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+            let history_id = attached
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "thread/turns/list")
+                .unwrap()["id"]
+                .clone();
+            let hydrated = adapter
+                .receive(json!({
+                    "id": history_id,
+                    "result": {"data": [{"id": "adopted-1", "status": "inProgress", "items": []}], "nextCursor": null}
+                }))
+                .unwrap();
+            assert_eq!(interrupts_written(&hydrated), vec!["adopted-1"]);
+            assert_eq!(adapter.held_stop(), HeldStop::Sent);
+        }
+
+        // Finishing setup (`skills/list`) must never send a second interrupt.
+        let skills_id = adapter
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Skills))
+            .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+            .unwrap();
+        let ready = adapter
+            .receive(json!({"id": skills_id, "result": {"data": []}}))
+            .unwrap();
+        assert!(adapter.ready);
+        assert!(interrupts_written(&ready).is_empty(), "sent once only");
+    }
+
+    // Also verify `reread()` (`thread/read` answering `active` BEFORE
+    // `thread/turns/list`) keeps `Pending::History` bound so Stop interrupts
+    // the active turn instead of refusing or dropping.
+    {
+        let mut adapter = adapter();
+        let mut reread = Step::default();
+        adapter.reread(&mut reread).unwrap();
+        let read_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap()["id"]
+            .clone();
+        let history_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/turns/list")
+            .unwrap()["id"]
+            .clone();
+        adapter
+            .receive(json!({
+                "id": read_id,
+                "result": {"thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}}
+            }))
+            .unwrap();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        let hydrated = adapter
+            .receive(json!({
+                "id": history_id,
+                "result": {"data": [{"id": "reread-active", "status": "inProgress", "items": []}], "nextCursor": null}
+            }))
+            .unwrap();
+        assert_eq!(interrupts_written(&hydrated), vec!["reread-active"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+    }
+}
+
+#[test]
+fn held_stop_while_not_ready_or_history_drops_when_turn_ended_and_next_turn_runs() {
+    // Case A: held while !ready, thread attaches already idle -> dropped, next
+    // turn runs untouched.
+    {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let attached = adapter
+            .receive(json!({
+                "id": attach_id,
+                "result": {
+                    "thread": {"id": "thread-exact", "status": {"type": "idle"}, "canAcceptDirectInput": true},
+                    "initialTurnsPage": {"data": [{"id": "ended-1", "status": "completed", "items": []}], "nextCursor": null}
+                }
+            }))
+            .unwrap();
+        assert!(interrupts_written(&attached).is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+
+        let skills_id = adapter
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Skills))
+            .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+            .unwrap();
+        adapter
+            .receive(json!({"id": skills_id, "result": {"data": []}}))
+            .unwrap();
+        assert!(adapter.ready);
+
+        let next = adapter
+            .command(Command::Prompt {
+                text: "Next turn".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        let start_id = next.writes[0]["id"].clone();
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        let ack = adapter
+            .receive(json!({"id": start_id, "result": {"turn": {"id": "next-1"}}}))
+            .unwrap();
+        assert!(interrupts_written(&started).is_empty());
+        assert!(interrupts_written(&ack).is_empty());
+        assert_eq!(adapter.turn(), Some("next-1"));
+    }
+
+    // Case B: ready, active without a turn ID, Pending::History in flight ->
+    // turn completes (either via page showing completed or turn/completed
+    // notice or idle status) -> dropped, next turn runs untouched.
+    for end_via in ["page_completed", "turn_completed", "status_idle"] {
+        let mut adapter = adapter();
+        adapter.observe_scalar_busy(true);
+        let mut history = Step::default();
+        adapter.history(&mut history, None).unwrap();
+        let history_id = history.writes[0]["id"].clone();
+
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        match end_via {
+            "page_completed" => {
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "completed", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+            }
+            "turn_completed" => {
+                let done = adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "ended-2", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&done).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "completed", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+            }
+            "status_idle" => {
+                let idle = adapter
+                    .receive(json!({
+                        "method": "thread/status/changed",
+                        "params": {"threadId": "thread-exact", "status": {"type": "idle"}}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&idle).is_empty(), "{end_via}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{end_via}");
+                let hydrated = adapter
+                    .receive(json!({
+                        "id": history_id,
+                        "result": {"data": [{"id": "ended-2", "status": "inProgress", "items": []}], "nextCursor": null}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&hydrated).is_empty(), "{end_via}");
+            }
+            _ => unreachable!(),
+        }
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-history", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{end_via}");
+        assert_eq!(adapter.turn(), Some("next-after-history"), "{end_via}");
+    }
+}
+
+#[test]
+fn held_stop_for_compact_interrupts_compact_once_and_drops_if_ended_so_next_turn_runs() {
+    // Subcase 1: Stop while Pending::Compact (before or after {} ACK) ->
+    // turn/started names the compaction turn -> interrupted once.
+    for stop_after_ack in [false, true] {
+        let mut adapter = adapter();
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        if stop_after_ack {
+            adapter
+                .receive(json!({"id": compact_id, "result": {}}))
+                .unwrap();
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        if !stop_after_ack {
+            let ack = adapter
+                .receive(json!({"id": compact_id, "result": {}}))
+                .unwrap();
+            assert!(interrupts_written(&ack).is_empty());
+            assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        }
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert_eq!(
+            interrupts_written(&started),
+            vec!["compact-1"],
+            "stop_after_ack={stop_after_ack}"
+        );
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+
+        adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "interrupted", "items": []}}
+            }))
+            .unwrap();
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "after-compact", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty());
+    }
+
+    // Subcase 2: compact fails or finishes before turn/started -> held Stop is
+    // dropped and the next turn runs untouched.
+    for outcome in ["error", "completed_before_start"] {
+        let mut adapter = adapter();
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let settled = match outcome {
+            "error" => adapter
+                .receive(json!({
+                    "id": compact_id,
+                    "error": {"code": -32603, "message": "Compaction unavailable"}
+                }))
+                .unwrap(),
+            "completed_before_start" => adapter
+                .receive(json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-exact", "turn": {"id": "compact-fast", "status": "completed", "items": []}}
+                }))
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(interrupts_written(&settled).is_empty(), "{outcome}");
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{outcome}");
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-compact", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{outcome}");
+        assert_eq!(adapter.turn(), Some("next-after-compact"), "{outcome}");
+    }
+}
+
+#[test]
+fn held_stop_for_queued_start_interrupts_once_and_drops_if_ended_so_next_turn_runs() {
+    // Subcase 1: thread/queue/start replies with turn ID -> interrupted once.
+    {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q1".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let ack = adapter
+            .receive(json!({"id": req_id, "result": {"turn": {"id": "queued-turn-1"}}}))
+            .unwrap();
+        assert_eq!(interrupts_written(&ack), vec!["queued-turn-1"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "queued-turn-1", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&started).is_empty(), "sent once only");
+    }
+
+    // Subcase 2: thread/queue/start replies `{}` without a turn ID ->
+    // turn/started names it and interrupts once.
+    {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q2".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        let ack = adapter
+            .receive(json!({"id": req_id, "result": {}}))
+            .unwrap();
+        assert!(interrupts_written(&ack).is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        let started = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "queued-turn-2", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert_eq!(interrupts_written(&started), vec!["queued-turn-2"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
+    }
+
+    // Subcase 3: queued start fails, or its turn already completed before the
+    // reply (named, empty `{}`, or empty `{}` after a newer turn already
+    // started) -> dropped, next turn runs untouched.
+    for case in [
+        "error",
+        "completed_before_named_ack",
+        "completed_before_empty_ack",
+        "completed_and_newer_started_before_empty_ack",
+    ] {
+        let mut adapter = adapter();
+        let start = adapter
+            .command(Command::StartQueued { id: "q3".into() })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        adapter.interrupt_by_reader().unwrap();
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+
+        match case {
+            "error" => {
+                let refused = adapter
+                    .receive(json!({
+                        "id": req_id,
+                        "error": {"code": -32600, "message": "queued submission not found: q3"}
+                    }))
+                    .unwrap();
+                assert!(interrupts_written(&refused).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_before_named_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {"turn": {"id": "queued-fast"}}}))
+                    .unwrap();
+                assert!(interrupts_written(&ack).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_before_empty_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-2", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-2", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {}}))
+                    .unwrap();
+                assert!(interrupts_written(&ack).is_empty(), "{case}");
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+            }
+            "completed_and_newer_started_before_empty_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "later-already-running", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {}}))
+                    .unwrap();
+                assert!(
+                    interrupts_written(&ack).is_empty(),
+                    "empty QueueStart reply after completion must never interrupt the newer turn"
+                );
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+                assert_eq!(adapter.turn(), Some("later-already-running"));
+                continue;
+            }
+            _ => unreachable!(),
+        }
+
+        let next = adapter
+            .receive(json!({
+                "method": "turn/started",
+                "params": {"threadId": "thread-exact", "turn": {"id": "next-after-queue", "status": "inProgress", "items": []}}
+            }))
+            .unwrap();
+        assert!(interrupts_written(&next).is_empty(), "{case}");
+        assert_eq!(adapter.turn(), Some("next-after-queue"), "{case}");
+    }
+}
+
+#[test]
+fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
+    // 1. Not ready -> shows stopping at once -> stays stopping across Attach
+    //    when waiting on history -> clears immediately when turn ends.
+    {
+        let (mut adapter, attach_id) = unready_resumed_adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once while !ready"
+        );
+
+        let attached = adapter
+            .receive(json!({
+                "id": attach_id,
+                "result": {
+                    "thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}
+                }
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &attached);
+        assert!(
+            snapshot.stopping(),
+            "must stay Stopping while waiting on Pending::History"
+        );
+
+        let history_id = attached
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/turns/list")
+            .unwrap()["id"]
+            .clone();
+        let ended = adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "old-turn", "status": "completed", "items": []}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &ended);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must stop showing Stopping as soon as held Stop is dropped"
+        );
+        let _ = adapter
+            .receive(json!({"id": history_id, "result": {"data": [], "nextCursor": null}}))
+            .unwrap();
+    }
+
+    // 2. Compact -> shows stopping at once -> stays stopping across reread
+    //    idle ReadThread before compact starts -> clears when compact finishes.
+    {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let compact = adapter.command(Command::Compact).unwrap();
+        let compact_id = compact.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once for compact"
+        );
+
+        let ack = adapter
+            .receive(json!({"id": compact_id, "result": {}}))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &ack);
+        assert!(snapshot.stopping(), "must stay Stopping across compact ack");
+
+        let read_id = ack
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap()["id"]
+            .clone();
+        let read_idle = adapter
+            .receive(json!({
+                "id": read_id,
+                "result": {"thread": {"id": "thread-exact", "status": {"type": "idle"}, "canAcceptDirectInput": true}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &read_idle);
+        assert!(
+            snapshot.stopping(),
+            "reread idle before compact turn starts must not clear Stopping"
+        );
+
+        let fast_done = adapter
+            .receive(json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "completed", "items": []}}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &fast_done);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must clear Stopping when compact drops"
+        );
+    }
+
+    // 3. Queued start -> shows stopping at once -> clears immediately on error.
+    {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let start = adapter
+            .command(Command::StartQueued {
+                id: "q-stop".into(),
+            })
+            .unwrap();
+        let req_id = start.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(
+            snapshot.stopping(),
+            "must show Stopping at once for queued start"
+        );
+
+        let refused = adapter
+            .receive(json!({
+                "id": req_id,
+                "error": {"code": -32600, "message": "gone"}
+            }))
+            .unwrap();
+        apply_status_step(&mut snapshot, &adapter, &refused);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(
+            !snapshot.stopping(),
+            "must clear Stopping when queued start drops"
+        );
+    }
+
+    // 4. Held Turn stop dropped (either by late ACK or by RPC error) while a
+    //    newer turn is already running -> clears Stopping while keeping
+    //    busy=true for the newer turn even with `suppress_current_notification`.
+    for reply_is_error in [false, true] {
+        let mut adapter = adapter();
+        let mut snapshot = chat::Snapshot::default();
+
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "First".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        let req_id = sent.writes[0]["id"].clone();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        apply_status_step(&mut snapshot, &adapter, &stop);
+        assert!(snapshot.stopping());
+
+        for frame in [
+            json!({"method": "turn/started", "params": {"threadId": "thread-exact", "turn": {"id": "first", "status": "inProgress", "items": []}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "thread-exact", "turn": {"id": "first", "status": "completed", "items": []}}}),
+            json!({"method": "turn/started", "params": {"threadId": "thread-exact", "turn": {"id": "later", "status": "inProgress", "items": []}}}),
+        ] {
+            let step = adapter.receive(frame).unwrap();
+            apply_status_step(&mut snapshot, &adapter, &step);
+        }
+        assert!(snapshot.stopping());
+
+        let reply = if reply_is_error {
+            json!({"id": req_id, "error": {"code": -32600, "message": "stale request"}})
+        } else {
+            json!({"id": req_id, "result": {"turn": {"id": "first"}}})
+        };
+        let settled = adapter.receive(reply).unwrap();
+        assert!(settled.suppress_current_notification);
+        apply_status_step(&mut snapshot, &adapter, &settled);
+        assert_eq!(adapter.held_stop(), HeldStop::Dropped);
+        assert!(snapshot.busy, "later turn is still running");
+        assert!(
+            !snapshot.stopping(),
+            "dropping held Stop (error={reply_is_error}) must clear Stopping while newer turn runs"
+        );
     }
 }

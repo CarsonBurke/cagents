@@ -1131,6 +1131,7 @@ impl Codex {
             id: id.into(),
             title: thread_name(&thread["name"]),
         });
+        self.drop_startup_stop_quietly();
         step.events.push(Event::Status {
             busy: false,
             detail: "Connected to Codex".into(),
@@ -1154,6 +1155,7 @@ impl Codex {
         }
         self.attached = false;
         self.ready = false;
+        self.disconnected = false;
         step.events.push(Event::Ready(false));
         self.opening = Some(settings);
         if self.thread.is_none() {

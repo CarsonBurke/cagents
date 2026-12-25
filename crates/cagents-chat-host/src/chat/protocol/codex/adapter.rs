@@ -228,9 +228,11 @@ impl Adapter for Codex {
             .ok_or(inactive)?;
         let mut step = Step::default();
         if let Some(turn) = execution.turn.clone() {
+            self.clear_held_stop();
             self.send_interrupt(turn, &mut step)?;
+            self.publish_stopping(&mut step);
         } else if self.starting_turn() {
-            self.held_stop = HeldStop::Waiting;
+            self.hold_stop(HeldStopTarget::Turn, &mut step);
         } else {
             return Err(inactive.into());
         }
@@ -476,7 +478,7 @@ impl Adapter for Codex {
                     pending,
                     Pending::Turn { .. }
                         | Pending::QueueAdd(_)
-                        | Pending::QueueStart(..)
+                        | Pending::QueueStart { .. }
                         | Pending::QueueList(_)
                         | Pending::LoginRecovery { .. }
                 )
@@ -545,6 +547,8 @@ impl Adapter for Codex {
         self.initializing = true;
         self.ready = false;
         self.attached = false;
+        self.disconnected = false;
+        self.queue_starting = false;
         self.call(&mut step, "initialize", json!({"clientInfo":{"name":"cagents","title":"cagents native chat","version":crate::build_version::PRODUCT},"capabilities":{"experimentalApi":true}}), Pending::Initialize)?;
         Ok(step)
     }
@@ -559,6 +563,7 @@ impl Adapter for Codex {
         let mut step = Step::default();
         if !self.ready
             && !matches!(&command, Command::Answer { request_id, .. } if !self.requests.contains_key(request_id))
+            && !matches!(&command, Command::Interrupt)
         {
             return Err("Codex native connection is not ready".into());
         }
@@ -583,27 +588,79 @@ impl Adapter for Codex {
             Command::Prompt { text, attachments, mode: PromptMode::Send }
                 if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
-            // Only the exact start reply names this request's turn, so a Stop
-            // asked before a turn is known waits for that reply.
+            // Only the exact start/attach/history/compact/queue-start reply
+            // names this turn, so a Stop pressed before a turn ID is known
+            // waits for that work and drops if it ends first.
             Command::Interrupt => {
+                if self.disconnected {
+                    return Err("Codex native connection is not ready".into());
+                }
                 self.goals.keep_turn();
-                self.interrupted = match self.turn().map(str::to_owned) {
-                    Some(turn) => {
-                        self.send_interrupt(turn.clone(), &mut step)?;
-                        InterruptedTurn::Named(turn)
-                    }
-                    None if self.starting_turn() => {
-                        self.held_stop = HeldStop::Waiting;
-                        InterruptedTurn::None
-                    }
-                    // First, as it also keeps what it withholds from being sent.
-                    None if self.withhold_text_for_goal() => InterruptedTurn::None,
-                    // The turn has stopped, and what was written since is
-                    // about to start the next.
-                    None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(..))) => InterruptedTurn::Ended,
-                    None => return Err("There is no known active Codex turn to interrupt".into()),
-                };
+                if self.held_stop == HeldStop::Waiting {
+                    self.publish_stopping(&mut step);
+                } else {
+                    self.interrupted = match self.turn().map(str::to_owned) {
+                        Some(turn) => {
+                            self.clear_held_stop();
+                            self.send_interrupt(turn.clone(), &mut step)?;
+                            self.publish_stopping(&mut step);
+                            InterruptedTurn::Named(turn)
+                        }
+                        None if self.starting_turn() => {
+                            self.hold_stop(HeldStopTarget::Turn, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if !self.ready => {
+                            let target = if self.attached && self.history_can_name_turn() {
+                                HeldStopTarget::History
+                            } else if self.attached && self.compaction_starting {
+                                HeldStopTarget::Compact {
+                                    previous_turn: self.latest_turn.clone(),
+                                }
+                            } else if self.attached
+                                && (self.pending_queue_start().is_some() || self.queue_starting)
+                            {
+                                HeldStopTarget::QueueStart {
+                                    request: self.pending_queue_start(),
+                                }
+                            } else {
+                                HeldStopTarget::Startup
+                            };
+                            self.hold_stop(target, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if self.compaction_starting => {
+                            self.hold_stop(
+                                HeldStopTarget::Compact {
+                                    previous_turn: self.latest_turn.clone(),
+                                },
+                                &mut step,
+                            );
+                            InterruptedTurn::None
+                        }
+                        None if self.pending_queue_start().is_some() || self.queue_starting => {
+                            let request = self.pending_queue_start();
+                            self.hold_stop(HeldStopTarget::QueueStart { request }, &mut step);
+                            InterruptedTurn::None
+                        }
+                        None if self.history_can_name_turn() => {
+                            self.hold_stop(HeldStopTarget::History, &mut step);
+                            InterruptedTurn::None
+                        }
+                        // First, as it also keeps what it withholds from being sent.
+                        None if self.withhold_text_for_goal() => InterruptedTurn::None,
+                        // The turn has stopped, and what was written since is
+                        // about to start the next.
+                        None if self
+                            .stopped
+                            .as_ref()
+                            .is_some_and(|stopped| !stopped.written.is_empty()) =>
+                        {
+                            InterruptedTurn::Ended
+                        }
+                        None => return Err("There is no known active Codex turn to interrupt".into()),
+                    };
+                }
                 self.stop_queue();
             }
             // The client's form of the model's own `interrupt_agent`: a child
@@ -639,11 +696,25 @@ impl Adapter for Codex {
                         id.clone(),
                         Pending::QueueDelete { id, since: now },
                     ),
-                    Command::StartQueued { id } => (
-                        "thread/queue/start",
-                        id,
-                        Pending::QueueStart(now, None),
-                    ),
+                    Command::StartQueued { id } => {
+                        if self.held_stop == HeldStop::Waiting {
+                            self.clear_held_stop();
+                            self.publish_stop_cleared(&mut step);
+                        }
+                        self.queue_starting = false;
+                        (
+                            "thread/queue/start",
+                            id,
+                            Pending::QueueStart {
+                                since: now,
+                                auto_id: None,
+                                early_completed: BTreeSet::new(),
+                                terminal_ids_overflowed: false,
+                                saw_start: false,
+                                saw_completion: false,
+                            },
+                        )
+                    }
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
@@ -712,6 +783,11 @@ impl Adapter for Codex {
             Command::Compact => {
                 if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
+                if self.held_stop == HeldStop::Waiting {
+                    self.clear_held_stop();
+                    self.publish_stop_cleared(&mut step);
+                }
+                self.queue_starting = false;
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
                 self.compaction_starting = true;
                 self.compaction_attribution_lost |= self.tracked_compaction.is_some();
@@ -990,7 +1066,16 @@ impl Codex {
         let client = uuid::Uuid::new_v4().to_string();
         match mode {
             PromptMode::Send => {
-                self.held_stop = HeldStop::None;
+                let was_stopping = self.stopping_turn();
+                self.clear_held_stop();
+                self.interrupted_turn = None;
+                self.queue_starting = false;
+                if was_stopping && !self.is_child {
+                    step.events.push(Event::Status {
+                        busy: true,
+                        detail: "Waiting for provider turn".into(),
+                    });
+                }
                 let mut params =
                     json!({"threadId":self.thread,"clientUserMessageId":client,"input":input});
                 if self.selection_dirty {

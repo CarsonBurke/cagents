@@ -110,7 +110,7 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
+                    Pending::QueueAdd(_) | Pending::QueueStart { .. } | Pending::QueueList(_)
                 )
             })
     }
