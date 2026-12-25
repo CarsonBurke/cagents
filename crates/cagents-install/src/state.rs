@@ -26,7 +26,7 @@ pub struct State {
     /// The version being fetched or waiting to be tried out.
     pub staged: Option<Staged>,
     /// The version somebody wants this computer to run, also before the feed
-    /// offers it. It stays until that version is selected or did not work.
+    /// offers it. It stays until that version is selected, or refused for good.
     pub wanted: Option<Wanted>,
     /// The presses that were counted already.
     pub presses: Vec<String>,
@@ -153,7 +153,7 @@ impl State {
         self.failed.retain(|failed| failed.tree != tree.name());
     }
 
-    /// `version` is selected, or did not work: nobody waits for it any more.
+    /// `version` is selected, or refused: nobody waits for it any more.
     pub(crate) fn settled(&mut self, version: &str) {
         self.wanted.take_if(|wanted| wanted.version == version);
     }
@@ -246,7 +246,7 @@ impl Install {
     }
 
     /// Remembers that `tree` is not to be offered, for a while or until
-    /// somebody asks for it.
+    /// somebody asks for it. Whoever wants it already gets it after the while.
     pub fn refuse(
         &self,
         lock: &Lock,
@@ -271,7 +271,9 @@ impl Install {
         let unset = self.unset_next(tree);
         let at = now().as_secs();
         self.update_state(lock, |state| {
-            state.settled(version);
+            if pause.is_none() {
+                state.settled(version);
+            }
             state.failed.retain(|failed| failed.tree != tree);
             state.failed.push(Failed {
                 tree: tree.to_owned(),
@@ -424,6 +426,8 @@ mod tests {
             (counted, refused)
         };
         assert_eq!(want(None), (true, false));
+        assert!(refused(Some(Duration::from_secs(60 * 60))));
+        assert!(install.state().wanted.is_some());
         assert!(refused(None));
         assert_eq!(install.state().wanted, None);
         // A press counts once, however often it arrives.

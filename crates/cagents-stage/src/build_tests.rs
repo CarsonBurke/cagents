@@ -121,8 +121,12 @@ impl World {
     }
 
     /// Publishes `status` in one file with its signature.
-    pub(crate) fn say(&self, purpose: Purpose, status: &Value) {
-        let signed = status.to_string();
+    pub(crate) fn say(&self, purpose: Purpose, status: Value) {
+        let mut signed = json!({"product": "cagents", "schema": 1, "a later field": [1]});
+        for (name, value) in status.as_object().unwrap() {
+            signed[name] = value.clone();
+        }
+        let signed = signed.to_string();
         let (_, signatures) = sign_for_test(purpose, &self.key, signed.as_bytes());
         let envelope = json!({"signed": signed, "signatures": signatures});
         self.server.files.borrow_mut().insert(
@@ -193,7 +197,7 @@ impl World {
 
     fn prepare_with(&self, base_only: bool, report: &mut dyn FnMut(Event)) -> Result<Option<Tree>> {
         let stager = self.stager(base_only);
-        stager.prepare(&stager.only_one()?, report)
+        stager.prepare(&only_one(&self.install)?, report)
     }
 
     pub(crate) fn stager(&self, base_only: bool) -> Stager<'_> {
@@ -426,7 +430,7 @@ fn versions_that_were_taken_back_or_failed_here_are_left_alone() {
             .collect();
         world.say(
             Purpose::Status,
-            &json!({"number": number, "withdrawn": withdrawn}),
+            json!({"number": number, "withdrawn": withdrawn}),
         );
     };
     status(2, &["0.2.20"]);
@@ -449,11 +453,22 @@ fn versions_that_were_taken_back_or_failed_here_are_left_alone() {
 fn a_statement_signed_as_something_else_says_nothing() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
-    let status = json!({"number": 9, "withdrawn": [{"version": "0.2.20", "reason": "no"}]});
-    world.say(Purpose::Release, &status);
+    let withdrawn = [json!({"version": "0.2.20", "reason": "no"})];
+    let status = json!({"number": 9, "withdrawn": withdrawn});
+    world.say(Purpose::Release, status);
     // Nor does it keep anybody from the releases.
     assert_eq!(world.prepare().unwrap().unwrap().version(), "0.2.20");
     assert_eq!(world.install.state().status_number, 0);
+    // Nor one of a kind that only later versions know.
+    for other in [json!({"schema": 2}), json!({"product": "another"})] {
+        let mut status = json!({"number": 9, "withdrawn": withdrawn});
+        for (name, value) in other.as_object().unwrap() {
+            status[name] = value.clone();
+        }
+        world.say(Purpose::Status, status);
+        assert_eq!(world.prepare().unwrap().unwrap().version(), "0.2.20");
+        assert_eq!(world.install.state().status_number, 0);
+    }
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
     let list = format!("download/v0.2.20/cagents-0.2.20-{TARGET}.files.json");
@@ -493,14 +508,14 @@ fn the_version_somebody_asked_for_comes_first() {
         first: Some("0.2.21"),
         ..world.stager(false)
     };
-    let tree = only.prepare(&only.only_one().unwrap(), &mut |_| {});
+    let tree = only.prepare(&only_one(&world.install).unwrap(), &mut |_| {});
     let tree = tree.unwrap().unwrap();
     assert_eq!(tree.version(), "0.2.21");
     let lock = world.install.lock().unwrap();
     let refuse = world.install.refuse(&lock, &tree, "it died", None);
     refuse.unwrap();
     drop(lock);
-    let tree = only.prepare(&only.only_one().unwrap(), &mut |_| {});
+    let tree = only.prepare(&only_one(&world.install).unwrap(), &mut |_| {});
     assert_eq!(tree.unwrap().unwrap().version(), "0.2.20");
 }
 
@@ -508,8 +523,7 @@ fn the_version_somebody_asked_for_comes_first() {
 fn only_one_prepares() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
-    let stager = world.stager(false);
-    let held = stager.only_one().unwrap();
+    let held = only_one(&world.install).unwrap();
     assert!(matches!(world.prepare(), Err(Error::Busy)));
     drop(held);
     assert!(world.prepare().unwrap().is_some());

@@ -39,7 +39,7 @@ const TICK: Duration = Duration::from_secs(30);
 /// A nap shorter than this leaves the network as it was.
 const NAP: Duration = Duration::from_secs(60);
 /// A line is one event, and what a broken program prints is none.
-const SAID_LIMIT: u64 = 1 << 20;
+const LINE_LIMIT: u64 = 1 << 20;
 
 /// Looks for a newer version once, gets it ready to run and says on standard
 /// output how that goes, one line of JSON for each event. `from` is a folder
@@ -51,12 +51,12 @@ pub fn prepare(from: Option<&Path>, base_only: bool, first: Option<&str>) -> Exi
     match prepare_from(from, base_only, first) {
         Ok(Event::Ready { .. } | Event::Current | Event::Busy) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
-        Err(reason) => {
+        Err(detail) => {
             cagents_stage::say(
                 &mut io::stdout(),
                 &Event::Failed {
-                    reason,
-                    detail: String::new(),
+                    reason: "the new version could not be prepared".into(),
+                    detail,
                 },
             );
             ExitCode::FAILURE
@@ -266,6 +266,9 @@ fn keep(program: PathBuf, enabled: fn() -> bool) -> io::Result<Keeper> {
 fn settle() -> bool {
     let renew = || -> install::Result<bool> {
         let (install, running) = Install::of_running()?;
+        if let Err(error) = cagents_stage::forget_copies(&install) {
+            tracing::warn!(%error, "could not delete copies of what is stored");
+        }
         if install.current()?.name() != running.name() {
             return Ok(false);
         }
@@ -322,13 +325,14 @@ fn look(shared: &Shared, program: &Path) -> Looked {
     }
     let mut last = None;
     if let Some(output) = child.stdout.take() {
-        for line in BufReader::new(output.take(SAID_LIMIT)).lines() {
-            let Ok(line) = line else { break };
-            let Ok(event) = serde_json::from_str::<Event>(&line) else {
-                continue;
-            };
-            last = Some(event.clone());
-            shared.say(event);
+        let mut output = BufReader::new(output);
+        let mut line = Vec::new();
+        while let Ok(1..) = (&mut output).take(LINE_LIMIT).read_until(b'\n', &mut line) {
+            if let Ok(event) = serde_json::from_slice::<Event>(&line) {
+                last = Some(event.clone());
+                shared.say(event);
+            }
+            line.clear();
         }
     }
     *shared.process() = None;

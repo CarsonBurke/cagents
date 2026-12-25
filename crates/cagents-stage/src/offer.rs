@@ -1,8 +1,8 @@
 //! Offers a version only once it has shown on this computer, with copies of
 //! what is stored here, that it works.
 
-use crate::{Error, Event, Result, Stager, failed, newer};
-use cagents_install::Tree;
+use crate::{Error, Event, Result, Stager, failed, newer, only_one};
+use cagents_install::{Install, Tree};
 use serde::Deserialize;
 use std::{
     fs::{self, File},
@@ -51,6 +51,9 @@ const PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The same for one that did not finish, perhaps only because the computer had
 /// much to do. Every attempt takes minutes and copies all that is stored.
 const SHORT_PAUSE: Duration = Duration::from_secs(3 * 60 * 60);
+/// From here on an attempt took long, also one that says it may work another
+/// time.
+const LONG: Duration = Duration::from_secs(60);
 /// The answer comes last.
 const ANSWER_LIMIT: u64 = 64 << 10;
 const ERRORS_LIMIT: u64 = 4 << 10;
@@ -80,7 +83,7 @@ impl Stager<'_> {
     /// [`Install::next`](cagents_install::Install::next). Returns `None` when
     /// there is nothing newer that can be used here.
     pub fn offer(&self, report: &mut dyn FnMut(Event)) -> Result<Option<Tree>> {
-        let only = self.only_one()?;
+        let only = only_one(self.install)?;
         // Copies of private things, which an attempt that was cut short left.
         remove(&self.install.incoming().join(TRIED_IN))?;
         let offered = self
@@ -192,6 +195,16 @@ impl Stager<'_> {
     }
 }
 
+/// Deletes the copies of what is stored that an attempt left which was cut
+/// short, unless one is going on.
+pub fn forget_copies(install: &Install) -> Result<()> {
+    let _only = match only_one(install) {
+        Err(Error::Busy) => return Ok(()),
+        only => only?,
+    };
+    remove(&install.incoming().join(TRIED_IN))
+}
+
 /// Lets everything else on the computer go first. Never so far back that it
 /// gets no turn at all. Call it before anything else: on Linux it concerns the
 /// thread that calls it and what that one starts from then on.
@@ -224,7 +237,10 @@ impl Trial<'_> {
                 continue;
             }
             if let Err(refusal) = self.starts(self.tree, name) {
-                if self.current.program(name).exists() && self.starts(self.current, name).is_ok() {
+                // Only if that one certainly does not start either.
+                let before = self.current.program(name).exists();
+                let fails = |refusal: Refusal| refusal.pause == Some(PAUSE);
+                if before && !self.starts(self.current, name).is_err_and(fails) {
                     return Err(refusal);
                 }
                 tracing::warn!(
@@ -281,7 +297,9 @@ impl Trial<'_> {
     /// Runs a try-out and reads its answer. One that gives none says
     /// `otherwise`.
     fn ask(&self, command: &mut Command, otherwise: &str) -> Result<(), Refusal> {
+        let started = Instant::now();
         let ran = self.run(command, TRY_OUT_LIMIT, otherwise)?;
+        let long = started.elapsed() >= LONG;
         let answer = ran
             .output
             .lines()
@@ -292,7 +310,11 @@ impl Trial<'_> {
             answer => {
                 let passing = answer.as_ref().is_some_and(|answer| answer.passing);
                 Err(Refusal {
-                    pause: (!passing).then_some(PAUSE),
+                    pause: if passing {
+                        long.then_some(SHORT_PAUSE)
+                    } else {
+                        Some(PAUSE)
+                    },
                     reason: answer
                         .and_then(|answer| answer.reason)
                         .unwrap_or_else(|| otherwise.to_owned()),

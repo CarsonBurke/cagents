@@ -17,6 +17,7 @@ const LIST_LIMIT: u64 = 16 << 20;
 const SIGNATURE_LIMIT: u64 = 64 << 10;
 const STATUS_LIMIT: u64 = 256 << 10;
 const SCHEMA: u32 = 2;
+const STATUS_SCHEMA: u32 = 1;
 /// The one address of the status, whichever version is the newest.
 const STATUS: &str = "download/update-status/cagents-update-status.json";
 
@@ -68,6 +69,8 @@ struct Envelope {
 /// off as the newest.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Status {
+    product: String,
+    schema: u32,
     pub(crate) number: u64,
     #[serde(default)]
     pub(crate) candidate: Option<String>,
@@ -216,7 +219,11 @@ impl Feed {
             &envelope.signatures,
             &self.keys,
         )?;
-        serde_json::from_str(&envelope.signed).map_err(unreadable)
+        let status: Status = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
+        if status.product != "cagents" || status.schema != STATUS_SCHEMA {
+            return Err(invalid("the status is not one this version reads"));
+        }
+        Ok(status)
     }
 }
 

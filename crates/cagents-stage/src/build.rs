@@ -397,6 +397,14 @@ impl<'a> Build<'a> {
     /// one.
     fn make(&self, want: &Want, part: &Path) -> Result<bool> {
         let path = self.folder.join(&want.file.path);
+        // A version that is here already may lack a file its list names. The
+        // whole file helps then, and repairs that version's successor.
+        if let Some(older) = &want.older
+            && let Err(error) = File::open(older)
+        {
+            tracing::warn!(file = %older.display(), %error, "a version here is not complete");
+            return Ok(false);
+        }
         let new = self.parts.join("new");
         remove_file(&new)?;
         let made = unpack(part, want.older.as_deref(), &new, want.file.size);

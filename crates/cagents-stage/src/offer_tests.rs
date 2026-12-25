@@ -193,10 +193,11 @@ fn a_program_that_was_put_together_here_runs() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", OK));
     let mut new = version("0.2.21", OK);
-    new.push(("share/true", "base", fs::read("/usr/bin/true").unwrap()));
+    let this = fs::read(std::env::current_exe().unwrap()).unwrap();
+    new.push(("share/this", "base", this));
     world.publish("0.2.21", &new, &[]);
-    let program = offer(&world).unwrap().unwrap().root().join("share/true");
-    let status = Command::new(program).status().unwrap();
+    let program = offer(&world).unwrap().unwrap().root().join("share/this");
+    let status = Command::new(program).arg("--list").status().unwrap();
     assert!(status.success(), "{status}");
 }
 
@@ -230,9 +231,19 @@ fn copies_that_were_left_go_even_if_there_is_nothing_to_try() {
     let world = World::new("0.2.20", &version("0.2.20", OK));
     world.publish("0.2.20", &version("0.2.20", OK), &[]);
     let left = world.install.incoming().join("try-out/stores");
+    let look: [&dyn Fn(); 2] = [&|| assert!(offer(&world).unwrap().is_none()), &|| {
+        forget_copies(&world.install).unwrap()
+    }];
+    for look in look {
+        fs::create_dir_all(&left).unwrap();
+        look();
+        assert!(!left.parent().unwrap().exists());
+    }
+    // They are in use while an attempt is going on.
     fs::create_dir_all(&left).unwrap();
-    assert!(offer(&world).unwrap().is_none());
-    assert!(!left.parent().unwrap().exists());
+    let _only = only_one(&world.install).unwrap();
+    forget_copies(&world.install).unwrap();
+    assert!(left.exists());
 }
 
 #[test]
@@ -245,7 +256,7 @@ fn an_offer_that_was_taken_back_is_none() {
         json!({"number": number, "withdrawn": [
             {"version": "0.2.21", "reason": "it is slow", "targets": targets}]})
     };
-    let say = |status| world.say(Purpose::Status, &status);
+    let say = |status| world.say(Purpose::Status, status);
     let taken_back = || world.stager(false).taken_back(&tree).unwrap();
     // For other computers only.
     say(status(1, &["another-target"]));
@@ -302,7 +313,7 @@ fn a_candidate_is_offered_only_to_those_who_want_it_early() {
     world.publish("0.2.21", &version("0.2.21", OK), &[]);
     world.latest("0.2.20");
     let candidate = json!({"number": 1, "latest": "0.2.20", "candidate": "0.2.21"});
-    world.say(Purpose::Status, &candidate);
+    world.say(Purpose::Status, candidate);
     assert!(offer(&world).unwrap().is_none());
     let early = Stager {
         early: true,
@@ -313,9 +324,9 @@ fn a_candidate_is_offered_only_to_those_who_want_it_early() {
     assert_eq!(tree.version(), "0.2.21");
     assert_eq!(early.taken_back(&tree).unwrap(), None);
     // What nobody signed changes nothing.
-    world.say(Purpose::Release, &json!({"number": 2}));
+    world.say(Purpose::Release, json!({"number": 2}));
     assert_eq!(offered().unwrap().version(), "0.2.21");
-    world.say(Purpose::Status, &json!({"number": 3}));
+    world.say(Purpose::Status, json!({"number": 3}));
     assert!(early.taken_back(&tree).unwrap().is_some());
     assert!(offered().is_none());
     assert!(next(&world).is_none());
@@ -342,14 +353,18 @@ fn a_program_that_does_not_end_is_ended_with_all_it_started() {
     let refusal = run("read line; echo closed; sleep 60").err().unwrap();
     assert_eq!(refusal.pause, Some(SHORT_PAUSE));
     assert!(!refusal.detail.contains("closed"), "{}", refusal.detail);
-    assert!(run("sleep 60 & echo $!; wait").is_err());
-    assert!(started.elapsed() < Duration::from_secs(20));
-    let child = fs::read_to_string(folder.path().join("output")).unwrap();
-    let child: libc::pid_t = child.trim().parse().unwrap();
-    // It is gone once whoever adopted it has noticed.
-    // SAFETY: signal 0 only asks whether the process is there.
-    while unsafe { libc::kill(child, 0) } == 0 {
-        assert!(started.elapsed() < Duration::from_secs(20));
-        thread::sleep(LOOK_EVERY);
+    for (script, ends) in [
+        ("sleep 60 & echo $!; wait", false),
+        ("sleep 60 & echo $!", true),
+    ] {
+        assert_eq!(run(script).is_ok(), ends);
+        let child = fs::read_to_string(folder.path().join("output")).unwrap();
+        let child: libc::pid_t = child.trim().parse().unwrap();
+        // It is gone once whoever adopted it has noticed.
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(LOOK_EVERY);
+        }
     }
 }

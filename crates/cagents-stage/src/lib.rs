@@ -17,7 +17,7 @@ mod schedule;
 pub use feed::{Feed, Release};
 pub use fetch::{Fetch, FetchError, Folder, Web};
 pub use network::network;
-pub use offer::{BACK, TRY_OUT, let_others_go_first};
+pub use offer::{BACK, TRY_OUT, forget_copies, let_others_go_first};
 pub use schedule::{Looked, Schedule};
 
 use cagents_install::{Checked, Install, Staged, State, Tree};
@@ -37,7 +37,7 @@ pub enum Error {
     /// Another one is at it already.
     #[error("the next version is being prepared already")]
     Busy,
-    #[error("it needs {} MB more space on the disk", megabytes(*missing))]
+    #[error("the next version needs {} MB more space on the disk", megabytes(*missing))]
     Space { missing: u64 },
     #[error(transparent)]
     Fetch(#[from] FetchError),
@@ -289,29 +289,6 @@ impl Stager<'_> {
         Ok(tree)
     }
 
-    /// Keeps every other attempt out until it is dropped.
-    fn only_one(&self) -> Result<Only> {
-        let incoming = self.install.incoming();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&incoming)
-            .map_err(|error| failed(&incoming, &error))?;
-        let path = incoming.join(".lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| failed(&path, &error))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Only { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
-            Err(fs::TryLockError::Error(error)) => Err(failed(&path, &error)),
-        }
-    }
-
     /// The newest version offered, and its tree if it is to be used here.
     fn look(&self, report: &mut dyn FnMut(Event)) -> Result<(Option<String>, Option<Tree>)> {
         let install = self.install;
@@ -344,6 +321,7 @@ impl Stager<'_> {
             }
             match self.ready(&version, asked, &current, &mut patience, report) {
                 Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
+                Err(error @ Error::Install(cagents_install::Error::Busy)) => return Err(error),
                 // It must not keep everybody from the versions after it.
                 Err(error @ (Error::Fetch(_) | Error::Invalid(_) | Error::Install(_)))
                     if !error.offline() =>
@@ -468,6 +446,29 @@ impl Stager<'_> {
             state.candidate = status.candidate;
         })?;
         Ok(())
+    }
+}
+
+/// Keeps every other attempt out until it is dropped.
+fn only_one(install: &Install) -> Result<Only> {
+    let incoming = install.incoming();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&incoming)
+        .map_err(|error| failed(&incoming, &error))?;
+    let path = incoming.join(".lock");
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| failed(&path, &error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Only { _file: file }),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
+        Err(fs::TryLockError::Error(error)) => Err(failed(&path, &error)),
     }
 }
 
