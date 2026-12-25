@@ -72,7 +72,8 @@ pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
-pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
+pub(super) use retained_actor::execution_exit::native_holder_exit;
+pub(super) use retained_actor::execution_exit::wait_for_exact_exit;
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
@@ -789,6 +790,14 @@ struct Inner {
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
+    /// stopped.
+    unanswered_mode: Arc<Mutex<Option<String>>>,
+    /// [`super::protocol::Adapter::may_begin_by_itself`] as the provider
+    /// stopped, or as far as it is known since.
+    may_begin: Arc<AtomicBool>,
+    /// Whether the holder of a server that ended by itself was released.
+    holder_released: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,

@@ -763,6 +763,10 @@ impl HostState {
         let idle = !record.handle().update_activity().0 && !hold.turn && hold.subagents.is_empty();
         record.handle().is_completed()
             && !record.handle().is_read_only_history()
+            // Opened again, it would go on by itself before its permission mode
+            // is back. This can go once opening it names the sandbox and the
+            // approvals, and pauses its goal.
+            && !record.handle().may_begin_when_reopened()
             && !record.returning_terminal()
             && !self.native_closing.contains_key(&id)
             && (reconnects(&record.session().native_continuity)

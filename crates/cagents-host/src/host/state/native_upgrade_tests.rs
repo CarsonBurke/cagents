@@ -128,7 +128,12 @@ fn a_holder_ends_with_its_server_and_with_nothing_else() {
             for mode in [
                 "server-ends-idle",
                 "server-ends-in-turn",
+                "server-ends-asking-for-approval",
+                "server-ends-with-a-queue",
+                "server-ends-with-a-goal",
                 "server-ends-after-its-connection",
+                "server-ends-with-a-choice-unanswered",
+                "server-cannot-be-checked",
                 "server-is-slow",
                 "server-loses-its-launcher",
                 "server-ends-in-an-update",
@@ -154,6 +159,7 @@ fn codex_server_fixture(mode: &str) {
             }
         }
     }
+    const DESCRIPTORS: libc::rlim_t = 8;
     // Long enough for anything that follows a server's end to have happened.
     let settle = || thread::sleep(Duration::from_secs(1));
 
@@ -176,16 +182,25 @@ fn codex_server_fixture(mode: &str) {
     );
     let mut source = provider_session(&root, &program, &proof);
     let environment = &mut source.launch.recipe.environment;
-    environment.insert("CAGENTS_UPGRADE_NAMES_MODE".into(), "1".into());
-    match mode {
-        "server-ends-after-its-connection" => {
-            environment.insert("CAGENTS_UPGRADE_DROP_SOCKET".into(), "1".into());
+    environment.insert("CAGENTS_UPGRADE_NAMES_MODE".into(), "readOnly".into());
+    let setting = match mode {
+        "server-ends-asking-for-approval" => Some(("CAGENTS_UPGRADE_IN_TURN", "approval")),
+        "server-ends-with-a-goal" => Some(("CAGENTS_UPGRADE_IN_TURN", "goal")),
+        "server-ends-after-its-connection" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "working")),
+        "server-ends-with-a-choice-unanswered" => {
+            Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess"))
         }
-        "server-loses-its-launcher" => {
-            environment.insert("CAGENTS_UPGRADE_LAUNCHER".into(), "1".into());
-        }
-        _ => {}
+        "server-cannot-be-checked" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "1")),
+        "server-loses-its-launcher" => Some(("CAGENTS_UPGRADE_LAUNCHER", "1")),
+        _ => None,
+    };
+    if let Some((name, value)) = setting {
+        environment.insert(name.into(), value.into());
     }
+    // Keeps the lowest descriptors taken, for the limit set below.
+    let _taken: Vec<fs::File> = (0..DESCRIPTORS)
+        .map(|_| fs::File::open("/dev/null").unwrap())
+        .collect();
     let chat_id = source.id;
     super::super::chat::start_execution(
         &host,
@@ -217,15 +232,27 @@ fn codex_server_fixture(mode: &str) {
         pin(record.root.pid),
         pin(server.pid() as i32),
     ]);
-    let prompt = |text: &str| {
+    let send = |text: &str, mode| {
         handle
             .command(crate::chat::Command::Prompt {
                 text: text.into(),
                 attachments: Vec::new(),
-                mode: crate::chat::PromptMode::Send,
+                mode,
             })
             .unwrap();
     };
+    let prompt = |text: &str| send(text, crate::chat::PromptMode::Send);
+    let shows = |what: &dyn Fn(&crate::chat::Snapshot) -> bool, failure: &str| {
+        wait_until(
+            || {
+                handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| what(&snapshot))
+            },
+            failure,
+        );
+    };
+    let unsettled = (Disposition::Blocked, SessionCause::UnsettledProvider);
     let stays = || {
         settle();
         assert!(!holder.exited().unwrap(), "the holder ended");
@@ -247,22 +274,77 @@ fn codex_server_fixture(mode: &str) {
             prompt(HELD_PROMPT);
             wait_until(|| handle.update_activity().0, "the turn did not start");
         }
+        "server-ends-asking-for-approval" => {
+            prompt(HELD_PROMPT);
+            shows(
+                &|snapshot| !snapshot.requests.is_empty(),
+                "nothing was asked",
+            );
+        }
+        "server-ends-with-a-goal" => {
+            prompt(HELD_PROMPT);
+            let said = "Finish the fixture";
+            shows(
+                &|snapshot| format!("{:?}", snapshot.items).contains(said),
+                "the goal was not shown",
+            );
+        }
+        "server-ends-with-a-queue" => {
+            prompt(HELD_PROMPT);
+            wait_until(|| handle.update_activity().0, "the turn did not start");
+            send(QUEUED_PROMPT, crate::chat::PromptMode::Queue);
+            shows(
+                &|snapshot| !snapshot.queued_messages.is_empty(),
+                "the message was not queued",
+            );
+        }
         "server-ends-after-its-connection" => {
             prompt("Disconnect the fixture socket");
-            wait_until(
-                || {
-                    handle
-                        .snapshot(None)
-                        .is_some_and(|snapshot| snapshot.exited)
-                },
-                "the chat worker did not stop after its socket closed",
-            );
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
             stays();
             assert!(!server.exited().unwrap(), "the server was ended");
+            assert_eq!(update_review(&host, chat_id), unsettled);
+        }
+        "server-ends-with-a-choice-unanswered" => {
+            assert_eq!(permission_mode, "yolo");
+            // The connection goes before the answer.
+            let _ = handle.command(crate::chat::Command::SetPermissionMode {
+                mode: "readOnly".into(),
+            });
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
+            stays();
+            assert!(!server.exited().unwrap(), "the server was ended");
+        }
+        // Nothing can be opened, so nothing says that the server runs on.
+        "server-cannot-be-checked" => {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: the limit is valid for both calls, and this process runs
+            // only this test.
             assert_eq!(
-                update_review(&host, chat_id),
-                (Disposition::Blocked, SessionCause::UnsettledProvider)
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
             );
+            let lowered = libc::rlimit {
+                rlim_cur: DESCRIPTORS,
+                ..limit
+            };
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+            let checkable = fs::File::open("/proc/self/stat").is_ok();
+            prompt("Disconnect the fixture socket");
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
+            settle();
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            assert!(!checkable, "processes could still be inspected");
+            stays();
+            assert!(!server.exited().unwrap(), "the server was ended");
+            assert!(!handle.is_completed());
+            assert_eq!(update_review(&host, chat_id), unsettled);
+            return;
         }
         "server-is-slow" => {
             assert!(server.signal(libc::SIGSTOP).unwrap());
@@ -294,11 +376,37 @@ fn codex_server_fixture(mode: &str) {
         _ => panic!("unknown case {mode}"),
     }
 
-    assert!(server.signal(libc::SIGKILL).unwrap());
-    wait_until(
-        || update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded),
-        "the update still counts on a server that ended",
+    let left_work = (mode == "server-ends-after-its-connection").then(|| {
+        let pid = fs::read_to_string(root.join("work-pid")).unwrap();
+        KillAll(vec![pin(pid.trim().parse().unwrap())])
+    });
+    // One that is force-stopped takes its commands along.
+    let end = if left_work.is_some() {
+        libc::SIGTERM
+    } else {
+        libc::SIGKILL
+    };
+    assert!(server.signal(end).unwrap());
+    // Codex would go on with these by itself once the chat is open again.
+    let begins = matches!(
+        mode,
+        "server-ends-with-a-queue" | "server-ends-with-a-goal" | "server-ends-after-its-connection"
     );
+    if begins {
+        wait_until(
+            || {
+                let review = update_review(&host, chat_id);
+                assert_eq!(review, unsettled);
+                handle.is_completed()
+            },
+            "the chat was not settled",
+        );
+    } else {
+        wait_until(
+            || update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded),
+            "the update still counts on a server that ended",
+        );
+    }
     wait_until(
         || holder.exited().unwrap(),
         "the holder outlived its server",
@@ -309,13 +417,39 @@ fn codex_server_fixture(mode: &str) {
         "its turn still counts as running"
     );
     assert_eq!(handle.native_continuity(), NativeContinuity::ReconnectOnly);
+    let failure = handle.failure().expect("the chat doesn't say it stopped");
     assert!(
-        handle.failure().is_some(),
-        "the chat doesn't say it stopped"
+        failure.starts_with(crate::chat::failure::PROVIDER_EXITED),
+        "{failure}"
+    );
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(
+        snapshot
+            .error
+            .as_ref()
+            .is_some_and(|error| error.starts_with(&failure))
+    );
+    assert!(
+        !snapshot
+            .items
+            .iter()
+            .any(|item| item.content.status().is_some_and(|status| status.is_live())),
+        "a step still counts as running"
     );
     assert!(registry::execution_record(&socket).unwrap().is_none());
+    if let Some(work) = &left_work {
+        let stopped = Some(crate::chat::ToolStatus::Stopped);
+        assert!(
+            snapshot
+                .items
+                .iter()
+                .any(|item| item.content.status() == stopped),
+            "its step was not shown"
+        );
+        assert!(!work.0[0].exited().unwrap(), "its command was stopped");
+    }
 
-    if mode == "server-ends-idle" {
+    if begins || mode == "server-ends-idle" {
         super::super::client::process_request(
             &host,
             0,
@@ -324,29 +458,25 @@ fn codex_server_fixture(mode: &str) {
         .unwrap();
         assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
     } else {
-        if mode == "server-ends-in-turn" {
-            let checkpoint = root.join("checkpoint");
-            let capability = host
-                .lock()
-                .unwrap()
-                .shutdown_preflight(Instant::now())
-                .unwrap()
-                .capability;
-            prepare_upgrade_with_policy(&host, capability, false, None, || {
-                Store::open(&checkpoint)
-            })
+        let checkpoint = root.join("checkpoint");
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        prepare_upgrade_with_policy(&host, capability, false, None, || Store::open(&checkpoint))
             .unwrap();
-            let prepared = Store::open(&checkpoint).unwrap().load().unwrap();
-            assert!(prepared.is_none_or(|prepared| prepared.chats.is_empty()));
-        }
+        let prepared = Store::open(&checkpoint).unwrap().load().unwrap();
+        assert!(prepared.is_none_or(|prepared| prepared.chats.is_empty()));
         super::super::finish_chat_shutdown(&host).unwrap();
         // Codex may open it again in another mode, so nothing begins there
-        // before it has this one back.
+        // before it has the last one the person chose.
         let owed = crate::host::model::Registry::at(&model)
             .unwrap()
             .owed_modes()
             .unwrap();
-        assert_eq!(owed.get(THREAD), Some(&permission_mode));
+        assert_eq!(owed.get(THREAD).map(String::as_str), Some("readOnly"));
     }
     let launches = fs::read_to_string(root.join("provider-launches")).unwrap();
     assert_eq!(launches.lines().count(), 1, "the server was started again");
@@ -3469,6 +3599,9 @@ fn provider() {
     // explicit holder release should terminate this process.
     let mut turns = 0;
     let mut active = None;
+    let mut queue = Vec::new();
+    // Kept, as nobody waits for it.
+    let mut work = Vec::new();
     for stream in listener.incoming() {
         let mut websocket = tungstenite::accept(stream.unwrap()).unwrap();
         while let Ok(message) = websocket.read() {
@@ -3510,20 +3643,45 @@ fn provider() {
                 continue;
             }
             let mut completion = None;
+            let mut follows = None;
             let result = match frame["method"].as_str().unwrap() {
                 "initialize" => {
                     json!({"userAgent":format!("cagents/{version} (Linux)"), "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
                 "thread/start" | "thread/resume" => {
                     let mut attached = json!({"thread":{"id":thread,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"});
-                    if std::env::var_os("CAGENTS_UPGRADE_NAMES_MODE").is_some() {
-                        attached["approvalPolicy"] = json!("on-request");
-                        attached["sandbox"] = json!({"type":"readOnly"});
+                    if let Ok(sandbox) = std::env::var("CAGENTS_UPGRADE_NAMES_MODE") {
+                        let asks = sandbox != "dangerFullAccess";
+                        attached["approvalPolicy"] =
+                            json!(if asks { "on-request" } else { "never" });
+                        attached["sandbox"] = json!({"type":sandbox});
                     }
                     attached
                 }
                 "turn/start" => {
-                    if std::env::var_os("CAGENTS_UPGRADE_DROP_SOCKET").is_some() {
+                    if let Ok(how) = std::env::var("CAGENTS_UPGRADE_DROP_SOCKET") {
+                        if how == "working" {
+                            use std::os::unix::process::CommandExt;
+                            let command = std::process::Command::new("/bin/sleep")
+                                .arg("60")
+                                .process_group(0)
+                                .spawn()
+                                .unwrap();
+                            fs::write(root.join("work-pid"), command.id().to_string()).unwrap();
+                            work.push(command);
+                            let turn = json!({"id":"working","status":"inProgress","items":[]});
+                            let item = json!({"type":"commandExecution","id":"step",
+                                "command":"sleep 60","cwd":root,"status":"inProgress"});
+                            for frame in [
+                                json!({"method":"turn/started","params":{"threadId":thread,"turn":turn}}),
+                                json!({"method":"item/started","params":{
+                                    "threadId":thread,"turnId":"working","item":item}}),
+                            ] {
+                                websocket
+                                    .send(tungstenite::Message::Text(frame.to_string().into()))
+                                    .unwrap();
+                            }
+                        }
                         websocket.close(None).unwrap();
                         break;
                     }
@@ -3554,6 +3712,20 @@ fn provider() {
                         completion = Some(json!({"id":turn,"status":"completed","items":[]}));
                     } else {
                         assert!(active.replace(turn.clone()).is_none());
+                        follows = match std::env::var("CAGENTS_UPGRADE_IN_TURN").as_deref() {
+                            Ok("approval") => Some(json!({
+                                "id":"asked",
+                                "method":"item/commandExecution/requestApproval",
+                                "params":{"threadId":thread,"turnId":turn,"itemId":"tool",
+                                    "command":"echo asked"}
+                            })),
+                            Ok("goal") => Some(json!({
+                                "method":"thread/goal/updated",
+                                "params":{"threadId":thread,"turnId":null,"goal":{
+                                    "objective":"Finish the fixture","status":"active"}}
+                            })),
+                            _ => None,
+                        };
                     }
                     json!({"turn":{"id":turn,"status":"inProgress","items":[]}})
                 }
@@ -3570,11 +3742,20 @@ fn provider() {
                     }));
                     json!({})
                 }
+                // Never answered, though the server runs on.
+                "thread/settings/update" => {
+                    websocket.close(None).unwrap();
+                    break;
+                }
+                "thread/queue/add" => {
+                    queue.push(json!({"id":"queued",
+                        "clientUserMessageId":frame["params"]["clientUserMessageId"],
+                        "input":frame["params"]["input"]}));
+                    json!({})
+                }
+                "thread/queue/list" => json!({"data":queue,"nextCursor":null}),
                 "thread/read" => json!({"thread":{"id":thread,"turns":[]}}),
-                "thread/turns/list"
-                | "thread/queue/list"
-                | "thread/backgroundTerminals/list"
-                | "thread/list" => {
+                "thread/turns/list" | "thread/backgroundTerminals/list" | "thread/list" => {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
@@ -3589,6 +3770,11 @@ fn provider() {
                 .is_err()
             {
                 break;
+            }
+            if let Some(frame) = follows {
+                websocket
+                    .send(tungstenite::Message::Text(frame.to_string().into()))
+                    .unwrap();
             }
             if let Some(turn) = completion {
                 websocket

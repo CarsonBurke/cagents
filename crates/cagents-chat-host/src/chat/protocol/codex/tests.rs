@@ -3825,6 +3825,7 @@ pub(super) fn adapter() -> Codex {
         queue_available: true,
         queue_delete_unsupported: false,
         queue_stale: false,
+        queue_empty: false,
         queue_listing: Vec::new(),
         queue_cursors: std::collections::BTreeSet::new(),
         skills_stale: false,
@@ -8610,6 +8611,11 @@ fn permission_picker_updates_both_codex_policies() {
         .take()
         .map(|(mode, taken)| (mode, taken.checked_sub(MODE_REPORT_WAIT).unwrap()));
     assert!(!adapter.mode_pending());
+    let unanswered = |adapter: &Codex| adapter.unanswered_permission_mode();
+    assert_eq!(
+        unanswered(&adapter).as_deref(),
+        Some("on-failure/workspace-write")
+    );
     // While a choice is on its way, choosing the mode it leaves is sent, as
     // it may undo the first.
     let away = adapter
@@ -8623,6 +8629,8 @@ fn permission_picker_updates_both_codex_policies() {
         })
         .unwrap();
     assert_eq!(back.writes[0]["params"]["approvalPolicy"], "untrusted");
+    // The last choice is the mode shown.
+    assert_eq!(unanswered(&adapter), None);
     for step in [away, back] {
         adapter
             .receive(json!({"id":step.writes[0]["id"], "result":{}}))
@@ -11315,6 +11323,41 @@ fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
             })
             .is_err()
     );
+}
+
+/// Opened again, Codex goes on with either at once.
+#[test]
+fn a_goal_or_a_queue_may_begin_by_itself() {
+    let mut codex = adapter();
+    codex.queue_available = true;
+    assert!(codex.may_begin_by_itself(), "nothing is known yet");
+    codex.goals.fresh();
+    let listed = |codex: &mut Codex, entries: Value| {
+        let step = codex
+            .receive(json!({"method":"thread/queue/changed","params":{
+            "threadId":"thread-exact"}}))
+            .unwrap();
+        assert!(codex.may_begin_by_itself(), "the list is on its way");
+        let id = &step.writes[0]["id"];
+        codex
+            .receive(json!({"id":id,"result":{"data":entries,"nextCursor":null}}))
+            .unwrap();
+    };
+    listed(&mut codex, json!([]));
+    assert!(!codex.may_begin_by_itself());
+    let entry = json!({"id":"one","clientUserMessageId":"client",
+        "input":[{"type":"text","text":"one"}]});
+    listed(&mut codex, json!([entry]));
+    assert!(codex.may_begin_by_itself());
+    listed(&mut codex, json!([]));
+    for (status, begins) in [("active", true), ("paused", false)] {
+        codex
+            .receive(json!({"method":"thread/goal/updated","params":{
+                "threadId":"thread-exact","turnId":null,
+                "goal":{"objective":"Finish it","status":status}}}))
+            .unwrap();
+        assert_eq!(codex.may_begin_by_itself(), begins, "{status}");
+    }
 }
 
 #[test]

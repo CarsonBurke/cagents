@@ -304,6 +304,9 @@ impl LocalHandle {
         let stopped_continuity = Arc::new(Mutex::new(
             super::super::protocol::StoppedContinuity::default(),
         ));
+        let unanswered_mode = Arc::new(Mutex::new(None));
+        let may_begin = Arc::new(AtomicBool::new(false));
+        let holder_released = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
@@ -368,6 +371,9 @@ impl LocalHandle {
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
+            unanswered_mode: unanswered_mode.clone(),
+            may_begin: may_begin.clone(),
+            holder_released: holder_released.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -578,11 +584,12 @@ impl LocalHandle {
                 // take seconds. Reject commands now so a caller is told the provider
                 // exited instead of waiting out an acknowledgement nobody will send.
                 let cancelled = actor.stop.load(Ordering::Acquire);
-                {
+                let worked = {
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
                     let worked = !state.has_finished();
                     state.worked_at_exit = Some(worked);
-                }
+                    worked
+                };
                 draining.store(true, Ordering::Release);
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
@@ -591,7 +598,13 @@ impl LocalHandle {
                 // or handed over one keeps its holder. Only the end of the
                 // confirmed server itself does, never that of its launcher.
                 let server_ended =
-                    held.is_some_and(Holder::knows_server) && (memory || exit.is_some());
+                    (memory || exit.is_some()) && held.is_some_and(Holder::server_ended);
+                // What a server does after its connection was lost isn't
+                // known here, such as giving itself a goal in its turn.
+                may_begin.store(
+                    actor.adapter.may_begin_by_itself() || (worked && !server_ended),
+                    Ordering::Release,
+                );
                 let unexpected_loss = !cancelled && (result.is_err() || memory);
                 let result = match exit {
                     // One that ended in order with nothing left to do.
@@ -656,7 +669,10 @@ impl LocalHandle {
                             && match detached_work
                                 .release_ended(holder, retain_cleanup_receipt.load(Ordering::Acquire))
                             {
-                                Ok(()) => true,
+                                Ok(()) => {
+                                    holder_released.store(true, Ordering::Release);
+                                    true
+                                }
                                 Err(error) => {
                                     tracing::warn!(%error, "could not release the holder of a server that ended");
                                     false
@@ -879,6 +895,8 @@ impl LocalHandle {
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
+                *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
+                    actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
@@ -1920,7 +1938,7 @@ impl LocalHandle {
             .retained_native
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut detached = self
+        let detached = self
             .0
             .detached_native
             .lock()
@@ -1947,11 +1965,53 @@ impl LocalHandle {
             Ok(exit) => return exit,
             Err(_) => return NativeExit::Pending,
         }
-        retained.take();
-        detached.take();
+        let ended = detached.as_ref().map(|owner| owner.exit_reports());
+        drop(detached);
+        drop(retained);
+        self.publish_lost_exit(worker, ended);
+        NativeExit::Exited
+    }
+
+    /// The server of a lost connection and its holder are gone: nothing of it
+    /// still counts as running, and the chat says how it `ended`, as
+    /// [`Detached::exit_reports`](super::super::native_holder::Detached) does.
+    #[cfg(target_os = "linux")]
+    fn publish_lost_exit(
+        &self,
+        worker: std::sync::MutexGuard<'_, Option<JoinHandle<()>>>,
+        ended: Option<(String, String)>,
+    ) {
+        self.0
+            .retained_native
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.0
+            .detached_native
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Err(error) = self
+            .0
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop_running_steps()
+        {
+            tracing::warn!(%error, "steps left running could not be marked stopped");
+        }
+        let error = ended.map(|(failure, error)| {
+            *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(failure);
+            error
+        });
         let generation = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.native_continuity = super::super::NativeContinuity::ReconnectOnly;
+            stop_snapshot_subagents(&mut state);
+            stop_snapshot_steps(&mut state);
+            if let Some(error) = error {
+                state.error = Some(error);
+            }
             state.generation += 1;
             state.generation
         };
@@ -1959,14 +2019,11 @@ impl LocalHandle {
         // Do not recover the actor's last unconfirmed copy of that input.
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
-        drop(detached);
-        drop(retained);
         drop(worker);
         (self.0.notify)(Update::Observed { generation });
         if self.0.visible.load(Ordering::Acquire) {
             (self.0.notify)(Update::Presentation);
         }
-        NativeExit::Exited
     }
 
     /// Releases, off this thread, the exact holder left by a server that ended
@@ -1991,18 +2048,21 @@ impl LocalHandle {
                 if !handle.native_exit_pending() {
                     return;
                 }
-                let released = owner
-                    .close_with(
-                        handle.0.retain_cleanup_receipt.load(Ordering::Acquire),
-                        handle.0.detached_work.after_exit(),
-                    )
-                    .and_then(|()| {
-                        super::wait_for_exact_exit(&owner.record.holder, Duration::from_secs(5))
-                    });
-                drop(worker);
-                match released {
-                    Ok(_) => crate::daemon::wake(),
+                // The holder takes its note of the end along.
+                let ended = owner.exit_reports();
+                match owner.close_with(
+                    handle.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                    handle.0.detached_work.after_exit(),
+                ) {
+                    // Its answer settles the chat, also where work it spared
+                    // runs on. That can be used only once.
+                    Ok(()) => {
+                        handle.0.holder_released.store(true, Ordering::Release);
+                        handle.publish_lost_exit(worker, Some(ended));
+                        crate::daemon::wake();
+                    }
                     Err(error) => {
+                        drop(worker);
                         tracing::warn!(%error, "could not release the holder of a server that ended");
                     }
                 }
@@ -2016,6 +2076,24 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(super) fn unanswered_permission_mode(&self) -> Option<String> {
+        self.0
+            .unanswered_mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn ended_by_itself(&self) -> bool {
+        self.is_completed()
+            && !self.0.stop.load(Ordering::Acquire)
+            && !self.0.provider_parked.load(Ordering::Acquire)
+    }
+
+    pub(super) fn may_begin_when_reopened(&self) -> bool {
+        self.0.holder_released.load(Ordering::Acquire) && self.0.may_begin.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_claude_settings(
