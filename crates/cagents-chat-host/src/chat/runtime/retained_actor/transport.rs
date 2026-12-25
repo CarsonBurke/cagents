@@ -1207,6 +1207,13 @@ impl RemoteActor {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn ended_showing_fixture(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        let actor = Self::fixture();
+        actor.publish_closed_inner(last, newest.map(final_snapshot::Newest::of), None);
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_waiting_fixture() -> Self {
         let actor = Self::fixture();
         {

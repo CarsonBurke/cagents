@@ -176,7 +176,9 @@ pub(super) fn bounded_automation_transcript(
             ..Default::default()
         },
         limitation: Some(
-            if truncated {
+            if snapshot.has_later {
+                "This is an earlier part of the automation conversation. Its newest messages could not be saved."
+            } else if truncated {
                 "This is the saved end of the automation conversation."
             } else {
                 "This is the saved automation conversation."
@@ -526,6 +528,77 @@ fn verify_procfs_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversation's messages `shown`, of 300.
+    fn page(shown: std::ops::Range<usize>) -> chat::Snapshot {
+        chat::Snapshot {
+            has_earlier: shown.start > 0,
+            has_later: shown.end < 300,
+            items: shown
+                .map(|n| {
+                    Arc::new(chat::Item {
+                        id: format!("message-{n}"),
+                        role: chat::Role::Assistant,
+                        content: chat::ItemContent::Text {
+                            text: format!("Message {n}"),
+                            thinking: false,
+                            phase: Default::default(),
+                        },
+                        started_at: None,
+                        at: None,
+                    })
+                })
+                .collect(),
+            exited: true,
+            ..Default::default()
+        }
+    }
+
+    fn source() -> Session {
+        Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Omp,
+                recipe: crate::model::LaunchRecipe {
+                    program: "omp".into(),
+                    arguments: vec![],
+                    working_directory: "/".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_newest_messages_a_helper_left_are_kept_over_its_readers_window() {
+        let handle = Handle::fixture_ended_showing(page(0..128), Some(page(172..300)));
+        let kept = ended_page(&handle).unwrap();
+        assert_eq!(kept.items, page(172..300).items);
+        assert!(!kept.has_later);
+    }
+
+    #[test]
+    fn an_older_helpers_window_is_kept_and_says_what_it_lacks() {
+        let handle = Handle::fixture_ended_showing(page(0..128), None);
+        let kept = ended_page(&handle).unwrap();
+        assert_eq!(kept.items, page(0..128).items);
+        let saved = bounded_automation_transcript(&source(), kept).unwrap();
+        assert_eq!(saved.snapshot.items, page(0..128).items);
+        assert_eq!(
+            saved.limitation.as_deref(),
+            Some(
+                "This is an earlier part of the automation conversation. Its newest messages could not be saved."
+            )
+        );
+    }
+
     #[test]
     fn a_floor_reader_keeps_transcript_without_executing_the_launch_recipe() {
         let root = tempfile::tempdir().unwrap();

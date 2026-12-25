@@ -4193,8 +4193,19 @@ fn the_newest_messages_are_read_after_the_helper_ended_with_its_window_elsewhere
         // As it leaves the helper; an older one leaves no such field.
         let newest = serde_json::from_value(json!(newest.filter(|_| published))).unwrap();
         served.actor.publish_closed_inner(last, newest, None);
+        // Nothing waits for a helper on its way out: both reads are answered
+        // here, whichever it left.
+        let asked = || {
+            let requests = served.requests.lock().unwrap();
+            requests
+                .iter()
+                .filter(|(method, _)| matches!(method.as_str(), "snapshot" | "newest"))
+                .count()
+        };
+        let before = asked();
         assert_eq!(served.actor.snapshot(None).unwrap().items, left);
         let read = served.actor.newest();
+        assert_eq!(asked(), before);
         if published {
             let read = read.unwrap();
             assert_eq!(read.items.last().unwrap().id, "message-299");

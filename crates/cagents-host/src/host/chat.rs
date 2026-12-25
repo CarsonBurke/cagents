@@ -3661,6 +3661,21 @@ impl CloseTarget {
     }
 }
 
+/// The page kept of a conversation whose close is proved: its newest messages,
+/// wherever its readers left the window they share. A helper that did not
+/// publish those as it ended, being older or for want of room, leaves only
+/// that window. It is kept then, and its `has_later` says what it lacks.
+/// Both are read from what the close left here, so no helper is waited for.
+fn ended_page(handle: &Handle) -> Option<chat::Snapshot> {
+    let shown = handle.snapshot(None)?;
+    if shown.has_later
+        && let Ok(newest) = handle.newest()
+    {
+        return Some(newest);
+    }
+    Some(shown)
+}
+
 /// A settled fresh run keeps its stopped conversation for the workspace or run
 /// history. Its provider and optional console no longer occupy runtime slots.
 pub(super) fn settle_fresh_automation(
@@ -3739,9 +3754,8 @@ pub(super) fn settle_fresh_automation(
     if agent.spec.surface == crate::agent_execution::Surface::Chat
         && !source.launch.provider.keeps_history_by_session_id()
     {
-        let snapshot = handle
-            .snapshot(None)
-            .ok_or("The automation's stopped transcript is unavailable")?;
+        let snapshot =
+            ended_page(handle).ok_or("The automation's stopped transcript is unavailable")?;
         let registry = super::agent_execution::registry(host)?;
         let current = registry
             .lock()
@@ -3915,7 +3929,7 @@ fn close_captured_with_startup(
         let refusal = refusal.unwrap_or_else(Some);
         return Err(unavailable(refusal.unwrap_or(error)));
     }
-    let snapshot = handle.snapshot(None).ok_or_else(|| {
+    let snapshot = ended_page(&handle).ok_or_else(|| {
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
     target.require_current(host)?;

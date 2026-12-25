@@ -135,6 +135,14 @@ impl Handle {
     pub fn fixture_ended_remote() -> Self {
         Self(Owner::Remote(RemoteActor::completed_waiting_fixture()))
     }
+    /// A retained attachment whose helper ended with its readers' window at
+    /// `last`, having published `newest` beside it unless it predates that.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_ended_showing(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        Self(Owner::Remote(RemoteActor::ended_showing_fixture(
+            last, newest,
+        )))
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
