@@ -3,7 +3,13 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Registry, automations::create_requested_automation_in};
+use super::{
+    Registry,
+    automations::{
+        command_instructions, create_requested_automation_in, fill_in_command, settle_question,
+        show_command,
+    },
+};
 use crate::{
     agent_execution::Origin,
     automations::{
@@ -61,6 +67,48 @@ impl Registry {
         owner: Option<&Origin>,
     ) -> Result<Option<Proposal>, String> {
         read(&self.db, id, owner)
+    }
+
+    /// The request as a reply shows it. While nobody has decided it, what a
+    /// saved command it runs says is what the command says now, as approving
+    /// it would agree to.
+    pub(crate) fn shown_automation_proposal(
+        &self,
+        id: Uuid,
+        owner: Option<&Origin>,
+    ) -> Result<Option<Proposal>, String> {
+        let mut proposal = read(&self.db, id, owner)?;
+        if let Some(proposal) = &mut proposal
+            && proposal.state.is_pending()
+        {
+            show_command(&self.db, &mut proposal.definition)?;
+        }
+        Ok(proposal)
+    }
+
+    /// Refuses to approve `proposal` where the saved command it runs says
+    /// something other than what whoever approves it was `shown`, or can't
+    /// run. The caller keeps hold of the registry until it is resolved, so
+    /// that no edit comes between.
+    pub(crate) fn require_shown_proposal(
+        &self,
+        proposal: &Proposal,
+        shown: Option<u64>,
+    ) -> Result<(), String> {
+        let definition = &proposal.definition;
+        let Some(choice) = &definition.command else {
+            return Ok(());
+        };
+        command_instructions(&self.db, choice, &definition.agent.target.directory)?
+            .map_err(|why| {
+                format!("{why} Decline it, then ask the agent to prepare it again.")
+            })?
+            .require_shown(shown, |now| {
+                format!(
+                    "This request runs the saved command \"{}\", now at revision {}, and this version of cagents doesn't say which text you read. Update cagents here, then approve it.",
+                    now.name, now.revision
+                )
+            })
     }
 
     /// The latest request to schedule work or save a command that the
@@ -194,6 +242,8 @@ impl Registry {
             .get_or_insert(crate::automations::Visibility::Headfull);
         definition.visibility = requested.visibility;
         definition.settle_account(None);
+        settle_question(&tx, &mut definition, None);
+        fill_in_command(&tx, &mut definition, None)?;
         let proposal = Proposal {
             id,
             revision: 1,
@@ -268,6 +318,9 @@ impl Registry {
                 Some(next),
                 requested_by,
             )?;
+            // The receipt has what a saved command said as it was agreed to.
+            current.definition.command = automation.definition.command;
+            current.definition.prompt = automation.definition.prompt;
             ProposalState::Approved {
                 target: automation.id,
                 revision: automation.execution_revision,
@@ -764,6 +817,160 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn saved_command(prompt: &str) -> crate::commands::Definition {
+        crate::commands::Definition {
+            name: "Standup".into(),
+            description: String::new(),
+            accepts: crate::commands::Accepts::Nothing,
+            prompt: prompt.into(),
+            input_label: None,
+            variants: vec![crate::commands::Variant {
+                provider: Provider::Codex,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some("never".into()),
+            }],
+            accounts: Default::default(),
+            session: Default::default(),
+        }
+    }
+
+    /// A conversation's request for an automation that runs the command `id`.
+    fn propose_command(
+        registry: &mut Registry,
+        like: &Proposal,
+        id: Uuid,
+    ) -> Result<Proposal, String> {
+        let mut definition = like.requested.clone();
+        definition.prompt = String::new();
+        definition.command = Some(crate::automations::CommandChoice {
+            id,
+            name: String::new(),
+            revision: None,
+            input: None,
+            question: None,
+        });
+        registry.propose_automation(
+            Uuid::new_v4(),
+            like.owner.clone(),
+            definition.clone(),
+            definition,
+            like.target_identity.clone(),
+            like.channel_title.clone(),
+            100,
+        )
+    }
+
+    /// The revision of the command that `proposal` shows the text of.
+    fn shown(proposal: &Proposal) -> Option<u64> {
+        proposal.definition.command.as_ref()?.revision
+    }
+
+    /// Approving a request agrees to the command's text as the person read it.
+    /// Changed since, or read where it doesn't show, nothing is created.
+    #[test]
+    fn approval_agrees_to_the_text_of_a_saved_command_as_it_was_shown() {
+        let (_root, mut registry, like) = fixture();
+        let command = registry
+            .create_command(Uuid::new_v4(), saved_command("Summarize the day"))
+            .unwrap();
+        let proposal = propose_command(&mut registry, &like, command.id).unwrap();
+        assert_eq!(proposal.definition.prompt, "Summarize the day");
+        assert_eq!(shown(&proposal), Some(command.revision));
+        let read = |registry: &Registry| {
+            registry
+                .shown_automation_proposal(proposal.id, None)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(&registry), proposal);
+
+        let unseen = registry
+            .require_shown_proposal(&proposal, None)
+            .unwrap_err();
+        assert!(unseen.contains("Update cagents here"), "{unseen}");
+        registry
+            .edit_command(
+                Uuid::new_v4(),
+                command.id,
+                command.revision,
+                saved_command("Publish the day"),
+            )
+            .unwrap();
+        let stale = registry
+            .require_shown_proposal(&proposal, shown(&proposal))
+            .unwrap_err();
+        assert!(stale.contains("was changed after you read it"), "{stale}");
+        assert!(registry.automations(None, 100).unwrap().is_empty());
+
+        // Read again, it shows what it would now agree to.
+        let now = read(&registry);
+        assert!(now.state.is_pending());
+        assert_eq!(now.definition.prompt, "Publish the day");
+        registry
+            .require_shown_proposal(&proposal, shown(&now))
+            .unwrap();
+        let receipt = registry
+            .resolve_automation_proposal(&proposal, approval(&proposal), 200)
+            .unwrap();
+        let ProposalState::Approved { target, .. } = receipt.state else {
+            panic!("approval receipt")
+        };
+        let mut expected = now;
+        expected.state = receipt.state;
+        assert_eq!(receipt, expected, "the receipt is what the person read");
+        let saved = registry.automation(target).unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.definition, receipt.definition);
+        assert_eq!(
+            saved.definition.agent, proposal.definition.agent,
+            "a command brings no permission of its own"
+        );
+
+        // What was agreed to is on record, whatever the command says later.
+        let current = registry.command(command.id).unwrap();
+        registry
+            .edit_command(
+                Uuid::new_v4(),
+                command.id,
+                current.revision,
+                saved_command("Delete the day"),
+            )
+            .unwrap();
+        assert_eq!(read(&registry), receipt);
+    }
+
+    #[test]
+    fn a_request_for_a_command_that_cannot_run_is_refused_but_can_be_declined() {
+        let (_root, mut registry, like) = fixture();
+        let unknown = propose_command(&mut registry, &like, Uuid::new_v4()).unwrap_err();
+        assert!(unknown.contains("cagents command list"), "{unknown}");
+
+        let command = registry
+            .create_command(Uuid::new_v4(), saved_command("Summarize the day"))
+            .unwrap();
+        let proposal = propose_command(&mut registry, &like, command.id).unwrap();
+        registry
+            .remove_command(command.id, command.revision)
+            .unwrap();
+        let why = registry
+            .require_shown_proposal(&proposal, shown(&proposal))
+            .unwrap_err();
+        assert!(why.contains("\"Standup\" was removed"), "{why}");
+        assert!(why.contains("Decline it"), "{why}");
+        // Even without that check, nothing is created that can't run.
+        assert!(
+            registry
+                .resolve_automation_proposal(&proposal, approval(&proposal), 200)
+                .is_err()
+        );
+        assert!(registry.automations(None, 100).unwrap().is_empty());
+        let declined = registry
+            .resolve_automation_proposal(&proposal, None, 300)
+            .unwrap();
+        assert_eq!(declined.state, ProposalState::Declined);
     }
 
     #[test]

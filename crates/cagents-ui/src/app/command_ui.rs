@@ -116,13 +116,20 @@ fn read_users() -> Result<Users, String> {
 /// start the daemon, as a request the reader made.
 pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_failure::Failure>> {
     let activity = Activity::command(&request);
+    ask(activity, move |client| client.command(request))
+}
+
+fn ask(
+    activity: Activity,
+    ask: impl FnOnce(&mut transport::Connection) -> Result<Response, crate::control::ControlError>
+    + Send
+    + 'static,
+) -> iced::Task<Result<Response, request_failure::Failure>> {
     iced::Task::future(async move {
         tokio::task::spawn_blocking(move || {
             let context = transport::Context::capture();
             let scoped = context.is_scoped();
-            context
-                .connect(activity)?
-                .command(request)
+            ask(&mut context.connect(activity)?)
                 .map_err(|error| request_failure::Failure::control(error, activity, scoped))
         })
         .await
@@ -155,11 +162,14 @@ impl Cagents {
             }
             Action::Read(result) => {
                 self.commands.reading = false;
+                let mut requests = Task::none();
                 match &*result {
                     Ok(rows) => {
                         if self.commands.rows != *rows {
-                            // An automation's page shows its command's text.
+                            // An automation's page shows its command's text,
+                            // and so does a request for one.
                             self.automation_ui.changed();
+                            requests = self.requested_commands_changed();
                         }
                         self.commands.rows = rows.clone();
                         self.commands.catalog = Catalog::Read;
@@ -183,7 +193,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([reread, self.command_pane_effect(effect)])
+                Task::batch([reread, requests, self.command_pane_effect(effect)])
             }
             Action::Users(read, _) if read != self.commands.users_read => Task::none(),
             Action::Users(_, result) => {
@@ -267,14 +277,25 @@ impl Cagents {
     pub(super) fn command_pane_effect(&mut self, effect: Option<Effect>) -> Task<Message> {
         match effect {
             None => Task::none(),
-            Some(Effect::Request { sequence, request }) => send(*request).map(move |result| {
-                cosmic::Action::App(Message::Commands(Action::Pane(
-                    crate::command_ui::Action::Received {
-                        sequence,
-                        result: Arc::new(result.map_err(request_failure::Failure::into_text)),
-                    },
-                )))
-            }),
+            Some(Effect::Request { sequence, request }) => {
+                let sent = if let Request::Edit { id, .. } = &*request {
+                    // The editor named these under the instructions.
+                    let told = self.commands.users(*id).map(<[String]>::to_vec);
+                    ask(Activity::command(&request), move |client| {
+                        client.change_command(*request, told.as_deref())
+                    })
+                } else {
+                    send(*request)
+                };
+                sent.map(move |result| {
+                    cosmic::Action::App(Message::Commands(Action::Pane(
+                        crate::command_ui::Action::Received {
+                            sequence,
+                            result: Arc::new(result.map_err(request_failure::Failure::into_text)),
+                        },
+                    )))
+                })
+            }
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),

@@ -1109,6 +1109,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
         id: proposals[0].id,
         revision: proposals[0].revision,
         approved: false,
+        shown_command: None,
     };
     let mut declined = proposals[0].clone();
     declined.state = ProposalState::Declined;

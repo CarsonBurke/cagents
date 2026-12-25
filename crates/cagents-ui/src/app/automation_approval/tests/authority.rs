@@ -205,6 +205,7 @@ impl Peer {
                     id: proposal.id,
                     revision: proposal.revision,
                     approved,
+                    shown_command: None,
                 },
             };
             assert_eq!(operation(&request, &authority), expected);

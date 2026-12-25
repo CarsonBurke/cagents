@@ -106,6 +106,10 @@ pub enum Request {
         id: Uuid,
         revision: u64,
         approved: bool,
+        /// See [`Request::shown_command`]. Declining agrees to nothing, so it
+        /// needs none.
+        #[serde(skip)]
+        shown_command: Option<u64>,
     },
     /// Read bounded lifecycle receipts, independently of provider outcomes.
     Audit {
@@ -142,18 +146,18 @@ impl Request {
     /// positional layout older peers read has no place for it.
     pub fn shown_command(&self) -> Option<u64> {
         match self {
-            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
-                *shown_command
-            }
+            Self::SetEnabled { shown_command, .. }
+            | Self::RunNow { shown_command, .. }
+            | Self::ResolveProposal { shown_command, .. } => *shown_command,
             _ => None,
         }
     }
 
     pub fn shown_command_mut(&mut self) -> Option<&mut Option<u64>> {
         match self {
-            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
-                Some(shown_command)
-            }
+            Self::SetEnabled { shown_command, .. }
+            | Self::RunNow { shown_command, .. }
+            | Self::ResolveProposal { shown_command, .. } => Some(shown_command),
             _ => None,
         }
     }

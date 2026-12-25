@@ -75,6 +75,7 @@ fn framed_automation_authority_denials_are_permission_denied_and_business_errors
                 id,
                 revision: 1,
                 approved: false,
+                shown_command: None,
             },
             Request::Audit {
                 id,
@@ -104,6 +105,7 @@ fn framed_automation_authority_denials_are_permission_denied_and_business_errors
             id,
             revision: 1,
             approved: false,
+            shown_command: None,
         },
         Request::Show { id },
         Request::Audit {

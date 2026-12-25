@@ -3186,7 +3186,17 @@ mod tests {
             confirmed: true,
             shown_command,
         };
-        for (shown, plain) in [(run(Some(7)), run(None)), (enable(Some(7)), enable(None))] {
+        let approve = |shown_command| Request::ResolveProposal {
+            id: uuid::Uuid::from_u128(1),
+            revision: 2,
+            approved: true,
+            shown_command,
+        };
+        for (shown, plain) in [
+            (run(Some(7)), run(None)),
+            (enable(Some(7)), enable(None)),
+            (approve(Some(7)), approve(None)),
+        ] {
             for operation in [&shown, &plain] {
                 let bytes = postcard::to_allocvec(&AutomationJson {
                     authority: crate::agent_execution::Authority::default(),

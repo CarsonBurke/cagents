@@ -54,6 +54,21 @@ impl Connection {
             .automation_with_visibility(self.authority.clone(), request)
     }
 
+    /// A request to read or decide a proposal, whose saved command only a
+    /// daemon that takes whole definitions carries. Both take the one form, so
+    /// that the receipt can be held to what was read.
+    pub(in crate::app) fn proposal(
+        &mut self,
+        request: Request,
+    ) -> Result<Response, crate::control::ControlError> {
+        use crate::terminal_ipc::capabilities::Capability;
+        if self.client.supports(Capability::AutomationJson) {
+            self.request_with_visibility(request)
+        } else {
+            self.request(request)
+        }
+    }
+
     pub(in crate::app) fn automations_by_command(
         &mut self,
     ) -> Result<std::collections::BTreeMap<uuid::Uuid, Vec<String>>, crate::control::ControlError>
@@ -114,6 +129,38 @@ impl Connection {
         self.client.command(self.authority.clone(), request)
     }
 
+    /// As [`Self::command`], for the person's own change to a command, or
+    /// their approval of one. They were `told` which automations follow it, or
+    /// that any might, so those go on with it. One that can't stops at its
+    /// next run, which says why.
+    pub(in crate::app) fn change_command(
+        &mut self,
+        request: crate::commands::Request,
+        told: Option<&[String]>,
+    ) -> Result<crate::commands::Response, crate::control::ControlError> {
+        use crate::commands::{Change, ProposalState, Response};
+        let response = self.command(request)?;
+        let changed = match &response {
+            Response::Command(command) => Some((command.id, command.revision)),
+            Response::Proposal(proposal) => match (proposal.change, proposal.state) {
+                (Change::Edit { command, .. }, ProposalState::Approved { revision, .. }) => {
+                    Some((command, revision))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((command, revision)) = changed
+            && told.is_none_or(|told| !told.is_empty())
+            && let Err(error) =
+                self.client
+                    .follow_command(self.authority.clone(), command, revision, told)
+        {
+            tracing::warn!(%command, %error, "could not have automations follow a changed command");
+        }
+        Ok(response)
+    }
+
     /// Every live session the captured caller may list, with the lineage
     /// each continues.
     pub(in crate::app) fn directory(
@@ -150,22 +197,24 @@ impl Context {
         }
     }
 
-    pub(in crate::app) fn request(self, request: Request) -> Result<Response, String> {
+    pub(in crate::app) fn proposal(self, request: Request) -> Result<Response, String> {
         let activity = Activity::automation(&request);
         let scoped = self.is_scoped();
         self.connect(activity)?
-            .request(request)
+            .proposal(request)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 
-    pub(in crate::app) fn command(
+    /// See [`Connection::change_command`].
+    pub(in crate::app) fn change_command(
         self,
         request: crate::commands::Request,
+        told: Option<&[String]>,
     ) -> Result<crate::commands::Response, String> {
         let activity = Activity::command(&request);
         let scoped = self.is_scoped();
         self.connect(activity)?
-            .command(request)
+            .change_command(request, told)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 

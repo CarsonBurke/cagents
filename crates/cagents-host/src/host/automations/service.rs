@@ -108,7 +108,7 @@ fn process_user(
                 registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .automation_proposal(id, None)?
+                    .shown_automation_proposal(id, None)?
                     .ok_or("The automation proposal is unavailable")?,
             )));
         }
@@ -128,6 +128,7 @@ fn process_user(
             id,
             revision,
             approved,
+            shown_command,
         } => {
             let proposal = registry
                 .lock()
@@ -163,10 +164,13 @@ fn process_user(
             } else {
                 None
             };
-            let resolved = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .resolve_automation_proposal(&proposal, approval, now()?)?;
+            let resolved = {
+                let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                if approved {
+                    registry.require_shown_proposal(&proposal, shown_command)?;
+                }
+                registry.resolve_automation_proposal(&proposal, approval, now()?)?
+            };
             if let crate::agent_execution::Origin::Child { parent } = resolved.owner {
                 crate::host::notifications::settle_saved_request(host, parent, resolved.id);
             }
@@ -321,7 +325,7 @@ fn process_hosted(
             let proposal = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .automation_proposal(*id, Some(&owner))?
+                .shown_automation_proposal(*id, Some(&owner))?
                 .ok_or_else(|| {
                     Error::PermissionDenied(
                         "This conversation has no such automation proposal".into(),
@@ -336,7 +340,7 @@ fn process_hosted(
             if let Some(previous) = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .automation_proposal(*request, Some(&owner))?
+                .shown_automation_proposal(*request, Some(&owner))?
             {
                 definition.visibility = definition.visibility.or(previous.requested.visibility);
                 if previous.requested != *definition {
@@ -362,9 +366,6 @@ fn process_hosted(
         Request::Propose { request, definition } => {
             if definition.when.is_event() || definition.builtin.is_some() {
                 return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
-            }
-            if definition.command.is_some() {
-                return Err(Error::PermissionDenied(COMMAND_IS_PERSONS.into()));
             }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
@@ -784,9 +785,6 @@ pub(super) fn next_after(
 /// that answers permission prompts for the person, or for a built-in: the
 /// person sets them up.
 const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
-/// Why an agent can't ask for an automation that runs a saved command: the
-/// request would show what it says now, not what it may say later.
-const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a saved command. Put the instructions in the request itself";
 
 fn prepare(
     host: &SharedHost,
@@ -952,6 +950,7 @@ mod tests {
                 id,
                 revision: 1,
                 approved: true,
+                shown_command: None,
             },
             // Those that look at the folder now at an automation's path and
             // confirm it.

@@ -147,6 +147,33 @@ pub enum Action {
         generation: u64,
         result: Arc<Result<Proposal, String>>,
     },
+    /// The request under review as it is after its approval was refused.
+    Reread {
+        generation: u64,
+        result: Arc<Result<Proposal, String>>,
+    },
+}
+
+/// What decides `proposal`. Approving one that runs a saved command agrees to
+/// the text shown with it, and to no other.
+fn decision(proposal: &crate::automations::Proposal, approved: bool) -> Request {
+    let command = proposal.definition.command.as_ref();
+    Request::ResolveProposal {
+        id: proposal.id,
+        revision: proposal.revision,
+        approved,
+        shown_command: command
+            .filter(|_| approved)
+            .and_then(|command| command.revision),
+    }
+}
+
+/// What the review says of the saved command whose instructions it shows.
+fn command_note(command: &crate::automations::CommandChoice) -> String {
+    format!(
+        "It runs the saved command “{}”, whose instructions are below. If they change without you agreeing to it, it stops until you do.",
+        command.name
+    )
 }
 
 /// Which sessions open panes hold, in an order-independent digest.
@@ -235,7 +262,7 @@ fn pending_proposals(
         let mut repo_proposals = Vec::with_capacity(proposals.len());
         let mut repo_refused = false;
         for visible in proposals {
-            match client.request(Request::Proposal { id: visible.id }) {
+            match client.proposal(Request::Proposal { id: visible.id }) {
                 Ok(Response::Proposal(proposal)) => {
                     repo_proposals.push(Proposal::Automation(proposal));
                 }
@@ -1384,6 +1411,16 @@ impl Cagents {
         }
     }
 
+    /// Saved commands changed, and with them what a request to run one says.
+    pub(super) fn requested_commands_changed(&mut self) -> Task<Message> {
+        let runs_one = |proposal: &Proposal| matches!(proposal, Proposal::Automation(automation) if automation.definition.command.is_some());
+        if self.automation_approval.available.iter().any(runs_one) {
+            self.automation_requests_changed(None)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Whether what this window offers may be out of date: it has not read
     /// the projects it lists (and saved commands once watched) since the daemon
     /// last said their requests changed.
@@ -1741,34 +1778,43 @@ impl Cagents {
                     return Task::none();
                 }
                 let state = &mut self.automation_approval;
-                let is_command = state.proposal.as_ref().is_some_and(Proposal::is_command);
+                let automation = match &state.proposal {
+                    Some(Proposal::Automation(automation)) => Some(decision(automation, approved)),
+                    _ => None,
+                };
+                // The review named the automations that follow a changed command.
+                let told = match &state.proposal {
+                    Some(Proposal::Command(proposal)) => match proposal.change {
+                        crate::commands::Change::Edit { command, .. } => {
+                            self.commands.users(command).map(<[String]>::to_vec)
+                        }
+                        crate::commands::Change::Create => None,
+                    },
+                    _ => None,
+                };
                 state.deciding = true;
                 state.error = None;
                 let generation = state.generation;
                 let context = transport::Context::capture();
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        if is_command {
-                            match context.command(crate::commands::Request::ResolveProposal {
+                        let Some(automation) = automation else {
+                            let request = crate::commands::Request::ResolveProposal {
                                 id,
                                 revision,
                                 approved,
-                            })? {
+                            };
+                            return match context.change_command(request, told.as_deref())? {
                                 crate::commands::Response::Proposal(proposal) => {
                                     Ok(Proposal::Command(proposal))
                                 }
                                 crate::commands::Response::Refused(error) => Err(error.to_string()),
                                 _ => Err("Unexpected command approval result".into()),
-                            }
-                        } else {
-                            match context.request(Request::ResolveProposal {
-                                id,
-                                revision,
-                                approved,
-                            })? {
-                                Response::Proposal(proposal) => Ok(Proposal::Automation(proposal)),
-                                _ => Err("Unexpected automation approval result".into()),
-                            }
+                            };
+                        };
+                        match context.proposal(automation)? {
+                            Response::Proposal(proposal) => Ok(Proposal::Automation(proposal)),
+                            _ => Err("Unexpected automation approval result".into()),
                         }
                     })
                     .await
@@ -1795,6 +1841,17 @@ impl Cagents {
                             .clone()
                             .ok_or_else(|| "No proposal is being reviewed".to_owned())?;
                         expected.set_state(receipt.state());
+                        // Declining agrees to nothing, so it doesn't matter
+                        // that a saved command says something else by now.
+                        if receipt.state().is_declined()
+                            && let (Proposal::Automation(expected), Proposal::Automation(declined)) =
+                                (&mut expected, receipt)
+                            && expected.definition.command.is_some()
+                        {
+                            let declined = &declined.definition;
+                            expected.definition.command.clone_from(&declined.command);
+                            expected.definition.prompt.clone_from(&declined.prompt);
+                        }
                         if receipt.state().is_pending() || &expected != receipt {
                             Err(
                                 "The background service did not return the exact resolved approval receipt"
@@ -1855,9 +1912,48 @@ impl Cagents {
                         self.input_focus.held_key.forget();
                         state.error = Some(error.to_string());
                         state.focus = 0;
-                        approval_focus(state.generation, 0)
+                        let focus = approval_focus(state.generation, 0);
+                        // The command it runs may say something else by now.
+                        let Some(Proposal::Automation(automation)) = &state.proposal else {
+                            return focus;
+                        };
+                        if automation.definition.command.is_none() {
+                            return focus;
+                        }
+                        let id = automation.id;
+                        let context = transport::Context::capture();
+                        let reread = cosmic::task::future(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                match context.proposal(Request::Proposal { id })? {
+                                    Response::Proposal(proposal) => {
+                                        Ok(Proposal::Automation(proposal))
+                                    }
+                                    _ => Err("Unexpected automation request".to_owned()),
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()));
+                            Message::AutomationApproval(Action::Reread {
+                                generation,
+                                result: Arc::new(result),
+                            })
+                        });
+                        Task::batch([focus, reread])
                     }
                 }
+            }
+            Action::Reread { generation, result } => {
+                let state = &mut self.automation_approval;
+                if generation == state.generation
+                    && !state.deciding
+                    && let Ok(now) = &*result
+                    && now.is_pending()
+                    && let Some(proposal) = &mut state.proposal
+                    && proposal.id() == now.id()
+                {
+                    proposal.clone_from(now);
+                }
+                Task::none()
             }
         }
     }
@@ -1956,6 +2052,9 @@ impl Cagents {
                         precheck.timeout_seconds,
                         shown.command(&precheck.command)
                     )));
+                }
+                if let Some(command) = &definition.command {
+                    rows.push(notice_body(shown.line(command_note(command))));
                 }
                 // Last, since it may be long and its lines can read as anything.
                 rows.push(design::caption("Prompt").into());
@@ -2264,6 +2363,27 @@ mod tests {
                 .join("\n")
                 .contains("Saved account unavailable (codex/system)")
         );
+    }
+
+    /// Approving a request to run a saved command names the text it showed.
+    #[test]
+    fn approval_agrees_to_the_saved_command_as_it_was_shown() {
+        let mut proposal = proposal();
+        let sent = |proposal: &crate::automations::Proposal, approved| {
+            decision(proposal, approved).shown_command()
+        };
+        assert_eq!(sent(&proposal, true), None);
+        proposal.definition.command = Some(crate::automations::CommandChoice {
+            id: uuid::Uuid::from_u128(7),
+            name: "Tidy up".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        assert_eq!(sent(&proposal, true), Some(3));
+        assert_eq!(sent(&proposal, false), None, "declining agrees to nothing");
+        let note = command_note(proposal.definition.command.as_ref().unwrap());
+        assert!(note.contains("saved command “Tidy up”"), "{note}");
     }
 
     /// Pending-request reads reuse one connection, and reach a restarted
