@@ -770,6 +770,7 @@ impl Cagents {
                     retry_confirmation: None,
                     candidate: None,
                     edited: false,
+                    reading: None,
                 })
             }
             SidebarAction::NewChannel { project_id } => {
