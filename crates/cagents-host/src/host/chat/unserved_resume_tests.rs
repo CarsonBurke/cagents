@@ -2042,7 +2042,6 @@ fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
         crate::chat::Intent::Start,
         None,
         false,
-        None,
         |_| {},
     )
     .unwrap_or_else(|failure| panic!("the finished run was not resumed: {}", failure.message));
