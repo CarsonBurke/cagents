@@ -13,44 +13,59 @@ pub(super) fn same_message(one: &MergeMessage, other: &MergeMessage) -> bool {
     same(&one.title, &other.title) && same(&one.body, &other.body)
 }
 
-/// Brings one part of an edited message to what GitHub suggests `now`: what to
-/// show of it, and what the person has of it. They differ where GitHub and the
-/// person both changed what it was edited `from`.
-fn part(from: &str, edited: &str, now: &str) -> (String, String) {
-    if same(edited, from) || same(edited, now) {
-        (now.to_owned(), now.to_owned())
-    } else if same(from, now) {
-        (edited.to_owned(), edited.to_owned())
-    } else {
-        (now.to_owned(), edited.to_owned())
+/// `edit` where GitHub suggests `now`. A part the person left as it was, or
+/// that says by now what they made of it, is GitHub's and follows it.
+pub(super) fn following(edit: &MergeEdit, now: &MergeMessage) -> MergeEdit {
+    let part = |from: &str, edited: &str, now: &str| {
+        if same(edited, from) || same(edited, now) {
+            (now.to_owned(), now.to_owned())
+        } else {
+            (from.to_owned(), edited.to_owned())
+        }
+    };
+    let (from, edited) = (&edit.suggested, &edit.message);
+    let (from_title, title) = part(&from.title, &edited.title, &now.title);
+    let (from_body, body) = part(&from.body, &edited.body, &now.body);
+    MergeEdit {
+        suggested: MergeMessage {
+            title: from_title,
+            body: from_body,
+        },
+        message: MergeMessage { title, body },
     }
 }
 
 /// The message to show where GitHub suggests `now`, and the person's edits to
-/// offer: those it was kept with, and it too if it isn't all in what shows.
-/// The title and the description stand apart: a push that changes the one
-/// leaves an edit of the other in place.
+/// offer: those it was kept with, and it too if it isn't all in what shows,
+/// which has GitHub's of a part that both changed. The title and the
+/// description stand apart: a push that changes the one leaves an edit of the
+/// other in place.
 pub(super) fn put_back_into(
     unsent: &UnsentMerge,
     now: &MergeMessage,
 ) -> (MergeMessage, Vec<MergeEdit>) {
-    let (from, edited) = (&unsent.suggested, &unsent.message);
-    let (shown_title, own_title) = part(&from.title, &edited.title, &now.title);
-    let (shown_body, own_body) = part(&from.body, &edited.body, &now.body);
+    let own = following(
+        &MergeEdit {
+            suggested: unsent.suggested.clone(),
+            message: unsent.message.clone(),
+        },
+        now,
+    );
+    let part = |from: &str, edited: &str, now: &str| {
+        let shown = if same(from, now) { edited } else { now };
+        shown.to_owned()
+    };
     let shown = MergeMessage {
-        title: shown_title,
-        body: shown_body,
+        title: part(&own.suggested.title, &own.message.title, &now.title),
+        body: part(&own.suggested.body, &own.message.body, &now.body),
     };
-    let own = MergeMessage {
-        title: own_title,
-        body: own_body,
-    };
-    let mut offered = unsent.earlier.clone();
-    if own != shown {
-        offered.push(MergeEdit {
-            suggested: from.clone(),
-            message: own,
-        });
+    let mut offered: Vec<_> = (unsent.earlier.iter())
+        .map(|edit| following(edit, now))
+        // One that GitHub's message has come to say is no edit any more.
+        .filter(|edit| !same_message(&edit.message, now))
+        .collect();
+    if own.message != shown {
+        offered.push(own);
     }
     (shown, offered)
 }
@@ -72,6 +87,23 @@ impl Dialog {
         (!same_message(&message, &self.suggested)).then(|| MergeEdit {
             suggested: self.suggested.clone(),
             message,
+        })
+    }
+
+    /// Whether one part of what shows is as `edit` has it, and the other is
+    /// GitHub's in place of what `edit` has.
+    pub(super) fn shows_part_of(&self, edit: &MergeEdit) -> bool {
+        let body = self.body.text();
+        let is_edits = |shown: &str, edited: &str, suggested: &str| {
+            same(shown, edited) && !same(shown, suggested)
+        };
+        let is_githubs = |shown: &str, edited: &str, suggested: &str| {
+            same(shown, suggested) && !same(shown, edited)
+        };
+        let title = (&*self.title, &*edit.message.title, &*self.suggested.title);
+        let body = (&*body, &*edit.message.body, &*self.suggested.body);
+        [(title, body), (body, title)].iter().any(|(one, other)| {
+            is_edits(one.0, one.1, one.2) && is_githubs(other.0, other.1, other.2)
         })
     }
 

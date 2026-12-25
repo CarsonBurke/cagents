@@ -903,15 +903,21 @@ fn a_second_press_puts_nothing_else_into_the_message() {
 #[test]
 fn a_second_edit_does_not_take_the_first_one_away() {
     const CHANGED: &str = "GitHub now suggests another message than the one you edited.";
+    const BACK: &str = "Your earlier edit is back. Another one is kept.";
     let mut app = asked(saying("Warm (#1)", "One."));
     send(&mut app, Action::Title("First (#1)".into()));
     send(&mut app, Action::Dismiss);
     ask_again(&mut app, saying("Hot (#1)", "One."));
     assert_eq!(announced(&app), [CHANGED]);
     send(&mut app, Action::Title("Second (#1)".into()));
+    assert_eq!(
+        announced(&app),
+        ["Your latest edit is shown. An earlier one is kept."],
+        "what is shown is the person's, not GitHub's"
+    );
     send(&mut app, Action::UseEarlier);
     assert_eq!(dialog(&mut app).title, "First (#1)");
-    assert_eq!(announced(&app), ["Another edit of yours is kept."]);
+    assert_eq!(announced(&app), [BACK]);
     send(&mut app, Action::UseEarlier);
     assert_eq!(dialog(&mut app).title, "Second (#1)");
     send(&mut app, Action::Dismiss);
@@ -924,6 +930,77 @@ fn a_second_edit_does_not_take_the_first_one_away() {
         send(&mut app, Action::UseEarlier);
         assert_eq!(dialog(&mut app).title, title);
     }
+}
+
+/// A shorter message brings the merge to where the button for it was, so a
+/// double click on that button doesn't merge.
+#[test]
+fn a_press_meant_for_a_message_button_does_not_merge() {
+    use keyboard::key::Named;
+    let mut app = asked(saying("Warm (#1)", "One."));
+    replace_body(&mut app, "Why.\n\nHow.\n\nWhat.");
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Warm (#1)", "One."));
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    for swap in [use_suggested_focus_id(), use_edit_focus_id()] {
+        dialog(window.app).put = None;
+        window.click(&swap);
+        // However long the frames before it took.
+        let put = &mut dialog(window.app).put;
+        assert!(put.is_some());
+        *put = Some(Instant::now() + SEEN);
+        window.click(&confirm_focus_id());
+        assert_eq!(dialog(window.app).doing, Doing::Waiting);
+        window.focus(&confirm_focus_id());
+        window.press(Named::Enter);
+        assert_eq!(dialog(window.app).doing, Doing::Waiting);
+    }
+    // Pressed once that has passed, it merges. The request isn't sent.
+    dialog(&mut app).put = Instant::now().checked_sub(SEEN);
+    drop(app.update_merge_pull_request(Action::Confirm));
+    assert_eq!(dialog(&mut app).doing, Doing::Merging);
+}
+
+/// A part the person never edited is GitHub's in every edit kept, not only in
+/// the latest.
+#[test]
+fn a_part_never_edited_follows_github_in_every_edit() {
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("First (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Hot (#1)", "One."));
+    send(&mut app, Action::Title("Second (#1)".into()));
+    send(&mut app, Action::Dismiss);
+
+    ask_again(&mut app, saying("Hot (#1)", "One.\nTwo."));
+    assert_eq!(shows(&mut app), message("Second (#1)", "One.\nTwo."));
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(shows(&mut app), message("First (#1)", "One.\nTwo."));
+
+    // Also where GitHub changes it while the question is open.
+    answer_with(&mut app, saying("Hot (#1)", "Three."));
+    for title in ["Second (#1)", "First (#1)"] {
+        send(&mut app, Action::UseEarlier);
+        assert_eq!(shows(&mut app), message(title, "Three."));
+    }
+}
+
+/// Where GitHub changed one of two parts the person edited, the message is
+/// said to be theirs only in part.
+#[test]
+fn an_edit_shown_in_part_is_said_to_be() {
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    replace_body(&mut app, "Why.");
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Warm (#1)", "Two."));
+    assert_eq!(shows(&mut app), message("Mine (#1)", "Two."));
+    assert_eq!(
+        announced(&app),
+        ["Part of your edit is shown. GitHub has changed the rest."]
+    );
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(shows(&mut app), message("Mine (#1)", "Why."));
 }
 
 /// An edit goes once any reader sees its pull request merged. A closed one

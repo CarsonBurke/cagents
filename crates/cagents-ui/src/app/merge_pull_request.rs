@@ -219,6 +219,23 @@ impl Dialog {
         self.title = message.title;
     }
 
+    /// Whether a button put something into the message so lately that a press
+    /// may still be meant for it.
+    fn just_put(&self) -> bool {
+        self.put.is_some_and(|put| put.elapsed() < SEEN)
+    }
+
+    /// Goes by what GitHub suggests by now, as do the edits kept.
+    fn follow_suggested(&mut self) {
+        let Some(now) = (self.question.as_ref()).and_then(|now| now.message.clone()) else {
+            return;
+        };
+        for edit in &mut self.earlier {
+            *edit = unsent::following(edit, &now);
+        }
+        self.suggested = now;
+    }
+
     /// The lines crediting an AI that GitHub's message goes without.
     fn all_left_out(&self) -> Vec<String> {
         (self.question.as_ref())
@@ -483,7 +500,7 @@ impl Cagents {
                     Action::PutBack | Action::UseEarlier | Action::UseSuggested
                 );
                 // Another button may have come to where the last one was.
-                if puts && dialog.put.is_some_and(|put| put.elapsed() < SEEN) {
+                if puts && dialog.just_put() {
                     return Task::none();
                 }
                 if !dialog.edit(action) {
@@ -557,6 +574,11 @@ impl Cagents {
         // Pressed as the answer arrived, it was meant for what had the
         // keyboard until then.
         if (dialog.offered).is_some_and(|offered| offered.elapsed() < SEEN) {
+            return Task::none();
+        }
+        // So may the second click on a button that put another message in: a
+        // shorter one brings the merge to where that button was.
+        if dialog.just_put() {
             return Task::none();
         }
         let Some(confirmed) = dialog.confirmed() else {
@@ -763,13 +785,17 @@ impl Dialog {
                 true
             }
             Action::UseEarlier => {
-                let Some(earlier) = self.earlier.pop() else {
+                if self.earlier.is_empty() {
                     return false;
-                };
+                }
                 // What was typed instead isn't lost to it either.
                 if let Some(own) = self.own_edit() {
                     self.earlier.insert(0, own);
                 }
+                self.follow_suggested();
+                let Some(earlier) = self.earlier.pop() else {
+                    return false;
+                };
                 self.back = true;
                 self.show(earlier.message, &self.all_left_out());
                 true
@@ -777,9 +803,7 @@ impl Dialog {
             Action::UseSuggested => {
                 let own = self.own_edit();
                 self.earlier.extend(own);
-                if let Some(now) = (self.question.as_ref()).and_then(|now| now.message.clone()) {
-                    self.suggested = now;
-                }
+                self.follow_suggested();
                 self.back = false;
                 self.edited = false;
                 self.show(self.suggested.clone(), &self.all_left_out());
@@ -892,10 +916,15 @@ impl Dialog {
     /// edit of the person's, or GitHub's own where an edit was put back.
     fn other_message(&self) -> Option<Element<'_, Message>> {
         let (about, id, label, action) = if let Some(edit) = self.earlier.last() {
-            let about = if !unsent::same_message(&edit.suggested, &self.suggested) {
-                "GitHub now suggests another message than the one you edited."
+            // What the fields hold comes first: it is what would be merged.
+            let about = if self.shows_part_of(edit) {
+                "Part of your edit is shown. GitHub has changed the rest."
+            } else if self.back {
+                "Your earlier edit is back. Another one is kept."
             } else if self.edited {
-                "Another edit of yours is kept."
+                "Your latest edit is shown. An earlier one is kept."
+            } else if !unsent::same_message(&edit.suggested, &self.suggested) {
+                "GitHub now suggests another message than the one you edited."
             } else {
                 "Your edit is kept."
             };
