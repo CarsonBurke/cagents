@@ -39,7 +39,7 @@ mod directory;
 #[cfg(test)]
 pub(super) use directory::fixture_chat;
 pub(super) use directory::{
-    Live, everything_live, live_session, live_sessions, named, standings_of, tally,
+    Live, everything_live, lineage_home, live_session, live_sessions, named, standings_of, tally,
 };
 pub(super) mod holds;
 pub(super) mod mailbox;
