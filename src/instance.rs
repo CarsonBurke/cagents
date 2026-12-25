@@ -110,15 +110,17 @@ pub const STARTUP_ERROR_MODE: &str = "--startup-error";
 pub const STARTUP_UPDATE_MODE: &str = "--startup-update";
 pub const STARTUP_WAIT_MODE: &str = "--startup-wait";
 pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
+pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
 pub const DEVICE_RECONNECT_MODE: &str = "--device-reconnect";
 #[cfg(target_os = "linux")]
-const HELPER_MODES: [&str; 6] = [
+const HELPER_MODES: [&str; 7] = [
     CONFIRM_DAEMON_STOP_MODE,
     STARTUP_ERROR_MODE,
     STARTUP_UPDATE_MODE,
     STARTUP_WAIT_MODE,
     RENDER_PAGE_MODE,
+    RENDER_DIAGRAM_MODE,
     DEVICE_RECONNECT_MODE,
 ];
 const LEASE_MARKER_FILE: &str = ".cagents-ui-lease-v1";
