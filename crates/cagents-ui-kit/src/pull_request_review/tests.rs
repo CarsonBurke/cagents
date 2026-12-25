@@ -3968,9 +3968,19 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         assert!(state.discussion.focus_waits);
         drop(state.changes_read(&runtime));
         assert!(state.discussion.focus_waits);
+        // Until then the keyboard isn't returned to a control that would
+        // keep it from the comment.
+        let returned =
+            |state: &mut State, runtime: &mut crate::repository_widget::RepositoryRuntime| {
+                state.effects.push(Effect::ReturnKeyboard(None));
+                let applied = state.apply_repository_effects(card, runtime);
+                applied.repository_tasks.len()
+            };
+        assert_eq!(returned(&mut state, &mut runtime), 0);
         read_changes(&mut runtime);
         drop(state.changes_read(&runtime));
         assert!(!state.discussion.focus_waits);
+        assert_eq!(returned(&mut state, &mut runtime), 1);
     }
 
     // Without words there is nothing to lose, or to stand in the way of a

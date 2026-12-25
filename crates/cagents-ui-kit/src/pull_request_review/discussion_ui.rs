@@ -1376,7 +1376,11 @@ impl State {
                     composer.destination = place.clone();
                 }
                 self.discussion.composer = Some(composer);
-                return self.show_composer(place, None);
+                let task = self.show_composer(place, None);
+                // Undo may have left with its row, before the comment is drawn.
+                let composer = Some(self.question_ids.composer.clone());
+                self.effects.push(Effect::ReturnKeyboard(composer));
+                return task;
             }
             Action::ShowComposer => {
                 let place =
@@ -1390,7 +1394,17 @@ impl State {
                     .composer_text()
                     .map_or_else(ActionTask::none, iced::clipboard::write);
             }
-            Action::Forget => drop(self.discussion.cancelled.pop()),
+            Action::Forget => {
+                if let Some(cancelled) = self.discussion.cancelled.pop() {
+                    // The button leaves with the last offer.
+                    let back = if self.discussion.composer.is_some() {
+                        Some(self.question_ids.composer.clone())
+                    } else {
+                        self.opener_of(&cancelled.composer.destination)
+                    };
+                    self.effects.push(Effect::ReturnKeyboard(back));
+                }
+            }
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -2367,18 +2381,34 @@ impl State {
         if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
             self.notice = None;
         }
-        let shown = self.discussion.focus_waits
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
-            && self.is_current(runtime.selected_diff_basis())
-            && runtime.can_show_file_discussion();
-        if !shown {
+        if !self.discussion.focus_waits || !self.draws_discussions(runtime) {
             return ActionTask::none();
         }
         self.discussion.focus_waits = false;
         crate::interaction::focus_if_free(self.question_ids.composer.clone())
+    }
+
+    /// Whether the comment gone to is still to come, and with it the keyboard,
+    /// once the changes it is on are read; see [`Self::changes_read`].
+    pub(super) fn awaits_composer(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> bool {
+        self.discussion.focus_waits
+            && self.discussion.composer.is_some()
+            && (self.opening_waits
+                || runtime.shows_earlier_rows()
+                || !self.draws_discussions(runtime))
+    }
+
+    /// Whether `runtime` has the selected file's changes, with the discussions
+    /// on them.
+    fn draws_discussions(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
+            && self.is_current(runtime.selected_diff_basis())
+            && runtime.can_show_file_discussion()
     }
 
     /// Moves the keyboard to the comment being written beside the code, which
@@ -2435,8 +2465,7 @@ impl State {
     }
 
     /// The control that opened what the person is writing in: the review
-    /// popover, or the comment beside the code. None opened a comment on
-    /// lines, which the diff's own keys begin.
+    /// popover, or the comment beside the code.
     fn writing_opener(&self) -> Option<widget::Id> {
         if self.discussion.review_open {
             return Some(if self.discussion.discard_from_composer {
@@ -2445,7 +2474,13 @@ impl State {
                 self.question_ids.review.clone()
             });
         }
-        match &self.discussion.composer.as_ref()?.destination {
+        self.opener_of(&self.discussion.composer.as_ref()?.destination)
+    }
+
+    /// The control that opens a comment at `destination`. None opens one on
+    /// lines, which the diff's own keys begin.
+    fn opener_of(&self, destination: &Destination) -> Option<widget::Id> {
+        match destination {
             Destination::Line(_) => None,
             Destination::File(_) => Some(self.question_ids.comment_on_file.clone()),
             Destination::Reply(thread) => Some(self.reply_id(thread)),
@@ -2587,7 +2622,11 @@ impl State {
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .into();
-        Some(Self::notice_row(cancelled.said.as_str().into(), ways_out))
+        Some(Self::notice_row(
+            cancelled.said.as_str().into(),
+            Live::Polite,
+            ways_out,
+        ))
     }
 
     /// Where the words are that were left half written on another file. It
@@ -2633,7 +2672,7 @@ impl State {
             .spacing(space::XS)
             .into(),
         };
-        let row = Self::notice_row(said.into(), ways_out);
+        let row = Self::notice_row(said.into(), Live::Polite, ways_out);
         Some(match path {
             Some(path) => crate::interaction::tooltip_above(row, path),
             None => row,

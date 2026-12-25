@@ -1377,6 +1377,69 @@ fn a_comment_that_closes_returns_the_keyboard_to_what_opened_it() {
     }
 }
 
+/// Undo and Dismiss leave with the last offer. The keyboard goes to the
+/// comment that is back, or where cancelling it had led.
+#[test]
+fn an_offer_to_undo_that_leaves_hands_on_the_keyboard() {
+    use crate::ui_controls::focuses;
+    let mut state = ready();
+    let composer = state.question_ids.composer.clone();
+    for (begin, opener) in [
+        (
+            Action::Reply("thread".into()),
+            Some(state.reply_id("thread")),
+        ),
+        (Action::Begin(anchor()), None),
+    ] {
+        drop(state.update_discussion(begin));
+        write_draft(&mut state, "Why twice?");
+        drop(state.update_discussion(Action::Cancel));
+        assert!(focuses(state.update_discussion(Action::Undo), &composer));
+        drop(state.update_discussion(Action::Cancel));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Forget));
+        assert_eq!(state.take_effects(), [Effect::ReturnKeyboard(opener)]);
+        drop(state.update_discussion(Action::Forget));
+        assert!(state.take_effects().is_empty(), "nothing was offered");
+    }
+
+    // What is being written goes first.
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Forget));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::ReturnKeyboard(Some(composer))]
+    );
+}
+
+/// A comment on a line that was removed is drawn beneath it, too.
+#[test]
+fn a_cancelled_comment_on_a_removed_line_is_shown_again() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(Anchor {
+        side: ReviewDiffSide::Left,
+        ..anchor()
+    })));
+    write_draft(&mut state, "Why drop it?");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        state.take_effects(),
+        [
+            Effect::RevealLineDiscussion {
+                side: ReviewDiffSide::Left,
+                line: 7
+            },
+            Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()))
+        ]
+    );
+}
+
 /// Two panes may show the same pull request, whose threads and comments have
 /// the same names in both.
 #[test]
@@ -1812,7 +1875,8 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 assert_eq!(destination, open.0);
             }
-            assert_eq!(state.take_effects(), [reveals_line_7()]);
+            let back = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+            assert_eq!(state.take_effects(), [reveals_line_7(), back]);
         }
     }
 }

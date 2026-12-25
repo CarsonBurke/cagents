@@ -548,8 +548,601 @@ fn asking_an_agent_quotes_the_selected_lines() {
     let quote = pane.runtime.diff_quote().unwrap();
     assert!(quote.contains(":2, in the unstaged changes:"), "{quote}");
     assert!(quote.contains("\n    let new = 2;\n"), "{quote}");
-    // Stage, Revert and a divider come before the nine that take nothing.
-    assert_eq!(pane.runtime.diff_text_menu(pane.card).len(), 12);
+    // Two for the lines and two for their change, three copies, two for
+    // elsewhere and two for the text, with a line between each.
+    assert_eq!(pane.runtime.diff_text_menu(pane.card, None).len(), 14);
+}
+
+/// The menu stages or reverts the change the caret is in, so the keyboard
+/// needs no button beside the code.
+#[test]
+fn the_menu_stages_or_reverts_the_change_at_the_caret() {
+    let after = "one\nTWO\nthree\nfour\nfive\n";
+    let mut pane = Pane::new("one\ntwo\nthree\nfour\n", after);
+    let card = pane.card;
+    for (row, hunk) in [
+        (0, None),
+        (1, Some(0)),
+        (2, Some(0)),
+        (3, None),
+        (5, Some(1)),
+    ] {
+        pane.runtime
+            .select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
+        let entries = pane.runtime.hunk_entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(label, _, refusal)| (*label, refusal.is_none()))
+                .collect::<Vec<_>>(),
+            [
+                ("Stage this change", hunk.is_some()),
+                ("Revert this change", hunk.is_some())
+            ],
+            "row {row}"
+        );
+        let Some(hunk) = hunk else { continue };
+        let staged = pane
+            .runtime
+            .diff_text_command(card, DiffTextCommand::StageChange(true));
+        let RepositoryAction::StageHunk {
+            hunk: asked, stage, ..
+        } = message(staged)
+        else {
+            panic!("it stages");
+        };
+        assert!(stage);
+        assert_eq!(asked.hunk, pane.runtime.diff_model().unwrap().hunks[hunk]);
+    }
+
+    drop(
+        pane.runtime
+            .diff_text_command(card, DiffTextCommand::RevertChange),
+    );
+    assert!(pane.runtime.is_dirty(), "the last change is taken back");
+}
+
+/// While whitespace is ignored the menu says what to do about it, rather than
+/// to wait for changes that have all been read.
+#[test]
+fn the_menu_says_that_hidden_whitespace_withholds_a_change() {
+    let (before, after) = ("a\nb\nc\nd\n", "  a\nb\nc\nD\n");
+    let mut pane = Pane::new(before, after);
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(
+            super::super::tests::unspaced_diff(before, after),
+        )),
+    );
+    let model = pane.runtime.diff_model().unwrap();
+    let row = model.change_starts(DiffMode::Inline)[0];
+    assert!(pane.runtime.hunks_withheld());
+    pane.runtime
+        .select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
+    assert_eq!(
+        pane.runtime
+            .hunk_entries()
+            .iter()
+            .map(|(label, _, refusal)| (*label, *refusal))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "Stage this change",
+                Some("Show whitespace to stage one change")
+            ),
+            (
+                "Revert this change",
+                Some("Show whitespace to revert one change")
+            )
+        ]
+    );
+}
+
+/// Once the last change is staged or unstaged the pane shows it on the other
+/// side of the index. There the menu says where to undo that, rather than to
+/// wait for something.
+#[test]
+fn the_menu_says_where_to_undo_a_stage_the_pane_followed() {
+    for (stage, status, section) in [
+        (true, "M ", "Staged"),
+        (false, " M", "Unstaged"),
+        (false, "??", "Untracked"),
+    ] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        let card = pane.card;
+        let runtime = &mut pane.runtime;
+        let file = |staged| RepositoryFile {
+            staged,
+            unstaged: !staged,
+            status: Some(status.into()),
+            ..listed(&Pane::new(BEFORE, AFTER).runtime)
+        };
+        if !stage {
+            drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+                card,
+                file: file(true),
+                basis: DiffBasis::HeadToIndex,
+            }));
+            show(runtime, BEFORE, AFTER);
+        }
+        assert_eq!(runtime.followed_refusal(), None);
+        list(runtime, card, vec![file(stage)]);
+        if !stage {
+            not_committed(runtime, card);
+        }
+        let basis = if stage {
+            DiffBasis::HeadToIndex
+        } else {
+            DiffBasis::IndexToWorktree
+        };
+        assert_eq!(runtime.diff_basis, basis);
+        show(runtime, BEFORE, AFTER);
+
+        let reason = runtime.followed_refusal();
+        assert!(reason.is_some_and(|reason| reason.ends_with(&format!("from {section}"))));
+        for status in ["UU", "AA", "DU"] {
+            let conflict = RepositoryFile {
+                staged: true,
+                unstaged: true,
+                status: Some(status.into()),
+                ..file(stage)
+            };
+            list(runtime, card, vec![conflict]);
+            assert_eq!(runtime.diff_basis, basis);
+            let resolves = runtime.followed_refusal().unwrap();
+            assert!(resolves.ends_with("from Conflicts"), "{status}: {resolves}");
+        }
+        list(runtime, card, vec![file(stage)]);
+        show(runtime, BEFORE, AFTER);
+        assert_eq!(runtime.followed_refusal(), reason);
+
+        let row = runtime
+            .diff_model()
+            .unwrap()
+            .change_starts(DiffMode::Inline)[0];
+        runtime.select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
+        let label = if stage {
+            "Unstage this change"
+        } else {
+            "Stage this change"
+        };
+        let (named, _, refusal) = runtime.hunk_entries()[0];
+        assert_eq!((named, refusal), (label, reason));
+
+        // Opened from there, it is what the reader asked for.
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file: file(stage),
+            basis,
+        }));
+        show(runtime, BEFORE, AFTER);
+        assert_eq!(runtime.followed_refusal(), None);
+    }
+}
+
+/// Staging a change moves the caret on to the next one, in either layout, so
+/// that change after change can be staged without finding a place again.
+#[test]
+fn staging_change_after_change_keeps_a_caret() {
+    let before = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+    let after = "one\nTWO\nthree\nfive\nsix\nSEVEN\n";
+    // What the index holds as the changes are staged, from the first.
+    let staged = [
+        "one\nTWO\nthree\nfour\nfive\nsix\nseven\n",
+        "one\nTWO\nthree\nfive\nsix\nseven\n",
+    ];
+    for split in [false, true] {
+        let mut pane = Pane::new(before, after);
+        if split {
+            pane = pane.split();
+        }
+        let mode = pane.runtime.diff_mode;
+        let model = pane.runtime.diff_model().unwrap().clone();
+        assert_eq!(model.hunks.len(), 3);
+        // The last row of the first change, where its lines were read to.
+        let first = model.change_starts(mode)[0] + usize::from(!split);
+        pane.runtime.set_keyboard(true);
+        pane.runtime.select(Some(caret_on(&model, mode, first)));
+        for index in staged {
+            pane.runtime.set_diff_state(
+                DiffBasis::IndexToWorktree,
+                DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+                    index, after,
+                ))),
+            );
+            let model = pane.runtime.diff_model().unwrap();
+            let caret = pane.runtime.selection().expect("a caret to go on from");
+            assert!(caret.is_empty());
+            assert_eq!(caret.head.row, model.change_starts(mode)[0], "{split}");
+            assert!(pane.runtime.selected_change().is_some());
+            assert!(pane.runtime.take_reveal(), "it is brought into view");
+        }
+
+        // An edit to an unchanged line leaves the caret near it, and what is
+        // on screen where it is.
+        let model = pane.runtime.diff_model().unwrap().clone();
+        pane.runtime.select(Some(caret_on(&model, mode, 2)));
+        pane.runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+                &staged[1].replace("three\n", ""),
+                &after.replace("three\n", ""),
+            ))),
+        );
+        assert_eq!(pane.runtime.selection().unwrap().head.row, 2);
+        assert!(!pane.runtime.take_reveal());
+
+        // Without the keyboard there is nothing to go on with.
+        pane.runtime.set_keyboard(false);
+        if !split {
+            let model = pane.runtime.diff_model().unwrap().clone();
+            let change = model.change_starts(mode)[0];
+            pane.runtime.select(Some(caret_on(&model, mode, change)));
+            pane.runtime.set_diff_state(
+                DiffBasis::IndexToWorktree,
+                DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+                    "one\nsix\n",
+                    "one\nsix\nother\n",
+                ))),
+            );
+            assert_eq!(pane.runtime.selection(), None);
+        }
+    }
+}
+
+/// Answers the comparison `runtime` shows with one of two texts.
+fn show(runtime: &mut RepositoryRuntime, before: &str, after: &str) {
+    runtime.set_diff_state(
+        runtime.diff_basis.clone(),
+        DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+            before, after,
+        ))),
+    );
+}
+
+/// Git's list of changed files, asked for now and answered at once.
+fn list(runtime: &mut RepositoryRuntime, card: CardId, files: Vec<RepositoryFile>) {
+    drop(runtime.refresh_visible(card));
+    let identity = AsyncIdentity {
+        card,
+        path: ".".into(),
+        worktree: runtime.descriptor.worktree.clone(),
+        generation: runtime.file_list_generation,
+    };
+    drop(runtime.update(RepositoryAction::FilesLoaded {
+        identity,
+        result: Ok(files),
+    }));
+}
+
+/// Answers the search of the last commit for the change that left Git's list.
+fn not_committed(runtime: &mut RepositoryRuntime, card: CardId) {
+    assert!(runtime.finds_change());
+    let identity = runtime.current_identity(card, runtime.selected_path().unwrap().into());
+    let previous = runtime.diff_basis.clone();
+    drop(runtime.update(RepositoryAction::DiffBasisRefreshed {
+        identity,
+        previous,
+        result: Ok(ResolvedBasis::NoCommit),
+    }));
+}
+
+/// The open file as Git lists it.
+fn listed(runtime: &RepositoryRuntime) -> RepositoryFile {
+    runtime.selected.clone().expect("a file is open")
+}
+
+/// A text that lost its last change keeps the keyboard's place until Git has
+/// said where the change went, and then gives it up once.
+#[test]
+fn a_text_without_changes_waits_for_git_to_say_so() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let runtime = &mut pane.runtime;
+    show(runtime, BEFORE, BEFORE);
+    assert_eq!(runtime.settle_diff_keyboard(), None, "it was elsewhere");
+
+    // The text can come back before Git answers.
+    show(runtime, BEFORE, AFTER);
+    runtime.set_keyboard(true);
+    assert_eq!(runtime.settle_diff_keyboard(), None, "it is still there");
+    show(runtime, BEFORE, BEFORE);
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+    show(runtime, BEFORE, AFTER);
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Text));
+    assert_eq!(runtime.settle_diff_keyboard(), None, "it is told once");
+
+    // A file that stays listed, as for its mode, has no text to come.
+    runtime.set_keyboard(true);
+    show(runtime, BEFORE, BEFORE);
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+    let file = listed(runtime);
+    list(runtime, card, vec![file]);
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Finished));
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+
+    // The person went to another pane meanwhile.
+    show(runtime, BEFORE, AFTER);
+    runtime.set_keyboard(true);
+    show(runtime, BEFORE, BEFORE);
+    runtime.release_diff_keyboard();
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+    show(runtime, BEFORE, AFTER);
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+}
+
+/// Changes that are only hidden are still there, so the file isn't finished.
+#[test]
+fn hidden_changes_do_not_finish_a_file() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let runtime = &mut pane.runtime;
+    let spaced = BEFORE.replace("    ", "  ");
+    show(runtime, BEFORE, &spaced);
+    runtime.set_keyboard(true);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(
+            super::super::tests::unspaced_diff(BEFORE, spaced),
+        )),
+    );
+    assert!(runtime.diff_model().unwrap().is_empty());
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Pane));
+}
+
+/// A change staged under the reader goes on as the staged comparison, whose
+/// text keeps the keyboard throughout.
+#[test]
+fn a_staged_change_keeps_the_keyboard_in_its_text() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let runtime = &mut pane.runtime;
+    runtime.set_keyboard(true);
+    let staged = RepositoryFile {
+        staged: true,
+        unstaged: false,
+        status: Some("M ".into()),
+        ..listed(runtime)
+    };
+    list(runtime, card, vec![staged]);
+    assert_eq!(runtime.diff_basis, DiffBasis::HeadToIndex);
+    assert!(runtime.diff_text_visible() && runtime.has_keyboard());
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+    show(runtime, BEFORE, AFTER);
+    assert!(runtime.diff_text_visible() && runtime.has_keyboard());
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+}
+
+/// A change that has left Git's list is looked for in the last commit first.
+/// Without it the file is finished, also when its text was read again first
+/// and had no change left.
+#[test]
+fn a_discarded_change_gives_up_the_keyboard_once_it_is_not_found() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let runtime = &mut pane.runtime;
+    runtime.set_keyboard(true);
+    list(runtime, card, Vec::new());
+    assert!(runtime.finds_change() && runtime.diff_text_visible());
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+
+    not_committed(runtime, card);
+    assert!(runtime.lost_change());
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Finished));
+
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let runtime = &mut pane.runtime;
+    runtime.set_keyboard(true);
+    show(runtime, BEFORE, BEFORE);
+    assert_eq!(runtime.settle_diff_keyboard(), None);
+    list(runtime, card, Vec::new());
+    assert_eq!(runtime.settle_diff_keyboard(), None, "it may be committed");
+    not_committed(runtime, card);
+    assert!(runtime.lost_change());
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Finished));
+}
+
+/// Another file's text gets the keyboard once it is drawn, with the caret on
+/// its change. One that was only renamed has no text, and leaves it with the
+/// pane.
+#[test]
+fn a_step_to_another_file_takes_the_keyboard_along() {
+    for renamed in [false, true] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        let card = pane.card;
+        let runtime = &mut pane.runtime;
+        runtime.set_keyboard(true);
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file: RepositoryFile {
+                path: "new-name.txt".into(),
+                staged: true,
+                staged_old_path: Some(OldPath::Renamed("old-name.txt".into())),
+                ..RepositoryFile::default()
+            },
+            basis: DiffBasis::HeadToIndex,
+        }));
+        assert_eq!(runtime.settle_diff_keyboard(), None, "it is being read");
+        show(runtime, BEFORE, if renamed { BEFORE } else { AFTER });
+        if renamed {
+            assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Pane));
+            continue;
+        }
+        assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Text));
+        let change = runtime
+            .diff_model()
+            .unwrap()
+            .change_starts(runtime.diff_mode)[0];
+        assert_eq!(runtime.selection().unwrap().head.row, change);
+    }
+}
+
+/// An error in place of the text leaves nothing to wait for, and the keyboard
+/// with the pane, which offers to try again.
+#[test]
+fn an_error_in_place_of_the_text_gives_up_the_keyboard() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let runtime = &mut pane.runtime;
+    runtime.set_keyboard(true);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Error("Git didn’t answer".into())),
+    );
+    assert_eq!(runtime.settle_diff_keyboard(), Some(DiffKeyboard::Pane));
+}
+
+/// A revert that is still to be saved by hand keeps the pane; one that saves
+/// itself waits for the save, and for Git after it.
+#[test]
+fn a_reverted_change_waits_only_for_a_save_that_is_coming() {
+    for auto_save in [false, true] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        let card = pane.card;
+        let runtime = &mut pane.runtime;
+        runtime.set_auto_save(auto_save);
+        runtime.source_surface = SourceSurface::Editor;
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+        }));
+        assert!(runtime.is_dirty());
+        runtime.source_surface = SourceSurface::Diff;
+        show(runtime, BEFORE, AFTER);
+        runtime.set_keyboard(true);
+        show(runtime, BEFORE, BEFORE);
+        let expected = (!auto_save).then_some(DiffKeyboard::Pane);
+        assert_eq!(runtime.settle_diff_keyboard(), expected);
+    }
+}
+
+/// A hunk's buttons say which lines they are for.
+#[test]
+fn a_hunk_is_named_by_its_lines() {
+    use crate::repository_widget::view::hunk_lines;
+    let lines = |before: &str, after: &str| hunk_lines(&build_diff(before, after).hunks[0]);
+    assert_eq!(lines("a\nb\n", "a\nB\n"), "line 2");
+    assert_eq!(lines("a\n", "a\nb\nc\n"), "lines 2–3");
+    assert_eq!(lines("a\nb\nc\n", "a\n"), "removed lines 2–3");
+}
+
+/// The menu comments on the selected lines of a pull request, on the new side
+/// where there is one.
+#[test]
+fn the_menu_comments_on_the_selected_lines() {
+    use crate::github::ReviewDiffSide::{Left, Right};
+    use crate::pull_request_review::test_support::loaded;
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let review = crate::pull_request_review::discussion_ui::test_support::ready();
+    // The same comparison, as the pull request's.
+    let basis = loaded(vec![], vec![]).range.basis();
+    for (shown, _) in &mut pane.runtime.diffs {
+        *shown = basis.clone();
+    }
+    pane.runtime.diff_basis = basis;
+    for ((from, to), label, expected) in [
+        ((1, 1), "Comment on this line", (Left, 2, 2)),
+        ((1, 2), "Comment on selected lines", (Left, 2, 3)),
+        ((2, 4), "Comment on selected lines", (Right, 2, 3)),
+        ((0, 0), "Comment on this line", (Right, 1, 1)),
+    ] {
+        pane.runtime.select(Some(Selection {
+            side: UNIFIED,
+            anchor: At { row: from, byte: 0 },
+            head: At { row: to, byte: 4 },
+        }));
+        assert_eq!(pane.runtime.commented_lines(), Some(expected), "{label}");
+        let (side, first, last) = expected;
+        let context = DiffReviewContext::new(
+            pane.card,
+            &pane.runtime,
+            &review,
+            "file.rs",
+            pane.runtime.diff_model().unwrap(),
+        );
+        let Some(RepositoryAction::ReviewLine { mut action, .. }) =
+            context.comment_action(side, first, last)
+        else {
+            panic!("a comment begins");
+        };
+        let anchor = review_begin_anchor(&mut action).unwrap();
+        assert_eq!(
+            (anchor.side, anchor.start_line, anchor.line),
+            (side, u64::from(first), u64::from(last))
+        );
+        let entries = |review| pane.runtime.diff_text_menu(pane.card, review).len();
+        assert_eq!(
+            entries(Some(context)),
+            entries(None) + 2,
+            "a review adds one entry, set apart by a divider"
+        );
+    }
+
+    let unread = crate::pull_request_review::test_support::state().0;
+    let context = DiffReviewContext::new(
+        pane.card,
+        &pane.runtime,
+        &unread,
+        "file.rs",
+        pane.runtime.diff_model().unwrap(),
+    );
+    assert!(context.comment_action(Right, 1, 1).is_none());
+}
+
+/// Tab passes the numbers a pointer comments with, which still say what they
+/// are for.
+#[test]
+fn line_numbers_are_no_tab_stops() {
+    use cosmic::iced::advanced::widget::{Tree, operation};
+    use cosmic::iced::advanced::{Layout, layout};
+
+    /// The controls Tab stops at.
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let model = build_diff(BEFORE, AFTER);
+    let typography = DiffTypography::default();
+    let mut row = inline_diff_row_with_review(
+        &model,
+        &model.inline_rows[1],
+        None,
+        &DiffPalette::new(&cosmic::theme::active()),
+        40.0,
+        DrawnCode::one_line(300.0, 0.0),
+        Some(RepositoryAction::RefreshFiles {
+            card: CardId::new(),
+        }),
+        typography,
+    );
+    let mut tree = Tree::new(row.as_widget());
+    let node =
+        row.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, SIZE));
+    let mut stops = Stops(0);
+    row.as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
+    assert_eq!(stops.0, 0);
+    let nodes = row
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(nodes.root().iter().chain(nodes.children()).any(|node| {
+        node.node().label() == Some("Comment on line 2")
+            && node
+                .node()
+                .supports_action(iced_accessibility::accesskit::Action::Click)
+    }));
 }
 
 /// A comparison replaced under a double-click's drag moves the word it began

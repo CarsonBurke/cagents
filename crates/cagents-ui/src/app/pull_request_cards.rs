@@ -1375,56 +1375,84 @@ mod tests {
         assert_eq!(app.focused_findable_repository_card(), None);
     }
 
-    /// The keys and the toolbar both go on from a file's last change to the next
-    /// file, and holding the key stops at the file's end.
+    /// Enter on a file's row goes on to its diff once that is drawn, and
+    /// Escape there comes back to the row.
     #[test]
-    fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
-        use super::super::tests::KeyPress;
-
+    fn a_file_opened_with_a_key_takes_the_keyboard_and_gives_it_back() {
         let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
         let card = open_review(&mut app);
         app.workspace.focus(card).unwrap();
-        let read = |app: &mut Cagents| {
-            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
-                panic!("a pull request pane");
-            };
-            repository_widget::test_support::finish_comparison(&mut open.runtime, "old\n", "new\n");
-        };
-        let press = |character: &str, repeat: bool| {
-            KeyPress::character(character)
-                .modifiers(keyboard::Modifiers::ALT)
-                .repeat(repeat)
-                .message(false)
-        };
-        let shown = |app: &Cagents| {
-            let path = pane(app, card).review.selected()?;
-            Some(path.display().into_owned())
-        };
+        assert!(app.return_to_file_row().is_none());
+
         let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
         drop(app.update(Message::PullRequestReview { card, action }));
-        read(&mut app);
-        let button = |forward| {
-            Message::Repository(if forward {
-                RepositoryAction::NextChange { card }
-            } else {
-                RepositoryAction::PreviousChange { card }
-            })
+        let owed = |app: &Cagents| pane(app, card).opened_file.map(|opened| opened.owed);
+        assert_eq!(owed(&app), Some(true), "the diff is still loading");
+        let title = app.card_header_widget_id(card);
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
         };
-        for (message, shows) in [
-            (press("j", true), "a.rs"),
-            (press("j", false), "b.rs"),
-            (press("k", true), "b.rs"),
-            (press("k", false), "a.rs"),
-            (button(true), "b.rs"),
-            (button(false), "a.rs"),
+        repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
+        let diff = repository_widget::diff_focus_id(card);
+        assert_eq!(app.card_keyboard_focus(card), diff);
+        let handed = app.settle_opened_file();
+        assert_eq!(task_focuses_from(handed, &diff, &title), (true, false));
+        assert_eq!(owed(&app), Some(false));
+
+        // Escape on a control of the toolbar isn't about the file.
+        escape_on(&mut app, None);
+        assert_eq!(owed(&app), Some(false));
+        escape_on(&mut app, Some(card));
+        assert_eq!(owed(&app), None);
+        assert!(app.return_to_file_row().is_none(), "it is on the row now");
+    }
+
+    /// Undo of a comment on another file opens that file. The comment takes the
+    /// keyboard once it is drawn, so nothing else may hold it until then.
+    #[test]
+    fn a_comment_taken_up_in_another_file_takes_the_keyboard_there() {
+        use cosmic::iced::widget::text_editor::{Action as Type, Edit};
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let send = |app: &mut Cagents, action| {
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        let select = |file| Action::SelectFile(RepoPath::parse(file).unwrap());
+        send(&mut app, select("a.rs"));
+        for action in [
+            Discussion::BeginFile("a.rs".into()),
+            Discussion::Composer(Type::Edit(Edit::Insert('?'))),
+            Discussion::Cancel,
         ] {
-            let before = shown(&app);
-            drop(app.update(message));
-            assert_eq!(shown(&app).as_deref(), Some(shows));
-            if shown(&app) != before {
-                read(&mut app);
-            }
+            send(&mut app, Action::Discussion(action));
         }
+        send(&mut app, select("b.rs"));
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        shown.opened_file = None;
+
+        send(&mut app, Action::Discussion(Discussion::Undo));
+        let shown = pane(&app, card);
+        assert_eq!(
+            shown.review.selected(),
+            RepoPath::parse("a.rs").ok().as_ref()
+        );
+        assert!(
+            shown.opened_file.is_none(),
+            "neither the title nor the diff"
+        );
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        assert_eq!(shown.review.changes_read(&shown.runtime).units(), 0);
+        repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
+        assert_ne!(shown.review.changes_read(&shown.runtime).units(), 0);
     }
 
     /// Presses Escape on a control in `pane`, or outside every pane, as the
@@ -1492,6 +1520,58 @@ mod tests {
             app.workspace.focus(card).unwrap();
             assert!(app.return_to_file_row().is_some());
             assert!(app.return_to_file_row().is_none(), "it returns once");
+        }
+    }
+
+    /// The keys and the toolbar both go on from a file's last change to the next
+    /// file, and holding the key stops at the file's end.
+    #[test]
+    fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
+        use super::super::tests::KeyPress;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let read = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(&mut open.runtime, "old\n", "new\n");
+        };
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        let shown = |app: &Cagents| {
+            let path = pane(app, card).review.selected()?;
+            Some(path.display().into_owned())
+        };
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        read(&mut app);
+        let button = |forward| {
+            Message::Repository(if forward {
+                RepositoryAction::NextChange { card }
+            } else {
+                RepositoryAction::PreviousChange { card }
+            })
+        };
+        for (message, shows) in [
+            (press("j", true), "a.rs"),
+            (press("j", false), "b.rs"),
+            (press("k", true), "b.rs"),
+            (press("k", false), "a.rs"),
+            (button(true), "b.rs"),
+            (button(false), "a.rs"),
+        ] {
+            let before = shown(&app);
+            drop(app.update(message));
+            assert_eq!(shown(&app).as_deref(), Some(shows));
+            if shown(&app) != before {
+                read(&mut app);
+            }
         }
     }
 

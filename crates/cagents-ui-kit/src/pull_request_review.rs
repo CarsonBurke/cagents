@@ -505,8 +505,8 @@ pub enum Effect {
         line: u64,
     },
     /// What the person was writing in has closed. The keyboard goes to the
-    /// control that opened it, or to the diff while there is none, unless it
-    /// has gone somewhere else by then.
+    /// control that opened it, to the diff while there is none, or to Review
+    /// where no diff is on screen, unless it has gone somewhere else by then.
     ReturnKeyboard(Option<widget::Id>),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
@@ -1749,15 +1749,18 @@ impl State {
                     .push(runtime.reveal_reviewed_line(side, line)),
                 // Someone at the pointer isn't on the keyboard.
                 Effect::ReturnKeyboard(_) if crate::interaction::pointer_pressed_last() => {}
+                // On another control it would keep the comment gone to from
+                // taking it.
+                Effect::ReturnKeyboard(_) if self.awaits_composer(runtime) => {}
                 Effect::ReturnKeyboard(opener) => {
-                    let diff = runtime.diff_focus_target(card);
-                    if let Some(fallback) = diff.or_else(|| opener.clone()) {
-                        let opener = opener.unwrap_or_else(|| fallback.clone());
-                        applied.repository_tasks.push(
-                            crate::ui_controls::keep_keyboard(opener, fallback)
-                                .chain(crate::interaction::reveal_focused()),
-                        );
-                    }
+                    let fallback = runtime
+                        .diff_focus_target(card)
+                        .unwrap_or_else(|| self.question_ids.review.clone());
+                    let opener = opener.unwrap_or_else(|| fallback.clone());
+                    applied.repository_tasks.push(
+                        crate::ui_controls::keep_keyboard(opener, fallback)
+                            .chain(crate::interaction::reveal_focused()),
+                    );
                 }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
