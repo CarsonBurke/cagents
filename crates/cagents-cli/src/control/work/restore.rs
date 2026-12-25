@@ -77,7 +77,7 @@ pub(super) fn restore(
 
 /// A restore's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
-    if matches!(error, ControlError::ReplyTimeout { .. }) || error.is_connection_closed() {
+    if error.may_have_been_carried_out() {
         AppError::new(
             "work_restore_unanswered",
             format!(

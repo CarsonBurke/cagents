@@ -458,7 +458,7 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),
         BrowserEvent::Ready { .. } => Some(EventKind::Ready),
-        BrowserEvent::Crashed { .. } => Some(EventKind::Crashed),
+        BrowserEvent::Crashed { .. } | BrowserEvent::InUse => Some(EventKind::Crashed),
         BrowserEvent::ClosedByContent => Some(EventKind::Closed),
         BrowserEvent::LifecycleChanged(_) => Some(EventKind::Lifecycle),
         _ => None,
@@ -481,6 +481,7 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::Unsandboxed(_)
             | BrowserEvent::CookiesWithoutKeyring
             | BrowserEvent::Crashed { .. }
+            | BrowserEvent::InUse
             | BrowserEvent::ClosedByContent
             // The page waits until it is answered.
             | BrowserEvent::Dialog(_)

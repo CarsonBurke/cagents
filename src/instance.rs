@@ -136,6 +136,9 @@ pub const UI_LAUNCH_HANDSHAKE_ENV: &str = "CAGENTS_UI_LAUNCH_HANDSHAKE";
 pub const UI_LAUNCH_RECOVERY_PROGRESS_ENV: &str = "CAGENTS_UI_LAUNCH_RECOVERY_PROGRESS";
 /// A newer launcher can receive pane notes with the successful acknowledgement.
 pub(crate) const UI_LAUNCH_PANE_NOTES_ENV: &str = "CAGENTS_UI_LAUNCH_PANE_NOTES";
+/// Set for the `cagents ui` that the startup error dialog or the tray runs,
+/// which nobody typed in a terminal.
+pub const UI_LAUNCH_FROM_APP_ENV: &str = "CAGENTS_UI_LAUNCH_FROM_APP";
 pub const UI_LAUNCH_READY: &str = "ready";
 pub(crate) const UI_LAUNCH_PANE_NOTES_PREFIX: &str = "ready-with-pane-notes: ";
 pub const UI_LAUNCH_ERROR_PREFIX: &str = "error: ";

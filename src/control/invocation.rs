@@ -46,6 +46,12 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         TopCommand::Agent {
             command: AgentCommand::Spawn { prompt, .. } | AgentCommand::Send { prompt, .. },
         } => prompt.reads_stdin(),
+        TopCommand::Terminal {
+            command: TerminalCommand::Write { text, file, .. },
+        } => {
+            text.as_deref().is_some_and(standard_input)
+                || file.as_deref().is_some_and(standard_input)
+        }
         TopCommand::Linear(linear) => linear.reads_stdin(),
         TopCommand::Automation { command } => command.reads_stdin(),
         TopCommand::Command { command } => command.reads_stdin(),
@@ -950,6 +956,15 @@ mod tests {
         );
         assert_eq!(outcome.run.unwrap().result, "Done.");
         assert_eq!(outcome.receipt, None);
+
+        // With every agent slot taken it says at once that it waits for one.
+        let outcome = super::outcome(
+            &prompt,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\nhint: `cagents agent list` shows them\nagent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone.",
+        );
+        let run = outcome.run.unwrap();
+        assert_eq!(run.state, Some(crate::agent_execution::State::Succeeded));
+        assert_eq!(run.result, "Done.");
     }
 
     #[test]

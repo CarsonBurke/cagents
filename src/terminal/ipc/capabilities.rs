@@ -97,6 +97,7 @@ pub enum Capability {
     WatchFiles,
     SearchFiles,
     SendOnce,
+    ProjectTrust,
     ChatReopens,
 }
 
@@ -184,6 +185,7 @@ impl Capability {
         Self::WatchFiles,
         Self::SearchFiles,
         Self::SendOnce,
+        Self::ProjectTrust,
         Self::ChatReopens,
     ];
 
@@ -273,6 +275,7 @@ impl Capability {
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
         }
     }

@@ -134,7 +134,7 @@ impl State {
                 && !run.chat_detached
                 && !run.definition.when.outlives_interruption();
             let note = stuck.or(if cut_off {
-                Some("Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.")
+                Some("Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.")
             } else if firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 None

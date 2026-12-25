@@ -2344,7 +2344,7 @@ fn refs_and_remotes_retain_full_names() {
     );
 
     let remotes = parse_remote_config(
-        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0",
+        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0includeif.gitdir:/x\xff/.path\nother\0",
     )
     .unwrap();
     assert_eq!(remotes.len(), 2);

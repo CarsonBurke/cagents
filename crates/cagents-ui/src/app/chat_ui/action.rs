@@ -209,6 +209,9 @@ pub enum Action {
     ),
     /// What the project a draft is about to start in brings was read.
     ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The settings' list of projects was read, by the read's number. `None`
+    /// where it couldn't be.
+    ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
@@ -466,9 +469,6 @@ pub enum Action {
     /// What in the pane's image viewer has the keyboard now, if anything.
     ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
-    /// The image dialog closing on its own Escape, which the window then
-    /// leaves alone rather than also closing what it returns to.
-    EscapeImageDialog,
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
@@ -667,6 +667,8 @@ pub enum Action {
     SelectionPrepared(Target, selection::Prepared),
     /// Copies what is selected in the transcript, or quotes it in the message.
     TakeSelection(Target, selection::Purpose),
+    /// Copies a link's address, or the full path of the file it names.
+    CopyLink(Target, markdown::Uri),
     /// Puts words of the conversation in the message, to write about.
     QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
@@ -1060,6 +1062,7 @@ impl Action {
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
@@ -1177,7 +1180,6 @@ impl Action {
             Self::FocusImage(..) => "FocusImage",
             Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
-            Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
@@ -1253,6 +1255,7 @@ impl Action {
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
             Self::TakeSelection(..) => "TakeSelection",
+            Self::CopyLink(..) => "CopyLink",
             Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
@@ -1358,6 +1361,7 @@ impl Action {
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
                 | Self::ProjectTrustChecked(..)
+                | Self::ProjectTrustListed(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
@@ -1474,7 +1478,6 @@ impl Action {
                 // The dialog's own controls; a pane's viewer sits under a
                 // dialog like the rest of its pane.
                 | Self::CloseImage(images::ViewerHost::Dialog)
-                | Self::EscapeImageDialog
                 | Self::ImageNext(images::ViewerHost::Dialog, _)
                 | Self::ImageFit(images::ViewerHost::Dialog)
                 | Self::ImageZoom(images::ViewerHost::Dialog, _)

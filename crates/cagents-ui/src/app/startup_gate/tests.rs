@@ -335,7 +335,7 @@ fn a_device_window_inspects_its_devices_daemon_without_starting_it() {
     assert!(
         notice
             .message
-            .contains("run `cagents daemon stop` on build-host and reopen cagents here."),
+            .contains("run `cagents daemon stop` on build-host and reopen cagents here, which also closes the new ones."),
         "{}",
         notice.message
     );
@@ -734,7 +734,7 @@ fn a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read() {
         "ui_scale =\n"
     };
 
-    let bootstrap = Cagents::load_startup(false, true).unwrap().bootstrap;
+    let bootstrap = Cagents::load_startup(false, true, false).unwrap().bootstrap;
     assert_eq!(bootstrap.settings, AppSettings::default());
     let [notice]: [TransientNotice; 1] = bootstrap
         .status
@@ -802,7 +802,7 @@ fn a_launched_window_opens_with_a_layout_it_cannot_use() {
         .save_window_view("{\"sidebar_width\":\"wide\"}")
         .unwrap();
     drop(session);
-    let startup = Cagents::load_startup(false, true).unwrap();
+    let startup = Cagents::load_startup(false, true, false).unwrap();
     assert!(startup.window_view.is_none());
     assert!(startup.bootstrap.session.is_some());
     assert!(
@@ -880,7 +880,7 @@ fn an_unread_layout_is_not_replaced_until_a_copy_is_kept() {
     };
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.session = Cagents::load_startup(false, true)
+    app.session = Cagents::load_startup(false, true, false)
         .unwrap()
         .bootstrap
         .session;
@@ -947,7 +947,7 @@ fn a_window_opened_without_its_store_says_why() {
     let Err(refused) = SessionRuntime::open_default().map(drop) else {
         panic!("the fixture store opened");
     };
-    match Cagents::load_startup(false, true) {
+    match Cagents::load_startup(false, true, false) {
         Err(error) => {
             assert_eq!(launched, "1");
             assert!(error.contains(&refused.to_string()), "{error}");

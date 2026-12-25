@@ -791,14 +791,14 @@ impl PatchModel {
     }
 
     /// The selected lines as the beginning of a message about them, which
-    /// come from [`super::quotes::REPORTED`]. Lines of an excerpt are only
+    /// come from [`chat::quotation::REPORTED`]. Lines of an excerpt are only
     /// said to be in the file.
     pub fn quote(&self, state: &ViewState, folder: &Path) -> Option<String> {
         self.selected(state).next()?;
         let reference = self
             .reference(state, folder)
             .unwrap_or_else(|| self.names(folder)[1].display().to_string());
-        let comparison = super::quotes::REPORTED;
+        let comparison = chat::quotation::REPORTED;
         // A line stands for those the patch leaves out, but at either end.
         let rows = self.selected_rows(state);
         let is_gap = |row: &Row| matches!(row, Row::Gap { .. });

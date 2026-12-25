@@ -223,9 +223,7 @@ fn summary(work: &InFlight) -> String {
 /// The message that asks the agent to pick its work up again. It names what
 /// was stopped so the agent can check on each.
 fn continue_prompt(work: &InFlight) -> String {
-    let mut lines = vec![
-        "cagents was updated while you were working, and the update stopped work that was still under way here:".to_owned(),
-    ];
+    let mut lines = vec![crate::chat::RESUME_STOPPED_WORK.to_owned()];
     if work.turn {
         lines.push("- your turn in progress".to_owned());
     }
@@ -270,9 +268,7 @@ fn continue_prompt(work: &InFlight) -> String {
             "- {count} queued messages, some of which you may not have received"
         )),
     }
-    lines.push(
-        "Check what finished and what didn't, then carry on from where you left off.".to_owned(),
-    );
+    lines.push(crate::chat::RESUME_STOPPED_WORK_ENDS.to_owned());
     lines.join("\n")
 }
 

@@ -90,7 +90,7 @@ pub use icon_button::{
     sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
-pub use labelled::labelled;
+pub use labelled::{labelled, spoken};
 pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
@@ -120,7 +120,7 @@ pub use pull_request_state::{
     unpulled_glyph, unpushed_glyph,
 };
 pub use reserved::{reserved, reserving, reserving_width};
-pub use responsive::responsive;
+pub use responsive::{responsive, responsive_reading};
 pub use segmented::{
     Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,
     segmented_track_style,

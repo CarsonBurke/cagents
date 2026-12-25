@@ -1321,13 +1321,9 @@ fn application_close_sequence_visits_every_unresolved_repository_card() {
         card: first,
         remaining: VecDeque::from([second, third]),
         intent: DirtyCloseIntent::Application(window),
-        focused: DirtyCloseControl::Save,
-        restore_card: Some(origin),
     };
     assert_eq!(close.next_unresolved(|card| card == second), Some(second));
-    assert_eq!(close.restore_card, Some(origin));
     assert_eq!(close.next_unresolved(|card| card == third), Some(third));
-    assert_eq!(close.restore_card, Some(origin));
     assert_eq!(close.next_unresolved(|_| true), None);
     assert_eq!(close.intent, DirtyCloseIntent::Application(window));
     let replacement = CardId::new();
@@ -2271,6 +2267,24 @@ impl cosmic::iced::advanced::widget::Operation for FocusableBounds {
     ) {
         if let Some(id) = id {
             self.0.insert(id.to_string(), bounds);
+        }
+    }
+}
+
+/// Finds where the container with this ID is.
+struct RegionBounds(widget::Id, Option<iced::Rectangle>);
+
+impl cosmic::iced::advanced::widget::Operation for RegionBounds {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+
+    fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&self.0) {
+            self.1 = Some(bounds);
         }
     }
 }
@@ -3691,6 +3705,7 @@ fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
     let task = app.reset_settings_keeping(None);
     settle_settings_task(&mut app, task);
     assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    assert!(app.settings_ui.feedback.is_none(), "nothing is being saved");
     app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
@@ -5630,8 +5645,6 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             } else {
                 DirtyCloseIntent::Card(card)
             },
-            focused: DirtyCloseControl::Save,
-            restore_card: Some(card),
         });
 
         let _ = app.update(failure);
@@ -7594,10 +7607,7 @@ fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origi
         assert_eq!(focused.as_ref(), Some(to));
         assert!(captured);
     }
-    let task = app.update(Message::KeyEvent {
-        event: press(keyboard::key::Named::Escape, false),
-        captured: true,
-    });
+    let task = dialog_ui::tests::press(&mut app, reset, press(keyboard::key::Named::Escape, false));
     assert!(!app.settings_ui.reset_confirm);
     assert!(app.core.keyboard_nav());
     assert_eq!(focused(&app, task), Some(widget::Id::new("settings.reset")));
@@ -7628,35 +7638,27 @@ fn dirty_editor_confirmation_starts_on_cancel_and_enter_preserves_edits() {
     );
 }
 
+/// Tab and the arrows step through the question's answers and around its
+/// ends, as they do every other question's.
 #[test]
-fn dirty_dialog_focus_is_stable_trapped_and_save_aware() {
-    let mut focus = DirtyCloseControl::Cancel;
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Discard);
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Save);
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Cancel);
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, true, false, true),
-        DirtyCloseControl::Discard
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, false, true, true),
-        DirtyCloseControl::Cancel
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Cancel, false, false, false),
-        DirtyCloseControl::Save
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Cancel, true, false, false),
-        DirtyCloseControl::Save
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, false, false, false),
-        DirtyCloseControl::Cancel
-    );
+fn dirty_editor_confirmation_steps_through_its_answers() {
+    use dialog_ui::tests::{focus_after_key, key_press, shift_tab};
+    use keyboard::key::Named;
+    let (mut app, card) = editing_repository_app();
+    drop(app.update(Message::CloseCard(card)));
+    let cancel = dirty_close_control_id(card, DirtyCloseControl::Cancel);
+    let save = dirty_close_control_id(card, DirtyCloseControl::Save);
+    for (from, event, to) in [
+        (&cancel, key_press(Named::ArrowLeft), &save),
+        (&save, key_press(Named::ArrowRight), &cancel),
+        (&cancel, shift_tab(), &save),
+        (&save, key_press(Named::Tab), &cancel),
+    ] {
+        let (focused, captured) =
+            focus_after_key(app.dialog().unwrap(), from.clone(), event.clone());
+        assert_eq!(focused.as_ref(), Some(to), "{event:?}");
+        assert!(captured, "{event:?}");
+    }
 }
 
 #[test]
@@ -16540,7 +16542,12 @@ impl<'a> Keyboard<'a> {
 
     /// As [`Self::press`], for any key press.
     pub(super) fn press_key(&mut self, key: KeyPress) {
-        let (messages, heard) = self.deliver_event(key.event());
+        self.press_event(key.event());
+    }
+
+    /// As [`Self::press`], for a press as the window has it.
+    pub(super) fn press_event(&mut self, event: keyboard::Event) {
+        let (messages, heard) = self.deliver_event(event);
         for message in messages.into_iter().chain([heard]) {
             self.update(message);
         }
@@ -16617,6 +16624,28 @@ impl<'a> Keyboard<'a> {
     pub(super) fn click(&mut self, control: &widget::Id) {
         let at = self.center_of(control);
         self.click_at(at);
+    }
+
+    /// Opens the menu of the region `id` with a right click at its start, and
+    /// draws the menu's first frame.
+    pub(super) fn right_click_in(&mut self, id: &widget::Id) {
+        use cosmic::iced::mouse;
+        let mut region = RegionBounds(id.clone(), None);
+        self.window(|ui, renderer| ui.operate(renderer, &mut region));
+        let bounds = region.1.unwrap_or_else(|| panic!("{id} is in the window"));
+        let at = iced::Point::new(bounds.x + 2.0, bounds.center_y());
+        for event in [
+            mouse::Event::CursorMoved { position: at },
+            mouse::Event::ButtonPressed(mouse::Button::Right),
+            mouse::Event::ButtonReleased(mouse::Button::Right),
+        ] {
+            self.point(event, at);
+        }
+        let drawn = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let (messages, _) = self.events(&[drawn], mouse::Cursor::Available(at));
+        for message in messages {
+            self.update(message);
+        }
     }
 
     /// Clicks whatever is at `at`.
@@ -20008,8 +20037,6 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             card,
             remaining: VecDeque::new(),
             intent: DirtyCloseIntent::Card(card),
-            focused: DirtyCloseControl::Save,
-            restore_card: None,
         });
         let task = app.update(if overwrite {
             Message::OverwriteAndCloseRepository(card)
