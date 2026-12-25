@@ -513,7 +513,7 @@ impl Cagents {
                 .workspace
                 .focused()
                 .filter(|list| self.candidates_row_for_keys(*list).is_some());
-            return self.review_candidate(list, project, card, number);
+            return self.review_candidate(list, project, card, number, list.is_some());
         }
         match destination {
             Some(destination) => {
@@ -540,8 +540,13 @@ impl Cagents {
         project: ProjectId,
         card: CardRef,
         number: u64,
+        stay_in_channel: bool,
     ) -> Task<Message> {
-        let opened = self.review_pull_request_from(list, project, number, false);
+        let opened = if stay_in_channel {
+            self.review_pull_request_in_current_strip(list, project, number, false)
+        } else {
+            self.review_pull_request_from(list, project, number, false)
+        };
         // It stays on another whose comment is being sent.
         if let Some(pane) = self.pull_requests_card_for(&card.project, number)
             && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
@@ -583,7 +588,7 @@ impl Cagents {
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }
             Some((project, card, number)) => {
-                return Some(self.review_candidate(None, project, card, number));
+                return Some(self.review_candidate(None, project, card, number, true));
             }
             None if forward && self.candidates_ui.folds_pull_requests() => {
                 "That’s the last pull request in Candidates, but for the older ones folded away."
@@ -861,7 +866,7 @@ impl Cagents {
                     })
                 });
             return match card {
-                Some(card) => self.review_candidate(None, project_id, card, number),
+                Some(card) => self.review_candidate(None, project_id, card, number, false),
                 None => self.review_pull_request(project_id, number, false),
             };
         }
