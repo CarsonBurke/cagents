@@ -143,14 +143,7 @@ impl Service {
         };
         let daemon = PinnedProcess::open(daemon).unwrap();
         assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
-        let _ = self.first.wait();
-        let left = self.processes();
-        assert!(
-            left.iter()
-                .all(|(_, name)| name != "cagentsd" && name != "cagents-keeper"),
-            "still there: {left:?}: {}",
-            self.log()
-        );
+        self.wait_until_none_is_left();
         assert!(!HostLease::is_held_at(&paths.socket).unwrap());
     }
 
@@ -159,6 +152,12 @@ impl Service {
     }
 
     fn assert_stays_away(&mut self) {
+        self.wait_until_none_is_left();
+        assert!(!self.socket().exists());
+        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
+    }
+
+    fn wait_until_none_is_left(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
@@ -174,8 +173,6 @@ impl Service {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!self.socket().exists());
-        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
     }
 }
 
