@@ -10,7 +10,7 @@
 use std::{
     io::{self, BufRead as _, BufReader, Read as _},
     os::unix::process::CommandExt as _,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
