@@ -565,6 +565,7 @@ pub(super) fn file_commands(
         FileCommand::CopyPath
         | FileCommand::CopyRelativePath
         | FileCommand::RevealInFileManager => true,
+        FileCommand::AddToGitignore => false,
     })
 }
 
@@ -648,6 +649,8 @@ pub(super) fn file_context_controls<'a>(
                 delete = Some((label, icon));
                 continue;
             }
+            // The Changes list's alone.
+            FileCommand::AddToGitignore => continue,
         };
         if previous_group.is_some_and(|previous| previous != group) {
             entries.push(widget::menu::Item::Divider);
