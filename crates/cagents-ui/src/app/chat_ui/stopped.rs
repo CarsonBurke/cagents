@@ -764,7 +764,8 @@ impl Runtime {
         }
         let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
-            .primary?;
+            .primary
+            .filter(|(_, press, _)| *press != Press::Close)?;
         if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
             return Some(format!(
                 "Restore the folder this chat ran in, press {label} above, then {then}."

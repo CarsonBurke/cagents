@@ -23361,6 +23361,7 @@ fn a_chat_stopped_before_it_was_recorded_offers_a_new_one() {
         runtime.way_back("send", true).as_deref(),
         Some("Press Start a new chat above, then send.")
     );
+    assert_eq!(runtime.way_back("send", false), None);
     let draft = source.fresh_start().unwrap();
     assert!(draft.is_unstarted());
     assert!(!app.chat_shows_replaced_conversation(card, &source));
