@@ -387,7 +387,7 @@ impl SourceControlModel {
     /// True once a page has been asked for and landed for this binding, and
     /// then for as long as the panel stays bound to this worktree.
     ///
-    /// Expanding `History` is the only thing that ever asks for a page, and the
+    /// Showing `History` is the only thing that ever asks for a page, and the
     /// count is a walk from `HEAD` that a commit invalidates. So a section the
     /// user opened and closed again would lose its count at the next commit and
     /// never get it back - and a closed section's count is the only thing
@@ -430,6 +430,15 @@ impl SourceControlModel {
         self.history_error = None;
         self.history_loading = true;
         self.history_requested = true;
+    }
+
+    /// Forgets a page of history whose answer will no longer be taken, so
+    /// that the view can ask for it again.
+    pub fn abandon_history_page(&mut self) {
+        if self.history_loading {
+            self.history_loading = false;
+            self.history_requested = self.history_loaded;
+        }
     }
 
     /// Marks the panel as re-reading Git. The rows already on screen stay:

@@ -16,24 +16,45 @@ pub fn navigation_url_with_search(input: &str, search_url: &str) -> Result<Url, 
     if input.contains("://") || input.starts_with("file:") || input.starts_with("about:") {
         return Url::parse(input);
     }
+    let spaced = input.chars().any(char::is_whitespace);
+    // `Url` drops the port a scheme implies, so it is looked for as typed.
+    let port = input
+        .split(['/', '?', '#'])
+        .next()
+        .and_then(|authority| authority.rsplit_once(':'))
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
     let candidate = Url::parse(&format!("http://{input}"));
     if let Ok(mut url) = candidate {
         let local = match url.host() {
             Some(url::Host::Domain(host)) => {
-                host == "localhost" || host.ends_with(".localhost") || host.ends_with(".test")
+                host == "localhost"
+                    || [".localhost", ".test", ".local"]
+                        .iter()
+                        .any(|suffix| host.ends_with(suffix))
+                    // A word is a search, but a word with a port is a computer.
+                    || (port && !spaced && !host.contains('.'))
             }
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            // Servers print 0.0.0.0 when they listen on every address, and
+            // 100.64.0.0/10 is what private networks such as Tailscale use.
+            Some(url::Host::Ipv4(ip)) => {
+                ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_link_local()
+                    || matches!(ip.octets(), [100, 64..=127, ..])
+            }
             Some(url::Host::Ipv6(ip)) => {
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+                ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
             }
             None => false,
         };
         if local {
             return Ok(url);
         }
-        if !input.chars().any(char::is_whitespace)
-            && url.host_str().is_some_and(|host| host.contains('.'))
-        {
+        if !spaced && url.host_str().is_some_and(|host| host.contains('.')) {
             let _ = url.set_scheme("https");
             return Ok(url);
         }
@@ -124,7 +145,15 @@ mod tests {
             ("192.168.1.2:3000", "http://192.168.1.2:3000/"),
             ("[::1]:3000", "http://[::1]:3000/"),
             ("app.localhost:5173", "http://app.localhost:5173/"),
+            ("0.0.0.0:3000", "http://0.0.0.0:3000/"),
+            ("[::]:3000", "http://[::]:3000/"),
+            ("100.101.102.103:3000", "http://100.101.102.103:3000/"),
+            ("mac.local:3000", "http://mac.local:3000/"),
+            ("workstation:3000/a?b=2", "http://workstation:3000/a?b=2"),
+            ("workstation:80", "http://workstation/"),
             ("example.com", "https://example.com/"),
+            ("example.com:8443", "https://example.com:8443/"),
+            ("100.128.0.1:3000", "https://100.128.0.1:3000/"),
         ] {
             assert_eq!(navigation_url(input).unwrap().as_str(), expected);
         }
@@ -133,6 +162,14 @@ mod tests {
             Some("q=rust+iced")
         );
         assert_eq!(navigation_url("rust").unwrap().query(), Some("q=rust"));
+        for (input, query) in [
+            ("rust: traits", "q=rust%3A+traits"),
+            ("std::fmt", "q=std%3A%3Afmt"),
+            ("error:3/4 full", "q=error%3A3%2F4+full"),
+            ("what is workstation:3000", "q=what+is+workstation%3A3000"),
+        ] {
+            assert_eq!(navigation_url(input).unwrap().query(), Some(query));
+        }
         assert!(navigation_url("https://bad host/").is_err());
         assert!(navigation_url("").is_err());
         assert_eq!(

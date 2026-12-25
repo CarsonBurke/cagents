@@ -1,6 +1,8 @@
 //! Whether a landed worktree may be cleared together with others. The person
 //! sees a list and not each worktree's plan, so whatever one might miss is
 //! left for a decision about that worktree alone.
+use std::time::Duration;
+
 use super::{Handle, SharedHost, Subject, analysis};
 use crate::{
     repository::{CancellationToken, RepositoryService, ignored_beyond},
@@ -8,7 +10,7 @@ use crate::{
         ACTIVE_WINDOW_MS, ActivitySource, ClearingPlan, Item, PlanClearing, PullRequestState,
         RemovalPlan,
     },
-    worktree_content::Verdict,
+    worktree_content::{Inspection, Verdict},
 };
 
 /// Names listed in one line before "and N more".
@@ -44,23 +46,11 @@ impl Handle {
         let default = repository
             .default_branch_ref(path, cancellation)
             .map_err(|error| error.to_string())?;
-        let stays = loses(&plan, default.as_deref())
+        let stays = self
+            .landing_ref(subject, &plan.inspection, default, cancellation)
+            .map_or_else(Some, |landing| loses(&plan, landing.as_deref()))
             .map(Stays::Lasting)
-            .or_else(|| {
-                let inspection = &plan.inspection;
-                match repository.has_stashed_work(
-                    path,
-                    inspection.branch.as_deref(),
-                    inspection.head.as_deref(),
-                    cancellation,
-                ) {
-                    Ok(false) => None,
-                    Ok(true) => Some(Stays::Lasting(
-                        "it has changes stashed on its branch".to_owned(),
-                    )),
-                    Err(error) => Some(Stays::Lasting(format!("the stash can't be read: {error}"))),
-                }
-            })
+            .or_else(|| stashed(&repository, &plan.inspection, cancellation).map(Stays::Lasting))
             .or_else(|| in_recent_use(&subject.item, now_ms).map(Stays::Passing))
             .or_else(
                 || match repository.disposable_ignored_directories(path, cancellation) {
@@ -85,14 +75,19 @@ impl Handle {
 pub(in crate::host::work) enum Stays {
     /// Something uses it, or may.
     Passing(String),
-    /// Its removal would lose what it holds, or it couldn't be read.
+    /// Something in it changed within the last day, which is over after this.
+    Until(Duration),
+    /// Its removal would lose what it holds, or it couldn't be read or
+    /// removed.
     Lasting(String),
 }
 
 impl std::fmt::Display for Stays {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Passing(reason) | Self::Lasting(reason)) = self;
-        formatter.write_str(reason)
+        formatter.write_str(match self {
+            Self::Passing(reason) | Self::Lasting(reason) => reason,
+            Self::Until(_) => "something in it changed within the last day",
+        })
     }
 }
 
@@ -117,6 +112,38 @@ fn loses(plan: &RemovalPlan, default: Option<&str>) -> Option<String> {
     }
     (inspection.token.is_none() || !inspection.nested.is_empty() || !inspection.filtered.is_empty())
         .then(|| "removal would delete files Git doesn't hold".to_owned())
+}
+
+/// Whether changes made in the inspected worktree wait in the stash, where
+/// nobody might think to look once it is gone.
+fn stashed(
+    repository: &RepositoryService,
+    inspection: &Inspection,
+    cancellation: &CancellationToken,
+) -> Option<String> {
+    let been_at = crate::project_location::git_directories(&inspection.path)
+        .ok_or_else(|| "its Git directory can't be found".to_owned())
+        .and_then(|git| analysis::been_at(&git.private));
+    let mut been_at = match been_at {
+        Ok(been_at) => been_at,
+        Err(error) => return Some(format!("the commits it was at can't be read: {error}")),
+    };
+    been_at.extend(
+        inspection
+            .head
+            .as_ref()
+            .map(|head| head.clone().into_bytes()),
+    );
+    match repository.has_stashed_work(
+        &inspection.path,
+        inspection.branch.as_deref(),
+        &been_at,
+        cancellation,
+    ) {
+        Ok(false) => None,
+        Ok(true) => Some("it has changes stashed on its branch".to_owned()),
+        Err(error) => Some(format!("the stash can't be read: {error}")),
+    }
 }
 
 /// Work goes on in a worktree its agent only reaches from outside, where no

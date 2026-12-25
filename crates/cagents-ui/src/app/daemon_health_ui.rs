@@ -382,17 +382,19 @@ impl Cagents {
             ];
             if !state.stops.as_ref().is_some_and(nothing_runs) {
                 rows.push(notice_detail(format!(
-                    "What their agents are doing stops, with any subagents and commands. {GOES_ON} You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
+                    "What their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
                 )));
+                rows.push(notice_detail(GOES_ON));
             }
             rows.push(notice_detail(forced_stop(&state.health)));
             rows
         } else {
             vec![
                 design::title("Restart the background service?").into(),
-                notice_body(format!(
-                    "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. {GOES_ON} You can resume a chat afterwards if its agent saved it. Files and drafts are kept."
-                )),
+                notice_body(
+                    "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
+                ),
+                notice_detail(GOES_ON),
                 notice_detail(forced_stop(&state.health)),
             ]
         };
@@ -555,9 +557,9 @@ fn nothing_runs(review: &Review) -> bool {
     review.sessions == Some(0) && review.background_subagents == Some(0)
 }
 
-/// What a restart doesn't end for good, unlike stopping the service. Said
-/// while the service doesn't answer, so nothing can be stopped before it.
-const GOES_ON: &str = "Work an agent got from another agent, an automation, your phone or a cagents command usually goes on by itself afterwards; if it shouldn't, stop that agent then.";
+/// What a restart may not end for good, which the dialog says beside what it
+/// stops.
+const GOES_ON: &str = "Agents given a task by another agent, the command line or a phone may go on by themselves afterwards.";
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
 /// daemon also hosts work this window doesn't show, so an unknown count says
@@ -1911,6 +1913,7 @@ mod tests {
         for expected in [
             "Restart the background service on build-host?",
             stops.as_str(),
+            GOES_ON,
         ] {
             assert!(
                 dialog.iter().any(|text| text == expected),

@@ -1189,8 +1189,8 @@ class Rehearsal:
         """Kill the named Codex chat's provider after its first turn, as a crash would.
 
         The daemon then holds a conversation whose provider already stopped with
-        nothing left to carry: its update review says it reopens with a new
-        provider, and the source leaves it out of its checkpoint (#3844).
+        nothing left to carry: its update review says it already stopped, and
+        the source leaves it out of its checkpoint (#3844).
         """
         import signal
         entry = {'state':'ended-provider','name':name,'exit':1}
