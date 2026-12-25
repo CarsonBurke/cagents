@@ -2199,6 +2199,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
             self.chat_ui.unsent_attachments.insert(canonical, unsent);
         }
+        self.carried.move_unread_attachments(alias, canonical);
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2294,6 +2295,7 @@ impl Cagents {
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
+        self.carried.move_unread_attachments(from, to);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));
@@ -3453,8 +3455,10 @@ impl Cagents {
                 }
             })
             .or_else(|| {
-                // An open chat between runtimes holds them for its next one.
-                self.chat_ui
+                // An open chat between runtimes holds them for its next one,
+                // and a restarted quick chat holds them until the box opens.
+                let open_without_runtime = self
+                    .chat_ui
                     .unsent_attachments
                     .iter()
                     .filter(|(_, unsent)| !carries(&unsent.owed()))
@@ -3463,7 +3467,12 @@ impl Cagents {
                             && self.card_state(*card).is_some_and(|state| {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
                             })
-                    })
+                    });
+                let quick_chat_unopened = self
+                    .quick_chat
+                    .unsent_attachments_owed()
+                    .is_some_and(|owed| !carries(&owed));
+                (open_without_runtime || quick_chat_unopened)
                     .then_some(UNCONNECTED_ATTACHMENT_BLOCKER)
             })
     }
