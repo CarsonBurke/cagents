@@ -408,7 +408,7 @@ impl cosmic::Application for Reconnect {
                 self.notice = None;
                 self.cancel = Cancel::of(follow.as_ref());
                 let control = self.cancel.control();
-                Task::stream(run_update(device, follow, control).map(|event| {
+                Task::stream(run_update(device, follow, false, control).map(|event| {
                     cosmic::Action::App(match event {
                         Event::Committed => ReconnectMessage::UpdateCommitted,
                         Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
@@ -509,8 +509,7 @@ impl cosmic::Application for Reconnect {
     fn view(&self) -> Element<'_, ReconnectMessage> {
         let device = self.request.device.as_str();
         let committed = self.committed();
-        // Only a device that answered is known to keep its work running;
-        // nothing runs on one without cagents.
+        // Nothing runs on a device without cagents.
         let mut hosts_work = false;
         let waiting = |title: String| -> Element<'_, ReconnectMessage> {
             widget::row::with_children(vec![
@@ -588,21 +587,27 @@ impl cosmic::Application for Reconnect {
                     need,
                     blocked.as_ref(),
                     status.as_ref(),
-                    (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
+                    (
+                        (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
+                        None,
+                    ),
                     None,
                     (self.cancel.stage(), Some(ReconnectMessage::CancelUpdate)),
                 ));
             }
         }
-        let mut goes_on = Vec::new();
         if hosts_work {
-            goes_on.push(format!("Its terminals and chats keep running on {device}."));
+            // Linux ends them soon after the last sign-out, unless told to let
+            // the account's programs run on.
+            rows.push(
+                design::caption(format!(
+                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+                ))
+                .into(),
+            );
         }
         if self.handed_over() {
-            goes_on.push("This goes on if you close this window.".to_owned());
-        }
-        if !goes_on.is_empty() {
-            rows.push(design::caption(goes_on.join(" ")).into());
+            rows.push(design::caption("This goes on if you close this window.").into());
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
             && let Some(tried) = self.tried_again()

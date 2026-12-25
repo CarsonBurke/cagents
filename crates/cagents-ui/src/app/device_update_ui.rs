@@ -57,6 +57,12 @@ impl Need {
         }
     }
 
+    /// Whether the device updates a running cagents, whose turns it can
+    /// interrupt or wait for.
+    fn finds_turns(&self) -> bool {
+        matches!(self, Self::Update(_) | Self::Behind(_))
+    }
+
     /// Whether this computer's cagents fixes it.
     pub(super) fn sendable(&self) -> bool {
         matches!(self, Self::Install | Self::Update(_) | Self::Behind(_))
@@ -105,6 +111,8 @@ struct Run {
 pub(super) struct Cancel {
     control: Control,
     stage: CancelStage,
+    /// The device waits for its chats before it installs the update.
+    when_idle: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +127,8 @@ pub(super) enum CancelStage {
     Withdrawn,
     /// It was asked to as the device took over.
     TooLate,
+    /// The device has taken over, and waits for its chats first.
+    Waiting,
 }
 
 impl Cancel {
@@ -131,7 +141,12 @@ impl Cancel {
             } else {
                 CancelStage::Offered
             },
+            when_idle: false,
         }
+    }
+
+    fn when_idle(self, when_idle: bool) -> Self {
+        Self { when_idle, ..self }
     }
 
     pub(super) fn control(&self) -> Control {
@@ -152,6 +167,7 @@ impl Cancel {
     /// The CLI says it can't be cancelled any more.
     pub(super) fn withdraw(&mut self) {
         self.stage = match self.stage {
+            CancelStage::Offered | CancelStage::Asked if self.when_idle => CancelStage::Waiting,
             CancelStage::Offered => CancelStage::Withdrawn,
             CancelStage::Asked => CancelStage::TooLate,
             stage => stage,
@@ -255,6 +271,8 @@ pub enum Action {
     /// update, or names the command that does.
     Behind(String, Option<Blocked>),
     Start(String),
+    /// Start it, and have the device let its chats finish their turns first.
+    StartWhenIdle(String),
     Progress(String),
     Cancel,
     /// The update can't be cancelled any more.
@@ -392,6 +410,47 @@ impl Cagents {
             .is_some_and(|subject| !subject.offer)
     }
 
+    fn start_device_update(&mut self, device: String, when_idle: bool) -> Task<Message> {
+        if self.device_update_running().is_some() {
+            return Task::none();
+        }
+        let Some(subject) = self
+            .device_update_subject()
+            .filter(|subject| subject.device == device)
+        else {
+            return Task::none();
+        };
+        if !subject.need.sendable() || subject.blocked.is_some() {
+            return Task::none();
+        }
+        let need = subject.need;
+        if when_idle && !need.finds_turns() {
+            return Task::none();
+        }
+        let follow = self
+            .device_update_ui
+            .run
+            .as_ref()
+            .filter(|run| run.device == device)
+            .and_then(|run| run.status.unsettled().cloned());
+        let cancel = Cancel::of(follow.as_ref()).when_idle(when_idle);
+        let control = cancel.control();
+        self.device_update_ui.run = Some(Run {
+            device: device.clone(),
+            need,
+            status: RunStatus::Running(format!("Checking {device}…")),
+            cancel,
+        });
+        Task::stream(run_update(device, follow, when_idle, control).map(|event| {
+            cosmic::Action::App(Message::DeviceUpdate(match event {
+                Event::Line(line) => Action::Progress(line),
+                Event::Committed => Action::Committed,
+                Event::Cancelled(message) => Action::Cancelled(message),
+                Event::Finished(result) => Action::Finished(result),
+            }))
+        }))
+    }
+
     pub(super) fn update_device_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Offer {
@@ -429,43 +488,8 @@ impl Cagents {
                 release.blocked = blocked;
                 Task::none()
             }
-            Action::Start(device) => {
-                if self.device_update_running().is_some() {
-                    return Task::none();
-                }
-                let Some(subject) = self
-                    .device_update_subject()
-                    .filter(|subject| subject.device == device)
-                else {
-                    return Task::none();
-                };
-                if !subject.need.sendable() || subject.blocked.is_some() {
-                    return Task::none();
-                }
-                let need = subject.need;
-                let follow = self
-                    .device_update_ui
-                    .run
-                    .as_ref()
-                    .filter(|run| run.device == device)
-                    .and_then(|run| run.status.unsettled().cloned());
-                let cancel = Cancel::of(follow.as_ref());
-                let control = cancel.control();
-                self.device_update_ui.run = Some(Run {
-                    device: device.clone(),
-                    need,
-                    status: RunStatus::Running(format!("Checking {device}…")),
-                    cancel,
-                });
-                Task::stream(run_update(device, follow, control).map(|event| {
-                    cosmic::Action::App(Message::DeviceUpdate(match event {
-                        Event::Line(line) => Action::Progress(line),
-                        Event::Committed => Action::Committed,
-                        Event::Cancelled(message) => Action::Cancelled(message),
-                        Event::Finished(result) => Action::Finished(result),
-                    }))
-                }))
-            }
+            Action::Start(device) => self.start_device_update(device, false),
+            Action::StartWhenIdle(device) => self.start_device_update(device, true),
             Action::Progress(line) => {
                 if let Some(Run {
                     status: RunStatus::Running(latest),
@@ -589,13 +613,19 @@ impl Cagents {
         let status = run.map(|run| &run.status);
         let enabled = !self.modal_is_open();
         let running = matches!(status, Some(RunStatus::Running(_)));
+        let startable = enabled && self.device_update_running().is_none();
         Some(strip(
             device,
             &subject.need,
             subject.blocked,
             status,
-            (enabled && self.device_update_running().is_none())
-                .then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
+            (
+                startable.then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
+                subject.need.finds_turns().then(|| {
+                    startable
+                        .then(|| Message::DeviceUpdate(Action::StartWhenIdle(device.to_owned())))
+                }),
+            ),
             ((subject.offer || matches!(subject.need, Need::Behind(_))) && !running)
                 .then_some(enabled.then_some(Message::DeviceUpdate(Action::Dismiss))),
             (
@@ -607,17 +637,18 @@ impl Cagents {
 }
 
 /// Says which side is older, or that `device` has no cagents, and offers to
-/// send this computer's there: `start` begins it, and `dismiss`, when given,
-/// adds a close button (enabled when it holds a message). `status` follows
-/// the update once it has started, and `cancel` cancels it for as long as the
-/// stage beside it says it can be. A window's strip and the screen a device
-/// window shows when it cannot reopen both show this.
+/// send this computer's there: `start` begins it, beside `when_idle`, when
+/// given, which begins one that waits for the device's chats. `dismiss`, when
+/// given, adds a close button. (Both are enabled when they hold a message.)
+/// `status` follows the update once it has started, and `cancel` cancels it
+/// for as long as the stage beside it says it can be. A window's strip and the
+/// screen a device window shows when it cannot reopen both show this.
 pub(super) fn strip<'a, M: Clone + 'static>(
     device: &str,
     need: &Need,
     blocked: Option<&Blocked>,
     status: Option<&RunStatus>,
-    start: Option<M>,
+    (start, when_idle): (Option<M>, Option<Option<M>>),
     dismiss: Option<Option<M>>,
     (cancelling, cancel): (CancelStage, Option<M>),
 ) -> Element<'a, M> {
@@ -683,7 +714,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 crate::version()
             ),
             Some(
-                "It works as it is, but may lack what this version adds. Updating keeps its terminals running; turns in progress are interrupted and then resume."
+                "It works as it is, but may lack what this version adds. Updating keeps its terminals running."
                     .to_owned(),
             ),
         ),
@@ -705,6 +736,14 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         (None, Some(blocked)) if need.sendable() => {
             (Some(blocked.reason.clone()), blocked.command.clone())
         }
+        (None, None) if when_idle.is_some() => (
+            detail.map(|detail| {
+                format!(
+                    "{detail} Updating now interrupts turns in progress, which then resume. Updating when idle waits up to 2 hours for them to finish and holds new messages until then; it can’t be cancelled from here."
+                )
+            }),
+            None,
+        ),
         _ => (detail, None),
     };
     let mut text = vec![design::heading(heading).into()];
@@ -739,6 +778,13 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 ))
                 .into(),
             ),
+            // What it says meanwhile names the chats.
+            CancelStage::Waiting => text.push(
+                design::caption(format!(
+                    "{device} installs it once its chats finish their turns. It waits up to 2 hours, even if this window closes, and then stops without installing anything. With this window closed, it also stops if a change there needs a new answer. It can’t be cancelled from here."
+                ))
+                .into(),
+            ),
             CancelStage::Watching | CancelStage::Offered | CancelStage::Asked => {}
         }
     }
@@ -763,10 +809,24 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         };
         let unsettled = status.and_then(RunStatus::unsettled).is_some();
         let failed = matches!(status, Some(RunStatus::Failed { .. }));
+        // Trying again is the same choice; only what is under way has none.
+        let when_idle = when_idle.filter(|_| !running && !unsettled);
+        let chooses = when_idle.is_some();
+        if let Some(when_idle) = when_idle {
+            row = row.push(
+                crate::ui_controls::button::secondary("Update when idle")
+                    .id(widget::Id::new("device-update.when-idle"))
+                    .name(format!(
+                        "Update {device} to this computer's cagents once its chats finish their turns"
+                    ))
+                    .on_press_maybe(when_idle),
+            );
+        }
         row = row.push(
             crate::ui_controls::button::primary(offered)
                 .instead("Check again", unsettled)
-                .instead("Try again", failed)
+                .instead("Update now", chooses)
+                .instead("Try again", failed && !chooses)
                 .instead(busy, running)
                 .name(if unsettled {
                     format!("Check how the update of {device} ended")
@@ -871,18 +931,19 @@ pub(super) enum Event {
 const REPORT_LINES: usize = 12;
 
 /// Runs the CLI's update, streaming its progress lines, then its result. With
-/// `follow` it starts none, and finds out how that one ends. `control` can
-/// cancel it.
+/// `follow` it starts none, and finds out how that one ends. With `when_idle`
+/// the device lets its chats finish their turns first. `control` can cancel it.
 pub(super) fn run_update(
     device: String,
     follow: Option<Unsettled>,
+    when_idle: bool,
     control: Control,
 ) -> impl iced::futures::Stream<Item = Event> {
     let (sender, receiver) = async_channel::bounded(8);
     let spawned = std::thread::Builder::new()
         .name("device-update".into())
         .spawn(move || {
-            let ended = update_device(&device, follow.as_ref(), &control, &sender);
+            let ended = update_device(&device, follow.as_ref(), when_idle, &control, &sender);
             let _ =
                 sender.send_blocking(ended.unwrap_or_else(|failure| Event::Finished(Err(failure))));
         });
@@ -898,9 +959,14 @@ pub(super) fn run_update(
 
 /// The CLI's arguments for updating `device`, or for finding out how the
 /// update to `follow` ends.
-fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&'a str> {
+fn update_arguments<'a>(
+    device: &'a str,
+    follow: Option<&'a Unsettled>,
+    when_idle: bool,
+) -> Vec<&'a str> {
     let mut arguments = vec!["--json", "device", "update", device, "--controlled"];
     match follow {
+        None if when_idle => arguments.extend(["--yes", "--wait-for-idle"]),
         None => arguments.push("--yes"),
         Some(Unsettled { before, .. }) => {
             arguments.push("--follow");
@@ -915,6 +981,7 @@ fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&
 fn update_device(
     device: &str,
     follow: Option<&Unsettled>,
+    when_idle: bool,
     control: &Control,
     sender: &async_channel::Sender<Event>,
 ) -> Result<Event, Failure> {
@@ -928,7 +995,7 @@ fn update_device(
         .beside_current()
         .map_err(|error| failure(error.to_string()))?;
     let mut child = crate::descriptor_limit::companion(executable)
-        .args(update_arguments(device, follow))
+        .args(update_arguments(device, follow, when_idle))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1024,6 +1091,19 @@ fn read_progress(
             Some(name) if !list.is_empty() => {
                 list.push_str(if list.ends_with(':') { " " } else { ", " });
                 list.push_str(name.trim_start());
+                progress(list.clone());
+            }
+            // Said of the chats it names, which stay in view.
+            _ if !list.is_empty()
+                && ["New messages to them ", "It also waits until "]
+                    .iter()
+                    .any(|start| line.starts_with(start)) =>
+            {
+                if !list.ends_with('.') {
+                    list.push('.');
+                }
+                list.push(' ');
+                list.push_str(line);
                 progress(list.clone());
             }
             _ => {

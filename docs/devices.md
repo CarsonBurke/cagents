@@ -237,7 +237,26 @@ stream. Each transport carries eight streams, below sshd's default
 connecting separately. Where SSH cannot share a connection, each stream
 connects separately under your own configuration, as before.
 
-Closing the window leaves the device's jobs running. When the connection is
+Closing the window doesn't stop the device's terminals and agents, but the
+device itself may. A Linux computer stops an account's programs, the background
+service and its terminals and agents included, soon after the account's last
+sign-out: 10 seconds later, unless its `logind.conf` says otherwise. Your
+connection ending counts as one when you aren't signed in there some other way,
+whether you close your last window on the device or this computer goes to sleep
+and the device notices that it is gone. To keep them running, turn lingering on
+once for your account, in a terminal on the device:
+
+```sh
+loginctl enable-linger
+```
+
+If the device refuses, an administrator can run
+`sudo loginctl enable-linger NAME` with your account's name there. Your
+account's programs then go on while you're signed out, and those set to start
+with it start when the computer does. `loginctl show-user "$USER" -p Linger`
+says whether it is on, and `loginctl disable-linger` turns it off again.
+
+When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
@@ -354,6 +373,17 @@ removed, or named when it can't be. A new version that was already unpacked
 stays beside the old one, so the next update needn't send it. Closing the
 window cancels too. Once the device takes over, or a first install starts to
 unpack, the update can't be cancelled, and goes on if you close the window.
+
+Above the workspace the window offers **Update now** and **Update when idle**.
+The second is `--wait-for-idle`: the device installs the update once its chats
+finish their turns, and holds new messages to them until then. It can't be
+cancelled from this computer once the device has taken over. The device does
+the waiting, so it goes on when the window closes or the connection is lost.
+But when something there changes that the update has to ask about again, such as
+another terminal it would stop, and nobody is connected to answer, it ends after
+30 minutes with nothing installed. A chat still working after 2 hours ends the
+update with nothing interrupted and nothing installed. A Mac whose cagents is older than 0.2.7 can't be asked to
+wait.
 
 From the handover on, the device installs the update by itself. If the
 connection is lost then, cagents looks for the device for up to two minutes and

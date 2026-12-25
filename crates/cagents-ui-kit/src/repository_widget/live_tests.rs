@@ -3299,6 +3299,9 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let (card, mut runtime) = reading_change(root, false).await;
+    assert!(
+        runtime.configure_save_recovery(Default::default(), vec![root.canonicalize().unwrap()])
+    );
     runtime.set_auto_save(false);
     let changed = runtime.editor_text().unwrap();
     let task = runtime.working_diff_task(card);
@@ -3317,9 +3320,11 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
     };
     let task = runtime.update(save());
     settle(&mut runtime, task).await;
+    assert_eq!(runtime.save_error(), None);
     refresh(&mut runtime, card).await;
     assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
-    assert!(runtime.shows_diff() && runtime.lost_change());
+    assert!(runtime.shows_diff());
+    assert!(runtime.lost_change());
     assert!(runtime.displayed_diff_state().is_none());
 
     assert!(runtime.steps_history_in_diff(false));
@@ -3330,6 +3335,7 @@ async fn undo_brings_back_a_change_reverted_in_its_diff() {
         if saved {
             let task = runtime.update(save());
             settle(&mut runtime, task).await;
+            assert_eq!(runtime.save_error(), None);
             refresh(&mut runtime, card).await;
             assert_eq!(
                 std::fs::read_to_string(root.join("notes.md")).unwrap(),
