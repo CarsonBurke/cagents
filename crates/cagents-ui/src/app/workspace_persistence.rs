@@ -36,6 +36,7 @@ impl Cagents {
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
             pull_requests: self.dialogs.unsent_pull_requests.clone(),
+            merges: self.merge_pull_request.unsent_messages(),
             answers: self.unsent_answers(),
             chat,
             chat_picture,
@@ -50,6 +51,8 @@ impl Cagents {
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
         self.dialogs.unsent_pull_requests = unsent.pull_requests;
+        self.merge_pull_request
+            .restore_unsent_messages(unsent.merges);
         self.chat_ui.unsent_answers = unsent.answers;
     }
 

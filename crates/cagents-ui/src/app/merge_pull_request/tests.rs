@@ -642,3 +642,164 @@ fn one_already_merged_says_so_rather_than_that_it_failed() {
     assert_eq!(dialog.heading(), "#1 is merged");
     assert!(dialog.confirmed().is_none());
 }
+
+/// The ways out of a dialog that throw nothing away: Escape, its Cancel and a
+/// click outside it.
+const WAYS_OUT: [fn(&mut Cagents); 3] = [
+    |app| {
+        crate::app::tests::Keyboard::new(app).press(keyboard::key::Named::Escape);
+    },
+    |app| crate::app::tests::Keyboard::new(app).click(&close_focus_id()),
+    |app| {
+        crate::app::tests::click_at(app, iced::Point::new(60.0, 600.0));
+    },
+];
+
+fn paste(text: &str) -> Action {
+    Action::Body(text_editor::Action::Edit(text_editor::Edit::Paste(
+        Arc::new(text.to_owned()),
+    )))
+}
+
+fn replace_body(app: &mut Cagents, text: &str) {
+    send(app, Action::Body(text_editor::Action::SelectAll));
+    send(app, paste(text));
+}
+
+/// Asks again about #1, answered with `question`.
+fn ask_again(app: &mut Cagents, question: Question) {
+    drop(app.open_merge_question(asking()));
+    answer_with(app, question);
+}
+
+fn saying(title: &str, body: &str) -> Question {
+    Question {
+        message: Some(MergeMessage {
+            title: title.into(),
+            body: body.into(),
+        }),
+        ..question(Vec::new(), None)
+    }
+}
+
+#[test]
+fn an_edited_message_is_back_however_the_question_was_closed() {
+    for (way, close) in WAYS_OUT.into_iter().enumerate() {
+        let mut app = asked(question(Vec::new(), None));
+        assert!(app.unsent_text().is_empty(), "nothing is written yet");
+        app.navigation_save = None;
+        send(&mut app, Action::Title("Mine (#1)".into()));
+        assert!(app.navigation_save.is_some(), "typing alone saves it");
+        replace_body(&mut app, "Why.\n\nHow.");
+        close(&mut app);
+        assert!(!app.merge_pull_request.is_open(), "way {way}");
+
+        // Also in a window that comes back after a restart.
+        let saved = app.persistent_workspace().unsent_text.clone();
+        let mut restarted = crate::app::tests::context_inspector_test_app(true);
+        restarted.restore_unsent_text(saved.clone());
+        assert_eq!(restarted.unsent_text(), saved);
+        for app in [&mut app, &mut restarted] {
+            ask_again(app, question(Vec::new(), None));
+            let back = dialog(app);
+            assert_eq!(back.title, "Mine (#1)", "way {way}");
+            assert_eq!(back.body.text().trim_end(), "Why.\n\nHow.", "way {way}");
+            assert!(back.earlier.is_none());
+            assert_eq!(back.left_out.len(), 1, "what was left out stays on offer");
+        }
+    }
+}
+
+#[test]
+fn an_edited_message_goes_once_it_merged_and_not_before() {
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Confirm);
+    send(&mut app, Action::Dismiss);
+    let ticket = app.merge_pull_request.under_way[0].ticket;
+    merge_answer(&mut app, ticket, Err("Offline.".into()));
+    ask_again(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).title, "Mine (#1)");
+
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    let mut merged = test_support::pull_request(1);
+    merged.state = RemoteValue("MERGED".into());
+    let merged = Reply::Merged {
+        pull_request: Box::new(merged),
+        read: None,
+    };
+    merge_answer(&mut app, ticket, Ok(merged));
+    assert!(app.persistent_workspace().unsent_text.is_empty());
+    ask_again(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).title, "Keep the cache warm (#1)");
+
+    // Merged on GitHub instead, it has no use either.
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    assert!(!app.unsent_text().is_empty());
+    ask_again(&mut app, question(Vec::new(), Some(Held::Merged)));
+    assert!(app.unsent_text().is_empty());
+}
+
+#[test]
+fn an_edited_message_is_put_back_to_its_own_pull_request_alone() {
+    let mut app = asked(question(Vec::new(), None));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    let other = || Asked {
+        pull_request: PullRequestKey { number: 2, ..key() },
+        shown: None,
+    };
+    let second = || Question {
+        pull_request: test_support::pull_request(2),
+        ..question(Vec::new(), None)
+    };
+    drop(app.open_merge_question(other()));
+    answer_with(&mut app, second());
+    assert_eq!(dialog(&mut app).title, "Keep the cache warm (#1)");
+    send(&mut app, Action::Title("The other (#2)".into()));
+    send(&mut app, Action::Dismiss);
+
+    ask_again(&mut app, question(Vec::new(), None));
+    assert_eq!(dialog(&mut app).title, "Mine (#1)");
+    drop(app.open_merge_question(other()));
+    answer_with(&mut app, second());
+    assert_eq!(dialog(&mut app).title, "The other (#2)");
+}
+
+/// What GitHub changed since shows as it is now, and the edit it takes the
+/// place of is offered rather than lost or put over it.
+#[test]
+fn an_edited_message_never_hides_what_github_says_since() {
+    let mut app = asked(saying("Warm (#1)", "One."));
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    // The part that wasn't edited follows GitHub, and the edit stays.
+    ask_again(&mut app, saying("Warm (#1)", "One.\nTwo."));
+    let shown = dialog(&mut app);
+    assert_eq!(shown.title, "Mine (#1)");
+    assert_eq!(shown.body.text().trim_end(), "One.\nTwo.");
+    assert!(shown.earlier.is_none());
+    send(&mut app, Action::Dismiss);
+
+    ask_again(&mut app, saying("Hot (#1)", "One."));
+    assert_eq!(dialog(&mut app).title, "Hot (#1)");
+    assert_eq!(
+        app.merge_pull_request_focus(),
+        Some(close_focus_id()),
+        "Enter doesn't merge past an edit that isn't in it"
+    );
+    // Typing here and leaving doesn't take the offer away.
+    replace_body(&mut app, "New.");
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, saying("Hot (#1)", "One."));
+    assert_eq!(dialog(&mut app).body.text().trim_end(), "New.");
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(dialog(&mut app).title, "Mine (#1)");
+    assert_eq!(dialog(&mut app).body.text().trim_end(), "One.");
+    // Nor does taking it lose what was typed instead.
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(dialog(&mut app).title, "Hot (#1)");
+    assert_eq!(dialog(&mut app).body.text().trim_end(), "New.");
+}

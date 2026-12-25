@@ -6059,6 +6059,41 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert!(app.unsent_text().is_empty());
 }
 
+/// Escape, Cancel and a click outside all leave what was written for the
+/// next time.
+#[test]
+fn a_pull_request_form_closed_any_way_comes_back_as_it_was() {
+    let ways_out: [fn(&mut Cagents); 3] = [
+        |app| Keyboard::new(app).press(keyboard::key::Named::Escape),
+        |app| drop(app.update(Message::CancelDialog)),
+        |app| {
+            click_at(app, iced::Point::new(60.0, 600.0));
+        },
+    ];
+    for (way, close) in ways_out.into_iter().enumerate() {
+        let mut app = context_inspector_test_app(false);
+        let blank = PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..pull_request_test_dialog()
+        };
+        drop(app.open_pull_request_dialog(blank.clone()));
+        drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+        drop(app.update(Message::PullRequestBodyChanged(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new("Why.\n\nHow.".into()),
+            )),
+        )));
+        let written = app.dialogs.pull_request.clone().unwrap();
+        close(&mut app);
+        assert!(app.dialogs.pull_request.is_none(), "way {way}");
+        drop(app.open_pull_request_dialog(blank));
+        let back = app.dialogs.pull_request.as_ref().unwrap();
+        assert_eq!(back.title, "Fix startup", "way {way}");
+        assert_eq!(back.body, written.body, "way {way}");
+    }
+}
+
 #[test]
 fn pull_request_remote_failure_restores_hidden_draft_for_retry() {
     for result in pull_request_failures() {

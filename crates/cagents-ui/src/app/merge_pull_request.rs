@@ -11,6 +11,8 @@ use crate::github::{
 use iced::widget::text_editor;
 use request_failure::{Activity, Failure};
 
+mod unsent;
+
 #[derive(Default)]
 pub(super) struct State {
     dialog: Option<Dialog>,
@@ -18,6 +20,8 @@ pub(super) struct State {
     /// of a merge whose answer was lost. Asked about again, one comes back as
     /// it was, so that no second merge is sent before the first is answered.
     under_way: Vec<Dialog>,
+    /// The messages edited here and not merged with yet.
+    unsent: Vec<crate::model::UnsentMerge>,
     /// Counts what was asked, so a late answer finds its question or none.
     ticket: u64,
 }
@@ -66,6 +70,11 @@ struct Dialog {
     title: String,
     body: text_editor::Content<cosmic::Renderer>,
     edited: bool,
+    /// What GitHub would have the commit say, which the message started as.
+    suggested: MergeMessage,
+    /// The person's edit from before GitHub changed what it would have the
+    /// commit say, for them to use or leave.
+    earlier: Option<MergeMessage>,
     /// The lines crediting an AI that `body` goes without.
     left_out: Vec<String>,
     /// Merge despite what stands against it.
@@ -111,6 +120,8 @@ pub enum Action {
     Title(String),
     Body(text_editor::Action),
     PutBack,
+    /// Use the edit made before GitHub changed the message.
+    UseEarlier,
     Anyway(bool),
     AskAgain,
     Confirm,
@@ -141,6 +152,8 @@ impl Dialog {
             title: String::new(),
             body: text_editor::Content::new(),
             edited: false,
+            suggested: MergeMessage::default(),
+            earlier: None,
             left_out: Vec::new(),
             anyway: false,
             failure: None,
@@ -156,19 +169,26 @@ impl Dialog {
 
     /// Takes what GitHub says now. An edited message stays, while the merge
     /// still makes a commit of the same kind, and so does the choice to merge
-    /// anyway, unless something else stands against it by now.
-    fn take(&mut self, question: Question) {
+    /// anyway, unless something else stands against it by now. Otherwise what
+    /// was `kept` of the person's is put back into the message GitHub gives.
+    fn take(&mut self, question: Question, kept: &[crate::model::UnsentMerge]) {
         let earlier = self.question.as_ref().map(|earlier| &earlier.standing);
         let method = question.standing.methods.first();
         let keeps = self.edited && earlier.is_none_or(|earlier| earlier.methods.first() == method);
-        if !keeps && let Some(message) = &question.message {
-            self.title.clone_from(&message.title);
-            self.body = text_editor::Content::with_text(&message.body);
-            self.left_out.clone_from(&question.left_out);
-            self.edited = false;
-        }
         self.anyway &= earlier
             .is_some_and(|earlier| unseen(&question.standing.against, &earlier.against).is_empty());
+        if !keeps && let Some(message) = &question.message {
+            let (shown, earlier) = (kept.iter())
+                .find(|kept| unsent::is_same(&kept.pull_request, &self.key))
+                .map_or_else(
+                    || (message.clone(), None),
+                    |kept| unsent::put_back_into(kept, message),
+                );
+            self.edited = shown != *message;
+            self.suggested.clone_from(message);
+            self.earlier = earlier;
+            self.show(shown, &question.left_out);
+        }
         // Any later commit is new to the person from here on.
         (self.shown).get_or_insert_with(|| question.standing.head.clone());
         if question.standing.held == Some(Held::Merged) {
@@ -176,6 +196,17 @@ impl Dialog {
             self.failure = None;
         }
         self.question = Some(question);
+    }
+
+    /// Shows `message` to edit, offering those of `left_out` it goes without.
+    fn show(&mut self, message: MergeMessage, left_out: &[String]) {
+        self.left_out = left_out
+            .iter()
+            .filter(|line| !message.body.lines().any(|has| has.trim() == line.trim()))
+            .cloned()
+            .collect();
+        self.body = text_editor::Content::with_text(&message.body);
+        self.title = message.title;
     }
 
     fn held(&self) -> Option<&Held> {
@@ -205,6 +236,7 @@ impl Dialog {
     /// person should look at first.
     fn ready(&self) -> bool {
         !self.second_look
+            && self.earlier.is_none()
             && self.confirmed().is_some()
             && (self.question.as_ref()).is_some_and(|question| question.standing.against.is_empty())
     }
@@ -403,14 +435,23 @@ impl Cagents {
                 Task::batch([self.ask_about_merge(), self.focus_merge_question()])
             }
             Action::Confirm => self.merge_confirmed(),
-            Action::Title(_) | Action::Body(_) | Action::PutBack | Action::Anyway(_) => {
+            Action::Title(_)
+            | Action::Body(_)
+            | Action::PutBack
+            | Action::UseEarlier
+            | Action::Anyway(_) => {
+                let state = &mut self.merge_pull_request;
                 // What a merge under way was confirmed with stays as it is.
-                if let Some(dialog) = &mut self.merge_pull_request.dialog
-                    && dialog.doing != Doing::Merging
-                {
-                    dialog.edit(action);
+                let Some(dialog) =
+                    (state.dialog.as_mut()).filter(|dialog| dialog.doing != Doing::Merging)
+                else {
+                    return Task::none();
+                };
+                if !dialog.edit(action) {
+                    return Task::none();
                 }
-                Task::none()
+                state.keep_message();
+                self.save_unsent_text_soon()
             }
         }
     }
@@ -446,7 +487,7 @@ impl Cagents {
         let (found, read) = (question.pull_request.clone(), question.read);
         dialog.doing = Doing::Waiting;
         dialog.unclear = false;
-        dialog.take(question);
+        dialog.take(question, &state.unsent);
         let focus = if dialog.opens_on_merging() {
             dialog.offered = Some(Instant::now());
             dialog_ui::Question::MergePullRequest
@@ -500,6 +541,7 @@ impl Cagents {
         (self.merge_pull_request.under_way).retain(|dialog| dialog.ticket != ticket);
         let (reason, unclear) = match answer {
             Ok(Reply::Merged { pull_request, read }) => {
+                self.merge_pull_request.forget_message(key);
                 let shown = self.say_merged(&pull_request, read);
                 let asked = &mut self.merge_pull_request.dialog;
                 // Asked again meanwhile, it has nothing left to ask.
@@ -618,8 +660,10 @@ impl Cagents {
     ) -> Task<Message> {
         self.observe_pull_requests(|seen| seen.take_listed([(merged, read)]));
         let Ok(key) = PullRequestKey::from_url(merged.url.as_str()) else {
-            return Task::none();
+            return self.save_unsent_text_soon();
         };
+        self.merge_pull_request.forget_message(&key);
+        let saved = self.save_unsent_text_soon();
         let read_again: Vec<_> = self
             .cards
             .iter_mut()
@@ -634,7 +678,7 @@ impl Cagents {
                     .map(cosmic::Action::App)
             })
             .collect();
-        Task::batch(read_again)
+        Task::batch(read_again.into_iter().chain([saved]))
     }
 
     /// Where the open question takes the keyboard: its merge once that is
@@ -655,24 +699,46 @@ impl Cagents {
 }
 
 impl Dialog {
-    fn edit(&mut self, action: Action) {
-        match action {
+    /// Whether `action`, now done, changed what the message says.
+    fn edit(&mut self, action: Action) -> bool {
+        let edits = match action {
             Action::Title(title) => {
                 self.title = title;
-                self.edited = true;
+                true
             }
             Action::Body(action) => {
-                self.edited |= action.is_edit();
+                let edits = action.is_edit();
                 self.body.perform(action);
+                edits
             }
             Action::PutBack => {
                 let lines = std::mem::take(&mut self.left_out);
                 self.body = text_editor::Content::with_text(&put_back(&self.body.text(), &lines));
-                self.edited = true;
+                true
             }
-            Action::Anyway(anyway) => self.anyway = anyway,
-            _ => {}
-        }
+            Action::UseEarlier => {
+                let Some(earlier) = self.earlier.take() else {
+                    return false;
+                };
+                // What was typed instead isn't lost to it either.
+                self.earlier = self.edited.then(|| MergeMessage {
+                    title: self.title.clone(),
+                    body: self.body.text(),
+                });
+                let left_out = (self.question.as_ref())
+                    .map(|question| question.left_out.clone())
+                    .unwrap_or_default();
+                self.show(earlier, &left_out);
+                true
+            }
+            Action::Anyway(anyway) => {
+                self.anyway = anyway;
+                false
+            }
+            _ => false,
+        };
+        self.edited |= edits;
+        edits
     }
 
     fn heading(&self) -> String {
@@ -733,7 +799,7 @@ impl Dialog {
 
     /// What the commit it makes will say, to edit.
     fn message(&self) -> Element<'_, Message> {
-        use crate::ui_controls::{button, field};
+        use crate::ui_controls::field;
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::caption("Commit message").into(),
             field::text("Commit title", &self.title)
@@ -749,27 +815,25 @@ impl Dialog {
                 .on_action(|action| Message::MergePullRequest(Action::Body(action)))
                 .into(),
         ];
+        if self.earlier.is_some() {
+            rows.push(offer(
+                "GitHub now suggests another message than the one you edited.",
+                "Use your edit",
+                "Replaces this title and description".to_owned(),
+                Action::UseEarlier,
+            ));
+        }
         if !self.left_out.is_empty() {
             let lines = match self.left_out.len() {
                 1 => "Left out a line crediting an AI.".to_owned(),
                 count => format!("Left out {count} lines crediting an AI."),
             };
-            rows.push(
-                widget::row::with_children(vec![
-                    widget::container(notice_detail(lines))
-                        .width(Length::Fill)
-                        .class(cosmic::theme::Container::custom(|_| Default::default()))
-                        .into(),
-                    button::quiet("Put back")
-                        .compact()
-                        .description(self.left_out.join("\n"))
-                        .on_press(Message::MergePullRequest(Action::PutBack))
-                        .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-            );
+            rows.push(offer(
+                lines,
+                "Put back",
+                self.left_out.join("\n"),
+                Action::PutBack,
+            ));
         }
         widget::column::with_children(rows)
             .spacing(space::XS)
@@ -852,6 +916,29 @@ impl Dialog {
             500.0,
         )
     }
+}
+
+/// Something the commit message goes without, and the button that puts it in.
+fn offer<'a>(
+    about: impl Into<String>,
+    label: &'static str,
+    text: String,
+    action: Action,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        widget::container(notice_detail(about.into()))
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(|_| Default::default()))
+            .into(),
+        crate::ui_controls::button::quiet(label)
+            .compact()
+            .description(text)
+            .on_press(Message::MergePullRequest(action))
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 #[cfg(test)]
