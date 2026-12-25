@@ -66,6 +66,14 @@ pub(in crate::host) struct ChatStream {
     /// Whether its process began the conversation, in a permission mode that
     /// is still to be noted.
     pub(in crate::host) starts_unnoted: bool,
+    /// Whether `changed_for_instance` has already handled a live attention or
+    /// settling activity callback for this stream, so post-adoption
+    /// reconciliation does not duplicate or overwrite it.
+    pub(in crate::host) attention_observed: bool,
+    /// Resident generation at which post-adoption reconciliation recorded a
+    /// `Waiting` notice, so an in-flight live `Waiting` callback for the same
+    /// or an older generation does not duplicate or overwrite it.
+    pub(in crate::host) reconciled_waiting_generation: Option<u64>,
 }
 
 impl ChatStream {
@@ -89,6 +97,8 @@ impl ChatStream {
             provider_end_noted: false,
             mode_known: false,
             starts_unnoted: false,
+            attention_observed: false,
+            reconciled_waiting_generation: None,
         }
     }
 
