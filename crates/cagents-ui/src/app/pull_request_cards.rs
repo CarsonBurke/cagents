@@ -975,7 +975,7 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         let card = open_review(&mut app);
         app.cards.remove(&card);
-        app.status = None;
+        app.notices.clear();
         let answered = |outcome| Message::PullRequestReview {
             card,
             action: Action::ViewedApplied {
@@ -985,12 +985,15 @@ mod tests {
             },
         };
         drop(app.update(answered(ViewedOutcome::Applied)));
-        assert!(app.status.is_none());
+        assert!(app.notices.is_empty());
         let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
         drop(app.update(answered(refused)));
+        let said: Vec<_> = (app.notices.recent())
+            .map(|entry| entry.notice.message.as_str())
+            .collect();
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+            said,
+            ["Pull request #7: Could not mark a.rs as viewed. GitHub refused."]
         );
     }
 
