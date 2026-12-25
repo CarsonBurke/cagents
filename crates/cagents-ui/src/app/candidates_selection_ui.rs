@@ -403,7 +403,7 @@ impl Cagents {
         }
         rows.push(dialog_ui::scrolled_region(members, 240.0));
         let refused = dialog.delete_worktrees
-            && self.worktree_deletion_refused(self.going(dialog).map(|(_, worktree, _)| worktree));
+            && self.worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree));
         if refused {
             rows.push(project_ui::check_again_control(
                 Message::CandidatesSelection(Action::CheckAgain),

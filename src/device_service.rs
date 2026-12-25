@@ -2338,14 +2338,11 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
-/// The open candidates of `project` on the computer this window shows, newest
-/// first.
+/// The open candidates on the computer this window shows, newest first.
 #[cfg(feature = "ui")]
-pub fn request_open_candidates(
-    project: PathBuf,
-) -> Result<Vec<crate::candidates::Candidate>, String> {
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
     editor_client()?
-        .open_candidates(project)
+        .open_candidates()
         .map_err(reader_message)?
         .ok_or_else(|| "cagents' background service is too old to say".into())
 }

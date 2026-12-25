@@ -734,12 +734,8 @@ fn an_open_candidate_keeps_its_worktree_from_the_dismissal_of_another() {
         candidate("Drop the cache", "/repo/feature"),
         candidate("Elsewhere", "/repo/feature-2"),
     ];
-    let judged = |answer, cause: &Cause| {
-        beside_candidates(answer, &subject(), cause, |project| {
-            assert_eq!(project, Path::new("/repo/.git"));
-            Ok(open.to_vec())
-        })
-    };
+    let judged =
+        |answer, cause: &Cause| beside_candidates(answer, &subject(), cause, || Ok(open.to_vec()));
     let [first, second, _] = open.each_ref().map(|candidate| candidate.id);
 
     let (kept, _) = judged(Answer::clean(), &Cause::Dismissal(vec![first]));
@@ -758,19 +754,22 @@ fn an_open_candidate_keeps_its_worktree_from_the_dismissal_of_another() {
     assert!(told.contains("“Use a cache” and 1 more"), "{told}");
     assert!(!told.contains("Dismiss"), "{told}");
 
+    // One filed from a repository inside the worktree is another project's.
+    let nested = Candidate {
+        project: "/repo/.git/modules/sub".into(),
+        ..candidate("Fix the submodule", "/repo/feature/sub")
+    };
+    let inside = || Ok(vec![nested.clone()]);
+    let (kept, _) = beside_candidates(Answer::clean(), &subject(), &both, inside);
+    let refusal = kept.refusal().unwrap();
+    assert!(refusal.contains("“Fix the submodule”"), "{refusal}");
+
     // What already refuses is said as it is.
     let refused = Answer::Refused("It is locked.".into());
     assert_eq!(judged(refused.clone(), &both), (refused, None));
     // What can't be ruled out keeps it from a dismissal alone.
-    let unknown = |cause| {
-        beside_candidates(
-            Answer::clean(),
-            &subject(),
-            cause,
-            |_| Err("offline".into()),
-        )
-        .0
-    };
+    let unknown =
+        |cause| beside_candidates(Answer::clean(), &subject(), cause, || Err("offline".into())).0;
     assert_eq!(unknown(&Cause::Chosen), Answer::clean());
     assert!(matches!(unknown(&both), Answer::Kept(reason) if reason.contains("offline")));
 
@@ -779,15 +778,39 @@ fn an_open_candidate_keeps_its_worktree_from_the_dismissal_of_another() {
     // dismissal failed.
     let consent = Answer::clean().consent(false).unwrap();
     let ensure =
-        |cause, open: Vec<Candidate>| ensure_unshared(&subject(), &consent, cause, |_| Ok(open));
+        |cause, open: Vec<Candidate>| ensure_unshared(&subject(), &consent, cause, || Ok(open));
     assert_eq!(ensure(&both, vec![open[2].clone()]), Ok(()));
     let failure = ensure(&both, vec![open[1].clone()]).unwrap_err();
     assert!(
         failure.reason.contains("“Drop the cache” is still open"),
         "{failure:?}"
     );
+    let failure = ensure(&both, vec![nested.clone()]).unwrap_err();
+    assert!(
+        failure.reason.contains("“Fix the submodule”"),
+        "{failure:?}"
+    );
+    // A disk that went away since the dismissal may come back.
+    let missing = Consent::Review {
+        review: Arc::new(Review {
+            content: Content::Missing {
+                branch: None,
+                token: "token".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions: Vec::new(),
+        }),
+        delete_branch: false,
+    };
+    let used = Candidate {
+        worktree: subject().path,
+        ..open[1].clone()
+    };
+    let failure = ensure_unshared(&subject(), &missing, &both, || Ok(vec![used])).unwrap_err();
+    assert!(failure.reason.contains("“Drop the cache”"), "{failure:?}");
     assert_eq!(ensure(&Cause::Chosen, open.to_vec()), Ok(()));
     let failure =
-        ensure_unshared(&subject(), &consent, &both, |_| Err("offline".into())).unwrap_err();
+        ensure_unshared(&subject(), &consent, &both, || Err("offline".into())).unwrap_err();
     assert!(failure.reason.contains("offline"), "{failure:?}");
 }

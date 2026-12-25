@@ -127,12 +127,15 @@ pub enum Consent {
 
 impl Consent {
     /// The folder to delete, named as candidates name it where the daemon
-    /// resolved it; `None` if it is gone, and with it what a candidate could
-    /// use.
-    fn folder<'a>(&'a self, subject: &'a Subject) -> Option<&'a Path> {
+    /// resolved it. One that isn't there may be on a disk that comes back.
+    fn folder<'a>(&'a self, subject: &'a Subject) -> &'a Path {
         match self {
-            Self::Review { review, .. } => Some(review.inspection()?.path.as_path()),
-            Self::Device(_) => Some(&subject.path),
+            Self::Review { review, .. } => review
+                .inspection()
+                .map_or(subject.path.as_path(), |inspection| {
+                    inspection.path.as_path()
+                }),
+            Self::Device(_) => &subject.path,
         }
     }
 }
@@ -357,7 +360,7 @@ fn beside_candidates(
     answer: Answer,
     subject: &Subject,
     cause: &Cause,
-    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+    open: impl FnOnce() -> Result<Vec<Candidate>, String>,
 ) -> (Answer, Option<String>) {
     let Some(consent) = answer.consent(false) else {
         return (answer, None);
@@ -386,7 +389,7 @@ fn ensure_unshared(
     subject: &Subject,
     consent: &Consent,
     cause: &Cause,
-    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+    open: impl FnOnce() -> Result<Vec<Candidate>, String>,
 ) -> Result<(), Failure> {
     if *cause == Cause::Chosen {
         return Ok(());
@@ -409,12 +412,10 @@ fn filed_from(
     subject: &Subject,
     consent: &Consent,
     closing: &[CandidateId],
-    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+    open: impl FnOnce() -> Result<Vec<Candidate>, String>,
 ) -> Result<Vec<String>, String> {
-    let Some(folder) = consent.folder(subject) else {
-        return Ok(Vec::new());
-    };
-    Ok(open(subject.repository.clone())?
+    let folder = consent.folder(subject);
+    Ok(open()?
         .into_iter()
         .filter(|candidate| {
             candidate.worktree.starts_with(folder) && !closing.contains(&candidate.id)

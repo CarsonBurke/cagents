@@ -630,7 +630,7 @@ fn remove(
     // it out.
     let open_candidates = daemon
         .client
-        .open_candidates(plan.project.clone())
+        .open_candidates()
         .ok()
         .flatten()
         .map(|open| filed_from(open, &plan.inspection.path));

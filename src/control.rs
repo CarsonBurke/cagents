@@ -3173,14 +3173,15 @@ impl ControlClient {
         )
     }
 
-    /// The open candidates of `project`, newest first; `None` from a peer
-    /// that can't filter its list.
+    /// The open candidates of every project, newest first; `None` from a peer
+    /// that can't filter its list. One filed from a submodule or a repository
+    /// nested in a worktree belongs to a project of its own, so whoever asks
+    /// about a worktree compares paths.
     pub fn open_candidates(
         &mut self,
-        project: PathBuf,
     ) -> Result<Option<Vec<crate::candidates::Candidate>>, ControlError> {
         let filter = crate::candidates::ListFilter {
-            project: Some(project),
+            project: None,
             state: Some(crate::candidates::ListState::Active),
             has_pull_request: None,
         };

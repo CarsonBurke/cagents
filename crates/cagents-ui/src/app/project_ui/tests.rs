@@ -5105,7 +5105,12 @@ fn a_worktree_another_open_candidate_uses_stays_when_its_group_goes() {
     app.project_ui.answer_deletion_check(shared.id, kept);
     app.project_ui
         .answer_deletion_check(own.id, Answer::clean());
-    assert!(app.candidates_selection_dialog().is_some());
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    // The other candidate may be dismissed while this is open.
+    assert!(said.iter().any(|text| text == "Check again"), "{said:?}");
 
     drop(app.update_candidates_selection(Group::Confirm));
     assert!(app.candidates_selection_ui.dialog.is_none());
