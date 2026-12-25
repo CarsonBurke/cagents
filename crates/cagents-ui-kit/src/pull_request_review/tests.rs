@@ -1348,33 +1348,8 @@ fn browser_texts(state: &State) -> Vec<String> {
     element_texts(state.browser(false))
 }
 
-pub(super) fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
-    use cosmic::iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 900.0)),
-    );
-    let mut texts = Texts::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    texts.0
+pub(super) fn element_texts(element: Element<'_, Action>) -> Vec<String> {
+    crate::ui_controls::accessibility_probe::texts(element)
 }
 
 /// A device too old to answer a review tells the pane so, in those

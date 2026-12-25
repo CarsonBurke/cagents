@@ -601,12 +601,14 @@ pub struct Page {
     /// last has answered, so an older answer never replaces a newer one.
     commits_reading: bool,
     commits_stale: bool,
+    /// Why the commits couldn't be read again, while those read before show.
+    commits_error: Option<String>,
     commits_retry: TabRetry,
     comparison: Load<Arc<git::Comparison>>,
     /// As `commits_reading`, for the changes.
     comparison_reading: bool,
     comparison_stale: bool,
-    /// Why newer changes couldn't be read, while the last ones read show.
+    /// As `commits_error`, for the changes.
     comparison_error: Option<String>,
     comparison_retry: TabRetry,
     diffs: HashMap<usize, Arc<RenderedDiff>>,
@@ -664,6 +666,7 @@ impl Page {
             commits: Load::Idle,
             commits_reading: false,
             commits_stale: false,
+            commits_error: None,
             commits_retry: TabRetry::default(),
             comparison: Load::Idle,
             comparison_reading: false,
@@ -878,8 +881,11 @@ impl Page {
                                 .comparison
                                 .ready()
                                 .is_some_and(|comparison| !comparison.is_at(&tips));
+                        // The branch may be back at what is shown.
+                        if !self.commits_reading && !self.commits_stale {
+                            self.commits_error = None;
+                        }
                         if !self.comparison_reading && !self.comparison_stale {
-                            // The branch is back at the changes shown.
                             self.comparison_error = None;
                         }
                         self.load_tab(local, false)
@@ -892,10 +898,19 @@ impl Page {
                     }
                 }
             }
+            Action::Commits(Err(error)) if self.commits.ready().is_some() => {
+                // What is shown stays, and the commits are read again.
+                self.commits_reading = false;
+                self.commits_stale = true;
+                self.commits_error = Some(error);
+                self.commits_retry.record_failure(std::time::Instant::now());
+                self.load_tab(local, false)
+            }
             Action::Commits(result) => {
                 self.commits_reading = false;
                 self.commits = match result {
                     Ok(log) => {
+                        self.commits_error = None;
                         self.commits_retry.reset();
                         for commit in &log.commits {
                             self.subjects.insert(commit.oid.clone(), commit.clone());
@@ -916,7 +931,6 @@ impl Page {
             Action::Compared(Ok(next)) if self.shows_same(&next) => {
                 // The changes stay as they are, folds, diffs and scroll.
                 self.comparison_reading = false;
-                self.comparison_stale = false;
                 self.comparison_error = None;
                 self.comparison_retry.reset();
                 self.load_tab(local, false)
@@ -1158,16 +1172,15 @@ impl Page {
                 let path = comparison.files[file].path.as_path().to_path_buf();
                 let commit = comparison.head.clone();
                 // Pressing the line again goes on with what is written there.
-                if !self
-                    .editing
-                    .as_ref()
-                    .is_some_and(|editing| editing.file == path && editing.line == line)
-                {
+                // A comment on another commit's line of that number stays as
+                // it is: this line may say something else.
+                if !self.editing.as_ref().is_some_and(|editing| {
+                    editing.file == path && editing.line == line && editing.commit == commit
+                }) {
                     self.keep_comment();
-                    let replaces = self
-                        .drafts
-                        .iter()
-                        .position(|draft| draft.file == path && draft.line == line);
+                    let replaces = self.drafts.iter().position(|draft| {
+                        draft.file == path && draft.line == line && draft.commit == commit
+                    });
                     let text =
                         replaces.map_or_else(String::new, |index| self.drafts[index].text.clone());
                     self.editing = Some(Editing {
@@ -1463,6 +1476,16 @@ impl Page {
         {
             self.destination = None;
         }
+        // What was read against another base is out of date, whether or not
+        // the tips against this one can be read.
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|known| known.base_branch != candidate.base_branch)
+        {
+            self.commits_stale = true;
+            self.comparison_stale = true;
+        }
         self.candidate = Some(candidate);
     }
 
@@ -1560,11 +1583,11 @@ impl Page {
             PageTab::Conversation => return Vec::new(),
             PageTab::Commits => {
                 let due = match &self.commits {
-                    Load::Idle => true,
-                    Load::Failed(_) => eager || self.commits_retry.ready(now),
-                    Load::Loading | Load::Ready(_) => false,
+                    Load::Idle | Load::Failed(_) => true,
+                    Load::Loading => false,
+                    Load::Ready(_) => self.commits_stale,
                 };
-                if (due || self.commits_stale) && !self.commits_reading {
+                if due && !self.commits_reading && (eager || self.commits_retry.ready(now)) {
                     self.commits_reading = true;
                     self.commits_stale = false;
                     if eager {

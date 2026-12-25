@@ -132,12 +132,17 @@ fn drafts(page: &Page) -> Vec<(&str, u32, &str)> {
 /// Answers a read of the page the daemon had something new for, and says what
 /// the page then reads.
 fn reread(page: &mut Page, events: Vec<Event>) -> Vec<Effect> {
+    reread_as(page, candidate(1, "Fix", 100), events)
+}
+
+/// As [`reread`], where the candidate is now `candidate`.
+fn reread_as(page: &mut Page, candidate: Candidate, events: Vec<Event>) -> Vec<Effect> {
     let effects = page.refresh();
     let [Effect::Show { ticket, .. }] = effects[..] else {
         panic!("{effects:?}");
     };
     let shown = Shown {
-        candidate: candidate(1, "Fix", 100),
+        candidate,
         timeline: TimelinePage {
             events,
             earlier: None,
@@ -427,28 +432,192 @@ fn comments_still_list_when_there_are_no_changes_to_show() {
     }
 }
 
+/// What `look` finds in the page as it is drawn.
+fn drawn<T>(page: &Page, look: impl FnOnce(cosmic::Element<'_, Action>) -> T) -> T {
+    let facts = crate::candidates_ui::Facts::default();
+    let healthy = crate::daemon_health::State::Responsive;
+    look(page.view(view::Context {
+        facts: &facts,
+        unusable: &[],
+        modal_open: false,
+        now_ms: 1_000,
+        local: true,
+        daemon_health: &healthy,
+        steward: None,
+    }))
+}
+
+fn offers(page: &Page, name: &str) -> bool {
+    drawn(page, |element| {
+        crate::ui_controls::accessibility_probe::control_bounds(element, 900.0)
+    })
+    .iter()
+    .any(|(control, _)| control == name)
+}
+
+fn says(page: &Page, what: &str) -> bool {
+    drawn(page, crate::ui_controls::accessibility_probe::texts)
+        .iter()
+        .any(|text| text.contains(what))
+}
+
+const FROM_BEFORE: &str = "From before the branch or its base moved.";
+
+/// The one commit of a branch at the commit `head` repeats.
+fn log(head: &str, subject: &str) -> git::Log {
+    git::Log {
+        tips: tips(head),
+        commits: vec![git::Commit {
+            oid: head.repeat(40),
+            subject: subject.into(),
+            author: "Ada".into(),
+            at_ms: 0,
+        }],
+    }
+}
+
+fn reads_commits(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Commits(_)))
+}
+
+/// Has `page` show the commit `a` on its Commits tab.
+fn show_commits(page: &mut Page) {
+    assert!(reads_commits(
+        &page.update(Action::Tab(PageTab::Commits), true)
+    ));
+    page.update(Action::Commits(Ok(log("a", "Add a button"))), true);
+}
+
+/// As the changes do: see [`changes_shown_stay_when_newer_ones_cannot_be_read`].
+#[test]
+fn commits_shown_stay_when_they_cannot_be_read_again() {
+    let failed = || Action::Commits(Err("Git was stopped".into()));
+    let mut page = page_showing(&["src/lib.rs"]);
+    show_commits(&mut page);
+    assert!(says(&page, "Add a button"));
+    assert!(offers(&page, "The commits its base does not have: 1"));
+    assert!(!offers(&page, "Try again"));
+
+    assert!(reads_commits(&moved_to(&mut page, "b")));
+    assert!(!reads_commits(&page.update(failed(), true)), "not at once");
+    assert!(says(&page, "Add a button"));
+    assert!(says(&page, FROM_BEFORE));
+    assert!(says(&page, "Git was stopped"));
+    assert!(offers(&page, "Try again"));
+    // Nor are they counted as what the branch has.
+    assert!(offers(&page, "The commits its base does not have"));
+    // Nor read each time the daemon has something new.
+    assert!(!reads_commits(&moved_to(&mut page, "b")));
+
+    assert!(reads_commits(&page.update(Action::RetryRead, true)));
+    page.update(failed(), true);
+    page.age(crate::live_read::retry_wait(1));
+    assert!(reads_commits(&page.load_tab(true, false)));
+    page.update(Action::Commits(Ok(log("b", "Remove a button"))), true);
+    assert!(says(&page, "Remove a button"));
+    assert!(!says(&page, FROM_BEFORE));
+
+    // The branch going back to what is shown leaves nothing else to read.
+    assert!(reads_commits(&moved_to(&mut page, "c")));
+    page.update(failed(), true);
+    moved_to(&mut page, "b");
+    assert!(!says(&page, FROM_BEFORE));
+}
+
+/// What is shown can be of commits the branch no longer has.
+#[test]
+fn what_stays_after_a_branch_was_set_back_says_it_is_from_before() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    show_commits(&mut page);
+    // An older commit, which the timeline has no event for.
+    assert!(reads_commits(&moved_to(&mut page, "0")));
+    page.update(Action::Commits(Err("Git was stopped".into())), true);
+    assert!(says(&page, "Add a button"));
+    assert!(says(&page, FROM_BEFORE));
+
+    assert!(reads_changes(
+        &page.update(Action::Tab(PageTab::Files), true)
+    ));
+    page.update(Action::Compared(Err("Git was stopped".into())), true);
+    assert!(offers(&page, "Collapse src/lib.rs"));
+    assert!(says(&page, FROM_BEFORE));
+
+    // So do changes that stay for the comment being written on them.
+    page.update(Action::Comment(0, 2), true);
+    assert!(page.changes_wait());
+    assert!(says(&page, FROM_BEFORE));
+}
+
+/// Where the new base can't be found, neither can the tips against it, which
+/// would have told that what is shown is out of date.
+#[test]
+fn what_was_read_against_another_base_says_it_is_from_before() {
+    let onto = |base: &str| Candidate {
+        base_branch: base.into(),
+        ..candidate(1, "Fix", 100)
+    };
+    let mut page = page_showing(&["src/lib.rs"]);
+    show_commits(&mut page);
+    let effects = reread_as(&mut page, onto("refs/heads/next"), Vec::new());
+    assert!(reads_commits(&effects), "{effects:?}");
+    page.update(Action::Commits(Err("next is gone".into())), true);
+    page.update(Action::Tips(Err("next is gone".into())), true);
+    assert!(says(&page, "Add a button"));
+    assert!(says(&page, FROM_BEFORE));
+
+    assert!(reads_changes(
+        &page.update(Action::Tab(PageTab::Files), true)
+    ));
+    page.update(Action::Compared(Err("next is gone".into())), true);
+    assert!(offers(&page, "Collapse src/lib.rs"));
+    assert!(says(&page, FROM_BEFORE));
+
+    // An answer to a read begun against the last base isn't the news.
+    assert!(reads_changes(&page.update(Action::RetryRead, true)));
+    let effects = reread_as(&mut page, onto("refs/heads/later"), Vec::new());
+    assert!(!reads_changes(&effects), "{effects:?}");
+    assert!(reads_changes(&page.update(
+        Action::Compared(Ok(compared("a", &["src/lib.rs"]))),
+        true
+    )));
+}
+
+/// A comment is about the commit it was written on, whatever the branch has by
+/// then, and one on the same line of another commit is another comment.
+#[test]
+fn a_comment_on_changes_from_before_is_sent_about_their_commit() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    moved_to(&mut page, "b");
+    page.update(Action::Compared(Err("Git was stopped".into())), true);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    page.update(Action::SaveDraft, true);
+
+    show(&mut page, compared("b", &["src/lib.rs"]));
+    // Pressed while the older comment is open again, too.
+    page.update(Action::EditDraft(0), true);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Split this");
+    page.update(Action::SaveDraft, true);
+
+    page.update(Action::SendReview, true);
+    let sent = page.sending().expect("the review is on its way");
+    let Feedback::Review(comments) = &sent.feedback else {
+        panic!("{sent:?}");
+    };
+    let sent: Vec<(&str, u32, &str)> = comments
+        .iter()
+        .map(|comment| (&comment.commit[..1], comment.line, comment.text.as_str()))
+        .collect();
+    assert_eq!(sent, [("a", 2, "Rename this"), ("b", 2, "Split this")]);
+}
+
 /// The changes read last stay to be reviewed when newer ones can't be read,
 /// and those are read again when asked, or in time.
 #[test]
 fn changes_shown_stay_when_newer_ones_cannot_be_read() {
-    let controls = |page: &Page| -> Vec<String> {
-        let facts = crate::candidates_ui::Facts::default();
-        let healthy = crate::daemon_health::State::Responsive;
-        let context = view::Context {
-            facts: &facts,
-            unusable: &[],
-            modal_open: false,
-            now_ms: 1_000,
-            local: true,
-            daemon_health: &healthy,
-            steward: None,
-        };
-        crate::ui_controls::accessibility_probe::control_bounds(page.view(context), 900.0)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()
-    };
-    let offers = |page: &Page, name: &str| controls(page).iter().any(|control| control == name);
     let failed = || Action::Compared(Err("Git was stopped".into()));
 
     let mut page = page_showing(&["src/lib.rs"]);

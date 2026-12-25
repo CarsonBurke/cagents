@@ -127,6 +127,33 @@ pub fn focusable_bounds<Message>(
     controls.found
 }
 
+/// Every text `element` draws, in order.
+pub fn texts<Message>(mut element: Element<'_, Message>) -> Vec<String> {
+    use cosmic::iced::advanced::widget::Operation;
+    #[derive(Default)]
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&cosmic::widget::Id>, _: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 900.0)),
+    );
+    let mut texts = Texts::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
 /// Each named control in `element`'s accessibility tree, laid out `width`
 /// wide, with the bounds it reports: every node but text, images and groups.
 pub fn control_bounds<Message>(

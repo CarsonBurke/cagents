@@ -38,6 +38,10 @@ const SEND_CHORD: &str = if cfg!(target_os = "macos") {
     "Ctrl+Enter"
 };
 
+/// Leads what is said of commits or changes kept from an earlier read. That can
+/// be newer than what the branch has now, once it was set back.
+const FROM_BEFORE: &str = "From before the branch or its base moved.";
+
 /// What the page needs of the window to draw.
 #[derive(Clone, Copy)]
 pub(in crate::candidates_ui) struct Context<'a> {
@@ -487,10 +491,16 @@ impl Page {
 
     fn tabs<'a>(&'a self, context: Context<'a>) -> Element<'a, Action> {
         let events = self.events.len();
-        let commits = self.commits.ready().map(|log| log.commits.len());
+        // What is from before the branch moved isn't counted as what it has.
+        let commits = self
+            .commits
+            .ready()
+            .filter(|_| self.commits_error.is_none())
+            .map(|log| log.commits.len());
         let files = self
             .comparison
             .ready()
+            .filter(|_| self.comparison_error.is_none())
             .map(|comparison| comparison.files.len() + comparison.omitted);
         let tab =
             |tab: PageTab, label: &'static str, description: &'static str, count: Option<usize>| {
@@ -1162,6 +1172,29 @@ impl Page {
         (anchor.into(), content)
     }
 
+    /// Says `what` couldn't be read and why, and offers to read it again
+    /// unless that is under way.
+    fn unread<'a>(
+        &self,
+        what: &str,
+        error: &str,
+        reading: bool,
+        context: Context<'_>,
+    ) -> Vec<Element<'a, Action>> {
+        vec![
+            design::caption(format!("{what}: {}", design::failure_cause(error)))
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .into(),
+            crate::ui_controls::button::secondary("Try again")
+                .on_press_maybe(
+                    (!reading)
+                        .then_some(Action::RetryRead)
+                        .and_then(|action| self.gated(context, action)),
+                )
+                .into(),
+        ]
+    }
+
     /// The commits its base does not have, newest first.
     fn commits_view<'a>(
         &'a self,
@@ -1185,7 +1218,7 @@ impl Page {
             }
             Load::Ready(log) => &log.commits,
         };
-        if commits.is_empty() {
+        if commits.is_empty() && self.commits_error.is_none() {
             return placeholder("No commits yet")
                 .icon(Icon::Commit.handle())
                 .detail(format!(
@@ -1243,7 +1276,29 @@ impl Page {
                 git::MAX_COMMITS
             )));
         }
-        crate::interaction::overflow_fade_y(
+        // The list keeps its place among these, and so its scroll, when the
+        // notice comes or goes.
+        let notice: Element<'a, Action> = match &self.commits_error {
+            Some(error) => widget::column::with_children(vec![
+                widget::container(
+                    widget::row::with_children(self.unread(
+                        &format!("{FROM_BEFORE} The current commits couldn’t be read"),
+                        error,
+                        self.commits_reading,
+                        context,
+                    ))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                )
+                .padding(Padding::from([space::S, space::L]))
+                .into(),
+                design::horizontal_rule(),
+            ])
+            .into(),
+            None => widget::Space::new().height(0).into(),
+        };
+        let list = crate::interaction::overflow_fade_y(
             widget::scrollable(
                 widget::container(column).padding(design::with_vertical_rail(Padding::from([
                     space::M,
@@ -1256,7 +1311,11 @@ impl Page {
             .width(Length::Fill)
             .height(Length::Fill),
             design::base,
-        )
+        );
+        widget::column::with_children(vec![notice, list])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     /// Every changed file's diff, with comments drafted on its lines.
@@ -1293,27 +1352,23 @@ impl Page {
             }
             _ => {}
         }
-        let unread = |what: &str, error: &str| -> Vec<Element<'a, Action>> {
-            vec![
-                design::caption(format!("{what}: {}", design::failure_cause(error)))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(
-                        (!self.comparison_reading)
-                            .then_some(Action::RetryRead)
-                            .and_then(|action| self.gated(context, action)),
-                    )
-                    .into(),
-            ]
-        };
+        let unread =
+            |what: &str, error: &str| self.unread(what, error, self.comparison_reading, context);
         // What the changes shown say of themselves.
         let hint = |otherwise: &'static str| -> Vec<Element<'a, Action>> {
             match &self.comparison_error {
                 _ if self.changes_wait() => {
-                    vec![muted("Newer changes show once you finish this comment").into()]
+                    vec![
+                        muted(format!(
+                            "{FROM_BEFORE} The current changes show once you finish this comment"
+                        ))
+                        .into(),
+                    ]
                 }
-                Some(error) => unread("Newer changes couldn’t be read", error),
+                Some(error) => unread(
+                    &format!("{FROM_BEFORE} The current changes couldn’t be read"),
+                    error,
+                ),
                 None => vec![muted(otherwise).into()],
             }
         };
