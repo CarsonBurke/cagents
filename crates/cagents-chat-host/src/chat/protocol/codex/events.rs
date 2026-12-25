@@ -125,8 +125,16 @@ impl Codex {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
                 }
-                Pending::GoalStop { turn, held } => {
-                    self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                Pending::GoalStop {
+                    turn,
+                    next_turn,
+                    until,
+                } => {
+                    // Once given up, the turn that runs can be the reader's,
+                    // and they were told that the goal may go on.
+                    if until.is_some() {
+                        self.goal_stop_answered(turn.as_deref(), next_turn, &frame, &mut step)?;
+                    }
                     return Ok(step);
                 }
                 pending => pending,
@@ -1316,7 +1324,16 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other | Pending::PermissionMode => {
+                Pending::PermissionMode { mode } => {
+                    // The report may have come first. With another choice
+                    // still unreported, the mode shown may not be the last.
+                    if self.mode_unreported.is_some()
+                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    {
+                        self.mode_unreported = Some((mode, std::time::Instant::now()));
+                    }
+                }
+                Pending::Other => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
@@ -1611,6 +1628,11 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
+                        if awaiting_ack {
+                            self.goals.turn_prompted();
+                        } else {
+                            self.goals.turn_began();
+                        }
                         // Without it, a refusal asks again.
                         if self.submissions.turn_started()
                             && let Err(error) = self.read_queue(&mut step)
@@ -1863,6 +1885,12 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if let Some(turn) = params["turnId"].as_str()
+                    && self.turn_boundary.current() == Some(turn)
+                {
+                    self.goals.turn_item(&params["item"]);
+                    self.end_unwanted_turn(&mut step)?;
+                }
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);
                 } else if !done && outage::from_model(&params["item"]) {
