@@ -6,6 +6,8 @@
 //! daemon, which keeps the journal there: a creation belongs to the computer
 //! it runs on, so it outlives the window, the link and a restart of the
 //! daemon, and any window on that computer can find out how it ended.
+//! `cagents work new` asks the daemon the same way, on this computer too, as
+//! a command can be stopped at any moment and keeps no journal.
 //!
 //! [`Request`] and [`Reply`] cross the wire as JSON inside
 //! [`WorktreeCreation`](crate::terminal_ipc::named::WorktreeCreation), like

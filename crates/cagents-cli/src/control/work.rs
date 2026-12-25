@@ -159,6 +159,7 @@ pub(super) fn execute_with_context(
             project,
         } => pin(item, Some(column), project, context),
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
+        WorkCommand::New(arguments) => new::new(arguments, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
@@ -538,20 +539,7 @@ fn setup(
                     ),
                 });
             };
-            let mut command = std::process::Command::new("/bin/sh");
-            command.arg("-c").arg(recipe).current_dir(&worktree);
-            for key in [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_INDEX_FILE",
-                "GIT_COMMON_DIR",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_PREFIX",
-            ] {
-                command.env_remove(key);
-            }
-            let output = command.output().map_err(|error| {
+            let output = setup_recipe(recipe, &worktree).output().map_err(|error| {
                 AppError::new(
                     "work_setup_failed",
                     format!("Failed to launch worktree setup command: {error}"),
@@ -604,6 +592,25 @@ fn setup(
             })
         }
     }
+}
+
+/// Runs a prepared setup's commands in `worktree`, whichever repository the
+/// caller's own Git variables name.
+fn setup_recipe(recipe: &str, worktree: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.arg("-c").arg(recipe).current_dir(worktree);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command
 }
 
 fn remove(
@@ -1720,6 +1727,7 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod new;
 mod restore;
 #[cfg(test)]
 mod tests;
