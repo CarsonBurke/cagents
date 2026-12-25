@@ -1496,8 +1496,8 @@ impl Codex {
 
     /// What a fork of this thread is told, but for where it ends. Codex would
     /// start it on the account's default model, effort and speed, and without
-    /// word of the project's trust and modes. The approval policy it keeps by
-    /// itself.
+    /// word of the project's trust and modes. Its permission mode is set once it
+    /// is made, by [`Self::fork_made`].
     pub(super) fn fork_params(&self) -> Value {
         let mut params = json!({
             "threadId": self.thread,
