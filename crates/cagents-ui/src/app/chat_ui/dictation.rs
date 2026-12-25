@@ -1164,10 +1164,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn pull_request_dictation_dismiss(&mut self) {
-        if !matches!(
-            self.chat_ui.dictation.pull_request.pane,
-            Some(Pane::Session(_))
-        ) {
+        if !self.pull_request_dictating() {
             self.chat_ui.dictation.pull_request.pane = None;
         }
         self.chat_ui.dictation.pull_request.note = None;

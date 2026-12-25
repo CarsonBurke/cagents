@@ -5858,6 +5858,7 @@ pub(super) fn pull_request_completion(
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
         generation: app.dialogs.pull_request_generation,
+        published: false,
         result,
     }
 }
@@ -5876,6 +5877,7 @@ pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     }
 }
 
@@ -5890,7 +5892,7 @@ pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullReques
     );
 }
 
-fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
+pub(super) fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
     crate::repository::ProcessFailure {
         kind: crate::repository::ProcessFailureKind::Exit,
         program: "gh".into(),
@@ -6917,6 +6919,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
         generation,
+        published: false,
         result: not_created(),
     };
 
@@ -8187,6 +8190,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),

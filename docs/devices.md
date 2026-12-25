@@ -388,8 +388,8 @@ command looks on the device's SSH PATH first, then tries
 The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
-creates one with the device's `gh`. Reviewing one reads it with the device's
-`gh` and Git. A device whose cagents predates this says to update it. Every
+creates one with the device's `gh`, after publishing the branch with the
+device's Git. Reviewing one reads it with the device's `gh` and Git. A device whose cagents predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are
 read again with the project, less often when the device takes long to read them.
 Language servers are not remote services yet. Saved chats on the device are

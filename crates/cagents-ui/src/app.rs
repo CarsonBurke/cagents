@@ -104,6 +104,7 @@ mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;
+mod pull_request_branch;
 mod pull_request_cards;
 use pull_request_cards::PullRequestNotSent;
 mod repository_load;
