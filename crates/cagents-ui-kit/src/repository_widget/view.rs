@@ -724,6 +724,29 @@ fn file_chrome<'a, M: Clone + 'a>(
             ));
         }
     }
+    // This computer's apps open the device's file too, once it is copied
+    // here. A pane that can't show the file offers that in the file's place.
+    if runtime.offers_this_computers_app() {
+        secondary.push(
+            // The app gets the file as the device has it.
+            icon_button(
+                Icon::PopOut,
+                if runtime.is_dirty() {
+                    "Open the saved version in this computer's app"
+                } else {
+                    "Open in this computer's app"
+                },
+            )
+            .name("Open in this computer's app")
+            .on_press_maybe(runtime.can_open_external().then(|| {
+                RepositoryAction::OpenDeviceFileHere {
+                    card,
+                    path: runtime.descriptor.worktree.join(&selected.path),
+                }
+            }))
+            .into(),
+        );
+    }
     // The common commands stay visible. File, comparison, review and external
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };
@@ -1553,7 +1576,7 @@ pub(super) fn editor_surface<'a>(
             ),
         )
         .into(),
-        DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
+        DocumentState::ReadOnly { path, reason } => read_only_state(card, runtime, path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
@@ -5695,24 +5718,46 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
     }
 }
 
-fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, RepositoryAction> {
-    let detail = read_only_detail(path, reason);
-    information_state(
-        match reason {
-            ReadOnlyReason::Image(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Image,
-                ..
-            } => "Image preview unavailable",
-            ReadOnlyReason::Document(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Document,
-                ..
-            } => "Document preview unavailable",
-            _ => "Read-only file",
-        },
-        &detail,
-    )
+fn read_only_state<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    path: &Path,
+    reason: &ReadOnlyReason,
+) -> Element<'a, RepositoryAction> {
+    let title = match reason {
+        ReadOnlyReason::Image(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Image,
+            ..
+        } => "Image preview unavailable",
+        ReadOnlyReason::Document(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Document,
+            ..
+        } => "Document preview unavailable",
+        _ => "Read-only file",
+    };
+    let mut state = crate::ui_controls::placeholder(title)
+        .icon(Icon::Info)
+        .detail(read_only_detail(path, reason));
+    // This computer has apps for what a pane can't show, once the device's
+    // file is copied here. A link the pane wouldn't follow isn't copied.
+    if runtime.files_on_device()
+        && !matches!(
+            reason,
+            ReadOnlyReason::Symlink { .. } | ReadOnlyReason::NotRegularFile
+        )
+    {
+        state = state.action(
+            crate::ui_controls::button::secondary("Open in this computer's app").on_press(
+                RepositoryAction::OpenDeviceFileHere {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        );
+    }
+    state.into()
 }
 
 /// The card while its file list is still on its way: one spinner, and no

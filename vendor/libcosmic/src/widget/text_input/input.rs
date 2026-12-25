@@ -3302,15 +3302,19 @@ fn replace_paragraph(
 mod platform {
     use iced_core::keyboard;
 
-    /// `key`, or on macOS the Home or End that Command and a sideways arrow
-    /// stand for there.
+    /// `key`, or on macOS the Home or End that Command and an arrow stand for
+    /// there: in a single line, up is its start and down its end.
     pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
         use keyboard::key::Named;
         match key {
-            keyboard::Key::Named(Named::ArrowLeft) if modifiers.macos_command() => {
+            keyboard::Key::Named(Named::ArrowLeft | Named::ArrowUp)
+                if modifiers.macos_command() =>
+            {
                 keyboard::Key::Named(Named::Home)
             }
-            keyboard::Key::Named(Named::ArrowRight) if modifiers.macos_command() => {
+            keyboard::Key::Named(Named::ArrowRight | Named::ArrowDown)
+                if modifiers.macos_command() =>
+            {
                 keyboard::Key::Named(Named::End)
             }
             key => key.clone(),

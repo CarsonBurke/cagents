@@ -812,6 +812,22 @@ impl Cagents {
             Message::Repository(RepositoryAction::OpenInDeviceFiles { path, .. }) => {
                 self.update_device(device_ui::Action::OpenAt(path))
             }
+            Message::Repository(RepositoryAction::OpenDeviceFileHere { card, path }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                // The pane closes the commands it was chosen from.
+                let closed = match self.cards.get_mut(&card) {
+                    Some(CardRuntime::Repository(runtime)) => {
+                        repository_task(runtime.update(RepositoryAction::OpenDeviceFileHere {
+                            card,
+                            path: path.clone(),
+                        }))
+                    }
+                    _ => Task::none(),
+                };
+                Task::batch([closed, self.open_device_file_in_system(path, Some(card))])
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }
@@ -1696,8 +1712,6 @@ impl Cagents {
                     crate::automation_ui::draft_editor_focus_id()
                 } else if self.commands.pane.draft_close_blocker().is_some() {
                     crate::command_ui::name_id()
-                } else if self.device_ui.open && self.device_ui.dirty() {
-                    device_ui::file_editor_id()
                 } else {
                     return self.focus_after_dialog();
                 };
@@ -1802,21 +1816,6 @@ impl Cagents {
                 }
                 self.give_up_unsent_changes(LeavingBy::Update);
                 self.update_update_ui(update)
-            }
-            Message::ReturnToDeviceBeforeClose => {
-                if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
-                    return Task::none();
-                }
-                self.dialogs.transient_work_close = None;
-                if let Some(action) = self.automation_ui.keep_draft_action() {
-                    self.automation_ui.update(action);
-                }
-                self.device_ui.open = true;
-                Task::batch([
-                    self.update_device(device_ui::Action::BackToFile),
-                    iced::widget::operation::focus(device_ui::file_editor_id())
-                        .map(cosmic::Action::App),
-                ])
             }
             // A tab whose chat still has something going is only put away.
             Message::CloseCard(id) => self

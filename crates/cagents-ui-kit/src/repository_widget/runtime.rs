@@ -1210,6 +1210,19 @@ impl RepositoryRuntime {
         self.load_files(card)
     }
 
+    /// Reads the file again when the pane says it couldn't open it, as when
+    /// the person chooses that file once more. Does nothing for any other
+    /// pane.
+    pub fn retry_failed_open(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !matches!(self.document, DocumentState::Failed { .. }) {
+            return Task::none();
+        }
+        if self.descriptor.selected_file.is_some() {
+            return self.initial_load(card);
+        }
+        self.update(RepositoryAction::Reload { card })
+    }
+
     /// Reuses a clean file pane without resetting async generations: an older
     /// read must not win after links switch A → B → A before loading finishes.
     pub fn retarget_file(&mut self, card: CardId, view: RepositoryView) -> Task<RepositoryAction> {
@@ -5322,6 +5335,22 @@ impl RepositoryRuntime {
 
     pub fn can_open_external(&self) -> bool {
         !self.standalone && self.selected.is_some() && !self.is_saving()
+    }
+
+    /// Whether the toolbar opens the device's file in this computer's app: a
+    /// pane that can't show the file offers it in the file's place.
+    pub(super) fn offers_this_computers_app(&self) -> bool {
+        !self.standalone
+            && self.files_on_device()
+            && matches!(
+                self.document,
+                DocumentState::Editable(_)
+                    | DocumentState::Loading {
+                        predecessor: Some(_)
+                    }
+                    | DocumentState::Image { .. }
+                    | DocumentState::Pdf { .. }
+            )
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or

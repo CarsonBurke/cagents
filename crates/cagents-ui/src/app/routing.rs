@@ -372,7 +372,6 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
                 | Message::CloseWithoutSaving
-                | Message::ReturnToDeviceBeforeClose
                 | Message::ReturnToAutomationBeforeClose
                 | Message::DiscardAutomationAndClose(_)
                 | Message::ReturnToCommandBeforeClose

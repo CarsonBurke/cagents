@@ -244,10 +244,6 @@ pub enum Action {
         path: Option<PathBuf>,
         panel: Panel,
     },
-    OpenFile {
-        path: PathBuf,
-        fragment: Option<String>,
-    },
     Configure,
     ConfigName(String),
     ConfigHost(String),
@@ -255,28 +251,26 @@ pub enum Action {
     ConfigSave,
     ConfigSaved(Result<(), String>),
     Close,
-    BackToFile,
     Panel(Panel),
-    DiscardChanges,
-    /// Opens the open file's saved copy with this computer's app.
-    OpenInSystemApp,
     /// Opens a file of the listed folder, by its name there, with this
-    /// computer's app, whether or not Files can show it.
+    /// computer's app, whether or not a pane can show it.
     OpenListedInSystemApp(PathBuf),
+    /// Copies the path on the device of an entry of the listed folder.
+    CopyListedPath(PathBuf),
     Path(String),
     Browse,
     Visit(PathBuf),
+    /// Lists the folder this one is in, with the keyboard on this one.
+    Parent,
+    /// Puts the keyboard on the entry whose name starts with what is typed.
+    FindListed(String),
+    /// Opens a file of the listed folder, by its name there: an image over
+    /// the window, and any other in a pane, closing the dialog.
     Read(PathBuf),
-    Edit(text_editor::Action),
-    /// Shows the open Markdown file rendered, or its text to edit.
-    Preview(bool),
     FilesScrolled {
         offset: f32,
         height: f32,
     },
-    /// A link pressed in the rendered Markdown.
-    Link(String),
-    Save,
     Git(GitOperation),
     Pathspec(String),
     WorktreeName(String),
@@ -290,18 +284,6 @@ pub enum Action {
     Loaded {
         generation: u64,
         result: Result<Reply, String>,
-    },
-    EditorLoaded {
-        generation: u64,
-        result: Result<editor::Reply, String>,
-    },
-    SaveFailed {
-        generation: u64,
-        failure: FileSaveFailure,
-    },
-    SaveVerified {
-        generation: u64,
-        result: Result<editor::Loaded, String>,
     },
     /// The device's answer to a channel's Recreate of the worktree at `path`.
     Recreated {
@@ -483,12 +465,6 @@ impl Panel {
     }
 }
 
-pub(super) struct UnconfirmedFileSave {
-    pub(super) root: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) submissions: HashSet<blake3::Hash>,
-}
-
 #[derive(Default)]
 pub(super) struct FileList {
     /// Where the list is scrolled, and how tall its view is.
@@ -496,9 +472,18 @@ pub(super) struct FileList {
     pub(super) focused: Cell<Option<usize>>,
     /// Rows native Tab traversal can stop on, in directory order.
     pub(super) focus_stops: Vec<usize>,
+    /// The start of a name typed to find it, and when its last letter was.
+    pub(super) typed: Option<(String, Instant)>,
 }
 
 impl FileList {
+    /// Whether a name is being typed, so that the next key is still part of it.
+    pub(super) fn searching(&self) -> bool {
+        self.typed
+            .as_ref()
+            .is_some_and(|(_, last)| last.elapsed() < TYPED_TOGETHER)
+    }
+
     pub(super) fn viewport(&self) -> f32 {
         if self.scroll.view() > 0.0 {
             self.scroll.view()
@@ -546,5 +531,6 @@ impl FileList {
     pub(super) fn reset_view(&mut self) {
         self.scroll.reset();
         self.focused.set(None);
+        self.typed = None;
     }
 }

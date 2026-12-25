@@ -150,6 +150,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
+                | RepositoryAction::OpenDeviceFileHere { .. }
                 | RepositoryAction::CopyImage { .. }
         ) && std::mem::take(&mut self.toolbar_overflow_open)
         {
@@ -207,6 +208,7 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::OpenDeviceFileHere { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
