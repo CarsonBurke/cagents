@@ -1129,6 +1129,59 @@ fn clients_are_answered_while_sessions_are_taken_up() {
     }
 }
 
+/// A holder that didn't answer the start still has its terminal. Whoever wants
+/// that hears so rather than that it ended, and gets it once the holder answers.
+#[test]
+fn a_terminal_left_with_its_holder_comes_back_while_clients_are_served() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::a_terminal_left_with_its_holder_comes_back_while_clients_are_served";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, NAME, 2);
+    let paths = RuntimePaths::discover().unwrap();
+    let silent =
+        crate::pinned_process::PinnedProcess::open(originals[0].owner.holder.pid as u32).unwrap();
+    assert!(silent.signal(libc::SIGSTOP).unwrap());
+    let (host, completed, running) = start_host(fixture_admission()).ready();
+
+    let mut rpc = Rpc::connect(&paths.socket);
+    assert!(attach(&mut rpc, &originals[1]).is_ok());
+    assert_ask_again(attach(&mut rpc, &originals[0]));
+    assert_ask_again(rpc.request(ClientRequest::CloseTerminalChecked {
+        terminal_id: originals[0].session.id,
+        allow_active: true,
+    }));
+    // Nor may its pane be removed as one whose terminal is gone.
+    let absent = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&originals[0].session)
+        .unwrap_err();
+    assert!(absent.retryable);
+
+    assert!(silent.signal(libc::SIGCONT).unwrap());
+    wait_for(|| attach(&mut rpc, &originals[0]).is_ok());
+    let handles = originals
+        .iter()
+        .map(|original| same_original(&host, original))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    running.join().unwrap();
+    for (handle, pins) in handles.iter().zip(&mut pins) {
+        assert!(handle.worker_joined_for_test());
+        prove_foreign_reaped(&mut pins.0);
+        prove_foreign_reaped(&mut pins.1);
+    }
+}
+
 /// The computer ends the daemon before it took up anything. It exits at once,
 /// and the sessions go on in their helpers for the next one.
 #[test]

@@ -99,8 +99,8 @@ use crate::{
     },
 };
 
-use self::state::HostState;
 pub(crate) use self::state::SharedHost;
+use self::{state::HostState, taking_up::Reception};
 
 // A card, a chat and every CLI or tray invocation each hold their own
 // connection for its lifetime, so this must never be the limit that binds
@@ -2504,6 +2504,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .request_shutdown();
     }
     host.lifecycle().taking_up().open();
+    taking_up::again::start(&host);
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;

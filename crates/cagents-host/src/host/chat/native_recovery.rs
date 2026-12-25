@@ -1,7 +1,10 @@
 //! Reattach only authenticated, still-owned provider servers. A saved recipe
 //! never authorizes launching a replacement for a lost durable server.
 use super::*;
-use crate::daemon::holder_registry::{self as registry, Kind};
+use crate::{
+    daemon::holder_registry::{self as registry, Kind},
+    host::taking_up::Left,
+};
 use chat::protocol::SetupError;
 
 pub(super) fn workspace_defers_adoption(host: &SharedHost, client: ClientId) -> bool {
@@ -1132,28 +1135,32 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     let done = super::super::state::side_by_side::each(&records, |record| {
         if crate::daemon::termination_requested() {
             taking_up.interrupt();
-            taking_up.settled(host, Kind::Native, record.terminal);
+            taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
             return true;
         }
-        match reattach_orphan(host, record, &proof, preserved, |source| {
+        let otherwise = match reattach_orphan(host, record, &proof, preserved, |source| {
             begun.first(&source.launch)
         }) {
             // One that is still being reattached can fail and give its room back.
             Err(error) if error.code == ProtocolErrorCode::ChatCapacity => return false,
-            Err(error) => warn_unattached(record, &error),
+            Err(error) => unattached(record, &error),
             Ok(false) => return false,
-            Ok(true) => {}
-        }
-        taking_up.settled(host, Kind::Native, record.terminal);
+            Ok(true) => Left::Refused,
+        };
+        taking_up.settled(host, Kind::Native, record.terminal, otherwise);
         true
     });
     for (record, _) in records.iter().zip(done).filter(|(_, done)| !done) {
-        if crate::daemon::termination_requested() {
+        let otherwise = if crate::daemon::termination_requested() {
             taking_up.interrupt();
-        } else if let Err(error) = reattach_orphan(host, record, &proof, preserved, |_| true) {
-            warn_unattached(record, &error);
-        }
-        taking_up.settled(host, Kind::Native, record.terminal);
+            Left::Returning
+        } else {
+            match reattach_orphan(host, record, &proof, preserved, |_| true) {
+                Err(error) => unattached(record, &error),
+                Ok(_) => Left::Refused,
+            }
+        };
+        taking_up.settled(host, Kind::Native, record.terminal, otherwise);
     }
     Ok(())
 }
@@ -1183,8 +1190,37 @@ const ACTOR_INSPECTION: Duration = Duration::from_secs(5);
 /// provider said.
 const HOLDER_INSPECTION: Duration = Duration::from_secs(20);
 
-fn warn_unattached(record: &registry::Record, error: &ProtocolError) {
+fn unattached(record: &registry::Record, error: &ProtocolError) -> Left {
     tracing::warn!(session = %record.terminal, error = %error.message, "retained native conversation could not be reattached; holder evidence preserved");
+    // Room comes back too, though a client has to give it.
+    if error.retryable || error.code == ProtocolErrorCode::ChatCapacity {
+        Left::Returning
+    } else {
+        Left::Refused
+    }
+}
+
+/// Asks the helper of a chat that the start left once more. The chat is
+/// reattached if it answers and `admit` lets it, for as long as what that
+/// returns is kept. Returns why it is still left, if it is.
+pub(in crate::host) fn reattach_left<A>(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+    admit: impl FnOnce() -> Option<A>,
+) -> Option<Left> {
+    let reattached = inspect_orphan(host, record, proof).and_then(|source| {
+        let Some(_admitted) = admit() else {
+            return Ok(false);
+        };
+        // The start had already found that no update stopped it.
+        reattach(host, record, &source, true).map(|()| true)
+    });
+    match reattached {
+        Ok(true) => None,
+        Ok(false) => Some(Left::Returning),
+        Err(error) => Some(unattached(record, &error)),
+    }
 }
 
 /// Reattaches the conversation of one helper that an earlier daemon left, or
@@ -1197,30 +1233,50 @@ fn reattach_orphan(
     preserved: &std::collections::BTreeSet<TerminalId>,
     begin: impl FnOnce(&Session) -> bool,
 ) -> Result<bool, ProtocolError> {
-    let remote = Handle::is_remote_record(record);
-    let answer_by = |longest| host.lifecycle().taking_up().answer_by(longest);
-    let source = if remote {
-        Handle::inspect_remote_until(record, proof.clone(), answer_by(ACTOR_INSPECTION))
-            .map(|inspection| inspection.source)
-    } else {
-        chat::native_holder::inspect_sources_until(record, proof, &[], answer_by(HOLDER_INSPECTION))
-            .map(|(recovery, _)| recovery.source)
-    }
-    .map_err(retryable_unavailable)?;
+    let source = inspect_orphan(host, record, proof)?;
     if !begin(&source) {
         return Ok(false);
     }
-    if remote
+    reattach(host, record, &source, preserved.contains(&source.id)).map(|()| true)
+}
+
+/// Which conversation the helper says it has.
+fn inspect_orphan(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+) -> Result<Session, ProtocolError> {
+    let taking_up = host.lifecycle().taking_up();
+    if Handle::is_remote_record(record) {
+        taking_up.ask(ACTOR_INSPECTION, |answer_by| {
+            Handle::inspect_remote_until(record, proof.clone(), answer_by)
+                .map(|inspection| inspection.source)
+        })
+    } else {
+        taking_up.ask(HOLDER_INSPECTION, |answer_by| {
+            chat::native_holder::inspect_sources_until(record, proof, &[], answer_by)
+                .map(|(recovery, _)| recovery.source)
+        })
+    }
+    .map_err(retryable_unavailable)
+}
+
+fn reattach(
+    host: &SharedHost,
+    record: &registry::Record,
+    source: &Session,
+    previously_adopted: bool,
+) -> Result<(), ProtocolError> {
+    if Handle::is_remote_record(record)
         && super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
             retryable_unavailable(format!(
                 "An interrupted exit could not be finished: {error}"
             ))
         })?
     {
-        return Ok(true);
+        return Ok(());
     }
-    restore_with_policy_for_start(host, 0, &source, None, preserved.contains(&source.id))
-        .map(|_| true)
+    restore_with_policy_for_start(host, 0, source, None, previously_adopted).map(|_| ())
 }
 
 #[cfg(test)]

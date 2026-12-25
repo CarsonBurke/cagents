@@ -1542,7 +1542,7 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
     host: &SharedHost,
     preserved: &std::collections::BTreeSet<TerminalId>,
 ) -> Result<(), String> {
-    use crate::daemon::holder_registry::Kind;
+    use crate::{daemon::holder_registry::Kind, host::taking_up::Left};
 
     let directory = crate::terminal::holder::directory()?;
     let proof = host
@@ -1571,9 +1571,9 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
         if crate::daemon::termination_requested() {
             taking_up.interrupt();
         } else {
-            adopt_orphaned_holder(host, &directory, &proof, record);
+            adopt_orphaned_holder(host, &directory, &proof, record, || Some(()));
         }
-        taking_up.settled(host, Kind::Terminal, record.terminal);
+        taking_up.settled(host, Kind::Terminal, record.terminal, Left::Returning);
     });
     Ok(())
 }
@@ -1583,20 +1583,27 @@ const INSPECTION: Duration = Duration::from_secs(5);
 
 /// Adopts the terminal of one holder that an earlier daemon left. A failure
 /// is this terminal's alone: it is held when its worker was already installed,
-/// and otherwise its holder keeps it for a later attempt.
-fn adopt_orphaned_holder(
+/// and otherwise its holder keeps it for a later attempt. Once the holder has
+/// answered, nothing is changed unless `admit` lets it, for as long as what it
+/// returns is kept.
+pub(in crate::host) fn adopt_orphaned_holder<A>(
     host: &SharedHost,
     directory: &std::path::Path,
     proof: &crate::model::HostSessionProof,
     record: &crate::daemon::holder_registry::Record,
+    admit: impl FnOnce() -> Option<A>,
 ) {
     let socket = crate::terminal::holder::socket(directory, record.terminal);
     // What the adopted worker inherits, until it is recorded on it.
     let mut unrecorded = None;
     let restored = (|| {
-        let answer_by = host.lifecycle().taking_up().answer_by(INSPECTION);
         let (recovery, screen_lost) =
-            crate::terminal::inspect_holder_until(&socket, record, proof, answer_by)?;
+            host.lifecycle().taking_up().ask(INSPECTION, |answer_by| {
+                crate::terminal::inspect_holder_until(&socket, record, proof, answer_by)
+            })?;
+        let Some(_admitted) = admit() else {
+            return Ok(());
+        };
         let mut session = recovery.source.clone();
         session.continuity = TerminalContinuity::RelaunchAvailable {
             recipe: session.launch.clone(),

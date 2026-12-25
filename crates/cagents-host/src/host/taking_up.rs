@@ -16,11 +16,16 @@
 //! None of it waits longer than its client does. What is not there by then is
 //! refused in the words that tell a client to ask again, never as missing.
 //!
-//! A helper that doesn't answer holds the others back for a few seconds at
-//! most. Its session is then left with it, and the start goes on without.
+//! A helper that doesn't answer holds the others back for a few seconds. Its
+//! session is then left with it, and the start goes on without. Such a session
+//! has not ended, so the daemon doesn't say so later either: what is about it
+//! is refused as before, what it was doing is left alone, and [`again`] asks
+//! its helper until it answers or has ended.
+
+pub(super) mod again;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     os::unix::net::UnixListener,
     sync::{
@@ -32,7 +37,7 @@ use std::{
 };
 
 use super::{
-    ClientCapacity, accept_client, reap_finished,
+    ClientCapacity, accept_client, reap_finished, recovery_admission,
     state::{HostState, SharedHost},
 };
 use crate::{
@@ -52,11 +57,12 @@ const FOR_ONE: Duration = Duration::from_secs(2);
 /// wait for an answer ([`crate::control::IO_TIMEOUT`]), less time to give it.
 const FOR_ALL: Duration = Duration::from_secs(4);
 /// How long the start waits in all for helpers that don't answer, before mail,
-/// schedules and automations go on without their sessions.
+/// schedules and automations go on without their sessions. Time spent on those
+/// that do answer doesn't count.
 const FOR_SILENT: Duration = Duration::from_secs(10);
-/// How long each gets to answer even so, for a start that needs that time for
-/// the many that do.
-const FOR_SILENT_AT_LEAST: Duration = Duration::from_secs(1);
+/// How long each gets to answer even so. One on a busy computer can need
+/// seconds, and was not among those that used the time up.
+const FOR_SILENT_AT_LEAST: Duration = Duration::from_secs(5);
 /// The start wakes the reception when it closes it. This only bounds how long
 /// it goes on should that wake be lost.
 const RECEPTION_CHECK: Duration = Duration::from_secs(1);
@@ -118,6 +124,8 @@ pub(super) struct TakingUp {
     phase: AtomicU8,
     /// How many sessions have been neither taken up nor left yet.
     awaiting: AtomicU64,
+    /// How many of [`Progress::left`] are to come back, read without its lock.
+    returning: AtomicU64,
     /// See [`TakingUp::interrupt`].
     interrupted: AtomicBool,
     progress: Mutex<Progress>,
@@ -127,11 +135,46 @@ pub(super) struct TakingUp {
 #[derive(Default)]
 struct Progress {
     phase: Phase,
-    /// When the first helper was asked.
-    began: Option<Instant>,
+    silence: Silence,
     taken_up: BTreeSet<(Kind, TerminalId)>,
-    /// What could not be taken up and is still with its helper.
-    left: BTreeSet<(Kind, TerminalId)>,
+    /// What could not be taken up and was still with its helper.
+    left: BTreeMap<(Kind, TerminalId), Left>,
+    /// Somebody asked for one of those, so its helper is to be asked now.
+    wanted: bool,
+}
+
+/// Why a session was left with its helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Its helper didn't answer, or something was in the way that passes.
+    Returning,
+    /// Asking again would only repeat the refusal.
+    Refused,
+}
+
+/// How long the start has waited for helpers that didn't answer. Several are
+/// asked at once, and what they share counts once.
+#[derive(Default)]
+struct Silence {
+    spent: Duration,
+    until: Option<Instant>,
+}
+
+impl Silence {
+    /// How long the next helper may take, which needs `longest` at most.
+    fn leaves(&self, longest: Duration) -> Duration {
+        longest.min(
+            FOR_SILENT
+                .saturating_sub(self.spent)
+                .max(FOR_SILENT_AT_LEAST),
+        )
+    }
+
+    fn add(&mut self, asked: Instant, given_up: Instant) {
+        let from = self.until.map_or(asked, |until| until.max(asked));
+        self.spent += given_up.saturating_duration_since(from);
+        self.until = self.until.max(Some(given_up));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,12 +194,16 @@ impl Progress {
     fn admits(&self, needs: Needs) -> bool {
         match needs {
             Needs::Nothing => true,
-            Needs::Session(kind, id) => {
-                matches!(self.phase, Phase::Open | Phase::Starting)
-                    || self.taken_up.contains(&(kind, id))
-            }
+            Needs::Session(kind, id) => match self.phase {
+                Phase::Adopting => self.taken_up.contains(&(kind, id)),
+                Phase::Starting | Phase::Open => !self.returns(kind, id),
+            },
             Needs::Everything => self.phase == Phase::Open,
         }
+    }
+
+    fn returns(&self, kind: Kind, id: TerminalId) -> bool {
+        self.left.get(&(kind, id)) == Some(&Left::Returning)
     }
 }
 
@@ -185,25 +232,34 @@ impl TakingUp {
     /// As many more sessions are about to be taken up.
     pub(super) fn expect(&self, sessions: usize) {
         self.awaiting.fetch_add(sessions as u64, Ordering::AcqRel);
-        self.lock().began.get_or_insert_with(Instant::now);
     }
 
-    /// Until when a helper asked now may answer, which takes `longest` at most.
-    /// The silent ones share [`FOR_SILENT`] while clients wait for the rest.
-    pub(super) fn answer_by(&self, longest: Duration) -> Instant {
+    /// Has `ask` ask a helper, which may take until the time it is given: for
+    /// `longest` at most. The silent ones share [`FOR_SILENT`] while clients
+    /// wait for the rest.
+    pub(super) fn ask<T, E>(
+        &self,
+        longest: Duration,
+        ask: impl FnOnce(Instant) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let asked = Instant::now();
+        let by = asked
+            + if self.is(Phase::Adopting) {
+                self.lock().silence.leaves(longest)
+            } else {
+                longest
+            };
+        let answer = ask(by);
         let now = Instant::now();
-        let by = now + longest;
-        match self.lock().began {
-            Some(began) if self.is(Phase::Adopting) => {
-                by.min((began + FOR_SILENT).max(now + FOR_SILENT_AT_LEAST))
-            }
-            _ => by,
+        if answer.is_err() && now >= by {
+            self.lock().silence.add(asked, now);
         }
+        answer
     }
 
     /// The start is done with a session that it expected: it was taken up, or
-    /// else it was left with its helper.
-    pub(super) fn settled(&self, host: &SharedHost, kind: Kind, id: TerminalId) {
+    /// it was left with its helper because of `otherwise`.
+    pub(super) fn settled(&self, host: &SharedHost, kind: Kind, id: TerminalId, otherwise: Left) {
         let taken_up = is_here(
             &host.lock().unwrap_or_else(PoisonError::into_inner),
             kind,
@@ -212,11 +268,30 @@ impl TakingUp {
         let mut progress = self.lock();
         if taken_up {
             progress.taken_up.insert((kind, id));
-        } else {
-            progress.left.insert((kind, id));
         }
+        self.leave(&mut progress, kind, id, (!taken_up).then_some(otherwise));
         self.awaiting.fetch_sub(1, Ordering::AcqRel);
         drop(progress);
+        self.changed.notify_all();
+    }
+
+    /// Notes that the session is left, or with `None` that it no longer is.
+    fn leave(&self, progress: &mut Progress, kind: Kind, id: TerminalId, left: Option<Left>) {
+        match left {
+            Some(left) => progress.left.insert((kind, id), left),
+            None => progress.left.remove(&(kind, id)),
+        };
+        let returning = progress
+            .left
+            .values()
+            .filter(|left| **left == Left::Returning);
+        self.returning
+            .store(returning.count() as u64, Ordering::Release);
+    }
+
+    /// What became of a session that was left; see [`Self::leave`].
+    fn became(&self, kind: Kind, id: TerminalId, left: Option<Left>) {
+        self.leave(&mut self.lock(), kind, id, left);
         self.changed.notify_all();
     }
 
@@ -260,46 +335,118 @@ impl TakingUp {
     /// The sessions this start didn't take up and that still are with their
     /// helpers.
     pub(super) fn still_left(&self, host: &SharedHost) -> BTreeSet<(Kind, TerminalId)> {
-        let mut left = self.lock().left.clone();
-        if left.is_empty() {
-            return left;
-        }
-        {
-            let state = host.lock().unwrap_or_else(PoisonError::into_inner);
-            left.retain(|&(kind, id)| !is_here(&state, kind, id));
-        }
-        // Not while the host is locked: each reads a file. One that can't be
-        // read isn't known to have ended.
-        left.retain(|&(kind, id)| {
-            holder_registry::holding_process(id, kind).map_or(true, |process| process.is_some())
-        });
-        left
+        let left = self.lock().left.keys().copied().collect();
+        with_helper(host, left)
+    }
+
+    /// As if helpers had already kept this start waiting for so long.
+    #[cfg(test)]
+    pub(super) fn silent_for_test(&self, spent: Duration) {
+        self.lock().silence.spent = spent;
+    }
+
+    /// Those of [`Self::still_left`] that are to come back. What they were
+    /// doing may still be under way.
+    pub(super) fn still_returning(&self, host: &SharedHost) -> BTreeSet<(Kind, TerminalId)> {
+        with_helper(host, self.returning())
+    }
+
+    fn returning(&self) -> BTreeSet<(Kind, TerminalId)> {
+        let progress = self.lock();
+        let left = progress.left.iter();
+        left.filter(|(_, left)| **left == Left::Returning)
+            .map(|(&session, _)| session)
+            .collect()
+    }
+
+    /// Whether the session was left and hasn't been found to have ended since.
+    /// Reads nothing, so it can be asked while the host is locked.
+    pub(super) fn may_return(&self, kind: Kind, id: TerminalId) -> bool {
+        self.returning.load(Ordering::Acquire) != 0 && self.lock().returns(kind, id)
+    }
+
+    /// Whether the session is still to come back.
+    fn returns(&self, host: &SharedHost, kind: Kind, id: TerminalId) -> bool {
+        self.may_return(kind, id) && !with_helper(host, BTreeSet::from([(kind, id)])).is_empty()
     }
 
     /// Waits until `request` can be answered; see [`Self::wait_for`].
-    pub(super) fn admit(&self, request: &ClientRequest) -> Result<(), ProtocolError> {
-        if self.is_open() {
+    pub(super) fn admit(
+        &self,
+        host: &SharedHost,
+        request: &ClientRequest,
+    ) -> Result<(), ProtocolError> {
+        if self.is_open() && self.returning.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        self.wait_for(Needs::of(request))
+        let needs = Needs::of(request);
+        self.wait_for(host, needs)?;
+        // With all the others there, it can still be about one that was left.
+        match recovery_admission::session(request) {
+            Some(id) if needs == Needs::Everything => [Kind::Terminal, Kind::Native]
+                .into_iter()
+                .filter(|&kind| self.may_return(kind, id))
+                .try_for_each(|kind| self.wait_for(host, Needs::Session(kind, id))),
+            _ => Ok(()),
+        }
     }
 
     /// Waits until a connection can attach the terminals of `resume` again.
-    pub(super) fn admit_resume(&self, resume: &[ResumeCursor]) -> Result<(), ProtocolError> {
+    pub(super) fn admit_resume(
+        &self,
+        host: &SharedHost,
+        resume: &[ResumeCursor],
+    ) -> Result<(), ProtocolError> {
         let deadline = Instant::now() + FOR_ONE;
         resume.iter().try_for_each(|cursor| {
-            self.wait_until(Needs::Session(Kind::Terminal, cursor.terminal_id), deadline)
+            let terminal = Needs::Session(Kind::Terminal, cursor.terminal_id);
+            self.wait_here(host, terminal, deadline)
         })
     }
 
     /// Waits until what `needs` asks for is there, or refuses. Call it holding
     /// nothing that taking up a session could want.
-    pub(super) fn wait_for(&self, needs: Needs) -> Result<(), ProtocolError> {
+    pub(super) fn wait_for(&self, host: &SharedHost, needs: Needs) -> Result<(), ProtocolError> {
         let longest = match needs {
             Needs::Everything => FOR_ALL,
             _ => FOR_ONE,
         };
-        self.wait_until(needs, Instant::now() + longest)
+        self.wait_here(host, needs, Instant::now() + longest)
+    }
+
+    /// [`Self::wait_until`], which for a session that was left has its helper
+    /// asked again. One that ended meanwhile, or that a window took up by
+    /// opening it, needs no wait.
+    fn wait_here(
+        &self,
+        host: &SharedHost,
+        needs: Needs,
+        deadline: Instant,
+    ) -> Result<(), ProtocolError> {
+        let Needs::Session(kind, id) = needs else {
+            return self.wait_until(needs, deadline);
+        };
+        if self.may_return(kind, id) {
+            if !self.is(Phase::Adopting) && !self.returns(host, kind, id) {
+                return Ok(());
+            }
+            self.lock().wanted = true;
+            self.changed.notify_all();
+        }
+        self.wait_until(needs, deadline).or_else(|refused| {
+            let settled = !self.is(Phase::Adopting) && !self.returns(host, kind, id);
+            if settled { Ok(()) } else { Err(refused) }
+        })
+    }
+
+    /// Waits until somebody wants a session that was left, for `longest` at
+    /// most.
+    fn wait_until_wanted(&self, longest: Duration) {
+        let (mut progress, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), longest, |progress| !progress.wanted)
+            .unwrap_or_else(PoisonError::into_inner);
+        progress.wanted = false;
     }
 
     fn wait_until(&self, needs: Needs, deadline: Instant) -> Result<(), ProtocolError> {
@@ -310,12 +457,7 @@ impl TakingUp {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || self.is_interrupted() {
-                // Panes keep what is typed and go on asking for exactly this.
-                return Err(ProtocolError::new(
-                    ProtocolErrorCode::TerminalUnavailable,
-                    DAEMON_TAKING_OVER,
-                    true,
-                ));
+                return Err(ask_again());
             }
             progress = self
                 .changed
@@ -324,6 +466,37 @@ impl TakingUp {
                 .0;
         }
     }
+}
+
+/// Refuses what is about a session that isn't back. Panes keep what is typed
+/// and go on asking for exactly this.
+pub(super) fn ask_again() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalUnavailable,
+        DAEMON_TAKING_OVER,
+        true,
+    )
+}
+
+/// Those of `sessions` that this daemon hasn't got and that still are with
+/// their helpers.
+fn with_helper(
+    host: &SharedHost,
+    mut sessions: BTreeSet<(Kind, TerminalId)>,
+) -> BTreeSet<(Kind, TerminalId)> {
+    if sessions.is_empty() {
+        return sessions;
+    }
+    {
+        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|&(kind, id)| !is_here(&state, kind, id));
+    }
+    // Not while the host is locked: each reads a file. One that can't be read
+    // isn't known to have ended.
+    sessions.retain(|&(kind, id)| {
+        holder_registry::holding_process(id, kind).map_or(true, |process| process.is_some())
+    });
+    sessions
 }
 
 /// Whether this daemon has the session, rather than only its history.
