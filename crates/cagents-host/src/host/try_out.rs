@@ -1,10 +1,10 @@
 //! Whether this version can take over what is saved here.
 //!
 //! `cagentsd --try-out DIR` answers it before an update is offered. It copies
-//! every database into `DIR/data`, opens the copies as a start would, which
-//! brings them to this version's layout, and reads what a start and the first
-//! windows read. The service that uses the originals goes on; they are only
-//! read.
+//! the [databases](stores) into `DIR/data`, opens the copies as a start would,
+//! which brings them to this version's layout, and reads what a start and the
+//! first windows read. The service that uses the originals goes on; they are
+//! only read.
 //!
 //! An update can also be taken back without losing what was saved since, and
 //! only this computer's own data proves that. So the installed version is then
@@ -15,9 +15,11 @@
 //! `DIR/run` is kept free for the runtime directory of a start on them. Nothing
 //! here deletes what is in DIR: that is for whoever asked.
 //!
-//! Both judge the version and not the files: a damaged database is repaired by
+//! Both judge the version and not the files. A damaged database is repaired by
 //! the next start of any version, so it is left out, unless it is the one
-//! without which nothing can start.
+//! without which nothing can start. And what the installed version can't open
+//! or read either is no worse after the update. Only that version can tell, so
+//! the new one just notes what it couldn't, and `--back` looks at the originals.
 
 use std::{
     cell::RefCell,
@@ -62,7 +64,8 @@ const MARKER: &str = "try-out.json";
 /// while it is converted, and then what trying the way back needs.
 const TIMES: u64 = 5;
 /// The same for the way back alone: another copy, its log, and what a start
-/// writes to the copies.
+/// writes to the copies. A copy of an original is deleted before the database
+/// is copied for that, so it fits too.
 const TIMES_BACK: u64 = 3;
 /// What has to stay free besides, for everything else that runs.
 const RESERVE: u64 = 256 << 20;
@@ -117,21 +120,30 @@ impl Refusal {
     }
 
     /// This version `cant` do something with the copy of `store` in
-    /// `directory`. The stores answer with text, so a disk that filled up
-    /// meanwhile is told by what SQLite says of it, or by looking again.
+    /// `directory`. The stores answer with text, so a disk that fails or filled
+    /// up meanwhile is told by what SQLite says of it, or by looking again.
     fn of_version(cant: &str, store: &Store, error: &str, directory: &Path) -> Self {
-        let full = crate::terminal_ipc::says_disk_is_full(error)
+        let error = unquoted(error);
+        let passing = crate::terminal_ipc::says_disk_is_full(&error)
+            || says_disk_fails(&error)
             || free_space(directory).is_ok_and(|free| free < RESERVE);
         Self {
             reason: format!(
-                "cagents {} {cant} {}: {}",
+                "cagents {} {cant} {}: {error}",
                 crate::version(),
-                store.holds,
-                unquoted(error)
+                store.holds
             ),
-            passing: full,
+            passing,
         }
     }
+}
+
+/// Whether SQLite or the system says in `error` that the disk didn't read or
+/// write, which tells nothing about what is on it.
+fn says_disk_fails(error: &str) -> bool {
+    ["disk I/O error", "(os error 5)"]
+        .iter()
+        .any(|report| error.contains(report))
 }
 
 impl From<Tried> for Outcome {
@@ -176,12 +188,16 @@ fn unquoted(error: &str) -> String {
 ///
 /// A later version writes it and this one reads it, from 0.2.20 on. So a field
 /// here stays, with its meaning, and one this version doesn't know is ignored.
+/// One added after 0.2.20 needs a default that fits the versions without it.
 #[derive(Debug, Serialize, Deserialize)]
 struct Marker {
     /// The version that made the copies.
     version: String,
     /// The databases it copied, by their place in the data directory.
     stores: Vec<PathBuf>,
+    /// Those of them it can't open. Without the field, it opened them all.
+    #[serde(default)]
+    unopened: BTreeSet<PathBuf>,
     /// What its lists leave out, since it can't read it.
     left_out: BTreeSet<Row>,
 }
@@ -236,15 +252,19 @@ fn unreadable(error: io::Error) -> Refusal {
     Refusal::passing(format!("The copies can't be read: {error}"))
 }
 
+fn no_place(error: io::Error) -> Refusal {
+    Refusal::passing(format!("The copies have no place to go: {error}"))
+}
+
 /// The rows of one database that lists asked for.
 #[derive(Default)]
 struct Rows {
     store: PathBuf,
     /// Those this version can't read.
     left_out: BTreeSet<Row>,
-    /// Those another version couldn't read,
+    /// Those another version couldn't read or broke,
     asked: BTreeSet<Row>,
-    /// and which of them this one can.
+    /// and which of them this one can read here.
     read: BTreeSet<Row>,
 }
 
@@ -298,7 +318,7 @@ impl Rows {
         }
     }
 
-    /// How many rows of each kind this version reads and the other couldn't.
+    /// How many rows of each kind that were asked for this version can read.
     fn lost(&self) -> Option<String> {
         let mut kinds = BTreeMap::<&str, usize>::new();
         for row in self.read.difference(&self.left_out) {
@@ -415,8 +435,6 @@ fn within(limit: Duration, work: impl FnOnce() -> Tried + Send + 'static) -> Out
 }
 
 fn try_out_in(data: &Path, directory: &Path) -> Tried {
-    let no_place =
-        |error: io::Error| Refusal::passing(format!("The copies have no place to go: {error}"));
     let directory = claim(data, directory).map_err(no_place)?;
     let stores = stores(data).map_err(|error| {
         Refusal::passing(format!("What is saved here can't be listed: {error}"))
@@ -427,37 +445,29 @@ fn try_out_in(data: &Path, directory: &Path) -> Tried {
     let mut marker = Marker {
         version: crate::version().to_owned(),
         stores: Vec::new(),
+        unopened: BTreeSet::new(),
         left_out: BTreeSet::new(),
     };
     for store in &stores {
-        let (original, copy) = (data.join(&store.name), copies.join(&store.name));
-        let tried = copy_of(&original, &copy)
-            .map_err(|error| {
-                Refusal::passing(format!("A copy of {} can't be made: {error}", store.holds))
-            })
-            .and_then(|there| {
-                there
-                    .then(|| store.try_reading(&copy, Rows::of(store, &BTreeSet::new())))
-                    .transpose()
-                    .map_err(|error| Refusal::of_version("can't open", store, &error, &directory))
-            });
-        match tried {
-            Ok(None) => {}
-            Ok(Some((found, rows))) => {
+        let copy = copies.join(&store.name);
+        if !copy_original(store, data, &copy)? {
+            continue;
+        }
+        marker.stores.push(store.name.clone());
+        match store.try_reading(&copy, Rows::of(store, &BTreeSet::new())) {
+            Ok((found, rows)) => {
                 layouts = layouts.or(found);
-                marker.stores.push(store.name.clone());
                 marker.left_out.extend(rows.left_out);
             }
-            Err(refusal) if !matches!(damaged_database::find(&original), Ok(Some(_))) => {
-                return Err(refusal);
+            Err(error) => {
+                let refusal = Refusal::of_version("can't open", store, &error, &directory);
+                if refusal.passing || store.is_workspace() {
+                    return Err(refusal);
+                }
+                // The marker says which, but not why.
+                eprintln!("cagentsd: {}", refusal.reason);
+                marker.unopened.insert(store.name.clone());
             }
-            Err(_) if store.is_workspace() => {
-                return Err(Refusal::passing(
-                    "The database of your projects and agents is damaged here, so no version can \
-                     be tried on it.",
-                ));
-            }
-            Err(_) => delete_copy(&copy).map_err(no_place)?,
         }
     }
     marker.complete(&directory).map_err(no_place)?;
@@ -497,15 +507,50 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
         if !copy.try_exists().map_err(unreadable)? {
             continue;
         }
+        let original = |asked: &BTreeSet<Row>| read_original(store, data, &directory, asked);
+        if marker.unopened.contains(&store.name) {
+            // What neither version opens isn't lost by the update.
+            if original(&BTreeSet::new())?.is_none() {
+                continue;
+            }
+            return Err(Refusal::lasting(format!(
+                "cagents {} can't open {}, which cagents {} can.",
+                marker.version,
+                store.holds,
+                crate::version()
+            )));
+        }
         let blamed =
             |error: String| Refusal::of_version("can't go on with", store, &error, &directory);
-        let (found, rows) = store
-            .try_reading(&copy, Rows::of(store, &marker.left_out))
-            .map_err(blamed)?;
+        let (found, rows) = match store.try_reading(&copy, Rows::of(store, &marker.left_out)) {
+            Ok(read) => read,
+            Err(error) => {
+                let refusal = blamed(error);
+                if refusal.passing || store.is_workspace() || original(&BTreeSet::new())?.is_some()
+                {
+                    return Err(refusal);
+                }
+                // Before the update it couldn't either.
+                continue;
+            }
+        };
         layouts = layouts.or(found);
         if let Some(lost) = rows.lost() {
             return Err(Refusal::lasting(format!(
                 "cagents {} can't read all of {} that cagents {} can: {lost}",
+                marker.version,
+                store.holds,
+                crate::version()
+            )));
+        }
+        // Also what the other version can't read, since that may have broken it.
+        let mut unread = rows.left_out;
+        unread.retain(|row| row.table != TERMINALS);
+        if !unread.is_empty()
+            && let Some(lost) = original(&unread)?.and_then(|rows| rows.lost())
+        {
+            return Err(Refusal::lasting(format!(
+                "cagents {} leaves rows of {} that cagents {} can't read any more: {lost}",
                 marker.version,
                 store.holds,
                 crate::version()
@@ -522,8 +567,38 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
     Ok(layouts)
 }
 
-/// Every database, the projects' own last: it needs one of the others beside
-/// it.
+/// What this version reads of the original of `store` in `data`, from a copy no
+/// other version had, with the rows of `asked` it finds there. None if it can't
+/// open it.
+fn read_original(
+    store: &Store,
+    data: &Path,
+    directory: &Path,
+    asked: &BTreeSet<Row>,
+) -> Result<Option<Rows>, Refusal> {
+    let own = TempDir::with_prefix_in("original-", directory).map_err(unreadable)?;
+    let copies = own.path().join(DATA);
+    secure_file::prepare_private_directory(&copies).map_err(unreadable)?;
+    let copy = copies.join(&store.name);
+    // Where there is none, or a damaged one, a start makes a new one.
+    copy_original(store, data, &copy)?;
+    match store.try_reading(&copy, Rows::of(store, asked)) {
+        Ok((_, rows)) => Ok(Some(rows)),
+        Err(error) => {
+            let refusal = Refusal::of_version("can't open", store, &error, directory);
+            if refusal.passing {
+                Err(refusal)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// The databases that are tried, the projects' own last: it needs one of the
+/// others beside it. Those of what agents used, of the pull requests chats
+/// named, of the conversations an update stopped, and of the Permission reviewer
+/// from before it was an automation are left out.
 fn stores(data: &Path) -> io::Result<Vec<Store>> {
     type Try = fn(&Path) -> Result<(), String>;
     fn store(name: impl Into<PathBuf>, holds: &'static str, read: Try, write: Try) -> Store {
@@ -683,6 +758,39 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(suffix);
     path.into()
+}
+
+/// Copies the original of `store` in `data` to `to`. False if there is none, or
+/// if it is damaged: SQLite can still read much of such a file, so what goes
+/// wrong with it later would seem to be a version's fault.
+fn copy_original(store: &Store, data: &Path, to: &Path) -> Result<bool, Refusal> {
+    let original = data.join(&store.name);
+    let copied = copy_of(&original, to);
+    let damage = match copied {
+        Ok(false) => return Ok(false),
+        Ok(true) => damaged_database::find(to),
+        // The damage may be why.
+        Err(_) => damaged_database::find(&original),
+    };
+    match (damage, copied) {
+        (Ok(Some(_)), _) if store.is_workspace() => Err(Refusal::passing(
+            "The database of your projects and agents is damaged here, so no version can be tried \
+             on it.",
+        )),
+        (Ok(Some(_)), _) => {
+            delete_copy(to).map_err(no_place)?;
+            Ok(false)
+        }
+        (_, Err(error)) => Err(Refusal::passing(format!(
+            "A copy of {} can't be made: {error}",
+            store.holds
+        ))),
+        (Err(error), Ok(_)) => Err(Refusal::passing(format!(
+            "A copy of {} can't be read: {error}",
+            store.holds
+        ))),
+        (Ok(None), Ok(_)) => Ok(true),
+    }
 }
 
 /// Copies the database at `from`, if there is one, as it is at one moment.
@@ -848,12 +956,18 @@ fn window_store(path: &Path) -> Result<StateStore, String> {
     StateStore::open(path, boot).map_err(|error| error.to_string())
 }
 
+/// The terminals of a window. Its database reads them when it is opened, unless
+/// the window had closed as it should. A try-out doesn't close the copy so, and
+/// whoever opens it next reads them. That some can't be read, which shows only
+/// then, is no version's doing.
+const TERMINALS: &str = "terminals";
+
 fn window_layout(path: &Path) -> Result<(), String> {
     let failed = |error: StoreError| error.to_string();
     let store = window_store(path)?;
     // It says how many it can't read, but not which.
     let unreadable = store.recovery_report().terminals_unreadable;
-    saw("terminals", "", unreadable == 0);
+    saw(TERMINALS, "", unreadable == 0);
     store.load_window_view().map_err(failed)?;
     for workspace in store.list_workspaces().map_err(failed)? {
         let Some(restored) = store

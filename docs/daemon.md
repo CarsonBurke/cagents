@@ -689,12 +689,16 @@ local debug capture; see [private diagnostics](diagnostics.md).
 Whether another version can use what is saved here, and whether the one that
 runs could go on after it, is found out on copies before an update is offered:
 
-1. The new version's `cagentsd --try-out DIR` copies every database, opens the
+1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
    copies as a start would, and reads what a start and the windows read. The
    daemon that runs goes on; its databases are only read.
 2. The installed version's `cagentsd --try-out DIR --back` then opens what the
    new one left there, reads it, and tries its own changes on further copies of
    it.
+
+Four databases in the data directory aren't tried: `usage.sqlite3`,
+`pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
+`permission-review.sqlite3` that versions before 0.2.13 left.
 
 `DIR` must be empty, private to it from then on, on a disk with several times
 the room the databases take, and apart from the data directory. It holds:
@@ -703,29 +707,37 @@ the room the databases take, and apart from the data directory. It holds:
 |------|------|
 | `DIR/data` | The copies, laid out as in the data directory |
 | `DIR/run` | Reserved for the runtime directory of a start on the copies |
-| `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied, and the rows its lists leave out because it can't read them, by table and id |
+| `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
 
 `--back` needs that file complete and every database it lists. It refuses a new
-version that can't read a row which the installed one can. Later versions may
-add fields to the file, which older ones ignore, but never change or drop one.
+version that can't open a database or read a row which the installed one can,
+and one that leaves either so that the installed one no longer can. What the
+installed version can't use anyway is no reason, so in doubt `--back` looks at
+a fresh copy of the original. The new version alone refuses only over the
+workspace store, without which nothing starts.
+
+Later versions may add fields to the file, which older ones ignore, but never
+change or drop one. A file without `unopened` says that all were opened.
 
 Neither deletes the copies: whoever asked deletes `DIR`, also when no answer
 came. They keep the standard input open while they wait, since both end at once
-when it closes. Each prints one line of JSON within three minutes, touches
-nothing outside `DIR`, and exits with 0 if it can and with 1 if it can't:
+when it closes. Neither changes anything outside `DIR`, though reading a
+database that nobody has open can leave an empty `-wal` and a `-shm` file beside
+it. Each prints one line of JSON within three minutes, and exits with 0 if it
+can and with 1 if it can't:
 
 ```json
 {"ok":true,"store":{"before":73,"after":73}}
-{"ok":false,"reason":"cagents 0.2.21 can't open candidates: ...","passing":false}
+{"ok":false,"reason":"cagents 0.2.21 can't open candidates, which cagents 0.2.20 can.","passing":false}
 ```
 
-`passing` says that the version isn't at fault, as with a full disk or a `DIR`
-that isn't empty, so that it is worth trying again soon. `store` is the shared
-workspace store's number before and after. An installed version can take a store
-back only if the number stayed. A damaged database counts against no version: it
-is left out, and if it is the workspace store, which every start needs, the
-answer is a passing no. No answer, log or file here holds what a person saved,
-other than the copies.
+`passing` says that the version isn't at fault, as with a full or failing disk
+or a `DIR` that isn't empty, so that it is worth trying again soon. `store` is
+the shared workspace store's number before and after. An installed version can
+take a store back only if the number stayed. A damaged database counts against
+no version. Each copy is checked for damage before it is opened: a damaged one
+is left out, and if it is the workspace store, the answer is a passing no. No
+answer, log or file here holds what a person saved, other than the copies.
 
 ### Failure and rollback
 

@@ -4,6 +4,8 @@ use crate::model::TerminalId;
 const INSTALLED: u32 = 65;
 /// Stands for what a person saved.
 const SECRET: &str = "for nobody else";
+/// Stands for a later version than any there is.
+const NEWER: &str = "9.9.9";
 
 fn directories() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
@@ -56,6 +58,26 @@ fn change(database: &Path, sql: &str) {
         .unwrap();
 }
 
+/// Leaves the first page of `table` in the closed `database` as a bad sector
+/// would.
+fn damage(database: &Path, table: &str) {
+    let db = Connection::open(database).unwrap();
+    let page: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let size: usize = db
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    db.close().unwrap();
+    let mut bytes = fs::read(database).unwrap();
+    bytes[(page - 1) * size..][..512].fill(0xff);
+    fs::write(database, bytes).unwrap();
+}
+
 /// Makes every database but the projects' own.
 fn save_the_others(data: &Path) {
     for window in ["sessions.sqlite3", "windows/second/sessions.sqlite3"] {
@@ -92,6 +114,23 @@ fn tried() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 fn copy_in(copies: &Path, name: &str) -> PathBuf {
     copies.join(DATA).join(name)
+}
+
+/// Has a newer version say something else of the copies.
+fn mark(copies: &Path, change: impl FnOnce(&mut Marker)) {
+    let mut marker = Marker::read(copies).unwrap();
+    marker.version = NEWER.into();
+    change(&mut marker);
+    marker.complete(copies).unwrap();
+}
+
+/// A row of the conversations' schedules.
+fn schedule(lineage: &str) -> Row {
+    Row {
+        store: schedules::FILE_NAME.into(),
+        table: "schedules".into(),
+        id: lineage.into(),
+    }
 }
 
 fn projects(registry: &Path) -> i64 {
@@ -162,22 +201,74 @@ fn a_database_only_a_newer_version_can_use_is_a_reason() {
 }
 
 #[test]
-fn a_store_beside_it_counts_unless_it_is_damaged() {
+fn a_store_beside_it_that_neither_version_opens_is_no_reason() {
     let (_root, data, copies) = directories();
     let candidates = data.join(candidates::FILE_NAME);
     candidates::try_out(&candidates).unwrap();
     change(&candidates, "PRAGMA user_version = 9999");
-    let refused = try_out_in(&data, &copies).unwrap_err();
-    let reason = format!("cagents {} can't open candidates: ", crate::version());
-    assert!(refused.reason.starts_with(&reason), "{}", refused.reason);
+
+    try_out_in(&data, &copies).unwrap();
+
+    let marker = Marker::read(&copies).unwrap();
+    let candidates = PathBuf::from(candidates::FILE_NAME);
+    assert_eq!(marker.stores, [candidates.clone()]);
+    assert_eq!(marker.unopened, BTreeSet::from([candidates]));
+    try_back_in(&data, &copies).unwrap();
+
+    // The newer version may well open it.
+    mark(&copies, |marker| marker.unopened.clear());
+    try_back_in(&data, &copies).unwrap();
+}
+
+#[test]
+fn a_store_beside_it_that_only_the_installed_version_opens_is_a_reason() {
+    let (_root, data, copies) = tried();
+    mark(&copies, |marker| {
+        marker.unopened.insert(candidates::FILE_NAME.into());
+    });
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert_eq!(
+        refused.reason,
+        format!(
+            "cagents {NEWER} can't open candidates, which cagents {} can.",
+            crate::version()
+        )
+    );
     assert!(!refused.passing);
 
+    // One that the newer version opens, but leaves in a layout of its own.
+    mark(&copies, |marker| marker.unopened.clear());
+    change(
+        &copy_in(&copies, candidates::FILE_NAME),
+        "PRAGMA user_version = 9999",
+    );
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    let reason = format!("cagents {} can't go on with candidates: ", crate::version());
+    assert!(refused.reason.starts_with(&reason), "{}", refused.reason);
+    assert!(!refused.passing);
+}
+
+#[test]
+fn damage_counts_against_no_version() {
     let (_root, data, copies) = directories();
     fs::write(data.join(work::FILE_NAME), [7; 8192]).unwrap();
     try_out_in(&data, &copies).unwrap();
     assert!(!copy_in(&copies, work::FILE_NAME).exists());
     assert!(Marker::read(&copies).unwrap().stores.is_empty());
     try_back_in(&data, &copies).unwrap();
+
+    // One bad page, which reading what a start reads doesn't come across.
+    let (_root, data, copies) = saved();
+    let board = data.join(work::FILE_NAME);
+    damage(&board, "forge");
+    work::try_out(&board).unwrap();
+    let before = contents(&data);
+    try_out_in(&data, &copies).unwrap();
+    assert!(!copy_in(&copies, work::FILE_NAME).exists());
+    let marker = Marker::read(&copies).unwrap();
+    assert!(!marker.stores.contains(&PathBuf::from(work::FILE_NAME)));
+    try_back_in(&data, &copies).unwrap();
+    assert_eq!(contents(&data), before, "the originals were changed");
 }
 
 #[test]
@@ -193,6 +284,26 @@ fn what_is_no_fault_of_the_version_passes() {
     let refused = try_out_in(&data, &copies).unwrap_err();
     assert!(refused.reason.contains("is damaged here"));
     assert!(refused.passing);
+
+    let (_root, data, copies) = saved();
+    damage(&data.join(model::FILE_NAME), "projects");
+    let refused = try_out_in(&data, &copies).unwrap_err();
+    assert!(refused.reason.contains("is damaged here"));
+    assert!(refused.passing);
+
+    let store = stores(&data).unwrap().remove(0);
+    for (error, passing) in [
+        ("SQLite state store error: disk I/O error", true),
+        ("Input/output error (os error 5)", true),
+        ("Work board store: database or disk is full", true),
+        (
+            "invalid type: string \"disk I/O error\", expected a map",
+            false,
+        ),
+    ] {
+        let refused = Refusal::of_version("can't open", &store, error, &copies);
+        assert_eq!(refused.passing, passing, "{error}");
+    }
 
     // Larger than any disk has room for, though it takes none itself.
     let (_root, data, copies) = directories();
@@ -273,9 +384,17 @@ fn a_later_versions_marker_is_read() {
     let (_root, _, copies) = directories();
     fs::write(
         copies.join(MARKER),
+        r#"{"version": "9.9.9", "stores": ["work.sqlite3"], "left_out": []}"#,
+    )
+    .unwrap();
+    assert!(Marker::read(&copies).unwrap().unopened.is_empty());
+
+    fs::write(
+        copies.join(MARKER),
         r#"{
             "version": "9.9.9",
             "stores": ["work.sqlite3", "later.sqlite3"],
+            "unopened": ["later.sqlite3"],
             "left_out": [{"store": "work.sqlite3", "table": "pins", "id": "1", "later": 1}],
             "later": {"any": []}
         }"#,
@@ -286,6 +405,10 @@ fn a_later_versions_marker_is_read() {
     assert_eq!(
         marker.stores,
         ["work.sqlite3", "later.sqlite3"].map(PathBuf::from)
+    );
+    assert_eq!(
+        marker.unopened,
+        BTreeSet::from([PathBuf::from("later.sqlite3")])
     );
     assert_eq!(
         marker.left_out,
@@ -327,11 +450,7 @@ fn rows_a_version_can_not_read_are_recorded_by_name_alone() {
         tables,
         BTreeSet::from(["cards", "navigation_orders", "schedules"])
     );
-    assert!(left_out.contains(&Row {
-        store: schedules::FILE_NAME.into(),
-        table: "schedules".into(),
-        id: lineage,
-    }));
+    assert!(left_out.contains(&schedule(&lineage)));
     // Neither version reads them, so nothing is lost by the update.
     try_back_in(&data, &copies).unwrap();
 }
@@ -341,31 +460,95 @@ fn a_row_only_the_installed_version_can_read_is_a_reason() {
     let (_root, data, copies) = tried();
     let lineages = [TerminalId::new(), TerminalId::new()].map(|id| id.to_string());
     let record = serde_json::to_string(&crate::chat::Schedule::default()).unwrap();
-    let mut marker = Marker::read(&copies).unwrap();
-    marker.version = "9.9.9".into();
     for lineage in &lineages {
         change(
             &copy_in(&copies, schedules::FILE_NAME),
             &format!("INSERT INTO schedules VALUES ('{lineage}', '{record}')"),
         );
-        marker.left_out.insert(Row {
-            store: schedules::FILE_NAME.into(),
-            table: "schedules".into(),
-            id: lineage.clone(),
-        });
     }
-    marker.complete(&copies).unwrap();
+    mark(&copies, |marker| {
+        marker.left_out = lineages.iter().map(|id| schedule(id)).collect();
+    });
 
     let refused = try_back_in(&data, &copies).unwrap_err();
 
     assert_eq!(
         refused.reason,
         format!(
-            "cagents 9.9.9 can't read all of scheduled prompts that cagents {} can: schedules (2)",
+            "cagents {NEWER} can't read all of scheduled prompts that cagents {} can: \
+             schedules (2)",
             crate::version()
         )
     );
     assert!(!refused.passing);
+}
+
+#[test]
+fn a_row_the_installed_version_can_no_longer_read_is_a_reason() {
+    let (_root, data, copies) = saved();
+    let lineages = [TerminalId::new(), TerminalId::new()].map(|id| id.to_string());
+    let readable = serde_json::to_string(&crate::chat::Schedule::default()).unwrap();
+    let unreadable = format!("\"{SECRET}\"");
+    for (lineage, record) in lineages.iter().zip([&readable, &unreadable]) {
+        change(
+            &data.join(schedules::FILE_NAME),
+            &format!("INSERT INTO schedules VALUES ('{lineage}', '{record}')"),
+        );
+    }
+    try_out_in(&data, &copies).unwrap();
+    let marker = Marker::read(&copies).unwrap();
+    assert_eq!(marker.left_out, BTreeSet::from([schedule(&lineages[1])]));
+
+    // The newer version reads what this one never could.
+    mark(&copies, |marker| marker.left_out.clear());
+    try_back_in(&data, &copies).unwrap();
+
+    change(
+        &copy_in(&copies, schedules::FILE_NAME),
+        &format!("UPDATE schedules SET record = '{unreadable}'"),
+    );
+    // Whether or not the newer version reads what it made of them.
+    for left_out in [
+        BTreeSet::new(),
+        lineages.iter().map(|id| schedule(id)).collect(),
+    ] {
+        mark(&copies, |marker| marker.left_out = left_out);
+        let refused = try_back_in(&data, &copies).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            format!(
+                "cagents {NEWER} leaves rows of scheduled prompts that cagents {} can't read any \
+                 more: schedules (1)",
+                crate::version()
+            )
+        );
+        assert!(!refused.passing);
+    }
+}
+
+/// Its database reads the terminals only once the copy is opened again.
+#[test]
+fn a_terminal_no_version_reads_is_no_reason_after_a_window_closed() {
+    let (_root, data, copies) = saved();
+    let window = data.join("sessions.sqlite3");
+    change_window(&window).unwrap();
+    change(
+        &window,
+        &format!(
+            "INSERT INTO terminal_recipes(terminal_id, card_id, generation, recipe_json,
+                                          continuity_json, updated_at_unix_ms)
+             SELECT '{}', card_id, 0, '\"{SECRET}\"', '{{}}', 0 FROM cards LIMIT 1",
+            TerminalId::new()
+        ),
+    );
+    window_store(&window).unwrap().shutdown().unwrap();
+
+    try_out_in(&data, &copies).unwrap();
+    assert!(Marker::read(&copies).unwrap().left_out.is_empty());
+    try_back_in(&data, &copies).unwrap();
+
+    let again = window_store(&copy_in(&copies, "sessions.sqlite3")).unwrap();
+    assert_eq!(again.recovery_report().terminals_unreadable, 1);
 }
 
 #[test]
