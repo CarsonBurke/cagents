@@ -3,6 +3,19 @@
 pub enum DeviceCommand {
     /// List saved devices, which are linked, and which agents here may use.
     List,
+    /// Save another computer under a name, as Connect to a device… does.
+    #[command(
+        after_help = "Run it in a system terminal outside cagents. Nothing connects yet: open its window with `cagents --device NAME ui`. No agent can use the device until you link it with `cagents device link NAME`."
+    )]
+    Add {
+        /// What to list it by: up to 16 letters, digits, - or _.
+        name: String,
+        /// What you'd type after ssh: user@host, or a name from ~/.ssh/config.
+        host: String,
+        /// Where cagents is on that computer.
+        #[arg(long, value_name = "PATH", default_value = crate::device::INSTALLED_EXECUTABLE)]
+        executable: String,
+    },
     /// Link a saved device to this computer.
     #[command(
         after_help = "Run it in a system terminal outside cagents. Linking alone lets no agent use the device; add --allow-agents, or run `cagents device allow-agents NAME` later."
@@ -77,7 +90,8 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
-    /// Whether the command changes which devices sessions can use.
+    /// Whether the command changes the devices here or which of them sessions
+    /// can use.
     pub fn changes_access(&self) -> bool {
         !matches!(self, Self::List | Self::RetireWindow { .. })
     }

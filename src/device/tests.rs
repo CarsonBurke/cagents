@@ -1991,6 +1991,20 @@ fn device_save_refuses_to_repoint_a_name_and_accepts_the_same_profile() {
 }
 
 #[test]
+fn adding_a_device_refuses_any_name_in_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let build = profile("build", "me@fw16", INSTALLED_EXECUTABLE);
+    add_to_path(&path, build.clone()).unwrap();
+    for taken in [build.clone(), profile("build", "other", "cagents")] {
+        let error = add_to_path(&path, taken).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("me@fw16"), "{error}");
+    }
+    assert_eq!(list_from_path(&path).unwrap(), [build]);
+}
+
+#[test]
 fn concurrent_device_saves_keep_every_profile() {
     const WINDOWS: usize = 16;
     let directory = tempfile::tempdir().unwrap();

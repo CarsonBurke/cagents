@@ -424,10 +424,7 @@ impl SwitchPlacement {
     }
 }
 
-/// Where the installer links the CLI on a device, read by the device's own
-/// shell. SSH commands often run without the PATH a login shell has, so a
-/// bare `cagents` can miss it.
-pub(super) const DEFAULT_EXECUTABLE: &str = "~/.local/bin/cagents";
+pub(super) const DEFAULT_EXECUTABLE: &str = crate::device::INSTALLED_EXECUTABLE;
 
 /// Why a device window did not open.
 #[derive(Debug, Clone)]

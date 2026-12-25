@@ -581,7 +581,7 @@ where
         } => Some("Device-window retirement requires your own terminal"),
         // An agent must never link a device or grant itself access to one.
         TopCommand::Device { command } if command.changes_access() => {
-            Some("Device links, grants and updates require your own terminal")
+            Some("Adding a device, and device links, grants and updates, require your own terminal")
         }
         _ => None,
     };

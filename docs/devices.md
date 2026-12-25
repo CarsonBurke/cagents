@@ -53,6 +53,11 @@ name keeps its connection: saving the same name with another host or executable
 is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
+From a system terminal, `cagents device add NAME HOST` saves a device as
+**Connect** does, with `--executable PATH` when cagents is somewhere else there.
+It refuses a name you already use and doesn't connect; `cagents --device NAME ui`
+does.
+
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
 kind this version connects with: a profile a newer version saved for another kind
@@ -497,12 +502,13 @@ there.
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
+| `cagents device add NAME HOST [--executable PATH]` | Saves a device, as **Connect to a device…** does, without connecting to it. |
 | `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
 | `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
-Only a person may link, allow, deny or unlink: the CLI refuses these commands
+Only a person may add, link, allow, deny or unlink: the CLI refuses these commands
 in a cagents session, so an agent cannot grant itself a device through cagents.
 Like every session scope, this is cagents' own interface, not an
 operating-system sandbox: an agent with a shell and your SSH keys can already

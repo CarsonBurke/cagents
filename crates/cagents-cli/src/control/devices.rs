@@ -32,6 +32,14 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     {
         return retire_window(&offline_data_dir, &slot, apply_offline, legacy_fresh);
     }
+    if let DeviceCommand::Add {
+        name,
+        host,
+        executable,
+    } = command
+    {
+        return add(&name, &host, &executable);
+    }
     // This computer's daemon first: selecting the device routes every later
     // connection there.
     let mut local = control_daemon_client()?;
@@ -75,7 +83,9 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 },
             })
         }
-        DeviceCommand::Update { .. } | DeviceCommand::RetireWindow { .. } => {
+        DeviceCommand::Add { .. }
+        | DeviceCommand::Update { .. }
+        | DeviceCommand::RetireWindow { .. } => {
             unreachable!("handled before the local daemon")
         }
         DeviceCommand::AllowAgents { name } => set_allowed(&mut trust, name, true),
@@ -112,6 +122,51 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             })
         }
     }
+}
+
+/// Saves a device as the Connect dialog does, for when no window is at hand.
+fn add(name: &str, host: &str, executable: &str) -> Result<CommandOutput, AppError> {
+    let device = new_device(name, host, executable)?;
+    cagents::device::add(device.clone()).map_err(|error| AppError::new("device", error))?;
+    Ok(CommandOutput {
+        command: "device.add",
+        data: json!({
+            "device": device.name,
+            "host": device.host,
+            "executable": device.executable,
+        }),
+        human: format!(
+            "Added {name}, at {}. Nothing has connected to it yet; open its window with `cagents --device {name} ui`.",
+            device.host,
+            name = device.name,
+        ),
+    })
+}
+
+/// The device these arguments describe, or which of them can't be right.
+/// Storing it checks the same without saying which.
+fn new_device(
+    name: &str,
+    host: &str,
+    executable: &str,
+) -> Result<cagents::device::Device, AppError> {
+    let refused = |reason: &str| Err(AppError::new("device", reason));
+    let (name, host, executable) = (name.trim(), host.trim(), executable.trim());
+    cagents::device::validate_name(name).map_err(|error| AppError::new("device", error))?;
+    if host.is_empty() {
+        return refused("Give the SSH address: user@host, or a name from ~/.ssh/config.");
+    }
+    if host.starts_with('-') || host.contains(char::is_whitespace) {
+        return refused("Give only the SSH address. A port or other option goes in ~/.ssh/config.");
+    }
+    if executable.is_empty() {
+        return refused("--executable needs the path of cagents on that computer.");
+    }
+    Ok(cagents::device::Device {
+        name: name.into(),
+        host: host.into(),
+        executable: executable.into(),
+    })
 }
 
 fn retire_window(
@@ -367,10 +422,7 @@ fn saved(name: &str) -> Result<cagents::device::Device, AppError> {
             AppError::new(
                 "device",
                 format!(
-                    "No saved device is named {name}. Add it with Connect to a device… in the app, or to {}.",
-                    cagents::device::configuration_path()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|_| "devices.json".into())
+                    "No saved device is named {name}. Add it with `cagents device add {name} HOST`, or with Connect to a device… in the app."
                 ),
             )
         })
@@ -468,7 +520,7 @@ fn format_device_list(
         })
         .collect();
     let human = if devices.is_empty() {
-        "No saved devices. Add one with Connect to a device… in the app.".to_owned()
+        "No saved devices. Add one with `cagents device add NAME HOST`, or with Connect to a device… in the app.".to_owned()
     } else {
         let mut lines = vec![format!(
             "{:<16}  {:<24}  {:<12}  {}",
@@ -504,6 +556,48 @@ fn format_device_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_to_add_is_checked_as_the_connect_dialog_checks_it() {
+        let device = new_device(" build ", " me@10.0.0.4 ", "~/.local/bin/cagents").unwrap();
+        assert_eq!(device.name, "build");
+        assert_eq!(device.host, "me@10.0.0.4");
+        let reason =
+            |name, host, executable| new_device(name, host, executable).unwrap_err().message;
+        assert!(reason("local", "me@studio", "cagents").contains("local is reserved"));
+        assert!(reason("my studio", "me@studio", "cagents").contains("device names"));
+        assert!(reason("studio", " ", "cagents").contains("SSH address"));
+        for host in ["-p22", "ssh me@studio", "me@studio -p 22"] {
+            assert!(
+                reason("studio", host, "cagents").contains("only the SSH address"),
+                "{host}"
+            );
+        }
+        assert!(reason("studio", "me@studio", " ").contains("--executable"));
+    }
+
+    #[test]
+    fn adding_a_device_is_the_persons_and_finds_cagents_where_it_is_installed() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(subcommand)]
+            command: DeviceCommand,
+        }
+        let line = Line::try_parse_from(["device", "add", "studio", "me@studio"]).unwrap();
+        assert!(line.command.changes_access());
+        let DeviceCommand::Add {
+            name,
+            host,
+            executable,
+        } = line.command
+        else {
+            panic!("parsed as another command");
+        };
+        assert_eq!((name.as_str(), host.as_str()), ("studio", "me@studio"));
+        assert_eq!(executable, cagents::device::INSTALLED_EXECUTABLE);
+        assert!(Line::try_parse_from(["device", "add", "studio"]).is_err());
+    }
 
     #[test]
     fn linking_again_keeps_this_computers_identity_on_the_device() {

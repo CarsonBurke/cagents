@@ -68,6 +68,10 @@ pub struct Device {
     pub executable: String,
 }
 const DEFAULT_EXECUTABLE: &str = "cagents";
+/// Where the installer links the CLI on a device, read by the device's own
+/// shell. SSH commands often run without the PATH a login shell has, so a
+/// bare `cagents` can miss it.
+pub const INSTALLED_EXECUTABLE: &str = "~/.local/bin/cagents";
 
 fn default_executable() -> String {
     DEFAULT_EXECUTABLE.into()
@@ -3104,6 +3108,10 @@ pub fn environment(
 pub fn save(device: Device) -> io::Result<()> {
     save_to_path(&configuration_path()?, device)
 }
+/// Saves a device under a name that no saved device has yet.
+pub fn add(device: Device) -> io::Result<()> {
+    add_to_path(&configuration_path()?, device)
+}
 
 // Profiles can be read through a symlink. Writers must lock the file they
 // replace so that a symlink and a direct path share one read/modify/write lock.
@@ -3241,6 +3249,21 @@ fn persist_binding(target: &Path, config: &LoadedConfiguration) -> io::Result<()
 }
 
 fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
+    store(path, device, SavedTwice::Kept)
+}
+
+fn add_to_path(path: &Path, device: Device) -> io::Result<()> {
+    store(path, device, SavedTwice::Refused)
+}
+
+/// What saving a device again exactly as it is saved already does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedTwice {
+    Kept,
+    Refused,
+}
+
+fn store(path: &Path, device: Device, twice: SavedTwice) -> io::Result<()> {
     validate(&device)?;
     let target = configuration_target(path)?;
     let path = target.as_path();
@@ -3253,7 +3276,15 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
-        return if existing.connects_with(&device) {
+        return if twice == SavedTwice::Refused {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is already a saved device, at {}. Use a new name.",
+                    device.name, existing.device.host
+                ),
+            ))
+        } else if existing.connects_with(&device) {
             sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(
