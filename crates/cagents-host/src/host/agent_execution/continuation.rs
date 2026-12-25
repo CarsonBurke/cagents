@@ -1913,7 +1913,8 @@ impl<'a> Attempt<'a> {
                 .control_gate,
         );
         let Some(shared) = gate.shared_or_exit() else {
-            return Err(Outcome::after(After::Stays).into());
+            // The next daemon goes on with it.
+            return Err(Outcome::after(After::Look).into());
         };
         if crate::host::client::ensure_control_open(self.host).is_err()
             || mailbox::defers_for_update(self.host)
@@ -2026,6 +2027,10 @@ impl<'a> Attempt<'a> {
         tracing::warn!(%chat, error = %failure, "a limited conversation stopped on its way to another account; reopening it where it was");
         if self.during(|moving| moving.closed) {
             return Err(Outcome::after(After::Over).into());
+        }
+        if self.wait.automation.is_some() {
+            // Nobody else would have it go on.
+            return Err(Outcome::after(After::Closed).into());
         }
         if self.wait.run.is_some() {
             // The queue behind it, or its owner's next prompt, reopens it.

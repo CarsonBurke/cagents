@@ -999,6 +999,38 @@ fn a_run_goes_on_under_another_account_as_the_same_run() {
     );
 }
 
+/// Its own process has ended by the time the other account's fails to start,
+/// and nobody else would have it go on.
+#[test]
+fn a_run_whose_move_failed_is_moved_again_later() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_whose_move_failed_is_moved_again_later",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    fixture.keeps_history();
+    std::fs::write(fixture.refusal(), "").unwrap();
+    let firing = fixture.fire();
+    eventually("the other account's process failing to start", || {
+        let spawns = std::fs::read_to_string(fixture.root.join("spawns")).unwrap_or_default();
+        spawns.lines().count() == 2
+    });
+    fixture.looked();
+    {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        assert_eq!(registry.limit_waits().unwrap().len(), 1, "it still waits");
+    }
+    assert_eq!(fixture.prompts().len(), 1);
+
+    fixture.starts_again();
+    fixture.look();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("Continued on Work."), "{on}");
+}
+
 /// The daemon that sees the reset is not the one the limit stopped it under.
 #[test]
 fn a_run_waits_for_usage_across_a_restart() {
