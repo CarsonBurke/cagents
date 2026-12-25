@@ -1,4 +1,4 @@
-//! Answers the five questions that any version of cagents can ask; see
+//! Answers the questions that any version of cagents can ask; see
 //! [`crate::terminal_ipc::any_version`].
 
 use std::{

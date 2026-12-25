@@ -1,10 +1,10 @@
-//! Five things every version of cagents can ask every other's service.
+//! Six things every version of cagents can ask every other's service.
 //!
 //! The rest of the wire is laid out for one [`PROTOCOL_VERSION`] and read by
 //! those who know that number. An update, a linked computer that slept through
 //! one and a window whose service was replaced all meet a number they don't
 //! know, and must still learn who is there, see what is at work, and stop or
-//! update it. These five never depend on the number.
+//! update it. These never depend on the number.
 //!
 //! They travel on the service's ordinary socket in ordinary frames. A payload
 //! that begins with `{` is one of them: a JSON object asks, a JSON object
@@ -47,6 +47,7 @@ pub const STATUS: &str = "status";
 pub const WORK: &str = "work";
 pub const STOP: &str = "stop";
 pub const UPDATE: &str = "update";
+pub const PREPARE: &str = "prepare";
 
 /// Whether a payload read from the service's socket is one of these, and not
 /// for the ordinary protocol.
@@ -66,6 +67,10 @@ pub struct Ask {
     /// With [`STOP`]: also when something is at work, which it ends.
     #[serde(skip_serializing_if = "is_false")]
     pub anyway: bool,
+    /// With [`PREPARE`]: the version to get ready first, also before it is
+    /// offered to everybody. Without it, the newest one offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 impl Ask {
@@ -92,6 +97,8 @@ pub struct Answer {
     pub stop: Option<Accepted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<Accepted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<Accepted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
     /// The word that was asked, which this service doesn't know.
@@ -131,6 +138,12 @@ pub struct Status {
     /// Why it doesn't go on by itself, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
+    /// The version folder that is about to take this one's place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updating: Option<PathBuf>,
+    /// The last one that was to and didn't, until another is asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failed: Option<UpdateFailed>,
     pub chats: u64,
     /// Every terminal that runs, also one that shows a chat counted above.
     pub terminals: u64,
@@ -139,6 +152,58 @@ pub struct Status {
     pub working: u64,
     pub waiting: u64,
     pub left_running: u64,
+    /// The version this computer can go to at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Next>,
+    /// How far it is with getting one ready, or why that did not work; absent
+    /// when there is nothing to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<Preparing>,
+}
+
+/// A version that lies here complete, verified and tried out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Next {
+    pub version: String,
+    /// The folder [`Ask::to`] names to go on with it.
+    pub tree: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preparing {
+    /// `looking` for a version, `fetching`, `verifying`, `trying` it out,
+    /// `offline` when it goes on once there is a network, or `failed`. A
+    /// reader takes a word it doesn't know for one that goes on.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Of `size` bytes that have to be fetched.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub size: u64,
+    /// Why it doesn't go on, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl Preparing {
+    pub const LOOKING: &str = "looking";
+    pub const FETCHING: &str = "fetching";
+    pub const VERIFYING: &str = "verifying";
+    pub const TRYING: &str = "trying";
+    pub const OFFLINE: &str = "offline";
+    pub const FAILED: &str = "failed";
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateFailed {
+    pub to: PathBuf,
+    /// One clause for a person, such as "it wasn't ready in time".
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +272,9 @@ impl Refused {
     pub const CALLER: &str = "caller";
     /// Another version is taking over just now.
     pub const UPDATE: &str = "update";
+    /// This cagents was built from source or belongs to a system package, so
+    /// it doesn't get new versions itself.
+    pub const INSTALLER: &str = "installer";
     /// The question can't be read.
     pub const UNREADABLE: &str = "unreadable";
 
