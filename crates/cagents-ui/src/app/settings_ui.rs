@@ -807,6 +807,8 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CopyInstallerCommand => Message::UpdateUi(update_ui::Action::CopyInstallerCommand),
         Action::ReviewUpdate => Message::UpdateUi(update_ui::Action::Apply),
         Action::CheckForUpdates => Message::UpdateUi(update_ui::Action::CheckNow),
+        Action::UpdateTo(version) => Message::UpdateUi(update_ui::Action::UpdateTo(version)),
+        Action::GoBack(version) => Message::UpdateUi(update_ui::Action::GoBack(version)),
         Action::OpenUpdateLog => Message::UpdateUi(update_ui::Action::OpenUpdateLog),
         #[cfg(target_os = "linux")]
         Action::ImportBrowserLogins => Message::BrowserImport(browser_import_ui::Action::Open),
