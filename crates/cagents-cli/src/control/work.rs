@@ -590,15 +590,15 @@ fn setup(
     }
 }
 
-/// Runs the prepared setup `recipe` in `worktree`. Its input and output are the
-/// caller's own, as in the app's setup terminal, unless `captured` for `--json`,
-/// which prints one result at the end.
+/// Runs the prepared setup `recipe` in `worktree`. Its output is the caller's
+/// own, and so is a terminal's input, as in the app's setup terminal, unless
+/// `captured` for `--json`, which prints one result at the end.
 fn run_setup_commands(
     recipe: &str,
     worktree: &Path,
     captured: bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::process::Stdio;
+    use std::{io::IsTerminal as _, process::Stdio};
     let mut command = std::process::Command::new("/bin/sh");
     command.arg("-c").arg(recipe).current_dir(worktree);
     for key in [
@@ -613,10 +613,12 @@ fn run_setup_commands(
         command.env_remove(key);
     }
     if !captured {
-        command
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        // An agent's shell can hold an open input that never says anything, and
+        // a script's may be its own list: only somebody at a terminal answers.
+        if std::io::stdin().is_terminal() {
+            command.stdin(Stdio::inherit());
+        }
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
     command.output()
 }
