@@ -21,9 +21,10 @@ const SETTLE_TIME: Duration = Duration::from_millis(250);
 /// the keyboard moves focus to inside it, by Tab, an arrow key or a shortcut
 /// the app answers by focusing a control, clear of the fades at its edges.
 /// Inside a [`focus_group`] the whole group shows, so a field comes with its
-/// label and the line under it. Focus taken by the pointer never scrolls:
-/// the person is looking at what they clicked, and a person who scrolls the
-/// focused control away keeps the view they chose.
+/// label and the line under it; of one group in another, the outer. Focus
+/// taken by the pointer never scrolls: the person is looking at what they
+/// clicked, and a person who scrolls the focused control away keeps the view
+/// they chose.
 ///
 /// Tab brings what it reaches into view wherever it is, through
 /// [`reveal_focused`], so only a scrollable whose focus other keys or the app
@@ -35,18 +36,33 @@ pub fn reveal_focus<'a, Message: 'a>(
     Element::new(Marked {
         content: content.into(),
         role: Role::Reveal,
+        id: None,
     })
 }
 
-/// `content`, a control with the label and notes that belong to it, which a
-/// [`reveal_focus`] around it shows together when the control takes focus,
-/// unless the group is taller than the view.
+/// `content`, a control with the label and notes that belong to it, which show
+/// together when the control is scrolled to for taking focus. Of a group
+/// taller than the view, the control and what is below it show, if they fit.
+/// A group in another shows alone where the outer one doesn't fit.
 pub fn focus_group<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(Marked {
         content: content.into(),
         role: Role::Group,
+        id: None,
+    })
+}
+
+/// A [`focus_group`] that [`reveal_group`] finds by `id`.
+pub fn named_focus_group<'a, Message: 'a>(
+    id: Id,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Marked {
+        content: content.into(),
+        role: Role::Group,
+        id: Some(id),
     })
 }
 
@@ -59,6 +75,7 @@ pub fn holds_place<'a, Message: 'a>(
     Element::new(Marked {
         content: content.into(),
         role: Role::Placed,
+        id: None,
     })
 }
 
@@ -66,6 +83,8 @@ pub fn holds_place<'a, Message: 'a>(
 struct Marked<'a, Message> {
     content: Element<'a, Message>,
     role: Role,
+    /// What [`reveal_group`] knows a group by.
+    id: Option<Id>,
 }
 
 /// What a [`Marked`] wrapper says about its content.
@@ -155,13 +174,87 @@ struct FindFocus {
     /// The headers that pin over what is being visited, within the innermost
     /// scrollable.
     insets: Vec<RevealInset>,
+    /// The group to show, rather than what has the focus.
+    group: Option<Wanted>,
+}
+
+/// A group [`reveal_group`] or [`reveal_group_in_view`] shows.
+struct Wanted {
+    id: Id,
+    /// The group in it that shows where all of it is higher than the view.
+    last: Id,
+    /// How high its view was when it is only to stay in view.
+    was: Option<f32>,
+    /// The group, while the walk is inside it.
+    found: Option<Found>,
+}
+
+/// The [`Wanted`] group as the walk found it.
+struct Found {
+    /// How many regions enclose it.
+    depth: usize,
+    bounds: Rectangle,
+    last: Option<Rectangle>,
+    /// Whether something in it has the keyboard.
+    focused: bool,
 }
 
 impl FindFocus {
+    fn group(id: Id, last: Id, was: Option<f32>) -> Self {
+        Self {
+            group: Some(Wanted {
+                id,
+                last,
+                was,
+                found: None,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Shows the group the walk has just left, if it is the wanted one.
+    fn left_group(&mut self) {
+        let depth = self.frames.len();
+        let Some(wanted) = &mut self.group else {
+            return;
+        };
+        let Some(found) = wanted.found.take_if(|found| found.depth == depth) else {
+            return;
+        };
+        let was = wanted.was;
+        let Some(view) = self.frames.iter().rev().find_map(|frame| match frame {
+            Frame::Scrollable(view) => Some(view),
+            Frame::Group(_) => None,
+        }) else {
+            return;
+        };
+        // What a view this high is to show of it.
+        let part = |height: f32| match found.last {
+            Some(last) if found.bounds.height > height => last,
+            _ => found.bounds,
+        };
+        if let Some(was) = was {
+            let span = |part: Rectangle| {
+                let top = part.y - view.bounds.y - view.offset.y;
+                (top, top + part.height)
+            };
+            let (top, bottom) = span(part(was));
+            let whole = top >= -0.5 && bottom <= was + 0.5;
+            let (top, bottom) = span(found.bounds);
+            let some = bottom > 0.0 && top < was;
+            if !whole && !(found.focused && some) {
+                return;
+            }
+        }
+        let shown = part(view.bounds.height);
+        self.reveal(shown);
+    }
+
     /// What shows a control at `control`: each scrollable around it, from the
     /// innermost out, scrolled to it by way of what is in view of the ones
-    /// inside. The innermost [`focus_group`] that fits a view shows with the
-    /// control, and so does a nested scrollable that fits.
+    /// inside. The outermost [`focus_group`] that fits a view shows with the
+    /// control, or else what the innermost has from the control on; and so
+    /// does a nested scrollable that fits.
     fn reveal(&mut self, control: Rectangle) {
         // Each scrollable lays its content out from its own corner, unscrolled,
         // so what it shows of the control places it in the next one out.
@@ -177,10 +270,17 @@ impl FindFocus {
                 }
                 Frame::Scrollable(view) => view,
             };
-            let shown = std::mem::take(&mut groups)
+            let around: Vec<Rectangle> = std::mem::take(&mut groups);
+            let below = around.first().map(|group| Rectangle {
+                height: group.y + group.height - region.y,
+                ..region
+            });
+            let shown = around
                 .into_iter()
+                .rev()
                 .chain(nested)
-                .find(|bounds: &Rectangle| bounds.height <= view.bounds.height)
+                .chain(below)
+                .find(|bounds| bounds.height <= view.bounds.height)
                 .unwrap_or(region);
             let across = nested
                 .filter(|bounds| bounds.width <= view.bounds.width)
@@ -295,8 +395,12 @@ impl<T: 'static> Operation<T> for FindFocus {
             self.frames.push(frame);
         }
         operate(self);
-        if entered && let Some(Frame::Scrollable(view)) = self.frames.pop() {
-            self.insets = view.around;
+        if entered {
+            match self.frames.pop() {
+                Some(Frame::Scrollable(view)) => self.insets = view.around,
+                Some(Frame::Group(_)) => self.left_group(),
+                None => {}
+            }
         }
     }
 
@@ -320,10 +424,26 @@ impl<T: 'static> Operation<T> for FindFocus {
         self.scrollables += 1;
     }
 
-    fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(role) = state.downcast_ref::<Role>() {
             match role {
-                Role::Group => self.entering = Some(Frame::Group(bounds)),
+                Role::Group => {
+                    if let Some(wanted) = &mut self.group {
+                        if id == Some(&wanted.id) {
+                            wanted.found = Some(Found {
+                                depth: self.frames.len(),
+                                bounds,
+                                last: None,
+                                focused: false,
+                            });
+                        } else if id == Some(&wanted.last)
+                            && let Some(found) = &mut wanted.found
+                        {
+                            found.last = Some(bounds);
+                        }
+                    }
+                    self.entering = Some(Frame::Group(bounds));
+                }
                 Role::Placed => self.placed = true,
                 Role::Reveal => {}
             }
@@ -345,7 +465,14 @@ impl<T: 'static> Operation<T> for FindFocus {
     ) {
         if state.is_focused() {
             self.focused.get_or_insert(self.passed);
-            self.reveal(bounds);
+            match &mut self.group {
+                None => self.reveal(bounds),
+                Some(wanted) => {
+                    if let Some(found) = &mut wanted.found {
+                        found.focused = true;
+                    }
+                }
+            }
         }
         self.passed += 1;
         if state.is_focus_stop() {
@@ -456,6 +583,25 @@ impl<T: 'static> Operation<T> for ScrollTo {
 /// part, so one list in another needs nothing of its own.
 pub fn reveal_focused<T: Send + 'static>() -> cosmic::iced::Task<T> {
     cosmic::iced::advanced::widget::operate(revealing_focused::<T>())
+}
+
+/// Scrolls whatever has to scroll for the [`named_focus_group`] `id` to be in
+/// view, with the groups around it that fit: after it has grown under a
+/// person who is at it. Where it is higher than the view, the group `last` in
+/// it shows instead, such as the buttons one of which was just pressed.
+pub fn reveal_group<T: Send + 'static>(id: Id, last: Id) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(FindFocus::group(id, last, None))
+}
+
+/// [`reveal_group`] after its view, which was `was` high, has got lower
+/// without the person doing anything. They may have scrolled on, so only what
+/// showed whole then does again, or what shows in part and has the keyboard.
+pub fn reveal_group_in_view<T: Send + 'static>(
+    id: Id,
+    last: Id,
+    was: f32,
+) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(FindFocus::group(id, last, Some(was)))
 }
 
 /// Gives the keyboard to the control `target` and scrolls to it, unless
@@ -645,7 +791,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marked<'_, Message> {
                     .operate(child, layout, renderer, operation);
             }
             Role::Group => {
-                operation.custom(None, layout.bounds(), &mut Role::Group);
+                operation.custom(self.id.as_ref(), layout.bounds(), &mut Role::Group);
                 operation.traverse(&mut |operation| {
                     content
                         .as_widget_mut()
@@ -1016,14 +1162,28 @@ mod tests {
         /// [`reveal_focused`] follows.
         fn step_to(&mut self, row: usize) -> Vec<Vector> {
             self.focus(row);
-            let mut operation: Box<dyn Operation> = Box::new(revealing_focused::<()>());
+            self.run(Box::new(revealing_focused::<()>()));
+            self.offsets()
+        }
+
+        /// `operation` and what it chains to.
+        fn run(&mut self, mut operation: Box<dyn Operation>) {
             loop {
                 self.operate(operation.as_mut());
                 match operation.finish() {
                     operation::Outcome::Chain(next) => operation = next,
-                    _ => break self.offsets(),
+                    _ => break,
                 }
             }
+        }
+
+        /// The window at another height.
+        fn resize(&mut self, height: f32) {
+            self.node = self.element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, height)),
+            );
         }
 
         /// `element` in a [`VIEW`] tall window.
@@ -1097,6 +1257,113 @@ mod tests {
         // clear of the top fade too.
         harness.tab_to(13);
         assert_eq!(harness.tab_to(10), 300.0 - 24.0);
+    }
+
+    /// Button 0 at 300..340 of a 900 px page, as a box to write in: the line
+    /// it is about above it at 260..280, its heading at 280..300 and its
+    /// buttons beneath it at 340..370.
+    fn page_with_a_box() -> Harness {
+        let field = widget::button::text("Field")
+            .id(id(0))
+            .height(40)
+            .on_press(());
+        let card = named_focus_group(
+            Id::new("box"),
+            widget::column::with_children(vec![
+                space(200.0, 20.0),
+                field.into(),
+                named_focus_group(Id::new("buttons"), space(200.0, 30.0)),
+            ]),
+        );
+        let line = focus_group(widget::column::with_children(vec![
+            space(200.0, 20.0),
+            card,
+        ]));
+        Harness::of(
+            widget::scrollable(widget::column::with_children(vec![
+                space(200.0, 260.0),
+                line,
+                space(200.0, 530.0),
+            ]))
+            .height(Length::Fill)
+            .into(),
+        )
+    }
+
+    #[test]
+    fn a_box_shows_whole_with_its_line_where_both_fit() {
+        for (height, offset) in [
+            // Line and box, 260..370, clear of the bottom fade.
+            (200.0, 370.0 + 24.0 - 200.0),
+            (110.0, 260.0),
+            // The box alone, 280..370.
+            (109.0, 370.0 + 9.5 - 109.0),
+            (90.0, 280.0),
+            // The field with its buttons, 300..370.
+            (89.0, 370.0 + 9.5 - 89.0),
+            (70.0, 300.0),
+            // The field alone.
+            (60.0, 340.0 + 10.0 - 60.0),
+        ] {
+            let mut harness = page_with_a_box();
+            harness.resize(height);
+            assert_eq!(harness.step_to(0)[0].y, offset, "{height}");
+        }
+    }
+
+    /// Scrolls a page with a box to `from`, in a `view` high window, shows the
+    /// box, and says where that leaves the page.
+    fn show_box(from: f32, view: f32, was: Option<f32>, focused: bool) -> f32 {
+        let mut harness = page_with_a_box();
+        harness.resize(view);
+        if focused {
+            harness.focus(0);
+        }
+        harness.operate(&mut ScrollTo {
+            moves: vec![(0, Vector::new(0.0, from))],
+            scrollables: 0,
+            unsure: false,
+        });
+        harness.run(Box::new(FindFocus::group(
+            Id::new("box"),
+            Id::new("buttons"),
+            was,
+        )));
+        harness.scrolled()
+    }
+
+    /// Line and box, 260..370, are 110 high, which leaves 20 on either side.
+    const WITH_LINE: f32 = 370.0 + 20.0 - VIEW;
+
+    #[test]
+    fn a_box_that_grew_shows_without_the_focus() {
+        assert_eq!(show_box(0.0, VIEW, None, false), WITH_LINE);
+        // Higher than the view, it is its buttons, 340..370, that show.
+        assert_eq!(show_box(280.0, 60.0, None, false), 370.0 + 15.0 - 60.0);
+    }
+
+    /// An error above it that comes late lowers the view. Someone who has gone
+    /// on to read elsewhere stays there.
+    #[test]
+    fn a_box_stays_in_view_only_where_it_was() {
+        for (from, was, focused, shown) in [
+            // All of 280..370 was in view, and all but its last pixels.
+            (130.0, 240.0, false, WITH_LINE),
+            (130.0, 239.0, false, 130.0),
+            // Its first pixels are in view, and none are.
+            (281.0 - VIEW, VIEW, false, 281.0 - VIEW),
+            (281.0 - VIEW, VIEW, true, WITH_LINE),
+            (100.0, VIEW, true, 100.0),
+        ] {
+            assert_eq!(
+                show_box(from, VIEW, Some(was), focused),
+                shown,
+                "{from} {was} {focused}"
+            );
+        }
+        // The buttons of one that never fitted were in view, and were not.
+        assert_eq!(show_box(290.0, 60.0, Some(80.0), false), 325.0);
+        assert_eq!(show_box(280.0, 60.0, Some(80.0), false), 280.0);
     }
 
     #[test]

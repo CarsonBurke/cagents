@@ -1201,6 +1201,7 @@ impl Application for Editor {
                         .as_ref()
                         .is_none_or(|identity| tab.runtime.accepts_selected(identity));
                     let restoring_reload = tab.runtime.retains_reload_buffer();
+                    let measures = action.measures_comments();
                     let suppress_focus = accepted_selected
                         && loaded_file_identity.as_ref().is_some_and(|identity| {
                             if tab.suppress_editor_focus.as_deref() == Some(identity.path.as_path())
@@ -1242,7 +1243,11 @@ impl Application for Editor {
                         .changes_read(&tab.runtime)
                         .map(move |action| Message::PullRequestReview(id, action))
                         .map(cosmic::Action::App);
-                    let mut tasks = vec![task, read];
+                    let mut tasks = if measures {
+                        vec![task.chain(read)]
+                    } else {
+                        vec![task, read]
+                    };
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }

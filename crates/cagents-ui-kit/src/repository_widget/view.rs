@@ -3648,11 +3648,11 @@ pub(super) fn diff_model_view<'a>(
                 };
                 if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
                     slots.push((children.len(), Some((index, rows.code_height(index)))));
-                    children.push(
+                    // A comment being written comes with the line it is about.
+                    children.push(crate::interaction::focus_group(
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
-                            .width(Length::Fill)
-                            .into(),
-                    );
+                            .width(Length::Fill),
+                    ));
                 } else {
                     children.push(code);
                 }
@@ -3736,6 +3736,7 @@ pub(super) fn diff_model_view<'a>(
                             change_offsets,
                         }),
                     )
+                    .counting(&runtime.diff_scrolls)
                     .measuring_wrap(
                         runtime
                             .needs_diff_wrap(available)
@@ -4703,6 +4704,8 @@ pub(super) struct DiffScrollPolicy<'a> {
     pub(super) mounted_horizontal: f32,
     pub(super) max_horizontal: f32,
     pub(super) diff_report: Option<DiffViewportReport>,
+    /// Counts how often the person scrolls up or down.
+    by_hand: Option<&'a Cell<u64>>,
     /// The width the comparison's lines have yet to be wrapped for.
     measure_wrap: Option<(CardId, f32)>,
 }
@@ -4753,8 +4756,15 @@ impl<'a> DiffScrollPolicy<'a> {
             mounted_horizontal,
             max_horizontal,
             diff_report,
+            by_hand: None,
             measure_wrap: None,
         }
+    }
+
+    /// Counts in `scrolls` how often the person scrolls up or down.
+    pub(super) fn counting(mut self, scrolls: &'a Cell<u64>) -> Self {
+        self.by_hand = Some(scrolls);
+        self
     }
 
     /// Asks for the lines to be broken at a width once it has been drawn.
@@ -5005,6 +5015,12 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             return;
         }
         policy.seen.set(Some(now));
+        if user_initiated
+            && moved_y_by_event
+            && let Some(scrolls) = policy.by_hand
+        {
+            scrolls.set(scrolls.get() + 1);
+        }
 
         let horizontal_moved = (now.horizontal - policy.mounted_horizontal).abs() > 0.05;
         let left_overscan = now.offset < policy.safe_min_y || now.offset > policy.safe_max_y;

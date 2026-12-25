@@ -164,6 +164,8 @@ impl RepositoryRuntime {
             opens_at: None,
             pending_start: None,
             diff_layout_revision: 0,
+            annotation_measures: 0,
+            diff_scrolls: Cell::new(0),
             review_line_anchor: None,
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),

@@ -4,7 +4,7 @@ use super::*;
 use crate::github::{
     PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
 };
-use crate::repository_widget::CommentRoom;
+use crate::repository_widget::{CommentRoom, DiffMoves};
 use cosmic::iced::widget::{markdown, text_editor};
 
 #[derive(Debug, Clone)]
@@ -388,6 +388,36 @@ pub(super) struct DiscussionState {
     cancels: u64,
     /// The comment gets the keyboard once the changes it is in are read.
     pub(super) focus_waits: bool,
+    /// The comment's box was just scrolled to.
+    pub(super) settling: Option<Settling>,
+    /// A message has just come up above the diff, which gets lower.
+    lowered: bool,
+}
+
+/// How long after a comment's box was scrolled to its measured height still
+/// scrolls to it again. It is measured with the next frame.
+const SETTLES_WITHIN: Duration = Duration::from_millis(500);
+
+/// A comment's box that was scrolled to before the diff knew its height. The
+/// diff keeps the line at its top as it learns it, which in a low pane is one
+/// below the box.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Settling {
+    since: Instant,
+    /// What the diff had done when it was scrolled to.
+    diff: Option<DiffMoves>,
+    /// Whether the box is shown for its keyboard, or whole if not.
+    focused: bool,
+}
+
+impl Settling {
+    fn new(focused: bool) -> Self {
+        Self {
+            since: Instant::now(),
+            diff: None,
+            focused,
+        }
+    }
 }
 
 impl Default for DiscussionState {
@@ -433,6 +463,8 @@ impl Default for DiscussionState {
             saving: Vec::new(),
             cancels: 0,
             focus_waits: false,
+            settling: None,
+            lowered: false,
         }
     }
 }
@@ -1087,6 +1119,10 @@ impl State {
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
         }
+        if text_edit {
+            // It must not scroll under someone who types.
+            self.discussion.settling = None;
+        }
         if text_edit
             || matches!(
                 &action,
@@ -1218,6 +1254,9 @@ impl State {
                     self.discussion.cache_text = self.discussion.composer_text();
                     self.discussion.saving.clear();
                 }
+                // Why it wasn't sent shows above the diff, which gets lower.
+                self.discussion.lowered = self.discussion.sent == Some(cache::Sent::Composer)
+                    && !matches!(outcome, Outcome::Applied);
                 match outcome {
                     Outcome::Applied => {
                         if self.discussion.sent == Some(cache::Sent::Composer) {
@@ -1295,6 +1334,7 @@ impl State {
                 }
                 self.refreshing = false;
                 self.load_started = None;
+                return ActionTask::none();
             }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
@@ -1372,6 +1412,8 @@ impl State {
                         composer.markdown = Arc::default();
                         composer.fences.close_comment_preview();
                     }
+                    self.discussion.settling = Some(Settling::new(false));
+                    return self.reveal_box();
                 }
             }
             Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
@@ -2510,7 +2552,8 @@ impl State {
 
     /// Settles what waited for the changes `runtime` shows, to be called when
     /// it has been updated: they may have been read by then. A comment gone to
-    /// gets the keyboard, unless the reader has put it somewhere else since.
+    /// gets the keyboard, unless the reader has put it somewhere else since,
+    /// and one scrolled to is so again once its height is known.
     pub fn changes_read(
         &mut self,
         runtime: &crate::repository_widget::RepositoryRuntime,
@@ -2528,6 +2571,7 @@ impl State {
         if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
             self.notice = None;
         }
+        let diff = runtime.diff_moves();
         let shown = self.discussion.focus_waits
             && self
                 .selected
@@ -2536,10 +2580,68 @@ impl State {
             && self.is_current(runtime.selected_diff_basis())
             && runtime.can_show_file_discussion();
         if !shown {
-            return ActionTask::none();
+            return self.box_measured(diff);
         }
         self.discussion.focus_waits = false;
+        self.discussion.settling = Some(Settling {
+            diff: Some(diff),
+            ..Settling::new(true)
+        });
         crate::interaction::focus_if_free(self.question_ids.composer.clone())
+    }
+
+    /// Scrolls to all of the comment's box, or to its buttons where that is
+    /// higher than the pane.
+    fn reveal_box(&self) -> ActionTask {
+        crate::interaction::reveal_group(
+            self.question_ids.composer_box.clone(),
+            self.question_ids.composer_buttons.clone(),
+        )
+    }
+
+    /// Keeps the comment's box in view where it was, if a message above the
+    /// diff `runtime` shows has just taken some of its height.
+    pub(super) fn stays_in_view(
+        &mut self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> Option<ActionTask> {
+        std::mem::take(&mut self.discussion.lowered).then(|| {
+            crate::interaction::reveal_group_in_view(
+                self.question_ids.composer_box.clone(),
+                self.question_ids.composer_buttons.clone(),
+                runtime.diff_height(),
+            )
+        })
+    }
+
+    /// Takes the comment's box as scrolled to at `since`.
+    #[cfg(test)]
+    pub(super) fn scrolled_to_at(&mut self, since: Instant) {
+        if let Some(settling) = &mut self.discussion.settling {
+            settling.since = since;
+        }
+    }
+
+    /// Scrolls to the comment's box again if the `diff` has just learnt its
+    /// height, unless the person has scrolled since.
+    fn box_measured(&mut self, diff: DiffMoves) -> ActionTask {
+        let Some(settling) = &mut self.discussion.settling else {
+            return ActionTask::none();
+        };
+        let known = *settling.diff.get_or_insert(diff);
+        let focused = settling.focused;
+        let over = settling.since.elapsed() > SETTLES_WITHIN || known.by_hand != diff.by_hand;
+        if known == diff && !over {
+            return ActionTask::none();
+        }
+        self.discussion.settling = None;
+        if over {
+            ActionTask::none()
+        } else if focused {
+            crate::interaction::reveal_focused()
+        } else {
+            self.reveal_box()
+        }
     }
 
     /// Moves the keyboard to the comment being written beside the code, which
@@ -2549,6 +2651,7 @@ impl State {
             composer.preview = false;
         }
         self.discussion.focus_waits = false;
+        self.discussion.settling = Some(Settling::new(true));
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
     }
@@ -3535,7 +3638,7 @@ impl State {
                 Destination::Reply(_) => "Reply".into(),
                 Destination::Edit(_) => "Edit pending comment".into(),
             };
-            rows.push(design::heading(label).into());
+            let mut card: Vec<Element<'_, Action>> = vec![design::heading(label).into()];
             let written = !composer.content.text().trim().is_empty();
             let stale = matches!(
                 composer.destination,
@@ -3555,8 +3658,8 @@ impl State {
             let other = self.written_as_another(composer);
             if stale {
                 let (explanation, update) = moved_draft(&composer.destination);
-                rows.push(design::caption(explanation).into());
-                rows.push(
+                card.push(design::caption(explanation).into());
+                card.push(
                     widget::row::with_children(vec![
                         crate::ui_controls::button::secondary(update)
                             .on_press_maybe((enabled && !other).then_some(Action::Reanchor))
@@ -3582,13 +3685,13 @@ impl State {
                 Some(Lost::Unlisted) | None => false,
             };
             if let Some(lost) = lost {
-                rows.push(
+                card.push(
                     design::caption(self.lost_draft(composer, lost))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
                 if !stale {
-                    rows.push(copy().into());
+                    card.push(copy().into());
                 }
             }
             let commit = if editing || has_pending_review {
@@ -3600,7 +3703,7 @@ impl State {
                 (enabled && !stale && !gone && (editing || !pending_on_old_head) && written)
                     .then_some(commit);
             if composer.preview {
-                rows.push(
+                card.push(
                     crate::code_fence::view(
                         &composer.markdown,
                         crate::design::markdown_settings(
@@ -3620,15 +3723,15 @@ impl State {
                 if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
-                rows.push(editor.into());
+                card.push(editor.into());
             }
             if pending_on_old_head && !editing {
-                rows.push(
+                card.push(
                     design::caption("Your pending review is on an older commit, so this can't be added to it. Submit or discard that review to start one on this head, or comment now.")
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
-                rows.push(
+                card.push(
                     crate::ui_controls::button::secondary("Discard pending review…")
                         .id(self.question_ids.discard_in_composer.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
@@ -3641,7 +3744,8 @@ impl State {
                 .instead("Save comment", editing)
                 .instead("Add to review", has_pending_review)
                 .on_press_maybe(commit);
-            rows.push(
+            card.push(crate::interaction::named_focus_group(
+                self.question_ids.composer_buttons.clone(),
                 widget::row::with_children(vec![
                     if enabled {
                         let posts = !editing && !has_pending_review;
@@ -3682,9 +3786,14 @@ impl State {
                 ])
                 .spacing(space::S)
                 // Every one stays in reach in a narrow pane.
-                .wrap()
-                .into(),
-            );
+                .wrap(),
+            ));
+            rows.push(crate::interaction::named_focus_group(
+                self.question_ids.composer_box.clone(),
+                widget::column::with_children(card)
+                    .spacing(space::S)
+                    .width(Length::Fill),
+            ));
         }
         let element: Element<'_, Action> =
             widget::container(widget::column::with_children(rows).spacing(space::S))
