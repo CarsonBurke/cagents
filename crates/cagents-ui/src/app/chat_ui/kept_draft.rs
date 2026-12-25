@@ -256,6 +256,9 @@ impl Cagents {
                 if !self.chat_ui.drafts.contains_key(&card)
                     && !self.chat_ui.draft_attachments.contains_key(&card)
                     && !self.chat_ui.unsent_attachments.contains_key(&card)
+                    && !self.chat_ui.unconfirmed.contains_key(&card)
+                    && !self.chat_ui.held_for_update.contains_key(&card)
+                    && !self.chat_ui.waiting.contains_key(&card)
                 {
                     return KeptWork::Nothing;
                 }
@@ -642,6 +645,8 @@ impl Cagents {
             // The archive is authoritative when recovered. A different
             // thread cannot inherit this terminal's saved composer mirror.
             self.forget_saved_chat_draft(card);
+            self.chat_ui.held_for_update.remove(&card);
+            self.chat_ui.waiting.remove(&card);
             self.chat_ui.restored_queues.remove(&card);
             self.chat_ui.restored_draft_queues.remove(&card);
         }

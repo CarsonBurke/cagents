@@ -304,18 +304,33 @@ impl Runtime {
             || self.send_under_way()
     }
 
-    /// Whether a message the person sent has yet to leave this window because
-    /// it waits: for an account, for a look at what its start would use, for
-    /// an attachment or the last dictated words, or for its chat's provider.
-    /// It goes by itself wherever the chat is, but not without this window.
-    /// One edited while its provider comes up no longer goes.
+    /// Whether something the person sent or chose has yet to leave this window
+    /// because it waits: for an account, for a look at what its start would
+    /// use, for an attachment or the last dictated words, or for its chat's
+    /// provider (including a permission mode or provider command). It goes by
+    /// itself wherever the chat is, but not without this window. A message
+    /// edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || self.send_waits_for_provider()
+            || self.action_waits_for_provider()
             || self.holds_until_connected()
+    }
+
+    /// Whether something the person asked of the chat goes once the start
+    /// under way has brought its provider up: a message (unless edited
+    /// meanwhile), a permission mode, or a provider command.
+    fn action_waits_for_provider(&self) -> bool {
+        self.send_waits_for_provider()
+            || matches!(
+                self.idle_resume,
+                Some((
+                    _,
+                    IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                ))
+            )
     }
 
     /// Whether the message in the composer goes once the start under way has
@@ -926,7 +941,19 @@ impl Runtime {
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.pending_blocker().or_else(|| {
             if self.send_under_way() {
-                Some("Wait for your message to be sent first.")
+                Some(
+                    if matches!(
+                        self.idle_resume,
+                        Some((
+                            _,
+                            IdleResumeAction::PermissionMode { .. } | IdleResumeAction::Command(_)
+                        ))
+                    ) {
+                        "Wait for the pending chat command to finish first."
+                    } else {
+                        "Wait for your message to be sent first."
+                    },
+                )
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
             } else if self.secret_answer_begun() {

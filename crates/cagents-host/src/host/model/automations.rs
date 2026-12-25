@@ -445,6 +445,14 @@ fn settle_item(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
 }
 
 impl Registry {
+    /// The account an automation's `run` went to last, and why.
+    pub(in crate::host) fn automation_run_account(
+        &self,
+        run: crate::model::RunId,
+    ) -> Result<Option<RunAccount>, String> {
+        Ok(unsent::firing_of(&self.db, run)?.and_then(|firing| firing.account))
+    }
+
     /// Has the firing of `run` say that the run went on under another
     /// account.
     pub(in crate::host) fn automation_run_went_on(
@@ -3992,6 +4000,10 @@ pub(crate) enum AccountRoute {
     Saved,
     /// One that can take the work, and why this one.
     On(RunAccount),
+    /// The run is for the agent the automation keeps, which is on this
+    /// account; and whether each use of that may be billed, by what is known
+    /// now.
+    Kept(crate::account::AccountId, Option<bool>),
     /// None can take the work now. The firing waits, or fails saying
     /// `refusal` where its work is of no use later.
     Wait { wait: AccountWait, refusal: String },
@@ -4263,6 +4275,10 @@ fn accept_firing(
                     .account
                     .clone()
                     .map(|account| RunAccount {
+                        billed: match route {
+                            AccountRoute::Kept(on, billed) if *on == account => *billed,
+                            _ => None,
+                        },
                         account,
                         reason: AccountReason::SameAgent,
                         instead_of: None,

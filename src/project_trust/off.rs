@@ -718,7 +718,7 @@ fn secretive(value: &Value) -> bool {
 
 /// Adds the settings of a closer file as Claude Code does: lists add up, and
 /// the closer one's single values count.
-fn merge(into: &mut Value, closer: Value) {
+pub(super) fn merge(into: &mut Value, closer: Value) {
     match (into, closer) {
         (_, Value::Null) => {}
         (Value::Object(into), Value::Object(closer)) => {
@@ -733,7 +733,7 @@ fn merge(into: &mut Value, closer: Value) {
 
 /// Takes `--settings` and `--setting-sources` out of `arguments`, and returns
 /// the value of the first.
-fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
+pub(super) fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
     use fresh::ArgumentArity::{Value, Values};
     let mut settings = None;
     let mut rest = std::mem::take(arguments).into_iter().peekable();
@@ -768,7 +768,7 @@ fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
 
 /// The settings a launch names, in its options or in a file. `None` where they
 /// can't be read.
-fn settings_of(launched: Option<&str>, directory: &Path) -> Option<Value> {
+pub(super) fn settings_of(launched: Option<&str>, directory: &Path) -> Option<Value> {
     let Some(launched) = launched else {
         return Some(Value::Null);
     };

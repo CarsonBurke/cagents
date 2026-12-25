@@ -460,6 +460,7 @@ fn report_startup_failure(
                     reachability: error
                         .downcast_ref::<std::io::Error>()
                         .and_then(cagents::device::reachability_kind),
+                    answered: DEVICE_ANSWERED.load(std::sync::atomic::Ordering::Relaxed),
                 })
             }
             None => spawn_startup_error_dialog(message, trouble),
@@ -502,6 +503,9 @@ fn truncated(message: &str) -> &str {
 /// The device and slot of this window, when it is a device window, known
 /// before it connects so that a failure to connect can say which.
 static DEVICE_WINDOW: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// Whether that device has answered this process.
+static DEVICE_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn spawn_device_reconnect(
     request: &cagents_ui::app::DeviceReconnectRequest,
@@ -763,6 +767,23 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
     .unwrap_or_else(|| Err(std::io::Error::other("connecting to the device panicked")))
 }
 
+/// Whether startup finishes a package upgrade before opening this window. A
+/// program taking a window over already follows its own version's service, and
+/// must not show a wait notice before it has the window.
+fn finishes_package_upgrade(
+    fixture: bool,
+    first_frame_probe: bool,
+    takes_over: bool,
+    remote: bool,
+    restore_policy: cagents::instance::WindowRestorePolicy,
+) -> bool {
+    !fixture
+        && !first_frame_probe
+        && !takes_over
+        && !remote
+        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
+}
+
 /// Replaces a version that a package manager put this one over, whose service
 /// and windows may still be running.
 fn finish_package_upgrade() -> Result<(), Box<dyn std::error::Error>> {
@@ -900,6 +921,10 @@ fn open(
         Err(error) if takes_over => return Err(take_over::Unreached(error).into()),
         prepared => prepared?,
     }
+    DEVICE_ANSWERED.store(
+        cagents::device::is_remote(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if !first_frame_probe
         && !takes_over
         && !cagents::device::is_remote()
@@ -950,11 +975,13 @@ fn open(
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
     // Before this window is one of those that close for it.
-    if !fixture
-        && !first_frame_probe
-        && !cagents::device::is_remote()
-        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
-    {
+    if finishes_package_upgrade(
+        fixture,
+        first_frame_probe,
+        takes_over,
+        cagents::device::is_remote(),
+        restore_policy,
+    ) {
         finish_package_upgrade()?;
     }
     #[cfg(target_os = "linux")]
@@ -1074,7 +1101,11 @@ fn open(
         {
             opening.over();
         }
-        let restored = restored?;
+        let mut restored = restored?;
+        // One that was opened to be new was on no device before.
+        if repair && !new_window && !cagents::device::is_remote() {
+            restored.note_lost_placement(slot.unwrap_or(cagents::instance::PRIMARY_WINDOW));
+        }
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((
             Hold::of(lease, listener, activation_tx),
@@ -1845,6 +1876,53 @@ mod startup_trouble_tests {
         );
         assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::OpenElsewhere);
     }
+
+    #[test]
+    fn a_take_over_program_does_not_finish_a_package_upgrade() {
+        use cagents::instance::WindowRestorePolicy;
+        assert!(finishes_package_upgrade(
+            false,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            true,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            true,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            true,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            false,
+            true,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::ExistingOnly,
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1861,6 +1939,7 @@ mod reconnect_payload_tests {
             slot: cagents::device::scoped_window_slot("build-host", "primary"),
             reason: cut.to_owned(),
             reachability: None,
+            answered: false,
         })
         .unwrap();
         assert!(payload.len() <= MAX_RECONNECT_PAYLOAD_BYTES);

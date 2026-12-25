@@ -29,9 +29,10 @@
 //! steer, rather than one each.
 //!
 //! A conversation a usage limit stops is idle yet takes nothing, so the
-//! courier also judges which ones a limit stops. It holds their messages, and
-//! tells every surface showing such a conversation that it is limited and
-//! until when, so the daemon gives one account of a limit everywhere.
+//! courier also judges which ones a limit stops. It holds their messages, but
+//! for those of an agent that can go on under another account, and tells every
+//! surface showing such a conversation that it is limited and until when, so
+//! the daemon gives one account of a limit everywhere.
 
 mod account_watch;
 mod compact;
@@ -51,8 +52,8 @@ use crate::{
         AcceptanceError, Accepted, Authority, Lineage, Origin,
         directory::{Member, Scope, UsageLimit},
         mailbox::{
-            Delivery, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
-            Receipt, Recognizer, Seal, Sent, State, Taken, To,
+            Delivery, FramedPrompt, HELD_AT_LIMIT, Handed, Handoff, Inbox, Message, Outgoing,
+            Party, Reach, Receipt, Recognizer, Seal, Sent, State, Taken, To,
         },
     },
     chat::{self, runtime::Rejection},
@@ -1015,12 +1016,12 @@ fn to_agent(
                 .into(),
         })));
     }
-    if limited {
+    if limited && !super::continuation::has_room_elsewhere(host, &agent) {
         // The courier may still find another conversation in the lineage
         // that can take it. The limited one itself is ineligible.
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
-            reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
+            reason: HELD_AT_LIMIT.into(),
         })));
     }
     // Leave an awaited question, or any message from a child, pending while
@@ -1436,8 +1437,8 @@ fn leave_as(
     let now = super::now();
     // The linked computers that take their sessions' mail now.
     let relayed_peers = host.peers().relayed_peers();
-    let (message, reach, recipient, wrote, created) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let (kept, from, to, to_title, reply_to, reach, recipient) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
@@ -1448,12 +1449,7 @@ fn leave_as(
             title: session.and_then(title_of).or(stated_title),
             device,
         };
-        let kept = id.map(|id| registry.message(id)).transpose()?.flatten();
-        if let Some(kept) = &kept
-            && (kept.from.lineage != from.lineage || kept.body != outgoing.body)
-        {
-            return Err("Another message already has this ID".into());
-        }
+        let kept = kept_message(&registry, id, &from, &outgoing.body)?;
         let (to, reply_to) = match (&kept, &outgoing.to) {
             // Its recipient may have closed or been renamed since.
             (Some(kept), _) => (kept.to.lineage, kept.reply_to),
@@ -1514,14 +1510,27 @@ fn leave_as(
             }
         };
         let recipient = to.and_then(|to| recipient(&listing, to));
-        let limited = recipient
-            .as_ref()
-            .is_some_and(|member| member.limit.is_some());
         let to_title = to.and_then(|to| {
             live.iter()
                 .find(|entry| lineage_of(entry.id) == to)
                 .and_then(|entry| title_of(entry.id))
         });
+        (kept, from, to, to_title, reply_to, reach, recipient)
+    };
+    // No one can answer before a session of it starts, or before its usage
+    // limit resets, so the asker does not wait and a later reply is not held
+    // for it.
+    let waits = match outgoing.wait_ms.filter(|_| reach != Reach::Offline) {
+        Some(wait) if can_answer(host, &registry, recipient.as_ref())? => Some(wait),
+        _ => None,
+    };
+    let (message, wrote, created) = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // Another send with this ID may have kept its message since.
+        let kept = match kept {
+            Some(kept) => Some(kept),
+            None => kept_message(&registry, id, &from, &outgoing.body)?,
+        };
         let created = kept.is_none();
         let message = match kept {
             Some(kept) => kept,
@@ -1537,13 +1546,7 @@ fn leave_as(
                     },
                     reply_to,
                     body: outgoing.body,
-                    // No one can answer before a session of it starts, or before
-                    // its usage limit resets, so the asker does not wait and a later
-                    // reply is not held for it.
-                    wait_until_ms: outgoing
-                        .wait_ms
-                        .filter(|_| reach != Reach::Offline && !limited)
-                        .map(|wait| now.saturating_add(wait)),
+                    wait_until_ms: waits.map(|wait| now.saturating_add(wait)),
                     state: State::Pending,
                     created_ms: now,
                 };
@@ -1562,7 +1565,7 @@ fn leave_as(
             }
             _ => None,
         };
-        (message, reach, recipient, wrote, created)
+        (message, wrote, created)
     };
     torture_fault::hit_if(created, torture_fault::MAILBOX_AFTER_COMMIT_BEFORE_DELIVER);
     if let Some((chat, who)) = wrote {
@@ -1583,6 +1586,39 @@ fn leave_as(
         },
         members,
     ))
+}
+
+/// The message already kept under `id`, which has to be this one.
+fn kept_message(
+    registry: &crate::host::model::Registry,
+    id: Option<MessageId>,
+    from: &Party,
+    body: &str,
+) -> Result<Option<Message>, String> {
+    let kept = id.map(|id| registry.message(id)).transpose()?.flatten();
+    match kept {
+        Some(kept) if kept.from.lineage != from.lineage || kept.body != body => {
+            Err("Another message already has this ID".into())
+        }
+        kept => Ok(kept),
+    }
+}
+
+/// Whether no usage limit keeps `recipient` from answering now: none stops it,
+/// or it is an agent that goes on under another account.
+fn can_answer(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    recipient: Option<&Member>,
+) -> Result<bool, String> {
+    let Some(limited) = recipient.filter(|member| member.limit.is_some()) else {
+        return Ok(true);
+    };
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lineage_agent(limited.session.lineage)?;
+    Ok(agent.is_some_and(|agent| super::continuation::has_room_elsewhere(host, &agent)))
 }
 
 /// The session of `to` whose Stop a message `from` a caller of `origin` can
@@ -1821,8 +1857,9 @@ fn routing_lineages(
     registry.session_lineages(live.iter().map(|entry| entry.id).chain(caller))
 }
 
-/// Resolve a mailbox recipient under the same registry lock that posts the
-/// message. The name and ID forms must agree if both match.
+/// Resolve a mailbox recipient. What it finds is a lineage, which stays the
+/// recipient's until the message is posted. The name and ID forms must agree if
+/// both match.
 fn resolve(
     registry: &super::Registry,
     live: &[directory::Live],
@@ -2455,10 +2492,7 @@ impl Handle {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .report(*provider, &account, &limit.summary, at, resets_at, || {
-                            handle
-                                .local_model_settings()
-                                .map(|(model, _)| model)
-                                .unwrap_or_else(|| handle.snapshot(None)?.selected_model)
+                            directory::running_model(handle)
                         });
                 }
                 Some((*id, limit))

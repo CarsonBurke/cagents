@@ -180,6 +180,22 @@ class Ending(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.version_of(pid, "a")
 
+    def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
+        run = object.__new__(proof.InstalledProof)
+        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
+        me = proof.os.getpid()
+        run.root, run.version = Path("/var/tmp/tr12345678"), "new"
+        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
+                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
+                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for name in ("old", "new"):
+                Path(folder, name).mkdir()
+                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
+            run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            with patch.object(proof.torture, "discover_root_processes", return_value=running):
+                self.assertEqual(run.window_versions(), ["old"])
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
@@ -300,7 +316,7 @@ class FakeProof:
             return 1, None, 0, "no\n"
         token = proof.counting.ASKED.search(arguments[-1])[2]
         self.note(100.0, token, "prompt_start", "prompt_done")
-        return 0, {"ok": True}, 0, ""
+        return 0, {"ok": True, "data": {"run": {"id": f"run of {token}"}}}, 0, ""
 
 
 class Others(unittest.TestCase):
@@ -316,6 +332,12 @@ class Others(unittest.TestCase):
             rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
             self.assertEqual(proof.outcome(rows, "t"), became)
 
+    def test_a_turn_that_finished_has_lost_its_result_when_its_run_says_otherwise(self):
+        events = [{"event": "prompt_done", "token": token} for token in "abc"] + [{"event": "prompt_cut", "token": "d"}]
+        runs = {token: f"run-{token}" for token in "abcd"}
+        states = {"run-a": "succeeded", "run-b": "interrupted", "run-d": "interrupted"}
+        self.assertEqual(proof.results_lost(events, runs, states), {"b": "interrupted", "c": None})
+
     def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
         run = FakeProof(refuses=("omp-1",))
         others = proof.OtherChats(run, ["codex", "omp"], 1)
@@ -327,6 +349,7 @@ class Others(unittest.TestCase):
         self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+        self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
@@ -387,6 +410,38 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
+
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
@@ -396,6 +451,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 

@@ -44,6 +44,9 @@ use crate::{
 const TICK: Duration = Duration::from_secs(30);
 /// The same while it is about to be done with starting, which nobody says.
 const SHORT_TICK: Duration = Duration::from_millis(250);
+/// The same while another version can't take over for a moment, as while a
+/// window opens or an installer is at work. Nobody says when that is over.
+const HELD_UP_TICK: Duration = Duration::from_secs(1);
 /// A nap shorter than this leaves connections as they were.
 const NAP: Duration = Duration::from_secs(60);
 /// A connection that comes and goes has nobody called more often than this.
@@ -251,6 +254,8 @@ impl Network {
         if ready && selected && settled && coming.is_none() {
             self.follow(next.as_deref(), now);
             self.go_on(host);
+        } else {
+            self.refused = None;
         }
         // It may have just begun.
         let coming = line
@@ -259,6 +264,7 @@ impl Network {
             .map(|tree| tree.version().to_owned());
         let again = match startup {
             StartupState::Restoring { .. } => SHORT_TICK,
+            _ if self.refused.as_ref().is_some_and(|refused| refused.retry) => HELD_UP_TICK,
             StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
