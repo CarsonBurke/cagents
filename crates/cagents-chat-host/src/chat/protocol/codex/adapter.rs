@@ -380,12 +380,15 @@ impl Adapter for Codex {
             // one that waited out the turn as a prompt.
             Command::Prompt { text, attachments, .. }
                 if goal::arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
+            Command::Prompt { text, attachments, mode: PromptMode::Send }
+                if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
             Command::Interrupt => match self.turn().map(str::to_owned) {
                 Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                 None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                None if self.withhold_text_for_goal() => {}
                 None => return Err("There is no known active Codex turn to interrupt".into()),
             },
             // The client's form of the model's own `interrupt_agent`: a child
@@ -639,6 +642,7 @@ impl Codex {
                 )?;
                 let request = sent_request(step, "turn/start")?;
                 self.submissions.sent(client, request.clone(), Some(input));
+                self.goals.turn_prompted();
                 if steered {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 }

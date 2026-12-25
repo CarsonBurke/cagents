@@ -1598,6 +1598,11 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
+                        if awaiting_ack {
+                            self.goals.turn_prompted();
+                        } else {
+                            self.goals.turn_began();
+                        }
                         // Without it, a refusal asks again.
                         if self.submissions.turn_started()
                             && let Err(error) = self.read_queue(&mut step)
@@ -1849,6 +1854,11 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if let Some(turn) = params["turnId"].as_str()
+                    && self.turn_boundary.current() == Some(turn)
+                {
+                    self.goals.turn_item(&params["item"]);
+                }
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);
                 } else if !done && outage::from_model(&params["item"]) {
