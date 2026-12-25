@@ -525,6 +525,14 @@ fn forward_fence(
     Ok(())
 }
 
+/// Whether an installer or a recovery launcher runs this program, under its
+/// own fence.
+pub(crate) fn has_inherited_fence() -> bool {
+    [DAEMON_FENCE_ENV, INSTALL_GUARD_ENV]
+        .iter()
+        .any(|fence| env::var_os(fence).is_some())
+}
+
 pub fn inherit_daemon_fence(command: &mut process::Command) -> io::Result<()> {
     if let Some((file, descriptor)) = inherited_fence()? {
         forward_fence(command, file, Some(descriptor))?;

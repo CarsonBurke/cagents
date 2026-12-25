@@ -121,6 +121,9 @@ pub enum Capability {
     DeviceSessions,
     StartUpdate,
     UpdateStatus,
+    /// Reads [`super::named::Leaving`], which the daemon says to no other client.
+    /// It is no operation of its own.
+    DaemonLeaving,
     ChatOwnWindow,
 }
 
@@ -216,6 +219,7 @@ impl Capability {
         Self::DeviceSessions,
         Self::StartUpdate,
         Self::UpdateStatus,
+        Self::DaemonLeaving,
         Self::ChatOwnWindow,
     ];
 
@@ -315,6 +319,7 @@ impl Capability {
             Self::DeviceSessions => "device.sessions.v1",
             Self::StartUpdate => "update.start.v1",
             Self::UpdateStatus => "update.status.v1",
+            Self::DaemonLeaving => "daemon.leaving.v1",
             Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
@@ -337,9 +342,12 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay.
+    /// The control connection does not handle streaming terminal replay, and
+    /// reads no word that answers no request of its own.
     pub fn for_control_client() -> Self {
-        Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
+        Self::supported()
+            .without(Capability::AttachCheckedTerminal)
+            .without(Capability::DaemonLeaving)
     }
 
     pub fn supported() -> Self {
