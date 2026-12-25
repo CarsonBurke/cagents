@@ -1170,9 +1170,15 @@ impl Cagents {
         if !self.another_account(&current) {
             return None;
         }
-        (runtime.reported_account_limit()
-            || self.routing_account_blocked_since(&current, runtime.signed_in_at))
-        .then_some((current, runtime))
+        self.account_is_out(runtime, &current)
+            .then_some((current, runtime))
+    }
+
+    /// Whether `current`, which `runtime`'s conversation is on, has no usage
+    /// left as far as is known now, so that a message sent there leaves it.
+    fn account_is_out(&self, runtime: &Runtime, current: &Account) -> bool {
+        runtime.reported_account_limit()
+            || self.routing_account_blocked_since(current, runtime.signed_in_at)
     }
 
     /// Where `runtime`'s conversation can go on while its account is out.
@@ -1185,12 +1191,15 @@ impl Cagents {
                 && runtime.session.launch.provider != Provider::Antigravity
                 && self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
                 && self.account_to_leave(runtime).is_some_and(|current| {
-                    self.available_routing_account(
-                        &current,
-                        self.chat_account_limited_to(runtime).as_ref(),
-                        runtime.chosen_model().id,
-                    )
-                    .is_some()
+                    // Its limit may have lifted, or be one model's.
+                    self.account_is_out(runtime, &current)
+                        && self
+                            .available_routing_account(
+                                &current,
+                                self.chat_account_limited_to(runtime).as_ref(),
+                                runtime.chosen_model().id,
+                            )
+                            .is_some()
                 }),
             another_account: self
                 .chat_account(

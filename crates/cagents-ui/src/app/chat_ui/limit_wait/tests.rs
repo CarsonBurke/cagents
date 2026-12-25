@@ -1,7 +1,10 @@
 use super::{
     super::{
         test_support::{a11y_nodes, button_bounds, laid_out},
-        tests::{chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider},
+        tests::{
+            chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider,
+            report_codex_quota,
+        },
     },
     *,
 };
@@ -472,6 +475,40 @@ fn a_limit_on_the_only_account_suggests_no_other() {
         }
         let incident = &runtime.failure_ui.incidents[0];
         assert_eq!(runtime.limit_words(incident, &calendar(NOW)).1, advice);
+    }
+}
+
+/// The notice says that the next message goes to another account exactly while
+/// Send takes it there: not once the limit has lifted, nor for one model's.
+#[test]
+fn a_limit_promises_the_move_that_send_makes() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target) = limited_automatic_chat(&mut app, "Carry on");
+    stopped_by_limit(&mut app, target);
+    let moves = |app: &Cagents| {
+        let ways = app.limit_ways(chat_runtime(app, target.card));
+        assert!(ways.another_account, "the limit is still told of");
+        let sent = app.automatic_chat_account(target, PromptMode::Send);
+        assert_eq!(ways.next_message_moves, sent.is_some());
+        ways.next_message_moves
+    };
+    assert!(moves(&app));
+
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+    assert!(!moves(&app));
+
+    let hour = i64::try_from(chat::now_ms().unwrap() / 1000).unwrap() + 3600;
+    for (summary, moved) in [
+        ("Codex usage limit reached", true),
+        ("Claude Opus limit reached", false),
+    ] {
+        app.chat_runtime_mut(target).unwrap().usage_limit =
+            Some(crate::agent_execution::directory::UsageLimit {
+                summary: summary.into(),
+                reset: None,
+                resets_at: Some(hour),
+            });
+        assert_eq!(moves(&app), moved, "{summary}");
     }
 }
 
