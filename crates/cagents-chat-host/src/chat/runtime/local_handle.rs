@@ -281,7 +281,11 @@ impl LocalHandle {
             Some(NativeOwnership::New(source, _, _))
                 if matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }) =>
             {
-                Some(super::super::native_holder::spawn(spec.clone(), *source)?)
+                Some(super::super::native_holder::spawn(
+                    spec.clone(),
+                    *source,
+                    adapter.project_limits(),
+                )?)
             }
             Some(NativeOwnership::Adopted(holder, _)) => Some(*holder),
             _ => None,
