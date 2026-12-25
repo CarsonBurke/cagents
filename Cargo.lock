@@ -1176,6 +1176,7 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-stage",
  "cagents-terminal-client",
  "cagents-terminal-host",
  "cagents-window-store",

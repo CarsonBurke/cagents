@@ -156,8 +156,9 @@ if [ "$SMOKE_MODE" = --extraction ]; then
     exit 0
 fi
 
-# Pause the real publisher at the initial copy, the repair's selector rename,
-# and removal of the login item.
+# Pause the real publisher at the initial copy, the repair's new login item
+# (a repair selects nothing, since its version is selected), and the removal of
+# that item.
 mkdir "$ROOT/hooks"
 cat > "$ROOT/hooks/pause" <<'EOF'
 #!/bin/sh
@@ -174,7 +175,7 @@ case $SMOKE_PHASE:$command in
             *) exec "$real" "$@" ;;
         esac
         ;;
-    repair:mv) [ "$#" -eq 3 ] && [ "$1" = -fh ] && [ "$3" = "$SMOKE_PREFIX/current" ] || exec "$real" "$@" ;;
+    repair:mv) [ "$#" -eq 3 ] && [ "$1" = -f ] && [ "$3" = "$SMOKE_AGENT" ] || exec "$real" "$@" ;;
     removal:rm) [ "$#" -eq 2 ] && [ "$1" = -f ] && [ "$2" = "$SMOKE_AGENT" ] || exec "$real" "$@" ;;
     *) exec "$real" "$@" ;;
 esac

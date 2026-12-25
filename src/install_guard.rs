@@ -794,7 +794,7 @@ fn selectable_root(prefix: &Path, version_root: &Path) -> io::Result<std::path::
             name.to_string_lossy()
         )));
     }
-    let layout = crate::update::locate(&target.join("bin/cagents-ui")).map_err(|error| {
+    let layout = crate::update::locate(&target.join("bin/cagents")).map_err(|error| {
         io::Error::other(format!(
             "version {} is not a complete installation of this prefix: {error}",
             name.to_string_lossy()
@@ -827,6 +827,26 @@ fn selectable_root(prefix: &Path, version_root: &Path) -> io::Result<std::path::
 /// caller's launch fence; manual filesystem writes outside it are not serialized.
 fn exchange_current(prefix: &Path, link: &Path, expected: &Path) -> io::Result<()> {
     CurrentExchange::prepare(prefix, link, expected)?.commit()
+}
+
+/// Locks the installation at `prefix` for moving its `current` link to the
+/// version in `root`, which has not run, and removes the links that only suit
+/// the version it leaves.
+pub(crate) fn leave_current(prefix: &Path, root: &Path) -> io::Result<crate::install::Lock> {
+    // Whoever holds the lock does for a moment only. Giving up here can leave
+    // a failed version selected, with nothing running.
+    const PATIENCE: Duration = Duration::from_secs(15);
+    let install = crate::install::Install::at(prefix).map_err(io::Error::other)?;
+    let lock = install.lock_within(PATIENCE).map_err(io::Error::other)?;
+    // Until now the service could delete a version that no link names.
+    if !std::fs::symlink_metadata(root).is_ok_and(|root| root.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is no longer installed", root.display()),
+        ));
+    }
+    install.leave_current(&lock).map_err(io::Error::other)?;
+    Ok(lock)
 }
 
 /// Allocates the replacement pointer while the source is still available.
@@ -904,6 +924,13 @@ impl CurrentExchange {
                 "prepared installation pointer changed independently",
             ));
         }
+        if std::fs::read_link(&self.current)? != self.expected {
+            return Err(io::Error::other(
+                "current installation changed independently",
+            ));
+        }
+        let prefix = self.current.parent().unwrap();
+        let _lock = leave_current(prefix, &prefix.join(&self.link))?;
         self.swap(&self.current).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -1422,8 +1449,8 @@ fn running_owner_bin(prefix: &Path, executable: &Path) -> io::Result<std::path::
     if executable.file_name().is_none_or(|name| name != "cagentsd")
         || bin.file_name().is_none_or(|name| name != "bin")
         || version.parent() != Some(prefix.join("versions").as_path())
+        // A computer without a screen may have no `cagents-ui`.
         || !bin.join("cagents").is_file()
-        || !bin.join("cagents-ui").is_file()
     {
         return Err(io::Error::other(
             "the running background service belongs to another installation; update from its own installation",
@@ -1787,13 +1814,41 @@ IFS= read -r released <&3
     fn selection_replaces_only_the_current_link_it_inspected() {
         let root = tempfile::tempdir().unwrap();
         let prefix = root.path();
+        std::fs::create_dir(prefix.join("versions")).unwrap();
+        std::fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
         let current = prefix.join("current");
-        std::os::unix::fs::symlink("versions/old", &current).unwrap();
-        exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old")).unwrap();
+        for (link, version) in [
+            ("current", "old"),
+            ("previous", "older"),
+            ("next", "waiting"),
+        ] {
+            let version = Path::new("versions").join(version);
+            std::os::unix::fs::symlink(version, prefix.join(link)).unwrap();
+        }
+        // The service may delete a version nothing names while it is checked.
+        let select =
+            || exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old"));
+        assert_eq!(select().unwrap_err().kind(), io::ErrorKind::NotFound);
+        for (link, version) in [("current", "versions/old"), ("next", "versions/waiting")] {
+            assert_eq!(
+                std::fs::read_link(prefix.join(link)).unwrap(),
+                Path::new(version)
+            );
+        }
+        std::fs::create_dir(prefix.join("versions/new")).unwrap();
+        select().unwrap();
         assert_eq!(
             std::fs::read_link(&current).unwrap(),
             Path::new("versions/new")
         );
+        // They were for the version that was left.
+        for link in ["previous", "next"] {
+            assert!(std::fs::symlink_metadata(prefix.join(link)).is_err());
+        }
         // A link changed before the exchange is restored. Supported writers
         // cannot race the exchange while the caller holds the launch fence.
         let error = exchange_current(
@@ -1810,11 +1865,11 @@ IFS= read -r released <&3
             std::fs::read_link(&current).unwrap(),
             Path::new("versions/new")
         );
-        let entries: Vec<_> = std::fs::read_dir(prefix)
+        let links = std::fs::read_dir(prefix)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, ["current"], "no temporary link may remain");
+            .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_symlink())
+            .count();
+        assert_eq!(links, 1, "no temporary link may remain");
     }
 
     #[test]

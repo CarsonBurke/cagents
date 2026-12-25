@@ -162,7 +162,9 @@ signed; `SHA256SUMS` leaves both files out.
   SHA-256 of the compressed bytes. `part` says what an installation may leave
   out: `base` is everywhere, `desktop` is the window, the editor and dictation,
   and `browser` is Chromium with its credits. A file `release-files` doesn't know
-  is `base`.
+  is `base`. `protocol` and `oldest_protocol` say which protocols the release's
+  service answers; the second is `OLDEST_PROTOCOL` in the release's source, and
+  absent when that names none.
 
 `release-files check` then unpacks every piece and requires exactly the archive's
 files, modes and layout. `publish-release` runs it again before it uploads
@@ -231,7 +233,9 @@ cagents-VERSION/share/doc/cagents/{LICENSE,THIRD-PARTY-NOTICES}
 - `versions/VERSION/` is the tree, and `current` links to the version that
   serves. The installer switches it atomically, keeps the version it replaced
   for rollback (named in `.previous`), and removes older trees that no running
-  process uses, or none when `lsof` cannot tell.
+  process uses, or none when `lsof` cannot tell. A version that cagents prepared
+  itself lies in `versions/VERSION-HASH/`, where `.cagents-files.json` says which
+  version it is; the installer leaves those to the background service to remove.
 - `Cagents.app` is a stable launcher bundle. Its executable, a small C program
   (`packaging/macos/launcher.c`), runs the real path of `current/bin/cagents-ui`.
   Launch Services and the Dock keep one application across updates, because
