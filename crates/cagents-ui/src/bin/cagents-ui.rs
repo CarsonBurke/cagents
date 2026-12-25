@@ -1202,7 +1202,11 @@ fn open(
                 },
                 ..iced::window::Settings::default()
             });
-            let mode = if window_settings.fullscreen {
+            // On macOS, a window taking over starts hidden until its first
+            // frame presents; asking AppKit for full screen before it is
+            // visible fails, so succession enters native full screen once the
+            // window is shown and the previous process has exited.
+            let mode = if window_settings.fullscreen && !cfg!(target_os = "macos") {
                 iced::window::Mode::Fullscreen
             } else {
                 iced::window::Mode::Windowed

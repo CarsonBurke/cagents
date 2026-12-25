@@ -69,8 +69,10 @@ pub enum Event {
     Left(Left),
     /// The person did something in the window while it stands still.
     Touched,
-    /// The program before has ended.
-    Alone,
+    /// The program before has ended, or the wait for it timed out.
+    Alone {
+        before_exited: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +132,9 @@ pub(super) struct State {
     watcher: Option<Speaker>,
     /// The program before, while it lives.
     before: Option<u32>,
+    /// Whether the program before was in native macOS full screen, so this
+    /// window should enter full screen once it is visible and `before` exits.
+    enter_fullscreen_after_takeover: bool,
     closes: bool,
     say: async_channel::Sender<Event>,
     said: async_channel::Receiver<Event>,
@@ -153,6 +158,7 @@ impl Default for State {
             host: None,
             watcher: None,
             before: None,
+            enter_fullscreen_after_takeover: false,
             closes: false,
             say,
             said,
@@ -170,6 +176,11 @@ impl State {
             .facts
             .get(PROCESS)
             .and_then(|process| u32::try_from(process.as_u64()?).ok());
+        state.enter_fullscreen_after_takeover = should_enter_fullscreen_after_takeover(
+            cfg!(target_os = "macos"),
+            &with.facts,
+            state.before.is_some(),
+        );
         state.hold = Some(with.hold);
         state.opening = with.opening;
         state.me = with.me;
@@ -302,6 +313,13 @@ impl State {
         self.stage = stage;
         self.step += 1;
         self.step
+    }
+
+    /// Consumes any deferred macOS takeover full-screen request once the
+    /// previous process has exited.
+    fn take_pending_takeover_fullscreen(&mut self, before_exited: bool) -> bool {
+        let pending = std::mem::take(&mut self.enter_fullscreen_after_takeover);
+        pending && before_exited
     }
 
     /// Whether the program before, and with it its browser, may still run.
@@ -486,6 +504,17 @@ pub fn window_of(facts: &Facts) -> Option<WindowNow> {
     serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
 }
 
+/// Whether a replacement window taking over with `facts` should defer entering
+/// native full screen until after the window is visible and the previous
+/// process has exited.
+fn should_enter_fullscreen_after_takeover(
+    macos: bool,
+    facts: &Facts,
+    waits_for_before: bool,
+) -> bool {
+    macos && waits_for_before && window_of(facts).is_some_and(|window| window.fullscreen)
+}
+
 impl Cagents {
     /// The window is on screen: from here on it follows its service.
     pub(super) fn begin_succession(&mut self) -> Task<Message> {
@@ -510,14 +539,18 @@ impl Cagents {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let ended = tokio::task::spawn_blocking(move || {
+            let still_running = tokio::task::spawn_blocking(move || {
                 PinnedProcess::open(before)
                     .is_ok_and(|before| matches!(before.wait_for_exit(BEFORE_ENDS), Ok(false)))
-            });
-            if ended.await.unwrap_or(false) {
+            })
+            .await
+            .unwrap_or(false);
+            if still_running {
                 tracing::warn!(before, "the program before still runs");
             }
-            Message::Succession(Event::Alone)
+            Message::Succession(Event::Alone {
+                before_exited: !still_running,
+            })
         })
     }
 
@@ -555,11 +588,29 @@ impl Cagents {
             Event::Said(Speaks::Watcher, Some(_)) => {}
             Event::Left(left) => return self.left(left),
             Event::Touched => self.succession.withdraws(),
-            Event::Alone => {
+            Event::Alone { before_exited } => {
                 self.succession.before = None;
+                let fullscreen = self.take_takeover_fullscreen(before_exited);
                 #[cfg(target_os = "linux")]
-                return self.browser_factory_task();
+                return Task::batch([fullscreen, self.browser_factory_task()]);
+                #[cfg(not(target_os = "linux"))]
+                return fullscreen;
             }
+        }
+        Task::none()
+    }
+
+    fn take_takeover_fullscreen(&mut self, before_exited: bool) -> Task<Message> {
+        if !self
+            .succession
+            .take_pending_takeover_fullscreen(before_exited)
+            || self.window_exit.exit.is_some()
+        {
+            return Task::none();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(window) = self.core.main_window_id() {
+            return macos_window::enter_fullscreen(window);
         }
         Task::none()
     }
@@ -1141,5 +1192,93 @@ mod tests {
         assert!(notices(&press).is_none());
         assert!(notices(&unfocused).is_none());
         assert!(!HANDS.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn takeover_fullscreen_decision_only_defers_for_fullscreen_macos_takeover() {
+        let fullscreen_facts = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: true,
+                focused: true,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let windowed_facts = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: false,
+                focused: true,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let empty = Facts::new();
+
+        assert!(should_enter_fullscreen_after_takeover(
+            true,
+            &fullscreen_facts,
+            true
+        ));
+        assert!(!should_enter_fullscreen_after_takeover(
+            true,
+            &windowed_facts,
+            true
+        ));
+        assert!(!should_enter_fullscreen_after_takeover(true, &empty, true));
+        assert!(!should_enter_fullscreen_after_takeover(
+            true,
+            &fullscreen_facts,
+            false
+        ));
+        assert!(!should_enter_fullscreen_after_takeover(
+            false,
+            &fullscreen_facts,
+            true
+        ));
+    }
+
+    #[test]
+    fn takeover_fullscreen_requires_previous_process_exit_and_triggers_once() {
+        let mut state = State {
+            enter_fullscreen_after_takeover: true,
+            ..State::default()
+        };
+        assert!(!state.take_pending_takeover_fullscreen(false));
+        assert!(
+            !state.enter_fullscreen_after_takeover,
+            "a timed-out predecessor clears the pending request"
+        );
+
+        state.enter_fullscreen_after_takeover = true;
+        assert!(state.take_pending_takeover_fullscreen(true));
+        assert!(
+            !state.take_pending_takeover_fullscreen(true),
+            "entering full screen runs at most once"
+        );
+
+        let (mut app, _) = alt_tab_test_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        app.succession.before = Some(42);
+        app.succession.enter_fullscreen_after_takeover = true;
+        let task = app.update_succession(Event::Alone {
+            before_exited: true,
+        });
+        assert_eq!(app.succession.before, None);
+        assert!(!app.succession.enter_fullscreen_after_takeover);
+        #[cfg(target_os = "macos")]
+        {
+            use iced::runtime::{Action, window::Action as WindowAction};
+            let mut stream = iced::runtime::task::into_stream(task).expect("fullscreen task");
+            let first = iced::futures::executor::block_on(stream.next());
+            assert!(matches!(
+                first,
+                Some(Action::Window(WindowAction::RunWithHandle(id, _))) if id == main
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(task);
     }
 }

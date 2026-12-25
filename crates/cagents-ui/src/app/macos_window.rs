@@ -180,6 +180,18 @@ pub(super) fn present<M: Send + 'static>(window: window::Id) -> iced::Task<M> {
     .discard()
 }
 
+/// Enters macOS native full screen when `window` is already visible and not
+/// yet full screen. AppKit rejects `toggleFullScreen:` on a hidden window.
+pub(super) fn enter_fullscreen<M: Send + 'static>(window: window::Id) -> iced::Task<M> {
+    with_window(window, |window, _, _| {
+        if window.isVisible() && !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            window.toggleFullScreen(None);
+        }
+        Some(())
+    })
+    .discard()
+}
+
 fn with_window<T: Send + 'static>(
     window: window::Id,
     act: impl FnOnce(&NSWindow, &NSView, MainThreadMarker) -> Option<T> + Send + 'static,
