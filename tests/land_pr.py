@@ -1393,8 +1393,13 @@ unittest.main()
         self.assertEqual(self.run_land("--allow-same-name"), 0, self.output)
 
     def test_a_method_of_another_type_of_that_name_lands(self):
+        chat = "struct Chat;\n\nimpl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(chat, chat, types="mod ask;\nmod open;\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_method_for_another_system_lands(self):
         method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
-        self.adds_a_method(method, method, types="mod a {\n    struct Chat;\n}\n\nmod b {\n    struct Chat;\n}\n")
+        self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_method_moved_to_another_file_lands(self):

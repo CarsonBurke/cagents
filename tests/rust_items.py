@@ -11,7 +11,7 @@ import rust_items
 
 
 def named(text):
-    return [(owner[1], name) for owner, _, name, _ in rust_items.items(textwrap.dedent(text))]
+    return [(owner[-1], name) for owner, _, name, _, _ in rust_items.items(textwrap.dedent(text))]
 
 
 def repeats(text, before=""):
@@ -64,6 +64,21 @@ class RustItems(unittest.TestCase):
                 fn after(&self) {}
             }
 
+            pub struct Row<T>
+            where
+                T: Copy,
+            {
+                pub(crate) card: CardId,
+                r#type: Option<
+                    Vec<T>,
+                >,
+            }
+
+            struct Pair(
+                u8,
+                u8,
+            );
+
             static TEXT: &str = "
             fn said() {}
             ";
@@ -78,12 +93,14 @@ class RustItems(unittest.TestCase):
 
             fn last() {}
             '''), [("", "Notice"), ("Notice", "DiskFull"), ("Notice", "Failed"), ("Notice", "At"),
-                   ("State", "LIMIT"), ("State", "long"), ("State", "after"), ("", "TEXT"), ("", "tests"),
+                   ("State", "LIMIT"), ("State", "long"), ("State", "after"), ("", "Row"), ("Row", "card"), ("Row", "type"), ("", "Pair"), ("", "TEXT"), ("", "tests"),
                    ("tests", "helper"), ("", "last")])
 
     def test_one_name_twice_in_a_block_is_a_repeat(self):
         self.assertEqual(repeats("fn queued() {}\n\nfn other() {}\n\nfn queued(app: &mut App) {}\n"), [["queued", "queued"]])
         self.assertEqual(repeats("enum Key {\n    DiskFull,\n    Other(u8),\n    DiskFull,\n}\n"), [["DiskFull", "DiskFull"]])
+        self.assertEqual(repeats("struct Row {\n    card: u8,\n    pub card: u16,\n}\n"), [["card", "card"]])
+        self.assertEqual(repeats("#[cfg(test)]\nmod tests {\n    fn row() {}\n\n    fn row() {}\n}\n"), [["row", "row"]])
 
     def test_what_rust_accepts_is_none(self):
         for text in (
@@ -105,10 +122,26 @@ class RustItems(unittest.TestCase):
         self.assertEqual(repeats(twice, before="fn queued() {}\n"), [["queued", "queued"]])
 
     def test_methods_are_told_by_their_type_across_blocks(self):
-        self.assertEqual(rust_items.methods("impl Chat {\n    fn open() {}\n}\n\nimpl a::Chat {\n    fn close() {}\n}\n"),
-                         {("Chat", "open"): [2], ("Chat", "close"): [6]})
+        self.assertEqual(rust_items.methods("impl Chat {\n    fn open() {}\n}\n\nmod a {\n    impl b::Chat {\n"
+                                            "        fn close() {}\n    }\n}\n"),
+                         {("", "Chat", "open"): [2], ("a", "Chat", "close"): [7]})
         # Blocks of a generic type may be for different ones.
         self.assertEqual(rust_items.methods("impl Reader<u8> {\n    fn open() {}\n}\n"), {})
+
+    def test_an_impl_is_for_the_nearest_type_around_it(self):
+        self.assertEqual(rust_items.module("crates/ui/src/lib.rs"), "")
+        self.assertEqual(rust_items.module("src/a/mod.rs", "tests"), "a::tests")
+        self.assertEqual(rust_items.home("a::b::tests", {"a", "a::c"}), "a")
+        self.assertEqual(rust_items.home("a::b", {"c"}), "c")
+        self.assertIsNone(rust_items.home("a::b", {"c", "d"}))
+        self.assertEqual(rust_items.types("struct Row;\n\nmod a {\n    #[cfg(unix)]\n    enum Row {}\n}\n", "Row"), {"", "a"})
+
+    def test_a_file_is_left_out_with_a_module_it_is_in(self):
+        files = {"src/lib.rs": "#[cfg(unix)]\nmod a;\n#[cfg(test)]\nmod tests;\n", "src/a.rs": "mod b;\n"}
+        read = lambda path: files.get(path, "")
+        self.assertEqual(rust_items.conditional_modules("src/a/b.rs", read), {"a"})
+        self.assertEqual(rust_items.conditional_modules("src/tests.rs", read), set())
+        self.assertEqual(rust_items.conditional_modules("src/lib.rs", read), set())
 
 
 if __name__ == "__main__":

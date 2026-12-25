@@ -3,16 +3,19 @@
 Two pull requests that each add an item of the same name merge without a
 conflict and are each right alone, and main then doesn't compile. This finds
 those in seconds, by indentation: rustfmt puts every item of a block four
-columns in from the line that opens it. It is not a parser. What it can't place,
-or what a `cfg` may leave out, it doesn't list, so it misses some and names none
-that Rust would accept.
+columns in from the line that opens it. It is not a parser. It names no repeat
+where it can't place an item or a `cfg` may leave one out, so it misses some.
 """
 import collections
+import functools
 import re
 
-Item = collections.namedtuple("Item", "owner space name line")
-# `owner` is where the name must be unique: ("module", "a::b"), ("enum", "a::E")
-# or, for an inherent impl, ("impl", "E"), whose blocks may stand in any file.
+Item = collections.namedtuple("Item", "owner space name line conditional")
+# `owner` is where the name must be unique: ("module", "a::b"), ("enum", "a::E"),
+# ("struct", "a::S") or, for an inherent impl, ("impl", "a::b", "E"): E as named
+# in the file's module a::b. Its blocks may stand in any file of the crate.
+# `conditional`: a cfg may leave the item out, other than cfg(test), beside which
+# an item that is always there still counts twice.
 VISIBILITY = r"(?:pub(?:\([^)]*\))? )?"
 QUALIFIERS = r"(?:(?:default|const|async|unsafe|safe|extern(?: \"[^\"]*\")?) )*"
 FUNCTION = re.compile(VISIBILITY + QUALIFIERS + r"fn (?:r#)?(\w+)")
@@ -22,9 +25,10 @@ IMPL = re.compile(r"(?:unsafe )?impl\b")
 # An inherent impl of a type without parameters: `impl a::b::Name`. Blocks of a
 # type with parameters may be for different ones, which don't collide.
 INHERENT = re.compile(r"impl (?:\w+::)*(\w+)$")
+FIELD = re.compile(VISIBILITY + r"(?:r#)?(\w+)\s*:")
 VARIANT = re.compile(r"([A-Z]\w*)\s*(?:[,({=]|$)")
 # How the last line of an item ends. Any other line with no bracket open will do.
-ENDS = {"function": (";", "}"), "value": (";",), "type": (";", "}"), "variant": (",",)}
+ENDS = {"function": (";", "}"), "value": (";",), "type": (";", "}"), "variant": (",",), "field": (",",)}
 
 
 def opened(code):
@@ -43,8 +47,9 @@ def blanked(text):
                   r"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'\n])'", spaces, text, flags=re.S)
 
 
+@functools.lru_cache(maxsize=None)  # A crate's lib.rs or a type's file is asked for often.
 def items(text):
-    """Every item of the file that must have its name to itself."""
+    """The file's items that must have their name to themselves."""
     found = []
     # Open blocks, innermost last: how far in its items stand, their owner and
     # whether a cfg may leave the block out. None: a block with no such items.
@@ -75,7 +80,7 @@ def items(text):
         if depth != inside:
             continue
         if code.startswith("#"):
-            conditional = conditional or re.match(r"#!?\[\s*cfg", code) is not None or "macro" in code
+            conditional = conditional or (code.startswith("#[cfg") and code != "#[cfg(test)]") or "macro" in code
             if opened(code) > 0:
                 skipping = (opened(code), "")
             continue
@@ -84,25 +89,28 @@ def items(text):
         if owner and owner[0] == "enum":
             if match := VARIANT.match(code):
                 kind, name = "variant", match[1]
+        elif owner and owner[0] == "struct":
+            if match := FIELD.match(code):
+                kind, name = "field", match[1]
         elif match := FUNCTION.match(code):
             kind, name = "function", match[1]
         elif match := VALUE.match(code):
             kind, name = "value", match[1]
         elif IMPL.match(code):
             header = INHERENT.fullmatch(code.removesuffix("{").strip()) if module is not None else None
-            block = ("impl", header[1]) if header and not left_out else (None, "")
+            block = ("impl", module, header[1]) if header else (None, "")
         elif match := TYPE.match(code):
             kind, name = "type", match[2]
             path = f"{module}::{name}" if module else name
-            if module is not None and match[1] in ("mod", "enum"):
-                block = ("module" if match[1] == "mod" else "enum", path)
+            if module is not None and match[1] in ("mod", "enum", "struct"):
+                block = ("module" if match[1] == "mod" else match[1], path)
             elif match[1] == "trait":
                 block = (None, "")
         out = left_out or conditional
         conditional = False
-        if name and name != "_" and owner and owner[0] and not out:
+        if name and name != "_" and owner and owner[0]:
             space = "value" if kind == "function" else kind
-            found.append(Item(owner, space, name, number))
+            found.append(Item(owner, space, name, number, out))
         if block is not None:
             entry = (inside + 4, block, out)
             if code.endswith("{"):
@@ -120,7 +128,7 @@ def repeated(before, after):
     def grouped(text):
         groups = collections.defaultdict(list)
         for item in items(text):
-            if item.owner[0] != "impl":
+            if item.owner[0] != "impl" and not item.conditional:
                 groups[item[:3]].append(item)
         return groups
     known = grouped(before)
@@ -128,9 +136,51 @@ def repeated(before, after):
 
 
 def methods(text):
-    """The file's items in inherent impls: {(type, name): [line]}."""
+    """The file's items in inherent impls: {(module, type, name): [line]}."""
     found = collections.defaultdict(list)
     for item in items(text):
-        if item.owner[0] == "impl":
-            found[item.owner[1], item.name].append(item.line)
+        if item.owner[0] == "impl" and not item.conditional:
+            found[(*item.owner[1:], item.name)].append(item.line)
+    return found
+
+
+def types(text, name):
+    """The modules within the file that define a type NAME, whatever their cfg."""
+    return {item.owner[1] for item in items(text)
+            if item.owner[0] == "module" and item.space == "type" and item.name == name}
+
+
+def module(path, inner=""):
+    """The module that the file at PATH is, or its module INNER, by its place in the crate."""
+    parts = path.rpartition("src/")[2].removesuffix(".rs").split("/")
+    if parts[-1] in ("mod", "lib", "main"):
+        parts.pop()
+    return "::".join([*parts, *filter(None, [inner])])
+
+
+def home(place, homes):
+    """Which of HOMES, the modules that define a type of some name, defines the one
+    that an impl in the module PLACE is for: the nearest one around it, or the only one."""
+    around = place
+    while around not in homes:
+        if not around:
+            return next(iter(homes)) if len(homes) == 1 else None
+        around = around.rpartition("::")[0]
+    return around
+
+
+def conditional_modules(path, read):
+    """The modules that the file at PATH is or is within and a cfg may leave out,
+    as the `mod` lines leading to it say. READ gives a file's text, or ""."""
+    root = path.rpartition("src/")[0]
+    names = module(path).split("::") if module(path) else []
+    found = set()
+    while names:
+        inside = "::".join(names)
+        name = names.pop()
+        parents = [f"{'/'.join(names)}.rs", f"{'/'.join(names)}/mod.rs"] if names else ["lib.rs", "main.rs"]
+        lines = [item for parent in parents for item in items(read(f"{root}src/{parent}"))
+                 if item.owner == ("module", "") and item.space == "type" and item.name == name]
+        if lines and all(line.conditional for line in lines):
+            found.add(inside)
     return found

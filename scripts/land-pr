@@ -1151,31 +1151,54 @@ def defined_twice(root, tree, base):
                                   "src/*.rs", "crates/*.rs").stdout.split("\0") if path]
     after, before = (tree_files(root, revision, paths) for revision in (tree, base))
     said = []
-    added = collections.defaultdict(set)  # (crate, type) -> the methods this PR adds
-    for path, text in after.items():
+    added = collections.defaultdict(lambda: collections.defaultdict(set))  # crate -> type -> the methods added
+    for path, text in list(after.items()):
         known = before.get(path, "")
         for same in rust_items.repeated(known, text):
             said.append(f"`{same[0].name}` at {path}:{' and '.join(str(item.line) for item in same)}")
         if crate := re.match(r"(?:crates/[^/]+/)?src/", path):
             had = rust_items.methods(known)
-            for (owner, name), lines in rust_items.methods(text).items():
-                if len(lines) > len(had.get((owner, name), ())):
-                    added[crate[0], owner].add(name)
-    for (crate, owner), names in sorted(added.items()):
-        # Only where the name says which type it is.
-        definitions = git(root, "grep", "-hE", rf"\b(struct|enum|union|type) {owner}\b", tree, "--", f"{crate}*.rs",
-                          check=False).stdout
-        if definitions.count("\n") != 1:
-            continue
-        files = git(root, "grep", "-lE", "--all-match", "-e", rf"^ *impl (\w+::)*{owner} \{{",
-                    "-e", rf"\b(fn|const) (r#)?({'|'.join(sorted(names))})\b", tree, "--", f"{crate}*.rs",
-                    check=False).stdout.splitlines()
-        places = collections.defaultdict(list)
-        for path, text in tree_files(root, tree, [file.partition(":")[2] for file in files]).items():
-            for (type_name, name), lines in rust_items.methods(text).items():
-                if type_name == owner and name in names:
-                    places[name] += (f"{path}:{line}" for line in lines)
-        said += (f"`{owner}::{name}` at {' and '.join(at)}" for name, at in sorted(places.items()) if len(at) > 1)
+            for key, lines in rust_items.methods(text).items():
+                if len(lines) > len(had.get(key, ())):
+                    added[crate[0]][key[1]].add(key[2])
+
+    def read(*paths):
+        missing = [path for path in paths if path not in after]
+        after.update(dict.fromkeys(missing, "") | tree_files(root, tree, missing))
+        return [after[path] for path in paths]
+
+    def files_by_name(crate, pattern):
+        """The crate's files with a match of PATTERN, by the last word in the match."""
+        found = collections.defaultdict(set)
+        for line in git(root, "grep", "-HoE", "--null", pattern, tree, "--", f"{crate}*.rs", check=False).stdout.splitlines():
+            path, _, match = line.partition("\0")
+            found[re.findall(r"\w+", match)[-1]].add(path.partition(":")[2])
+        return found
+
+    for crate, types in sorted(added.items()):
+        blocks = files_by_name(crate, r"^ *impl (\w+::)*\w+ \{")
+        definitions = files_by_name(crate, r"\b(struct|enum|union|type) (r#)?\w+")
+        for owner, names in sorted(types.items()):
+            paths = sorted(blocks[owner])
+            one_of = re.compile(rf"\b({'|'.join(sorted(names))})\b")
+            places = collections.defaultdict(list)  # (where the type is, method) -> where it stands
+            homes = None
+            for path, text in zip(paths, read(*paths)):
+                for (inner, type_name, name), lines in rust_items.methods(text).items() if one_of.search(text) else ():
+                    if type_name != owner or name not in names:
+                        continue
+                    if homes is None:
+                        files = sorted(definitions[owner])
+                        homes = {rust_items.module(file, within) for file, text in zip(files, read(*files))
+                                 for within in rust_items.types(text, owner)}
+                    home = rust_items.home(rust_items.module(path, inner), homes)
+                    if home is not None:
+                        places[home, name] += ((path, line) for line in lines)
+            for (_, name), at in sorted(places.items()):
+                # Files that a cfg may leave out one without the other needn't meet.
+                if len(at) > 1 and len({frozenset(rust_items.conditional_modules(path, lambda parent: read(parent)[0]))
+                                        for path, _ in at}) == 1:
+                    said.append(f"`{owner}::{name}` at {' and '.join(f'{path}:{line}' for path, line in at)}")
     return said
 
 
