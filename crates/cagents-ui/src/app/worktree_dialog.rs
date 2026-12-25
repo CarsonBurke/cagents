@@ -1402,12 +1402,14 @@ impl Cagents {
         }
         // An error about the request as a whole leads the body, beside the
         // Branch field that takes the cursor, so it is in view even when
-        // the open options fill the dialog.
+        // the open options fill the dialog. It has no Copy button, so Tab
+        // stops on it.
         if let Some(error) = dialog.error.as_ref().filter(|error| error.field.is_none()) {
             rows.insert(
                 1,
                 widget::container(
                     widget::selectable_text(error.message.as_str())
+                        .focus_stop(true)
                         .size(design::TEXT_BODY)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill)
@@ -2132,9 +2134,17 @@ mod tests {
                 ));
                 let active = app.active_workspace.clone();
                 let count = app.sidebar_model.project(project).unwrap().worktrees.len();
+                let load_generation = app
+                    .repository_load
+                    .generations
+                    .get(&project)
+                    .copied()
+                    .unwrap_or(0);
                 let WorktreeCreationOutcome::Created { worktree, warnings } = outcome else {
                     unreachable!();
                 };
+                let created_id = worktree.id;
+                let created_path = worktree.path.clone();
                 drop(app.update(Message::PrWorktreeCreated {
                     origin: Box::new(origin),
                     repository: request.repository,
@@ -2142,9 +2152,22 @@ mod tests {
                     warnings,
                 }));
                 assert_eq!(app.active_workspace, active);
-                assert_eq!(
-                    app.sidebar_model.project(project).unwrap().worktrees.len(),
-                    count
+                let project_row = app.sidebar_model.project(project).unwrap();
+                assert_eq!(project_row.worktrees.len(), count + 1);
+                assert!(
+                    project_row
+                        .worktrees
+                        .iter()
+                        .any(|row| row.id == created_id && row.path == created_path)
+                );
+                assert!(project_row.operations.is_empty());
+                assert!(
+                    app.repository_load
+                        .generations
+                        .get(&project)
+                        .copied()
+                        .unwrap_or(0)
+                        > load_generation
                 );
                 let said = &app.notices.recent().next().unwrap().notice.message;
                 assert!(said.contains("changed while it was being made"), "{said}");
@@ -2322,6 +2345,53 @@ mod tests {
                 && error.y + 2.0 * design::TEXT_BODY <= viewport.y + viewport.height,
             "the error starts in view: {error:?} in {viewport:?}"
         );
+    }
+
+    /// A request error has no Copy button of its own, so Tab stops on it for
+    /// keyboard and screen-reader selection.
+    #[test]
+    fn a_request_error_is_a_tab_stop() {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, Tree, operation::Focusable},
+        };
+        #[derive(Default)]
+        struct Stops(usize);
+        impl Operation for Stops {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                self.0 += usize::from(state.is_focus_stop());
+            }
+        }
+        let count_stops = |app: &Cagents| {
+            let mut element = app.worktree_dialog_view().unwrap().0;
+            let renderer = crate::app::tests::headless_renderer();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 640.0)),
+            );
+            let mut stops = Stops::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
+            stops.0
+        };
+        let Fixture {
+            mut app, _state, ..
+        } = fixture();
+        let before = count_stops(&app);
+        app.dialogs.worktree.as_mut().unwrap().error =
+            Some(WorktreeInputError::general("Could not create worktree."));
+        assert_eq!(count_stops(&app), before + 1);
     }
 
     /// Escape closes the dialog on the first press although its focused

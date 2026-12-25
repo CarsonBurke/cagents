@@ -824,6 +824,7 @@ impl RepositoryRuntime {
                     }
                 ) {
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                     self.clear_find();
                     // Nor is the comparison it kept on screen this file's.
                     self.stale_diff = None;
@@ -1583,6 +1584,10 @@ impl RepositoryRuntime {
                             if let Some(basis) = ticket.basis {
                                 basis.choose_over(&document.file_basis);
                             }
+                            document.durability_warning = match durability {
+                                SaveDurability::Durable => None,
+                                SaveDurability::Unconfirmed { error } => Some(error),
+                            };
                             document.refresh_dirty();
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
@@ -1599,10 +1604,6 @@ impl RepositoryRuntime {
                             // written: the buffer is older text again, and
                             // must not be saved over the file unasked.
                             document.ask_if_older();
-                            document.durability_warning = match durability {
-                                SaveDurability::Durable => None,
-                                SaveDurability::Unconfirmed { error } => Some(error),
-                            };
                             saved = true;
                         }
                         Ok(SaveOutcome::Conflict { .. }) => {
@@ -1856,8 +1857,8 @@ impl RepositoryRuntime {
                 ) {
                     return Task::none();
                 }
-                document.discard_edits();
                 document.durability_warning = None;
+                document.discard_edits();
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
@@ -2394,6 +2395,7 @@ impl RepositoryRuntime {
                 if user_initiated {
                     self.pending_diff_anchor = None;
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                 }
                 self.diff_viewport = ListViewport { offset, height };
                 self.diff_horizontal = horizontal;
@@ -2416,6 +2418,7 @@ impl RepositoryRuntime {
                     return stepped;
                 }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2430,6 +2433,7 @@ impl RepositoryRuntime {
                     return stepped;
                 }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2446,11 +2450,13 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_reviewed_line = None;
                 self.pending_diff_source = Some(SourceLineAnchor {
                     side,
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
+                    exact: true,
                 });
                 // The number may name another line in the rows on screen.
                 if !self.shows_earlier_rows() {
@@ -2463,6 +2469,8 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
                 // there when its height arrives, rather than preserving the
