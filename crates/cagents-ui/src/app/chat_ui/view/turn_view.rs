@@ -2664,6 +2664,58 @@ impl Runtime {
         chat::delivery_heading(kind, from, sender, summary)
     }
 
+    /// The whole heading of the delivery `item`, whose `notice` is prepared if
+    /// it is one: why its turn stopped, or what the delivery says of itself.
+    fn delivery_heading_text(
+        &self,
+        item: &chat::Item,
+        notice: Option<&literal_content::NoticeData>,
+    ) -> String {
+        if let Some(caption) = self.stopped_turn_caption(item) {
+            return caption.to_owned();
+        }
+        match (&item.content, notice) {
+            (_, Some(notice)) => notice.summary.plain().to_string(),
+            (
+                ItemContent::Delivery {
+                    kind,
+                    from,
+                    sender,
+                    summary,
+                    body,
+                },
+                None,
+            ) => self.delivery_heading(*kind, from, sender, summary, body),
+            _ => String::new(),
+        }
+    }
+
+    /// Lists for selection what `delivery_view` draws of an opened delivery's
+    /// heading above its body.
+    pub(super) fn select_delivery_heading(
+        &self,
+        builder: &mut selection::Source,
+        item: &chat::Item,
+    ) {
+        let ItemContent::Delivery { body, .. } = &item.content else {
+            return;
+        };
+        // A compaction's divider draws its body alone.
+        if step::is_compaction_notice(&item.content) || !self.row_expanded(item) {
+            return;
+        }
+        let notice = self
+            .prepared_literal(item)
+            .and_then(literal_content::Content::notice);
+        let heading = self.delivery_heading_text(item, notice);
+        let (first, remainder) = delivery_heading_lines(&heading);
+        if delivery_has_body(notice, body, remainder) {
+            for (place, text) in delivery_heading_detail(first, remainder) {
+                builder.plain(&item.id, &place, text.into());
+            }
+        }
+    }
+
     /// How a delivery's one line reads: its title, the outcome its badge
     /// gives, whether that is a failure, its glyph and the whole heading for
     /// its tooltip and accessible name. `first` is the heading's first line.
@@ -2803,19 +2855,8 @@ impl Runtime {
             None
         };
         let stopped = self.stopped_turn_caption(item);
-        let heading = if let Some(caption) = stopped {
-            caption.to_owned()
-        } else {
-            notice.map_or_else(
-                || self.delivery_heading(*kind, from, sender, summary, body),
-                |notice| notice.summary.plain().to_string(),
-            )
-        };
-        let (first, remainder) = heading
-            .split_once(['\r', '\n'])
-            .map_or((heading.as_str(), ""), |(first, rest)| {
-                (first, rest.trim_start_matches(['\r', '\n']))
-            });
+        let heading = self.delivery_heading_text(item, notice);
+        let (first, remainder) = delivery_heading_lines(&heading);
         let monitor = delivery_monitor(*kind, summary);
         let has_body = delivery_has_body(notice, body, remainder);
         let DeliveryOutcome {
@@ -2867,7 +2908,9 @@ impl Runtime {
                     )
                 })
                 .flatten()
-                .unwrap_or_else(|| disclosure::Headline::Text(title.chars().take(1024).collect())),
+                .unwrap_or_else(|| {
+                    disclosure::Headline::Text(title.chars().take(DELIVERY_TITLE_CHARS).collect())
+                }),
         };
         let disclosure = delivery_opens(
             has_body,
@@ -2945,21 +2988,23 @@ impl Runtime {
                     .into(),
                 );
             }
-            if expanded && !remainder.is_empty() {
-                rows.push(selectable_prose::plain(
-                    remainder.to_owned(),
-                    design::TEXT_CAPTION,
-                    iced::Font::default(),
-                    self.target,
-                ));
-            }
-            if expanded && first.chars().nth(1024).is_some() {
-                rows.push(selectable_prose::plain(
-                    first.to_owned(),
-                    design::TEXT_CAPTION,
-                    iced::Font::default(),
-                    self.target,
-                ));
+            if expanded {
+                rows.extend(
+                    delivery_heading_detail(first, remainder).map(|(place, text)| {
+                        selectable_prose::logical_text(
+                            vec![iced::widget::text::Span::new(text.to_owned())].into(),
+                            design::TEXT_CAPTION.into(),
+                            iced::Font::default(),
+                            self.target,
+                            self.find.as_deref(),
+                            selectable_prose::Logical::new(
+                                selection::logical_identity(&item.id, &place),
+                                0,
+                            )
+                            .of(&item.id),
+                        )
+                    }),
+                );
             }
             let detail = if notice.is_some() {
                 literal_content::notice_body(self, item, cached, settings, None)
@@ -3048,9 +3093,7 @@ impl Runtime {
             (delivery_has_body(Some(notice), body, ""), notice.body.long)
         } else {
             let heading = self.delivery_heading(*kind, from, sender, summary, body);
-            let remainder = heading
-                .split_once(['\r', '\n'])
-                .map_or("", |(_, rest)| rest.trim_start_matches(['\r', '\n']));
+            let (_, remainder) = delivery_heading_lines(&heading);
             (delivery_has_body(None, body, remainder), false)
         };
         delivery_actions(has_body, monitor, long, self.row_expanded(item))

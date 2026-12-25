@@ -43,8 +43,8 @@ pub(super) use upgrade::record_agent_search_path;
 use upgrade::*;
 pub(super) use upgrade::{
     close_terminal_actor, owns_codex_listener, paired_upgrade_recipe, preflight_for_terminal_close,
-    resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget, restored_terminal_source,
-    stop_failed_upgrade_restore, validate_upgrade_environment,
+    replays, resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget,
+    restored_terminal_source, stop_failed_upgrade_restore, validate_upgrade_environment,
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
@@ -250,6 +250,31 @@ impl Record {
             stream.handle.clone(),
             stream.execution_instance,
         )
+    }
+
+    /// Keeps the clients of `previous` attached to this record, which is about
+    /// to take its place under the same ID and the same host lock: a window
+    /// that asked for nothing goes on showing the conversation. Their notices
+    /// start after `after_generation` of this record's actor.
+    fn carry_subscribers(&self, previous: &Self, after_generation: u64) {
+        // One stream at a time: both have the same lock rank.
+        let (subscribers, observations) = {
+            let previous = previous.stream();
+            (previous.subscribers.clone(), previous.observations.clone())
+        };
+        let mut stream = self.stream();
+        for (client, visible) in subscribers {
+            stream.subscribers.insert(client, visible);
+            stream.observations.insert(
+                client,
+                Observation {
+                    epoch: observations.get(&client).map_or(0, |known| known.epoch),
+                    after_generation,
+                    notified: false,
+                },
+            );
+        }
+        stream.handle.set_visible(stream.any_visible());
     }
 
     /// Only the last visible subscriber leaving changes the actor's visibility.

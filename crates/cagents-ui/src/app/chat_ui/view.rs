@@ -135,7 +135,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
         ViewTransition::Resuming => "Resuming chat…".into(),
-        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Returning => "Opening this chat in a terminal…".into(),
         ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this chat…".into(),
@@ -3241,32 +3241,53 @@ impl HistoryEstimate {
 /// second half of a sentence in a monospaced block as though it were an
 /// argv. Where the description carries no boundary at all, the whole of it
 /// is prose: a payload set as a paragraph is untidy, where a sentence set as
-/// a command is a lie about what the provider said.
+/// a command is a lie about what the provider said. A description with a
+/// fence that [`fenced`] doesn't split at is all prose too, whatever blank
+/// lines it has, since they may be inside the fence.
+///
+/// The phone splits at a fence by the same rule (`DescriptionParts` in its
+/// `Decision.kt`).
 fn question_and_context(description: &str) -> (&str, &str) {
     let text = description.trim();
-    fenced(text)
-        .or_else(|| paragraphed(text))
-        .unwrap_or((text, ""))
+    match opening_fence(text) {
+        Some(start) => fenced(text, start),
+        None => paragraphed(text),
+    }
+    .unwrap_or((text, ""))
 }
 
-/// The question and material either side of the first fenced block.
+const FENCE: &str = "```";
+
+/// Where the first fence of `text` is, if it opens a line. Three backticks
+/// inside a sentence are being talked about rather than fencing anything.
+fn opening_fence(text: &str) -> Option<usize> {
+    text.find(FENCE)
+        .filter(|&start| start == 0 || text[..start].ends_with('\n'))
+}
+
+/// The question and material either side of the fence at `start`.
 ///
 /// A fence is the provider saying in so many words that what follows is not
 /// prose, so it is the boundary to prefer where there is one.
-fn fenced(text: &str) -> Option<(&str, &str)> {
-    const FENCE: &str = "```";
-    let start = text.find(FENCE)?;
-    // Only a fence that opens a line opens a block. Three backticks inside a
-    // sentence are being talked about rather than fencing anything.
-    if start != 0 && !text[..start].ends_with('\n') {
+fn fenced(text: &str, start: usize) -> Option<(&str, &str)> {
+    /// What cagents writes after a fence. Any other word is part of the
+    /// text, as in "```rm".
+    const LANGUAGES: [&str; 4] = ["", "sh", "text", "diff"];
+    let (language, body) = text[start + FENCE.len()..].split_once('\n')?;
+    let language = language.trim();
+    if !LANGUAGES
+        .iter()
+        .any(|known| language.eq_ignore_ascii_case(known))
+    {
         return None;
     }
-    // The rest of the opening fence names a language, which is markup rather
-    // than material, so the block starts at the line after it.
-    let (_, body) = text[start + FENCE.len()..].split_once('\n')?;
     let body = body.trim_end();
-    let body = body.strip_suffix(FENCE).unwrap_or(body);
-    Some((text[..start].trim_end(), body.trim()))
+    // Only a fence on a line of its own closes the block.
+    let (above, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    let body = if last.trim() == FENCE { above } else { body };
+    // The first line keeps its indentation.
+    let body = body.trim_end().trim_start_matches(['\r', '\n']);
+    (!body.is_empty()).then(|| (text[..start].trim_end(), body))
 }
 
 /// The question and material either side of the first blank line.
@@ -3552,7 +3573,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::Returning => {
-                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft
@@ -3941,6 +3962,35 @@ fn delivery_has_body(
     )
 }
 
+/// A delivery's heading as its first line, which its row shows, and the lines
+/// after it, which wait for its detail.
+fn delivery_heading_lines(heading: &str) -> (&str, &str) {
+    heading
+        .split_once(['\r', '\n'])
+        .map_or((heading, ""), |(first, rest)| {
+            (first, rest.trim_start_matches(['\r', '\n']))
+        })
+}
+
+/// How much of a heading's first line its row carries.
+const DELIVERY_TITLE_CHARS: usize = 1024;
+
+/// What an opened delivery draws of its heading above its body, in the order
+/// drawn: the later lines, then a first line longer than its row carries.
+/// Each comes with where in the message a selection finds it.
+fn delivery_heading_detail<'a>(
+    first: &'a str,
+    remainder: &'a str,
+) -> impl Iterator<Item = ([u32; 2], &'a str)> {
+    let overlong = first.chars().nth(DELIVERY_TITLE_CHARS).is_some();
+    [
+        (!remainder.is_empty()).then_some(([3, 0], remainder)),
+        overlong.then_some(([3, 1], first)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The agent a report's title names, as `Agent "NAME"` or `Agent NAME`
 /// say it.
 fn delivery_agent_name(title: &str) -> Option<&str> {
@@ -4285,23 +4335,28 @@ pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
 
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those
-/// has shown nothing yet and says so as one with no items does. A failure
-/// with its own detail says it instead, and so does the line closing the
-/// transcript, `closing`, which already says a running child is at work:
-/// one fact, said once, rather than a wait above a spinning "Working".
+/// has shown nothing yet and says so as one with no items does. The line
+/// closing the transcript, `closing`, already says a running child is at
+/// work: one fact, said once, rather than a wait above a spinning "Working".
+/// One that ended without its record, such as an older agent of a large
+/// team or one whose file is gone, says so, however it ended: that it failed
+/// tells nothing of what it did.
 fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static str> {
     let shown = agent
         .items
         .iter()
         .any(|item| !reasoning::contentless(&item.content));
-    let failure = agent.status == chat::ToolStatus::Failed && !agent.detail.trim().is_empty();
-    if shown || failure {
+    if shown {
         return None;
     }
     match (agent.is_running(), closing) {
         (true, true) => None,
         (true, false) => Some("Nothing from this subagent yet."),
-        (false, _) => Some("No recent subagent activity is available here."),
+        // Its provider has more of it than was read.
+        (false, _) if agent.unloaded().is_some() => {
+            Some("No recent subagent activity is available here.")
+        }
+        (false, _) => Some("No record of this subagent's work can be read here."),
     }
 }
 

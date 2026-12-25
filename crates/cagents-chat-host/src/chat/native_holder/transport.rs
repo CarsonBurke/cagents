@@ -1351,6 +1351,8 @@ struct Residence {
     child_events: ChildEvents,
     exit: super::exit::Watch,
     released: Option<super::cleanup::ReceiptKind>,
+    /// Whether a release has stopped the provider, recorded or not.
+    provider_stopped: bool,
     _working_directory: Option<std::fs::File>,
     provider_pidfd: crate::pinned_process::PinnedProcess,
     owner_application: String,
@@ -1476,6 +1478,7 @@ impl Residence {
             child_events,
             exit,
             released: None,
+            provider_stopped: false,
             #[cfg(target_os = "macos")]
             update_server: None,
             #[cfg(target_os = "macos")]
@@ -1522,6 +1525,7 @@ impl Residence {
         if !self.child.release_complete() {
             return Err("Cannot prove cleanup of detached provider work on macOS".into());
         }
+        self.provider_stopped = true;
         if let Some(temp) = self.temp.take() {
             let path = temp.path().to_path_buf();
             if let Err(error) = temp.close_if_unused() {
@@ -1701,14 +1705,22 @@ impl Residence {
         })
     }
 
+    /// Whether to wait for another daemon once this one's connection is gone.
+    /// With its provider stopped there is nothing to keep for one, and its
+    /// socket may be gone too. Ending lets [`Drop`] try the release again and
+    /// a daemon settle the close if that fails.
+    fn outlives_control(&self) -> bool {
+        self.recovery.is_durable() && !self.provider_stopped
+    }
+
     fn attend(&mut self, control: UnixStream) -> bool {
         loop {
             if self.wait(control.as_raw_fd()).is_err() {
-                return self.recovery.is_durable();
+                return self.outlives_control();
             }
             let request = match receive(&control, TIMEOUT) {
                 Ok(Some(request)) => request,
-                _ => return self.recovery.is_durable(),
+                _ => return self.outlives_control(),
             };
             if matches!(&request, Request::PinnedLaunchDirectory) {
                 let pin = self.pinned_launch_directory();
@@ -1732,7 +1744,7 @@ impl Residence {
                 )
                 .is_err()
                 {
-                    return self.recovery.is_durable();
+                    return self.outlives_control();
                 }
                 continue;
             }
@@ -1870,7 +1882,7 @@ impl Residence {
                 }
             };
             if send(&control, &response, TIMEOUT).is_err() {
-                return self.recovery.is_durable();
+                return self.outlives_control();
             }
         }
     }

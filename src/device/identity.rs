@@ -4,7 +4,7 @@ use super::{Device, persist_binding, read_configuration, sync_bindings_file};
 use std::{
     fmt, io,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -60,6 +60,24 @@ pub(super) struct Binding {
     mirrored: AtomicBool,
 }
 
+/// A device's ID as this process knows it; see [`Binding::known`].
+#[derive(Clone, Copy)]
+pub(super) struct KnownId {
+    id: DeviceId,
+    /// The bindings file held it too, where a version from before device IDs
+    /// leaves it.
+    mirrored: bool,
+}
+
+impl KnownId {
+    /// Whether the profile, now saved with `saved`, is still of this device.
+    /// An ID gone from the profile alone was dropped by such a version; one
+    /// gone from both went with the device it was for.
+    pub(super) fn still_saved_as(self, saved: Option<DeviceId>) -> bool {
+        saved.map_or(!self.mirrored, |saved| saved == self.id)
+    }
+}
+
 impl Binding {
     #[cfg(test)]
     pub(super) fn new(configuration: PathBuf, id: Option<DeviceId>) -> Self {
@@ -80,6 +98,17 @@ impl Binding {
 
     pub(super) fn expected(&self) -> Option<DeviceId> {
         self.id.get().copied()
+    }
+
+    pub(super) fn configuration(&self) -> &Path {
+        &self.configuration
+    }
+
+    pub(super) fn known(&self) -> Option<KnownId> {
+        self.expected().map(|id| KnownId {
+            id,
+            mirrored: self.mirrored.load(Ordering::Acquire),
+        })
     }
 
     /// The saved device ID, consulting configuration if this process has not
@@ -319,6 +348,27 @@ pub(crate) fn local_handshake(stream: &UnixStream) -> Option<LocalHandshake> {
     (peer.as_pathname()? == local).then_some(LocalHandshake(()))
 }
 
+#[cfg(any(feature = "host", feature = "ui"))]
+const SAVED_ID: &str = "device-id";
+
+/// The ID the daemon that keeps its state in `data` reports.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(crate) fn read_saved(data: &std::path::Path) -> io::Result<DeviceId> {
+    use std::io::Read;
+    let file = crate::secure_file::open_existing_private_file_readonly(&data.join(SAVED_ID))?;
+    let mut text = String::new();
+    file.take(38).read_to_string(&mut text)?;
+    if text.len() > 37 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "device-id is too long",
+        ));
+    }
+    text.trim()
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 /// This computer's saved ID, or a new one where none was saved. A file whose
 /// bytes are no ID (cut short by a power loss, for example) cannot give the
 /// old one back: it is kept beside the new ID as `device-id.damaged`, and
@@ -330,26 +380,8 @@ pub(crate) fn local_handshake(stream: &UnixStream) -> Option<LocalHandshake> {
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
-    use std::{
-        fs,
-        io::{Read, Write},
-    };
-    let path = data.join("device-id");
-    let read = || {
-        let file = crate::secure_file::open_existing_private_file_readonly(&path)?;
-        let mut text = String::new();
-        file.take(38).read_to_string(&mut text)?;
-        if text.len() > 37 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "device-id is too long",
-            ));
-        }
-        text.trim()
-            .parse()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    };
-    match read() {
+    use std::{fs, io::Write};
+    match read_saved(data) {
         Ok(id) => return Ok(id),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -357,7 +389,7 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
                 %error,
                 "this computer's saved device ID is damaged; it gets a new one, and computers that connect to it must be set up again"
             );
-            fs::rename(&path, data.join("device-id.damaged"))?;
+            fs::rename(data.join(SAVED_ID), data.join("device-id.damaged"))?;
         }
         Err(error) => return Err(error),
     }
@@ -366,12 +398,12 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
     writeln!(file, "{id}")?;
     file.as_file().sync_all()?;
-    match file.persist_noclobber(&path) {
+    match file.persist_noclobber(data.join(SAVED_ID)) {
         Ok(_) => {
             fs::File::open(data)?.sync_all()?;
             Ok(id)
         }
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read(),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_saved(data),
         Err(error) => Err(error.error),
     }
 }
