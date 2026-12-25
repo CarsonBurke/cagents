@@ -702,6 +702,11 @@ mod tests {
     use crate::digest::sha256_hex;
 
     #[test]
+    fn other_computers_are_told_the_platform_that_releases_are_named_for() {
+        assert_eq!(NATIVE.target, crate::install::network::TARGET);
+    }
+
+    #[test]
     fn a_large_release_gets_time_for_a_slow_connection() {
         assert_eq!(download_time(40 << 20), Duration::from_secs(15 * 60));
         // 256 MiB at 64 KiB/s.
