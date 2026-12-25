@@ -401,6 +401,13 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
+    /// What was asked of an agent in the list of the conversation at `target`,
+    /// if all of it ended without being sent.
+    UnstartedAgentRead {
+        target: Target,
+        agent: crate::model::AgentId,
+        read: Result<Option<Box<crate::agent_execution::Submitted>>, String>,
+    },
     /// Where the session that the link's ID, or start of one, names is.
     SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
@@ -1194,6 +1201,7 @@ impl Action {
             Self::Unfold(..) => "Unfold",
             Self::OpenSession(..) => "OpenSession",
             Self::OpenAgent(..) => "OpenAgent",
+            Self::UnstartedAgentRead { .. } => "UnstartedAgentRead",
             Self::SessionResolved(..) => "SessionResolved",
             Self::SessionLinkOpened(..) => "SessionLinkOpened",
             Self::SessionLinkWindowBackend(..) => "SessionLinkWindowBackend",
@@ -1729,6 +1737,7 @@ impl Action {
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)
+            | Self::UnstartedAgentRead { .. }
             | Self::SessionResolved(..)
             | Self::SessionLinkOpened(..)
             | Self::SessionLinkWindowBackend(..)
