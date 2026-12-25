@@ -20,13 +20,19 @@ pub(super) const SECOND_PRESS: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(super) const SECOND_PRESS: Duration = Duration::from_secs(60);
 
-/// What on a card's answers has the keyboard.
+/// What on a card has the keyboard. Selected text is none of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardFocus {
     /// The answer with this ID.
     Answer(String),
-    /// A control that isn't an answer, such as the one that opens a note.
+    /// A link in what the card shows, such as one in a plan.
+    Link,
+    /// The box a refusal's note is written in.
+    Note,
+    /// Any other control, such as the one that opens a note.
     Control,
+    /// Something Enter does nothing on, such as a diff pressed to select in it.
+    Unpressable,
 }
 
 impl Runtime {
@@ -503,6 +509,17 @@ mod tests {
         })
     }
 
+    /// A plan with two links in it.
+    fn linked_plan() -> chat::Request {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description =
+            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
+                .into();
+        plan.fields.clear();
+        plan
+    }
+
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
 
     fn shift_tab() -> keyboard::Event {
@@ -870,13 +887,7 @@ mod tests {
     /// refuses from there as from the card's other controls.
     #[test]
     fn a_link_in_a_plan_opens_by_key_and_answers_nothing() {
-        let mut plan = approval("plan");
-        plan.kind = chat::RequestKind::Plan;
-        plan.description =
-            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
-                .into();
-        plan.fields.clear();
-        let mut chat = Chat::asked(&[plan]);
+        let mut chat = Chat::asked(&[linked_plan()]);
         chat.runtime_mut().request_cards.read_to_end_for_test();
         chat.types("A draft");
         for (link, url) in ["https://notes.example", "https://board.example"]
@@ -899,6 +910,56 @@ mod tests {
         }
         assert_eq!(chat.written(), "A draft");
         assert!(chat.runtime().commands.is_idle());
+    }
+
+    /// A card names the keys for the control that has the keyboard, wherever on
+    /// it that is, and names none for the message box.
+    #[test]
+    fn a_card_knows_which_of_its_controls_has_the_keyboard() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        let (serial, deny) = (chat.serial("plan"), chat.answer("plan", chat::DENY));
+        for (moves, has) in [
+            (focus_plan_link(0), Some(CardFocus::Link)),
+            (focus(deny), Some(CardFocus::Answer(chat::DENY.into()))),
+            (focus_plan_link(1), Some(CardFocus::Link)),
+            (focus(chat.composer()), None),
+        ] {
+            chat.plays(moves, [drawn()]);
+            assert_eq!(chat.runtime().request_keyboard(serial), has.as_ref());
+        }
+
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.does(Action::DenialNote(chat.target, "one".into(), true));
+        let note = view::denial_note_id(chat.target, "one");
+        chat.plays(focus(note), [drawn()]);
+        assert_eq!(
+            chat.runtime().request_keyboard(chat.serial("one")),
+            Some(&CardFocus::Note)
+        );
+    }
+
+    /// The links come before the answers, and are not where the keyboard goes.
+    #[test]
+    fn shift_tab_passes_a_plans_links_on_its_way_to_the_answers() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        let first = focus(chat.composer());
+        let (asked, focused) = chat.plays(first, [keys([shift_tab()]), drawn()]);
+        assert_eq!(asked, ["FocusRequest"]);
+        assert_eq!(focused, Some(Some(chat.answer("plan", chat::DENY))));
+    }
+
+    /// As from its answers: an Enter meant for the link sends no draft.
+    #[test]
+    fn a_plan_that_leaves_with_the_keyboard_on_its_link_sends_no_draft() {
+        let mut chat = Chat::asked(&[linked_plan()]);
+        chat.types("My next message");
+        chat.plays(focus_plan_link(0), [drawn()]);
+        chat.asks(&[]);
+        assert!(chat.runtime().composer_keys_rest());
+        let first = focus(chat.composer());
+        let (asked, _) = chat.plays(first, [keys([enter(false)])]);
+        assert_eq!(asked, ["RequestKeyIgnored"]);
+        assert_eq!(chat.written(), "My next message");
     }
 
     /// A card that took another's place under its ID has answers of its own:

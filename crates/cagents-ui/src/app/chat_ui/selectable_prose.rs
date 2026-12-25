@@ -2191,10 +2191,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             // A link of text that shows nothing yet keeps its place.
             let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },

@@ -33,7 +33,7 @@ pub(in crate::app::chat_ui) enum CardKeys<'a> {
     None,
     /// Shift+Tab in the composer moves the keyboard to this card.
     FromComposer,
-    /// The keyboard is on this of its answers.
+    /// The keyboard is on this of its controls.
     On(&'a CardFocus),
 }
 
@@ -68,6 +68,12 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
 
 /// What Shift+Tab does, from where a message is written.
 const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
+
+/// What Enter does on a control that isn't an answer, on a link, and what
+/// Escape does while a note is written.
+const CHOOSES: &str = "choose";
+const OPENS_LINK: &str = "open the link";
+const CLOSES_NOTE: &str = "close the note";
 
 /// What Escape does on a question.
 const LEAVES_QUESTION: &str = "back to the message box";
@@ -169,12 +175,18 @@ impl<'a> RequestCard<'a> {
         let Some(kept) = self.card_with_keys() else {
             return card;
         };
+        let card = self.reports_keyboard(kept, card);
         if !self.available || refusal(self.request).is_none() {
             return card;
         }
         // Escape with the keyboard on one of the card's controls refuses,
         // once that control has no use for the key. Text selected in the card
-        // is no control.
+        // is no control. The hints under the answers say so, which a screen
+        // reader on a link doesn't come to.
+        let card = crate::interaction::describe_links(
+            card,
+            self.escape_does().map(|does| format!("Escape: {does}")),
+        );
         let (target, serial) = (self.target, kept.serial);
         crate::interaction::control_unclaimed_key(card, move |event| {
             escape(event, || Action::RefuseRequest(target, serial))
@@ -831,7 +843,11 @@ impl<'a> RequestCard<'a> {
             .wrap()
             .into();
         let mut rows = vec![match with_keys {
-            Some(card) => self.pressed_with_keys(card, answers),
+            // Only a plain Enter presses one: a key held down may have been
+            // held since before the reader saw what it would answer. Nor does
+            // one that isn't all in view: see
+            // [`Runtime::shown_before_answered`].
+            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
             None => answers,
         }];
         if !terms.is_empty() {
@@ -859,47 +875,76 @@ impl<'a> RequestCard<'a> {
             .into()
     }
 
-    /// `answers`, which say which of them has the keyboard. Only a plain
-    /// Enter presses one: a key held down may have been held since before the
-    /// reader saw what it would answer. Nor does one that isn't all in view:
-    /// see [`Runtime::shown_before_answered`].
-    fn pressed_with_keys(
-        &self,
-        card: &Card,
-        answers: Element<'a, Message>,
-    ) -> Element<'a, Message> {
+    /// `content`, all of `card`, which says what on it has the keyboard. Only
+    /// one part of a card can: each would take back what another said.
+    fn reports_keyboard(&self, card: &Card, content: Element<'a, Message>) -> Element<'a, Message> {
         let (target, serial) = (self.target, card.serial);
         let known = match self.keys {
             CardKeys::On(focus) => Some(focus),
             CardKeys::None | CardKeys::FromComposer => None,
         };
         let request = self.request;
-        let reported = crate::interaction::focus_reported(answers, move |focused| {
-            let focus = focused.map(|focused| {
-                request
+        let note = denial_note_id(target, &request.id);
+        crate::interaction::focus_reported(content, move |focused| {
+            let focus = focused.filter(|focused| !focused.is_text()).map(|focused| {
+                if focused.is_link() {
+                    return CardFocus::Link;
+                }
+                if focused.is(&note) {
+                    return CardFocus::Note;
+                }
+                let answer = request
                     .actions
                     .iter()
-                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)))
-                    .map_or(CardFocus::Control, |choice| {
-                        CardFocus::Answer(choice.id.clone())
-                    })
+                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)));
+                match answer {
+                    Some(choice) => CardFocus::Answer(choice.id.clone()),
+                    None if focused.is_stop() => CardFocus::Control,
+                    None => CardFocus::Unpressable,
+                }
             });
             (focus.as_ref() != known)
                 .then(|| action(Action::RequestKeyboard(target, serial, focus)))
-        });
-        crate::interaction::focused_key(reported, ignored_enter)
+        })
+    }
+
+    /// What the card calls the answer `id`.
+    fn answer_label(&self, id: &str) -> Option<&'a str> {
+        self.card
+            .and_then(|card| card.answer(id))
+            .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
+            .map(|choice| choice.label.as_str())
+    }
+
+    /// What Enter does with the keyboard on `focus`, which may not be the
+    /// highlighted answer: that can change by itself, and the keyboard never
+    /// follows it. Nothing in a note while there is none to send.
+    fn enter_does(&self, focus: &CardFocus) -> Option<&'a str> {
+        match focus {
+            CardFocus::Answer(id) => Some(self.answer_label(id).unwrap_or(CHOOSES)),
+            CardFocus::Link => Some(OPENS_LINK),
+            CardFocus::Note => noted_refusal(self.request)
+                .filter(|_| denial_noted(self.request, self.answers))
+                .and_then(|choice| self.answer_label(&choice.id)),
+            CardFocus::Control => Some(CHOOSES),
+            CardFocus::Unpressable => None,
+        }
+    }
+
+    /// What Escape does from any control of a card that keys answer. Nothing
+    /// while a note put away would be left out of the refusal.
+    fn escape_does(&self) -> Option<&'a str> {
+        if self.noting {
+            return Some(CLOSES_NOTE);
+        }
+        refusal(self.request)
+            .filter(|_| !denial_noted(self.request, self.answers))
+            .and_then(|choice| self.answer_label(&choice.id))
     }
 
     /// Room for the most [`Self::key_hints`] says, wherever the keyboard is: a
     /// line, or more in a card too narrow for it.
     fn key_hints_height(&self) -> f32 {
-        let label = |choice: &'a chat::Choice| {
-            self.card
-                .and_then(|card| card.answer(&choice.id))
-                .unwrap_or(choice)
-                .label
-                .as_str()
-        };
         let width = self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH);
         let height = |hints: &[(&str, &str)]| crate::interaction::key_hints_height(hints, width);
         let from_composer =
@@ -910,14 +955,15 @@ impl<'a> RequestCard<'a> {
                 .max(from_composer)
                 .max(design::LINE_CAPTION);
         }
-        let refuses = refusal(self.request).map(label);
+        let label = |choice: &chat::Choice| self.answer_label(&choice.id);
+        let refuses = refusal(self.request).and_then(label);
         self.request
             .actions
             .iter()
-            .map(label)
-            .chain(["choose"])
+            .filter_map(label)
+            .chain([CHOOSES, OPENS_LINK])
             .flat_map(|enter| {
-                [Some("close the note"), refuses]
+                [Some(CLOSES_NOTE), refuses]
                     .into_iter()
                     .flatten()
                     .map(move |escape| [("Enter", enter), ("Escape", escape)])
@@ -928,12 +974,6 @@ impl<'a> RequestCard<'a> {
 
     /// The keys that answer this card from where the keyboard is.
     fn key_hints(&self) -> Option<Element<'a, Message>> {
-        let label = |id: &str| {
-            self.card
-                .and_then(|card| card.answer(id))
-                .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
-                .map(|choice| choice.label.as_str())
-        };
         match self.keys {
             _ if !self.available => None,
             CardKeys::None => None,
@@ -949,28 +989,14 @@ impl<'a> RequestCard<'a> {
                 &["Escape"][..],
                 LEAVES_QUESTION,
             )])),
-            // Enter is named by what it does where the keyboard is, which may
-            // not be the highlighted answer: that can change by itself, and
-            // the keyboard never follows it.
             CardKeys::On(focus) => {
-                let does = match focus {
-                    CardFocus::Answer(id) => label(id),
-                    CardFocus::Control => None,
+                let hint = |key: &'static [&'static str], does: Option<&'a str>| {
+                    does.map(|does| (key, does))
                 };
-                let enter: (&[&str], &'a str) = (&["Enter"], does.unwrap_or("choose"));
-                let does = if self.noting {
-                    Some("close the note")
-                } else {
-                    refusal(self.request)
-                        .filter(|_| !denial_noted(self.request, self.answers))
-                        .and_then(|choice| label(&choice.id))
-                };
-                let refuse = does.map(|does| {
-                    let refuse: (&[&str], &'a str) = (&["Escape"], does);
-                    refuse
-                });
+                let enter = hint(&["Enter"], self.enter_does(focus));
+                let escape = hint(&["Escape"], self.escape_does());
                 Some(crate::interaction::key_hints(
-                    std::iter::once(enter).chain(refuse),
+                    enter.into_iter().chain(escape),
                 ))
             }
         }
@@ -1772,7 +1798,10 @@ mod tests {
             CardKeys::FromComposer,
             CardKeys::On(&allows),
             CardKeys::On(&refuses),
+            CardKeys::On(&CardFocus::Link),
+            CardKeys::On(&CardFocus::Note),
             CardKeys::On(&CardFocus::Control),
+            CardKeys::On(&CardFocus::Unpressable),
         ] {
             assert_eq!(deny(keys), deny(CardKeys::None), "{keys:?}");
         }
@@ -1783,5 +1812,85 @@ mod tests {
         assert_eq!(named(CardKeys::On(&refuses), "Allow once"), 0);
         assert_eq!(named(CardKeys::On(&refuses), "Deny"), 2);
         assert_eq!(named(CardKeys::On(&CardFocus::Control), "choose"), 1);
+        // A link is opened, not chosen, and Escape still refuses from it.
+        let link = CardKeys::On(&CardFocus::Link);
+        assert_eq!(named(link, "open the link"), 1);
+        assert_eq!(named(link, "choose"), 0);
+        assert_eq!(named(link, "Deny"), 1);
+        // Enter does nothing on a diff, and Escape still refuses from it.
+        let diff = CardKeys::On(&CardFocus::Unpressable);
+        assert_eq!(named(diff, "choose"), 0);
+        assert_eq!(named(diff, "Deny"), 1);
+    }
+
+    /// Enter in a note's box sends the refusal it goes with, once there is a
+    /// note to send, and Escape puts the note away.
+    #[test]
+    fn the_keys_named_in_a_note_are_those_that_work_there() {
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.actions[1].id = chat::DENY.into();
+        request.subject.as_mut().unwrap().refuses = Some(chat::DENY.into());
+        request.fields = vec![chat::Field {
+            id: chat::DENIAL_NOTE.into(),
+            label: "Note to Codex".into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }];
+        let cards = cards(&request);
+        let mut written = Answers::new();
+        written.insert(
+            (request.id.clone(), chat::DENIAL_NOTE.into()),
+            vec!["Use the staging copy".into()],
+        );
+        for (answers, refuses) in [(&Answers::new(), 0), (&written, 1)] {
+            let says = |keys, text: &str| {
+                let said = read(RequestCard {
+                    noting: true,
+                    keys,
+                    ..on(&cards, answers)
+                })
+                .0;
+                said.iter().filter(|said| *said == text).count()
+            };
+            let named =
+                |text| says(CardKeys::On(&CardFocus::Note), text) - says(CardKeys::None, text);
+            assert_eq!(named("Deny"), refuses);
+            assert_eq!(named("choose"), 0);
+            assert_eq!(named("close the note"), 1);
+        }
+    }
+
+    /// The hints are read under the answers, so a link says for itself what
+    /// Escape does from it.
+    #[test]
+    fn a_screen_reader_hears_on_a_plans_link_what_escape_does() {
+        let mut request = plan(1);
+        request.description = "Follow [the notes](https://notes.example) first.".into();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |available| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                available,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            a11y_nodes(&nodes)
+                .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Link)
+                .map(|node| node.node().description().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(described(true), [Some("Escape: Keep planning".to_owned())]);
+        assert_eq!(described(false), [None], "no key answers it now");
     }
 }

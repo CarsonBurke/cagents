@@ -724,10 +724,11 @@ where
         let lines = link_lines.get().into_iter().flatten();
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             let bounds = links::enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },

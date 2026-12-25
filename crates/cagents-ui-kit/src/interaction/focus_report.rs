@@ -12,18 +12,41 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
+use crate::text_selection::links::FocusedLink;
+
 /// The control with keyboard focus in a [`focus_reported`] region.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FocusedControl(Option<Id>);
+pub struct FocusedControl {
+    id: Option<Id>,
+    link: bool,
+    stop: bool,
+}
 
 impl FocusedControl {
     pub fn is(&self, id: &Id) -> bool {
-        self.0.as_ref() == Some(id)
+        self.id.as_ref() == Some(id)
+    }
+
+    /// Whether it is a link in text, which Enter opens.
+    pub fn is_link(&self) -> bool {
+        self.link
+    }
+
+    /// Whether it is text pressed to select it, which registers without an id
+    /// and is no control that a key presses.
+    pub fn is_text(&self) -> bool {
+        self.id.is_none()
+    }
+
+    /// Whether Tab stops on it. It passes by what no key presses, such as a
+    /// diff pressed to select in it and a button that is off.
+    pub fn is_stop(&self) -> bool {
+        self.stop
     }
 
     /// The control's id, of one that has any.
     pub(super) fn into_id(self) -> Option<Id> {
-        self.0
+        self.id
     }
 }
 
@@ -62,7 +85,19 @@ impl Operation for FindFocused {
         state: &mut dyn operation::Focusable,
     ) {
         if state.is_focused() {
-            self.0 = Some(FocusedControl(id.cloned()));
+            self.0 = Some(FocusedControl {
+                id: id.cloned(),
+                link: false,
+                stop: state.is_focus_stop(),
+            });
+        }
+    }
+    fn custom(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if state.is::<FocusedLink>()
+            && let Some(found) = &mut self.0
+            && found.id.as_ref() == id
+        {
+            found.link = true;
         }
     }
 }
@@ -232,7 +267,11 @@ mod tests {
     #[test]
     fn an_owner_hears_of_focus_it_has_wrong_and_nothing_else() {
         let id = Id::new("inside");
-        let inside = FocusedControl(Some(id.clone()));
+        let inside = FocusedControl {
+            id: Some(id.clone()),
+            link: false,
+            stop: true,
+        };
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         // What the owner is told when it believes `believed` and `focused`
         // holds the keyboard as a frame is drawn.
@@ -274,5 +313,30 @@ mod tests {
         assert_eq!(told(Some(inside.clone()), Some("inside")), []);
         assert_eq!(told(Some(inside.clone()), Some("outside")), [None]);
         assert_eq!(told(Some(inside), None), [None]);
+    }
+
+    #[test]
+    fn a_link_is_told_from_other_controls_and_from_selected_text() {
+        use crate::text_selection::links::{self, StopFocus};
+        let (id, bounds) = (Id::unique(), Rectangle::with_size(Size::ZERO));
+        let mut focused = Some(0);
+        let mut find = |id: Option<&Id>, link: bool| {
+            let mut found = FindFocused::default();
+            let mut stop = StopFocus {
+                focused: &mut focused,
+                index: 0,
+            };
+            match id {
+                Some(id) if link => links::operate(&mut found, id, bounds, stop),
+                id => found.focusable(id, bounds, &mut stop),
+            }
+            found.0.expect("it has the keyboard")
+        };
+        let link = find(Some(&id), true);
+        assert!(link.is(&id) && link.is_link() && !link.is_text());
+        let control = find(Some(&id), false);
+        assert!(control.is(&id) && !control.is_link() && !control.is_text());
+        let text = find(None, false);
+        assert!(text.is_text() && !text.is_link());
     }
 }
