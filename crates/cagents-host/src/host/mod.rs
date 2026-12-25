@@ -1032,6 +1032,7 @@ fn save_abandoned_identities(host: &SharedHost) {
             state.update_ended_by_reboot.take(),
         )
     };
+    let listeners = host.codex_listeners();
     // Latest last. This start's own is missing on disk if noting it failed.
     let set_aside = store.set_aside();
     let (mut pending, abandoned) = (set_aside.sources, set_aside.abandoned);
@@ -1149,7 +1150,7 @@ fn save_abandoned_identities(host: &SharedHost) {
         let saved = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .save_checkpoint_identities(&unheld);
+            .save_checkpoint_identities(&unheld, &listeners);
         if !saved.written.is_empty() {
             tracing::info!(chats = ?saved.written, "saved conversation IDs only the abandoned update recorded");
             // An earlier start may have reported that it couldn't.

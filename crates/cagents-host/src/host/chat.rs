@@ -43,8 +43,8 @@ pub(super) use upgrade::record_agent_search_path;
 use upgrade::*;
 pub(super) use upgrade::{
     close_terminal_actor, owns_codex_listener, paired_upgrade_recipe, preflight_for_terminal_close,
-    resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget, restored_terminal_source,
-    stop_failed_upgrade_restore, validate_upgrade_environment,
+    replays, resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget,
+    restored_terminal_source, stop_failed_upgrade_restore, validate_upgrade_environment,
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;

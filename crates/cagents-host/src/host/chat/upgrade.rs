@@ -434,6 +434,49 @@ pub(in crate::host) fn restored_terminal_source(
     Ok(replacement)
 }
 
+/// What a replay records for a paired terminal that no longer runs.
+fn lost_terminal(launch: &chat::Launch) -> Option<crate::model::TerminalContinuity> {
+    Some(crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: launch.terminal_recipe()?,
+        last_exit: None,
+    })
+}
+
+/// Whether `started` is exactly what [`restore_upgrade`] makes of `saved`, a
+/// chat with its conversation's ID, in another daemon. Beside that daemon's
+/// proof, a replay rewrites only a paired terminal's continuity and, if no such
+/// terminal runs, the listener that a legacy Codex recipe names.
+pub(in crate::host) fn replays(
+    started: &Session,
+    saved: &Session,
+    listeners: &CodexListenerRoots,
+) -> bool {
+    let Some(proof) = started
+        .proof
+        .as_ref()
+        .filter(|proof| proof.is_complete() && saved.proof.as_ref() != Some(*proof))
+    else {
+        return false;
+    };
+    let mut replayed = saved.clone();
+    replayed.proof = Some(proof.clone());
+    let hosted = started
+        .terminal
+        .as_ref()
+        .map(|terminal| &terminal.continuity)
+        .filter(|continuity| continuity.live_proof().as_ref() == Some(proof));
+    if let Some(terminal) = replayed.terminal.as_mut() {
+        let Some(continuity) = hosted.cloned().or_else(|| lost_terminal(&replayed.launch)) else {
+            return false;
+        };
+        terminal.continuity = continuity;
+    }
+    if hosted.is_none() {
+        listeners.claim(&mut replayed, proof);
+    }
+    replayed == *started
+}
+
 pub(in crate::host) fn restore_upgrade(
     host: &SharedHost,
     saved: &crate::upgrade::handoff::Chat,
@@ -472,13 +515,8 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
                     .session;
                 **terminal = restored_terminal_source(terminal, &current)?;
             } else {
-                terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
-                    recipe: session
-                        .launch
-                        .terminal_recipe()
-                        .ok_or("Native exact recipe unavailable")?,
-                    last_exit: None,
-                };
+                terminal.continuity =
+                    lost_terminal(&session.launch).ok_or("Native exact recipe unavailable")?;
             }
         }
         state

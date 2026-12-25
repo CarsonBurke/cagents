@@ -2836,6 +2836,36 @@ fn an_abandoned_update_is_told_from_one_a_reboot_ended() {
     assert!(noted.abandoned.is_empty());
 }
 
+/// What another version left: one from before a person's abandonment was told
+/// apart, and one with a field this version doesn't know.
+#[test]
+fn a_note_of_ended_updates_from_another_version_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let marker = directory.path().join("daemon-upgrade.set-aside.json");
+    let ended = ended_update(directory.path(), "ended").proof;
+    let source = r#"{"host_session_id":"ended","boot_id":"BOOT","host_incarnation":"HOST"}"#
+        .replace("BOOT", ended.boot_id.as_str())
+        .replace("HOST", ended.host_incarnation.as_str());
+    for (note, abandoned) in [
+        (format!(r#"{{"version":1,"sources":[{source}]}}"#), vec![]),
+        (
+            format!(
+                r#"{{"version":1,"sources":[{source}],"abandoned":[{source}],"later":{{"field":1}}}}"#
+            ),
+            vec![ended.clone()],
+        ),
+    ] {
+        fs::write(&marker, &note).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let read = store.set_aside();
+        assert_eq!(read.sources, std::slice::from_ref(&ended), "{note}");
+        assert_eq!(read.abandoned, abandoned, "{note}");
+        assert!(marker.exists(), "read, not kept aside as unreadable");
+    }
+}
+
 #[test]
 fn an_unreadable_note_of_ended_updates_is_kept_beside_and_never_stops_a_start() {
     use std::os::unix::fs::PermissionsExt;

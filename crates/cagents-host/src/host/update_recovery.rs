@@ -2516,9 +2516,11 @@ mod tests {
             model::CardKind,
             upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Store, restored_chat},
         };
+        use std::os::unix::fs::PermissionsExt;
         if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
             return;
         }
+        super::super::upgrade_inspect::wait_out_starting_processes_for_test();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let proof = |boot: &str, name: &str| HostSessionProof {
@@ -2528,7 +2530,24 @@ mod tests {
         };
         let old = proof("earlier-boot", "source");
         let database = root.join("model.sqlite3");
-        let seed = |name: &str| {
+        for name in ["home", "codex-home", "run", "provider"] {
+            crate::secure_file::prepare_private_directory(&root.join(name)).unwrap();
+        }
+        let provider = root.join("provider/codex");
+        fs::write(&provider, "#!/bin/sh\nexit 91\n").unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = std::collections::BTreeMap::from(
+            [("HOME", "home"), ("CODEX_HOME", "codex-home")]
+                .map(|(name, home)| (name.to_owned(), root.join(home).display().to_string())),
+        );
+        let start = |name: &str| -> SharedHost {
+            let mut state = state::HostState::new(proof("this-boot", name));
+            state.install_model(super::super::model::Registry::at(&database).unwrap());
+            let host = Arc::new(state::HostLock::new(state));
+            host.set_codex_listeners(super::super::chat::CodexListenerRoots::at(root.join("run")));
+            host
+        };
+        let seed = |name: &str, issued: &dyn Fn(&mut Session)| {
             let directory = root.join(name);
             crate::secure_file::prepare_private_directory(&directory).unwrap();
             let mut source = Session {
@@ -2536,10 +2555,10 @@ mod tests {
                 launch: chat::Launch {
                     provider: Provider::Codex,
                     recipe: LaunchRecipe {
-                        program: "codex".into(),
+                        program: provider.display().to_string(),
                         arguments: vec!["--remote".into(), "unix://".into()],
                         working_directory: directory.clone(),
-                        environment: Default::default(),
+                        environment: environment.clone(),
                         unset_environment: Default::default(),
                     },
                     session_id: None,
@@ -2551,6 +2570,7 @@ mod tests {
                 native_continuity: Default::default(),
             };
             assert!(source.claim_owned_codex_listener(&root.join("run"), &old));
+            issued(&mut source);
             drop(seed_managed_pane(&database, &directory, &source));
             let mut launch = source.launch.clone();
             launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -2560,7 +2580,17 @@ mod tests {
                 launch,
             }
         };
-        let (returns, moved) = (seed("returns"), seed("moved"));
+        let unpaired = seed("unpaired", &|_| {});
+        let paired = seed("paired", &|source| {
+            source.terminal = Some(Box::new(crate::model::TerminalSession {
+                id: source.id,
+                launch: source.launch.recipe.clone(),
+                ..shell_terminal(&root, &old)
+            }));
+        });
+        // As issued before a listener was recorded beside its recipe.
+        let legacy = seed("legacy", &|source| source.owned_codex_listener = None);
+        let moved = seed("moved", &|_| {});
         let terminal = shell_terminal(&root, &old);
         let (recorded, newer) = (with_new_hint(&terminal), with_new_hint(&terminal));
         let mut registry = super::super::model::Registry::at(&database).unwrap();
@@ -2569,6 +2599,7 @@ mod tests {
             &root,
             vec![CardKind::Terminal(newer.clone())],
         );
+        drop(registry);
         let mut checkpoint = Checkpoint::new(
             old.clone(),
             Vec::new(),
@@ -2578,57 +2609,85 @@ mod tests {
                 relaunches: Vec::new(),
                 options: Default::default(),
             }],
-            vec![returns.clone(), moved.clone()],
+            vec![
+                unpaired.clone(),
+                paired.clone(),
+                legacy.clone(),
+                moved.clone(),
+            ],
         );
         checkpoint.phase = Phase::Restoring;
         let store = Store::discover().unwrap();
         store.save(&checkpoint).unwrap();
 
-        // What each start that replays it records for a chat it restarts.
+        // Each start replays it for real. The provider's holder can't start in
+        // this fixture's boot, after the chat has its new capability.
         for attempt in ["first-refused", "second-refused"] {
+            let host = start(attempt);
             for chat in &checkpoint.chats {
+                let refused = super::super::chat::restore_upgrade(&host, chat).unwrap_err();
+                super::super::chat::stop_failed_upgrade_restore(&host, chat, false)
+                    .unwrap_or_else(|error| panic!("{error} after: {refused}"));
                 let mut started = restored_chat(&chat.source, &chat.launch).unwrap();
-                started.proof = Some(proof("this-boot", attempt));
-                registry
-                    .fresh_agent_authority(&HostedSession::Chat(started))
+                let allocator = proof("this-boot", attempt);
+                started.proof = Some(allocator.clone());
+                if let Some(terminal) = started.terminal.as_mut() {
+                    terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+                        recipe: chat.launch.terminal_recipe().unwrap(),
+                        last_exit: None,
+                    };
+                }
+                if started.owned_codex_listener.is_none() {
+                    started.owned_codex_listener = Some(chat::OwnedCodexListener {
+                        socket: chat.source.recorded_codex_socket().unwrap(),
+                        allocator,
+                    });
+                }
+                let registry = super::super::agent_execution::registry(&host).unwrap();
+                let issued = registry
+                    .lock()
+                    .unwrap()
+                    .retained_agent_authority_source(chat.source.id)
                     .unwrap();
+                assert_eq!(issued, Some(HostedSession::Chat(started)), "{refused}");
             }
         }
         // A person went on in one chat with another conversation.
         let mut since = moved.source.clone();
         since.proof = Some(proof("this-boot", "since"));
         since.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
-        registry
+        super::super::model::Registry::at(&database)
+            .unwrap()
             .fresh_agent_authority(&HostedSession::Chat(since))
             .unwrap();
-        drop(registry);
 
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         drop(crate::daemon::HostLease::acquire(&paths, &old).unwrap());
         let abandoned = crate::upgrade::abandon().unwrap();
-        assert_eq!(abandoned.checkpoint_only.unwrap().len(), 2);
+        assert_eq!(abandoned.checkpoint_only.unwrap().len(), 4);
         assert_eq!(store.set_aside().sources, [old.clone()]);
         assert_eq!(store.set_aside().abandoned, [old]);
 
-        let mut learned = returns.source.clone();
-        learned.launch.session_id = returns.launch.session_id.clone();
-        for start in ["first", "second"] {
-            let mut state = state::HostState::new(proof("this-boot", start));
-            state.install_model(super::super::model::Registry::at(&database).unwrap());
-            let host = Arc::new(state::HostLock::new(state));
+        let mut kept = [&unpaired, &paired, &legacy]
+            .map(|chat| restored_chat(&chat.source, &chat.launch).unwrap())
+            .to_vec();
+        kept.push(moved.source.clone());
+        for name in ["first", "second"] {
+            let host = start(name);
             super::super::save_abandoned_identities(&host);
             let shown = cards(&host);
-            assert_eq!(shown.len(), 3);
-            for card in [
-                CardKind::Chat(learned.clone()),
-                CardKind::Chat(moved.source.clone()),
+            assert_eq!(shown.len(), kept.len() + 1);
+            for card in kept
+                .iter()
+                .cloned()
+                .map(CardKind::Chat)
                 // Someone may have worked on in it since.
-                CardKind::Terminal(newer.clone()),
-            ] {
+                .chain([CardKind::Terminal(newer.clone())])
+            {
                 assert!(shown.contains(&card), "{card:?} in {shown:?}");
             }
             let registry = super::super::agent_execution::registry(&host).unwrap();
-            for chat in [&learned, &moved.source] {
+            for chat in &kept {
                 let agent = registry.lock().unwrap().agent_for_session(chat.id);
                 assert_eq!(
                     agent.unwrap().unwrap().session,

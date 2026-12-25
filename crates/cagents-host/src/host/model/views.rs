@@ -1611,7 +1611,7 @@ fn adopt_authenticated_pane(
             if retained.contains(&HostedSession::Chat(current.clone()))
                 && (crate::chat::is_upgrade_recovery(current, next)
                     || crate::chat::is_upgrade_identity_learning(current, next)
-                    || super::execution::confirmed_identity_update(current, next)) =>
+                    || super::execution::checkpoint_identity_update(current, next)) =>
         {
             CardKind::Chat(next.clone())
         }

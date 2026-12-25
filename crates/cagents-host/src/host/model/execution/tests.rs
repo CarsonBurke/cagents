@@ -4010,6 +4010,11 @@ fn owned_codex() -> crate::chat::Session {
     codex
 }
 
+/// Where this daemon allocates [`owned_codex`]'s listener.
+fn fixture_listeners() -> CodexListenerRoots {
+    CodexListenerRoots::at("/run/fixture".into())
+}
+
 fn with_thread(source: &crate::chat::Session, thread: &str) -> crate::chat::Session {
     let mut named = source.clone();
     named.launch.session_id = Some(thread.into());
@@ -4107,7 +4112,7 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
         })
         .collect();
 
-    let saved = registry.save_checkpoint_identities(&checkpoint);
+    let saved = registry.save_checkpoint_identities(&checkpoint, &fixture_listeners());
     assert_eq!(
         saved,
         IdentityWriteback {
@@ -4134,7 +4139,7 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
     assert_eq!(shown(reset_chat.id), Some(reset_draft));
     // Every later start reads the same archive and changes nothing.
     assert_eq!(
-        registry.save_checkpoint_identities(&checkpoint),
+        registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
         IdentityWriteback {
             written: Vec::new(),
             unrecoverable: vec![drafted.id, reset_chat.id],
@@ -4261,12 +4266,20 @@ fn unnamed_codex_agent(
     request: &mut Submit,
     key: &str,
 ) -> UnnamedCodexAgent {
+    bound_codex_agent(registry, request, key, owned_codex())
+}
+
+fn bound_codex_agent(
+    registry: &mut Registry,
+    request: &mut Submit,
+    key: &str,
+    unnamed: crate::chat::Session,
+) -> UnnamedCodexAgent {
     if let Destination::New(spec) = &mut request.destination {
         spec.provider = Provider::Codex;
     }
     request.idempotency_key = key.into();
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let unnamed = owned_codex();
     registry
         .bind_agent(
             accepted.agent.id,
@@ -4346,7 +4359,7 @@ fn refused_starts_do_not_keep_a_chat_from_its_checkpoints_conversation() {
     let refused: Vec<_> = agents[1..].iter().map(|agent| agent.unnamed.id).collect();
     for written in [vec![agents[0].unnamed.id], Vec::new()] {
         assert_eq!(
-            registry.save_checkpoint_identities(&checkpoint),
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
             IdentityWriteback {
                 written,
                 unrecoverable: refused.clone(),
@@ -4369,6 +4382,206 @@ fn refused_starts_do_not_keep_a_chat_from_its_checkpoints_conversation() {
             let source = registry.retained_agent_authority_source(agent.unnamed.id);
             assert_eq!(source.unwrap().as_ref(), Some(issued));
         }
+    }
+}
+
+/// A replay also rewrites a paired terminal's continuity and a legacy Codex
+/// chat's listener. Only what it would have written for this very chat is its
+/// own; every other capability stays, and the chat is reported.
+#[test]
+fn only_the_replays_own_terminal_and_listener_changes_return_a_chat() {
+    use crate::{
+        chat::Session,
+        model::{HostIncarnation, HostSessionProof, TerminalContinuity, TerminalSession},
+        upgrade::handoff,
+    };
+    let (mut registry, _directory, mut request) = fixture();
+    let paired = || {
+        let mut chat = owned_codex();
+        let proof = chat.proof.clone().unwrap();
+        chat.terminal = Some(Box::new(TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: chat.id,
+            launch: chat.launch.recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: hosted_by(&proof),
+        }));
+        chat
+    };
+    // As issued before a listener was recorded beside its recipe.
+    let legacy_at = |root: &str| {
+        let mut chat = owned_codex();
+        chat.owned_codex_listener = None;
+        chat.launch.recipe.arguments = vec![
+            "--remote".into(),
+            format!("unix://{root}/cagents-codex-{}/control.sock", chat.id),
+        ];
+        chat
+    };
+    let new_proof = |chat: &Session| HostSessionProof {
+        host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+        ..chat.proof.clone().unwrap()
+    };
+    let relaunch = |chat: &Session| TerminalContinuity::RelaunchAvailable {
+        recipe: chat.launch.terminal_recipe().unwrap(),
+        last_exit: None,
+    };
+    let claim = |chat: &mut Session, root: &str, allocator: &HostSessionProof| {
+        assert!(chat.claim_owned_codex_listener(std::path::Path::new(root), allocator));
+    };
+    // `started` arrives as the checkpoint's chat in the new daemon.
+    type Start<'a> = &'a dyn Fn(&mut Session, &HostSessionProof);
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let cases: [(&str, Session, bool, Start<'_>); 11] = [
+        ("terminal to relaunch", paired(), true, &|started, _| {
+            started.terminal.as_mut().unwrap().continuity = relaunch(started);
+        }),
+        (
+            "terminal the new daemon runs",
+            paired(),
+            true,
+            &|started, proof| {
+                started.terminal.as_mut().unwrap().continuity = hosted_by(proof);
+            },
+        ),
+        (
+            "claimed listener",
+            legacy_at("/run/fixture"),
+            true,
+            &|started, proof| {
+                claim(started, "/run/fixture", proof);
+            },
+        ),
+        ("another terminal", paired(), false, &|started, _| {
+            let continuity = relaunch(started);
+            let terminal = started.terminal.as_mut().unwrap();
+            terminal.id = TerminalId::new();
+            terminal.continuity = continuity;
+        }),
+        (
+            "terminal of another daemon",
+            paired(),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                started.terminal.as_mut().unwrap().continuity = hosted_by(&another);
+            },
+        ),
+        (
+            "terminal of another conversation",
+            paired(),
+            false,
+            &|started, _| {
+                let continuity = relaunch(&with_thread(started, &thread()));
+                started.terminal.as_mut().unwrap().continuity = continuity;
+            },
+        ),
+        ("terminal left as it was", paired(), false, &|_, _| {}),
+        (
+            "listener never claimed",
+            legacy_at("/run/fixture"),
+            false,
+            &|_, _| {},
+        ),
+        (
+            "listener elsewhere",
+            legacy_at("/run/elsewhere"),
+            false,
+            &|started, proof| {
+                claim(started, "/run/elsewhere", proof);
+            },
+        ),
+        (
+            "listener of another daemon",
+            legacy_at("/run/fixture"),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                claim(started, "/run/fixture", &another);
+            },
+        ),
+        (
+            "conversation started since",
+            paired(),
+            false,
+            &|started, _| {
+                started.launch.session_id = Some(thread());
+                started.terminal.as_mut().unwrap().continuity = relaunch(started);
+            },
+        ),
+    ];
+
+    let mut chats = Vec::new();
+    for (name, source, returns, start) in cases {
+        let agent = bound_codex_agent(&mut registry, &mut request, name, source);
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, &agent.unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        let learned = with_thread(&agent.unnamed, &thread());
+        let mut started = learned.clone();
+        let proof = new_proof(&agent.unnamed);
+        started.proof = Some(proof.clone());
+        start(&mut started, &proof);
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        chats.push((name, returns, agent, learned, started));
+    }
+    let checkpoint: Vec<_> = chats
+        .iter()
+        .map(|(_, _, agent, learned, _)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: learned.launch.clone(),
+        })
+        .collect();
+    let ids = |returned: bool| -> Vec<_> {
+        chats
+            .iter()
+            .filter(|(_, returns, ..)| *returns == returned)
+            .map(|(_, _, agent, ..)| agent.unnamed.id)
+            .collect()
+    };
+    for written in [ids(true), Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
+            IdentityWriteback {
+                written,
+                unrecoverable: ids(false),
+                failed: Vec::new(),
+            }
+        );
+        for (name, returns, agent, learned, started) in &chats {
+            let expected = if *returns { learned } else { &agent.unnamed };
+            assert_eq!(
+                registry.agent(agent.agent).unwrap().session,
+                Some(HostedSession::Chat(expected.clone())),
+                "{name}"
+            );
+            assert_eq!(
+                saved_chat_pane(&registry, agent.pane).0,
+                *expected,
+                "{name}"
+            );
+            if !returns {
+                let issued = registry.retained_agent_authority_source(agent.unnamed.id);
+                assert_eq!(issued.unwrap().as_ref(), Some(started), "{name}");
+            }
+        }
+    }
+}
+
+fn hosted_by(proof: &crate::model::HostSessionProof) -> crate::model::TerminalContinuity {
+    crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
     }
 }
 

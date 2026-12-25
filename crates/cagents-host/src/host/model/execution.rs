@@ -9,6 +9,7 @@ pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, HeldRun};
 
+use super::super::chat::{CodexListenerRoots, replays};
 use super::{Registry, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
@@ -264,6 +265,27 @@ pub(in crate::host) struct PaneIdentityWriteback {
 /// See [`crate::chat::is_confirmed_identity_update`]; the daemon names it by
 /// what it authorizes here.
 pub(in crate::host) use crate::chat::is_confirmed_identity_update as confirmed_identity_update;
+
+/// [`confirmed_identity_update`], also for a Codex chat from before a listener
+/// was recorded beside the recipe naming it. The directory in that recipe is
+/// this chat's alone, so the thread served there is its own. The caller has
+/// matched `source` to an update's checkpoint.
+pub(super) fn checkpoint_identity_update(
+    source: &crate::chat::Session,
+    replacement: &crate::chat::Session,
+) -> bool {
+    let with_listener = |session: &crate::chat::Session| {
+        let mut session = session.clone();
+        if let Some(socket) = session.recorded_codex_socket()
+            && let Some(root) = socket.ancestors().nth(2)
+            && let Some(allocator) = session.proof.clone()
+        {
+            session.claim_owned_codex_listener(root, &allocator);
+        }
+        session
+    };
+    confirmed_identity_update(&with_listener(source), &with_listener(replacement))
+}
 
 /// The host proves this actor state before inspecting or retiring authority.
 #[derive(Clone, Copy)]
@@ -1614,6 +1636,7 @@ impl Registry {
     pub(in crate::host) fn save_checkpoint_identities(
         &mut self,
         chats: &[crate::upgrade::handoff::Chat],
+        listeners: &CodexListenerRoots,
     ) -> IdentityWriteback {
         let mut outcome = IdentityWriteback::default();
         for chat in chats {
@@ -1634,7 +1657,7 @@ impl Registry {
                 continue;
             }
             // One chat's failure leaves the others to be saved.
-            match self.save_checkpoint_identity(chat.source.id, &issued, confirmed) {
+            match self.save_checkpoint_identity(&chat.source, &issued, confirmed, listeners) {
                 Ok(Some(true)) => outcome.written.push(chat.source.id),
                 Ok(Some(false)) => {}
                 Ok(None) => outcome.unrecoverable.push(chat.source.id),
@@ -1648,14 +1671,25 @@ impl Registry {
     /// ID, `None` when one shows a different process with none.
     fn save_checkpoint_identity(
         &mut self,
-        id: crate::model::TerminalId,
+        source: &crate::chat::Session,
         issued: &[crate::chat::Session],
         confirmed: &str,
+        listeners: &CodexListenerRoots,
     ) -> Result<Option<bool>, String> {
+        let id = source.id;
+        let named = |current: &crate::chat::Session| {
+            let mut named = current.clone();
+            named.launch.session_id = Some(confirmed.to_owned());
+            named
+        };
         let learn = |current: &crate::chat::Session| {
-            let mut learned = current.clone();
-            learned.launch.session_id = Some(confirmed.to_owned());
-            (issued.contains(current) && confirmed_identity_update(current, &learned))
+            let learned = named(current);
+            // Another server's socket says nothing about whose thread it is.
+            let ours = current.owned_codex_listener.is_some()
+                || current
+                    .recorded_codex_socket()
+                    .is_none_or(|socket| listeners.allocates(id, &socket));
+            (ours && issued.contains(current) && checkpoint_identity_update(current, &learned))
                 .then_some(learned)
         };
         // A pane showing another process leaves the agent unnamed too, rather
@@ -1676,22 +1710,29 @@ impl Registry {
             let Some(learned) = learn(&bound) else {
                 return Ok(None);
             };
+            // The agent may still show what an earlier daemon issued.
+            let replayed = |issued: &HostedSession| {
+                matches!(issued, HostedSession::Chat(started)
+                    if [&learned, &named(source)]
+                        .into_iter()
+                        .any(|saved| replays(started, saved, listeners)))
+            };
             let mut retained = vec![HostedSession::Chat(bound)];
-            let learned = HostedSession::Chat(learned);
             // Replaying the update issues its chats a new capability before
             // anything else, so a start that then failed left only that
             // changed. Any other capability was issued to a conversation
             // started since, or to one nothing here can identify.
             if let Some(issued) = self.retained_agent_authority_source(id)?
                 && !retained.contains(&issued)
-                && issued != learned
+                && !matches!(&issued, HostedSession::Chat(issued) if *issued == learned)
             {
-                if !unnamed || !replays(&issued, &learned) {
+                if !unnamed || !replayed(&issued) {
                     return Ok(None);
                 }
                 retained.push(issued);
             }
-            changed |= self.adopt_authenticated_agent_session(&retained, &learned)?;
+            changed |=
+                self.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(learned))?;
         }
         // A pane no agent owns, or an agent's pane that did not rotate with it.
         let tx = self
@@ -5343,22 +5384,6 @@ pub(super) fn adopt_terminal_observations(
         }
     }
     adopted
-}
-
-/// Whether `started` is what replaying an update makes of `saved`: the same
-/// chat and conversation, in another daemon.
-fn replays(started: &HostedSession, saved: &HostedSession) -> bool {
-    let (HostedSession::Chat(started), HostedSession::Chat(saved)) = (started, saved) else {
-        return false;
-    };
-    let mut replayed = saved.clone();
-    replayed.proof.clone_from(&started.proof);
-    replayed == *started
-        && started.proof != saved.proof
-        && started
-            .proof
-            .as_ref()
-            .is_some_and(crate::model::HostSessionProof::is_complete)
 }
 
 fn same_authenticated_session(expected: &HostedSession, stored: &HostedSession) -> bool {
