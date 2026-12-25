@@ -2,10 +2,13 @@
 use super::discussion::{Anchor, Authority, Mutation, Outcome};
 use super::*;
 use crate::github::{
-    PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
+    ConversationPart, PullRequestConversation, PullRequestReviewThread, ReviewEvent,
+    SubmitReviewRequest,
 };
 use crate::repository_widget::CommentRoom;
 use cosmic::iced::widget::{markdown, text_editor};
+
+mod remarks;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -30,6 +33,10 @@ pub enum Action {
         resolved: bool,
     },
     ToggleThread(String),
+    /// Shows or hides the older part of the conversation.
+    ToggleEarlier,
+    /// Shows all of a bot's long report, or its first line.
+    ToggleReport(String),
     Composer(text_editor::Action),
     Preview,
     Cancel,
@@ -321,7 +328,9 @@ pub(super) struct DiscussionState {
     /// no diff shows.
     left_behind: Vec<String>,
     markdown: HashMap<String, Arc<[markdown::Item]>>,
-    /// The fences of every comment in [`Self::markdown`].
+    /// The conversation beneath the description.
+    remarks: remarks::Remarks,
+    /// The fences of every comment in [`Self::markdown`] and of the remarks.
     fences: crate::code_fence::Fences,
     /// The threads folded or unfolded by hand, and whether each was resolved
     /// then: resolving or reopening one folds or unfolds it again.
@@ -406,6 +415,7 @@ impl Default for DiscussionState {
             threads: HashMap::new(),
             left_behind: Vec::new(),
             markdown: HashMap::new(),
+            remarks: remarks::Remarks::default(),
             fences: crate::code_fence::Fences::default(),
             turned: HashMap::new(),
             composer: None,
@@ -479,7 +489,7 @@ impl DiscussionState {
     /// written in `theme`, unless they already are.
     pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
         if self.fences.theme() != Some(theme) || self.fences.was_evicted() {
-            self.fences.sync(theme, self.markdown.values());
+            self.style_fences(theme);
         }
         if let Some(composer) = &mut self.composer
             && composer.preview
@@ -487,6 +497,11 @@ impl DiscussionState {
         {
             composer.fences.sync(theme, [&composer.markdown]);
         }
+    }
+
+    fn style_fences(&mut self, theme: crate::settings::SyntaxTheme) {
+        let documents = self.markdown.values().chain(self.remarks.parsed());
+        self.fences.sync(theme, documents);
     }
 
     pub(super) fn has_conversation(&self) -> bool {
@@ -1162,13 +1177,32 @@ impl State {
                 // As after the review itself.
                 self.last_refresh = Some(Instant::now());
                 match result {
-                    Ok(conversation) => {
-                        self.force_conversation = false;
-                        self.discussion.rewritten = false;
-                        if let Some(error) = &mut self.discussion.submit_error
-                            && error.starts_with(UNREAD)
+                    Ok(mut conversation) => {
+                        // What wasn't read is owed.
+                        self.force_conversation = !conversation.unread.is_empty();
+                        let viewer = (conversation.viewer.clone()).or_else(|| {
+                            (self.context.as_ref()).map(|context| context.viewer.clone())
+                        });
+                        if self.force_conversation
+                            && self.discussion.read_as == viewer
+                            && let Some(last) = &self.discussion.conversation
                         {
-                            *error = "Nothing was submitted. Your pending comments have been read again: check them here, then submit again.".into();
+                            keep_unread(Arc::make_mut(&mut conversation), last);
+                        }
+                        if let Some(error) = conversation.unread(ConversationPart::Threads) {
+                            self.pending_still_unread(error);
+                            // The description's page says it itself.
+                            if self.failed_press().is_none() && !self.shows_description() {
+                                self.notice =
+                                    Some(format!("Could not load review discussion. {error}"));
+                            }
+                        } else {
+                            self.discussion.rewritten = false;
+                            if let Some(error) = &mut self.discussion.submit_error
+                                && error.starts_with(UNREAD)
+                            {
+                                *error = "Nothing was submitted. Your pending comments have been read again: check them here, then submit again.".into();
+                            }
                         }
                         let truncated = conversation.threads_truncated
                             || conversation.threads.iter().any(|thread| thread.truncated);
@@ -1201,13 +1235,11 @@ impl State {
                                     .map(|id| (id.clone(), crate::code_fence::parse(&c.body)))
                             })
                             .collect();
-                        self.discussion
-                            .fences
-                            .sync(self.syntax_theme, self.discussion.markdown.values());
-                        self.discussion.read_as = (conversation.viewer.clone()).or_else(|| {
-                            (self.context.as_ref()).map(|context| context.viewer.clone())
-                        });
+                        self.discussion.remarks.list(&conversation);
+                        self.discussion.remarks.parse();
+                        self.discussion.style_fences(self.syntax_theme);
                         self.discussion.conversation = Some(conversation);
+                        self.discussion.read_as = viewer;
                         let edited = (self.discussion.composer.as_ref())
                             .and_then(|composer| match &composer.destination {
                                 Destination::Edit(id) => self.comment(id),
@@ -1250,7 +1282,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.busy = false;
-                self.discussion.confirmation = None;
+                let confirmed = self.discussion.confirmation.take();
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1260,6 +1292,7 @@ impl State {
                 }
                 match outcome {
                     Outcome::Applied => {
+                        self.show_posted(confirmed.map(|(_, request, _)| request));
                         if self.discussion.sent == Some(cache::Sent::Composer) {
                             self.discussion.composer = None;
                         }
@@ -1358,6 +1391,14 @@ impl State {
                 {
                     self.discussion.turned.remove(&id);
                 }
+            }
+            Action::ToggleEarlier => {
+                self.discussion.remarks.toggle_earlier();
+                self.discussion.style_fences(self.syntax_theme);
+            }
+            Action::ToggleReport(id) => {
+                self.discussion.remarks.toggle_report(id);
+                self.discussion.style_fences(self.syntax_theme);
             }
             Action::CancelSubmit if !self.discussion.submitting || !self.discussion.busy => {
                 self.discussion.confirmation = None;
@@ -2856,6 +2897,18 @@ fn thread_place(thread: &PullRequestReviewThread) -> Destination {
             line,
         }),
         None => Destination::File(thread.path.clone()),
+    }
+}
+
+/// Puts what `last` has in place of what couldn't be read this time.
+fn keep_unread(conversation: &mut PullRequestConversation, last: &PullRequestConversation) {
+    conversation.truncated |= last.truncated;
+    for unread in &conversation.unread {
+        match unread.part {
+            ConversationPart::Threads => conversation.threads.clone_from(&last.threads),
+            ConversationPart::Comments => conversation.comments.clone_from(&last.comments),
+            ConversationPart::Reviews => conversation.reviews.clone_from(&last.reviews),
+        }
     }
 }
 

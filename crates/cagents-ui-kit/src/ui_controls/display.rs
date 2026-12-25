@@ -366,6 +366,34 @@ pub fn comment_card<'a, Message: 'a>(
     .into()
 }
 
+/// Something that happened, on one line of a timeline beside its
+/// [`comment_card`]s: `parts` say what, and wrap; its age stays at the end.
+pub fn timeline_note<'a, Message: 'a>(
+    icon: crate::ui_controls::Icon,
+    parts: Vec<Element<'a, Message>>,
+    at: Option<jiff::Timestamp>,
+    calendar: &crate::ui_controls::Calendar,
+) -> Element<'a, Message> {
+    widget::row::with_capacity(3)
+        .push(
+            widget::container(widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE + 2))
+                .center_x(Length::Fixed(24.0)),
+        )
+        .push(
+            widget::container(
+                widget::row::with_children(parts)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+            )
+            .width(Length::Fill),
+        )
+        .push_maybe(at.map(|at| time_caption(calendar, at)))
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// When something happened, as [`Calendar::recent`] reads it now, with the
 /// full time on hover: `5 min ago`, `Yesterday at 23:42`.
 ///

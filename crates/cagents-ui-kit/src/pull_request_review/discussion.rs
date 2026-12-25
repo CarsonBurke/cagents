@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::github::{
-    AddReviewThreadRequest, PendingReview, PullRequestConversation, ReplyToThreadRequest,
-    ReviewDiffSide, ReviewEvent, ReviewThreadSubject, SubmitReviewRequest,
+    AddReviewThreadRequest, ConversationPart, PendingReview, PullRequestConversation,
+    ReplyToThreadRequest, ReviewDiffSide, ReviewEvent, ReviewThreadSubject, SubmitReviewRequest,
 };
 
 pub use cagents::review_cache::Anchor;
@@ -392,9 +392,7 @@ fn execute_current(
             .as_ref()
             .is_some_and(|pending| pending.comment_count > 0)
         {
-            let conversation = api
-                .conversation(key, cancellation)
-                .map_err(|error| Outcome::Refused(error.to_string()))?;
+            let conversation = with_threads(api, key, cancellation)?;
             if pending_snapshot(&conversation, current.pending.as_ref())? != *comments {
                 return Err(Outcome::Refused("Your pending comments changed after confirmation. Check them in the updated review, then submit.".into()));
             }
@@ -447,9 +445,7 @@ fn execute_current(
         request.review_id = pending_review(api, repository, current, cancellation)?.id;
         return outcome(api.add_review_thread(repository, &request, cancellation)).map(drop);
     }
-    let conversation = api
-        .conversation(key, cancellation)
-        .map_err(|error| Outcome::Refused(error.to_string()))?;
+    let conversation = with_threads(api, key, cancellation)?;
     match mutation {
         Mutation::Reply {
             thread,
@@ -525,6 +521,24 @@ fn execute_current(
         | Mutation::Discard { .. } => {
             unreachable!()
         }
+    }
+}
+
+/// The conversation as it is now, for a change that is checked against the
+/// discussions in it: without them there is nothing to check it against.
+fn with_threads(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    cancellation: &CancellationToken,
+) -> Result<PullRequestConversation, Outcome> {
+    let conversation = api
+        .conversation(key, cancellation)
+        .map_err(|error| Outcome::Refused(error.to_string()))?;
+    match conversation.unread(ConversationPart::Threads) {
+        Some(reason) => Err(Outcome::Refused(format!(
+            "The discussions couldn’t be read again first. {reason}"
+        ))),
+        None => Ok(conversation),
     }
 }
 
@@ -817,6 +831,41 @@ mod tests {
             panic!("whose comment it is isn't known");
         };
         assert!(why.contains("GitHub didn’t return"), "{why}");
+    }
+
+    /// Nothing is sent that would be checked against discussions which
+    /// couldn't be read.
+    #[test]
+    fn a_change_to_a_discussion_waits_until_the_discussions_can_be_read() {
+        let repo = repository();
+        let current = context();
+        let api = ScriptedApi::new();
+        *api.conversation.lock().unwrap() = PullRequestConversation {
+            threads_truncated: true,
+            unread: vec![crate::github::UnreadPart {
+                part: ConversationPart::Threads,
+                reason: "The connection was lost.".into(),
+            }],
+            ..Default::default()
+        };
+        let sent = execute_current(
+            &api,
+            &repo,
+            &PullRequestKey::new(repo.clone(), 1).unwrap(),
+            &current,
+            &current,
+            &Mutation::Reply {
+                thread: "thread".into(),
+                body: "Agreed".into(),
+                add_to_review: false,
+            },
+            &CancellationToken::new(),
+        );
+        let Err(Outcome::Refused(why)) = sent else {
+            panic!("it was sent: {sent:?}");
+        };
+        assert!(why.ends_with("The connection was lost."), "{why}");
+        assert!(api.replies.lock().unwrap().is_empty());
     }
 
     #[test]

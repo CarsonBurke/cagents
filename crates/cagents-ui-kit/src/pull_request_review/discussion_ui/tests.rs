@@ -1555,6 +1555,346 @@ fn a_discussion_on_a_file_no_longer_changed_shows_beneath_the_description() {
     assert!(!shows(&state, "On file.rs"));
 }
 
+mod conversation {
+    use super::*;
+    use crate::github::{
+        GitHubActor, PullRequestComment, PullRequestReview, RemoteValue, UnreadPart,
+    };
+    use crate::pull_request_review::tests::press_named;
+
+    fn comment(author: &str, minute: u32, body: &str) -> PullRequestComment {
+        PullRequestComment {
+            id: Some(format!("{author} {minute}")),
+            author: Some(GitHubActor {
+                login: author.into(),
+                name: None,
+                is_bot: author == "checker",
+            }),
+            body: body.into(),
+            created_at: format!("2026-01-01T00:{minute:02}:00Z"),
+            url: "https://github.com/owner/repo/pull/1".parse().unwrap(),
+            viewer_did_author: author == "me",
+            viewer_can_update: false,
+            viewer_can_delete: false,
+            comment_state: None,
+        }
+    }
+
+    fn review(author: &str, minute: u32, state: &str, body: &str) -> PullRequestReview {
+        PullRequestReview {
+            // It was begun long before.
+            comment: PullRequestComment {
+                created_at: "2025-12-01T00:00:00Z".into(),
+                ..comment(author, minute, body)
+            },
+            state: RemoteValue(state.into()),
+            submitted_at: Some(format!("2026-01-01T00:{minute:02}:00Z")),
+        }
+    }
+
+    fn unread(part: ConversationPart) -> UnreadPart {
+        UnreadPart {
+            part,
+            reason: "The connection was lost.".into(),
+        }
+    }
+
+    fn page() -> State {
+        ready_unselected().with_descriptions(false)
+    }
+
+    /// Everything the page shows, Markdown too.
+    fn texts(state: &State) -> Vec<String> {
+        use cosmic::iced::advanced::{
+            Layout, layout,
+            widget::{Id, Operation, Tree},
+        };
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+            fn custom(
+                &mut self,
+                _: Option<&Id>,
+                _: iced::Rectangle,
+                state: &mut dyn std::any::Any,
+            ) {
+                if let Some(text) = state.downcast_ref::<crate::text_selection::Selectable>() {
+                    self.0.push(text.plain().to_owned());
+                }
+            }
+        }
+        let mut page = state.description_page(None, 900.0);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(page.as_widget());
+        let node = page.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
+        );
+        let mut texts = Texts::default();
+        page.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// Those of `of` that the page shows, in its order.
+    fn shown<'a>(state: &State, of: &[&'a str]) -> Vec<&'a str> {
+        texts(state)
+            .iter()
+            .filter_map(|text| of.iter().find(|part| text.contains(**part)).copied())
+            .collect()
+    }
+
+    fn press(state: &mut State, name: &str) {
+        let pressed = press_named(|| state.description_page(None, 900.0), name);
+        for action in pressed.expect(name) {
+            drop(state.update(action));
+        }
+    }
+
+    fn finish(state: &mut State, outcome: Outcome) {
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome,
+        }));
+    }
+
+    /// Comments and reviews are one conversation, and a review says what it
+    /// was, on one line when it says nothing else.
+    #[test]
+    fn comments_and_reviews_show_together_in_the_order_they_were_given() {
+        let mut state = page();
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments: vec![
+                    comment("ana", 1, "Why a new cache?"),
+                    comment("me", 3, "It outlives the page."),
+                ],
+                reviews: vec![
+                    review("ben", 2, "CHANGES_REQUESTED", "Needs a test."),
+                    // Each answer on a line is one of these.
+                    review("cleo", 4, "COMMENTED", ""),
+                    review("cleo", 5, "COMMENTED", ""),
+                    review("ben", 6, "APPROVED", ""),
+                    review("me", 7, "PENDING", "Not sent yet"),
+                ],
+                ..Default::default()
+            },
+        );
+        let said = [
+            "Why a new cache?",
+            "Asked for changes",
+            "Needs a test.",
+            "It outlives the page.",
+            "cleo commented on the changes",
+            "ben approved",
+            "Not sent yet",
+        ];
+        assert_eq!(shown(&state, &said), said[..6]);
+    }
+
+    /// The latest are what people come for, so the older ones wait in one row.
+    #[test]
+    fn older_comments_are_folded_into_one_row() {
+        let mut state = page();
+        let read = |state: &mut State, count: u32| {
+            let comments = (0..count)
+                .map(|minute| comment("ana", minute, &format!("Remark {minute}.")))
+                .collect();
+            read_discussion(
+                state,
+                PullRequestConversation {
+                    comments,
+                    ..Default::default()
+                },
+            );
+        };
+        // One alone takes no more room than the row would.
+        read(&mut state, 6);
+        assert_eq!(shown(&state, &["Remark 0.", "earlier"]), ["Remark 0."]);
+        read(&mut state, 9);
+        let ends = ["Show 4 earlier", "Remark 3.", "Remark 4.", "Remark 8."];
+        assert_eq!(
+            shown(&state, &ends),
+            ["Show 4 earlier", "Remark 4.", "Remark 8."]
+        );
+        press(&mut state, "Show 4 earlier");
+        assert_eq!(
+            shown(&state, &["Hide 4 earlier", "Remark 0.", "Remark 3."]),
+            ["Hide 4 earlier", "Remark 0.", "Remark 3."]
+        );
+        press(&mut state, "Hide 4 earlier");
+        assert!(shown(&state, &["Remark 3."]).is_empty());
+    }
+
+    /// A person's long comment is there to be read; a bot's gives way.
+    #[test]
+    fn a_bots_long_report_is_folded_to_its_first_line() {
+        let mut state = page();
+        let report = "<!-- report -->\n## Checks\n\nTwo checks failed.\n\n- the first\n- the last";
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments: vec![
+                    comment("checker", 1, report),
+                    comment("checker", 2, "All fine."),
+                    comment("ana", 3, "One\n\nTwo\n\nThree"),
+                ],
+                ..Default::default()
+            },
+        );
+        let said = ["Two checks failed.", "the last", "All fine.", "Three"];
+        assert_eq!(
+            shown(&state, &said),
+            ["Two checks failed.", "All fine.", "Three"]
+        );
+        press(&mut state, "Show all");
+        assert_eq!(shown(&state, &said), said);
+        press(&mut state, "Show less");
+        assert_eq!(
+            shown(&state, &said),
+            ["Two checks failed.", "All fine.", "Three"]
+        );
+    }
+
+    /// What was posted shows before GitHub is read again, and once after.
+    #[test]
+    fn what_was_just_posted_shows_at_once() {
+        let mut state = page();
+        read_discussion(&mut state, PullRequestConversation::default());
+        write_comment(&mut state, "Reads well.");
+        drop(state.update_discussion(Action::PostComment));
+        finish(&mut state, Outcome::Declined("It is locked.".into()));
+        assert_eq!(state.discussion.comment.text().trim_end(), "Reads well.");
+        assert!(
+            shown(&state, &["Reads well."]).is_empty(),
+            "only in the box"
+        );
+
+        state.load = LoadState::Ready;
+        drop(state.update_discussion(Action::PostComment));
+        finish(&mut state, Outcome::Applied);
+        assert_eq!(state.discussion.comment.text().trim_end(), "");
+        assert_eq!(shown(&state, &["Reads well."]), ["Reads well."]);
+
+        // The part it is in couldn't be read, so it isn't known to be there.
+        let missing = PullRequestConversation {
+            unread: vec![unread(ConversationPart::Comments)],
+            ..Default::default()
+        };
+        read_discussion(&mut state, missing);
+        assert_eq!(shown(&state, &["Reads well."]), ["Reads well."]);
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments: vec![comment("me", 1, "Reads well.")],
+                ..Default::default()
+            },
+        );
+        assert_eq!(shown(&state, &["Reads well."]), ["Reads well."]);
+    }
+
+    #[test]
+    fn a_review_just_submitted_shows_at_once() {
+        let mut state = page();
+        read_discussion(&mut state, PullRequestConversation::default());
+        drop(state.update_discussion(Action::Event(ReviewEvent::Approve)));
+        drop(state.update_discussion(Action::PrepareSubmit));
+        drop(state.update_discussion(Action::ConfirmSubmit));
+        assert!(state.discussion.submitting);
+        finish(&mut state, Outcome::Applied);
+        assert_eq!(shown(&state, &["me approved"]), ["me approved"]);
+        read_discussion(&mut state, PullRequestConversation::default());
+        assert!(shown(&state, &["me approved"]).is_empty());
+    }
+
+    /// One part that can't be read is named and owed; the others show, and so
+    /// does what was read of it before.
+    #[test]
+    fn a_part_that_cannot_be_read_leaves_the_rest_of_the_conversation() {
+        let mut state = page();
+        state.adopt(&loaded(
+            vec![entry("other.rs", ChangeKind::Modified)],
+            vec![],
+        ));
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments: vec![comment("ana", 1, "Why a new cache?")],
+                ..pending_comment()
+            },
+        );
+        assert!(!state.force_conversation);
+        let said = [
+            "The discussions on the code couldn’t be read",
+            "The comments couldn’t be read",
+            "Why a new cache?",
+            "ben approved",
+            "On file.rs",
+        ];
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                threads_truncated: true,
+                reviews: vec![review("ben", 2, "APPROVED", "")],
+                unread: vec![
+                    unread(ConversationPart::Threads),
+                    unread(ConversationPart::Comments),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(shown(&state, &said), said);
+        assert!(state.force_conversation, "it is read again");
+        assert!(state.notice.is_none(), "the page says it");
+        read_discussion(&mut state, PullRequestConversation::default());
+        assert!(shown(&state, &said).is_empty());
+        assert!(!state.force_conversation);
+    }
+
+    /// A file shows no such line, so the notice says it there.
+    #[test]
+    fn discussions_that_cannot_be_read_are_said_beside_a_file() {
+        let mut state = ready();
+        read_discussion(&mut state, pending_comment());
+        let missing = PullRequestConversation {
+            threads_truncated: true,
+            unread: vec![unread(ConversationPart::Threads)],
+            ..Default::default()
+        };
+        read_discussion(&mut state, missing);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Could not load review discussion. The connection was lost.")
+        );
+        assert!(state.thread("thread").is_some(), "the last ones stay");
+    }
+
+    #[test]
+    fn a_conversation_that_is_not_all_here_leads_to_github() {
+        let mut state = page();
+        let mut conversation = PullRequestConversation::default();
+        read_discussion(&mut state, conversation.clone());
+        let github =
+            |state: &State| press_named(|| state.description_page(None, 900.0), "Open on GitHub");
+        assert!(github(&state).is_none());
+        conversation.truncated = true;
+        read_discussion(&mut state, conversation);
+        assert!(matches!(
+            github(&state).as_deref(),
+            Some([super::super::super::Action::OpenUrl(url)])
+                if *url == target(1).pull_request.url
+        ));
+    }
+}
+
 /// The person's own pending comment there is sent with their review, so it can
 /// be changed and deleted, and a deleted one can be taken up again.
 #[test]

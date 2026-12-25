@@ -218,10 +218,19 @@ impl State {
             .spacing(space::M)
             .padding([space::M, space::XS]);
         if description.article.leaves_out() {
-            text = text.push(self.left_out());
+            text = text.push(
+                widget::container(self.leads_to_github("Parts written in HTML aren't shown."))
+                    .padding([0.0, space::S]),
+            );
         }
         let answer = self.comment_box(description.answer.clone()).map(|answer| {
             widget::container(answer)
+                .width(Length::Fill)
+                .max_width(design::READABLE_MEASURE + 2.0 * space::S)
+                .padding([space::S, space::S + space::XS])
+        });
+        let conversation = self.conversation().map(|conversation| {
+            widget::container(conversation)
                 .width(Length::Fill)
                 .max_width(design::READABLE_MEASURE + 2.0 * space::S)
                 .padding([space::S, space::S + space::XS])
@@ -231,9 +240,10 @@ impl State {
         });
         let page = widget::scrollable(
             widget::container(
-                widget::column::with_capacity(3)
+                widget::column::with_capacity(4)
                     .push_maybe(above)
                     .push(text)
+                    .push_maybe(conversation)
                     .push_maybe(left_behind)
                     .width(Length::Fill),
             )
@@ -244,22 +254,18 @@ impl State {
         .width(Length::Fill)
         .height(Length::Fill);
         widget::column::with_capacity(2)
-            .push(page)
+            .push(crate::ui_controls::keep_in_place(page))
             .push_maybe(answer)
             .height(Length::Fill)
             .into()
     }
 
-    /// Says that a description is not all here, and leads to where it is.
-    fn left_out(&self) -> Element<'_, Action> {
+    /// Says `what` is not all here, and leads to where it is.
+    pub(super) fn leads_to_github(&self, what: &'static str) -> Element<'_, Action> {
         let mut said = widget::row::with_capacity(2)
-            .push(
-                design::transcript("Parts written in HTML aren't shown.")
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-            )
+            .push(design::transcript(what).class(cosmic::theme::Text::Custom(design::muted_text)))
             .spacing(space::S)
-            .align_y(Alignment::Center)
-            .padding([0.0, space::S]);
+            .align_y(Alignment::Center);
         if let Some(target) = &self.target {
             said = said.push(
                 crate::ui_controls::button::quiet("Open on GitHub")

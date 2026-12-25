@@ -69,7 +69,7 @@ pub use yielding::yielding;
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
     count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
-    home_folder, on_accent_color, path_from_home, sentence, time_caption,
+    home_folder, on_accent_color, path_from_home, sentence, time_caption, timeline_note,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;

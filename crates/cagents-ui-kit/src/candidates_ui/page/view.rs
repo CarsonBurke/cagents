@@ -644,27 +644,7 @@ impl Page {
             .filter(|at| *at != 0)
             .and_then(crate::ui_controls::timestamp_ms);
         let note = |icon: Icon, parts: Vec<Element<'a, Action>>| -> Element<'a, Action> {
-            let mut row = vec![
-                widget::container(widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE + 2))
-                    .center_x(Length::Fixed(24.0))
-                    .into(),
-            ];
-            // What happened wraps within the row; its age stays at the end.
-            row.push(
-                widget::container(
-                    widget::row::with_children(parts)
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center)
-                        .wrap(),
-                )
-                .width(Length::Fill)
-                .into(),
-            );
-            row.extend(at.map(|at| crate::ui_controls::time_caption(&calendar, at)));
-            widget::row::with_children(row)
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
-                .into()
+            crate::ui_controls::timeline_note(icon, parts, at, &calendar)
         };
         let session_name = |session: Option<crate::model::TerminalId>| -> String {
             session

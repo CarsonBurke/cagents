@@ -627,7 +627,7 @@ work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse, and pressing any thread's header folds or unfolds it.
 Threads on files that the pull request no longer changes appear beneath its
-description. You can reply, resolve or reopen a thread, and edit or delete your
+description, after its conversation. You can reply, resolve or reopen a thread, and edit or delete your
 own pending comments. After you cancel or delete a comment,
 **Undo** opens its text again as a draft until you leave the pull request, the
 latest one first. A reply or an edit whose thread is gone comes back as a new
@@ -635,6 +635,13 @@ comment on its line or file. Discarding a pending review can't be undone.
 Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
+
+Beneath the description, the pull request's comments and the summaries of its
+reviews are one conversation, oldest first. It shows the latest five; **Show
+earlier** opens the others that were read. A review without a summary is a
+single line, and a bot's long report shows its first line until you press **Show
+all**. The page says when a part couldn't be read, and links to GitHub when there
+is more than it shows. What you post appears at once.
 
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending
