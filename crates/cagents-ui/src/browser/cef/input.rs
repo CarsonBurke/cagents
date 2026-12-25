@@ -86,9 +86,6 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
             location,
             modifiers,
             repeat,
-            // The host follows input method composition itself: the
-            // widget's flag is also set while one is merely enabled.
-            composing: _,
         } => Request::Key {
             pane,
             pressed: state == ButtonState::Pressed,
@@ -123,8 +120,6 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
                 ImeInput::Closed => wire::Ime::Cancel,
             },
         },
-        // The clipboard reaches CEF panes in a later phase of #5557.
-        BrowserInput::Editing(_) => return None,
     })
 }
 
@@ -215,7 +210,6 @@ mod tests {
                     ..BrowserModifiers::default()
                 },
                 repeat: false,
-                composing: false,
             },
         );
         let Some(Request::Key {

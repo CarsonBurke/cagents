@@ -260,10 +260,8 @@ pub enum BrowserInput {
         location: BrowserKeyLocation,
         modifiers: BrowserModifiers,
         repeat: bool,
-        composing: bool,
     },
     Ime(ImeInput),
-    Editing(EditingAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,13 +281,6 @@ pub enum ImeInput {
     },
     Commit(String),
     Closed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditingAction {
-    Copy,
-    Cut,
-    Paste,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

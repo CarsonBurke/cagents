@@ -779,7 +779,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         *location,
                         *modifiers,
                         *repeat,
-                        state.preedit.is_some(),
                     ),
                     shell,
                 );
@@ -800,7 +799,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         *location,
                         *modifiers,
                         false,
-                        state.preedit.is_some(),
                     ),
                     shell,
                 );

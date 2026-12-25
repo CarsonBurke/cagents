@@ -32,8 +32,8 @@ pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,
     ContextMenu, ContextMenuCommand, DelegateRequest, DelegateRequestId, DevicePoint,
-    DocumentArrival, DownloadDecision, DownloadId, DownloadUpdate, EditingAction, ImeInput,
-    InputMethodState, PdfFetchUpdate, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
+    DocumentArrival, DownloadDecision, DownloadId, DownloadUpdate, ImeInput, InputMethodState,
+    PdfFetchUpdate, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
 };
 pub use widget::BrowserWidget;
 
