@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_value;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
@@ -196,6 +197,7 @@ pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
+use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
 use revised::Revised;
@@ -1601,6 +1603,16 @@ impl State {
             }
         }
         self
+    }
+    /// Settles what is saved of `card`'s queue against the one its chat ended
+    /// with; see [`SavedQueue::settle`].
+    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+        if let Some(queue) = self.waiting.get_mut(&card) {
+            queue.settle(named);
+            if queue.messages.is_empty() {
+                self.waiting.remove(&card);
+            }
+        }
     }
     pub(super) fn with_draft_models(mut self, models: HashMap<CardId, ChatDraftModel>) -> Self {
         self.draft_models = models;
