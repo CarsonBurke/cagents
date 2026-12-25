@@ -425,11 +425,18 @@ pub fn plan(
             })
             .map(|remote| remote.name.clone())
     };
+    // A fork's branch can share its name with one that has nothing to do with
+    // it, as `main` does, so only the upstream says that it is the same.
+    let from_fork = !target
+        .pull_request
+        .as_ref()
+        .is_some_and(|key| key.repository.same_repository(&head.repository));
     let existing = refs
         .iter()
         .filter(|local| {
             tracked_remote(local).is_some()
-                || (local.name.as_str() == format!("refs/heads/{}", head.branch)
+                || (!from_fork
+                    && local.name.as_str() == format!("refs/heads/{}", head.branch)
                     && local.upstream.is_none())
         })
         .find_map(|local| {
@@ -502,6 +509,9 @@ pub fn plan(
     };
     // Why commits can't be pushed from a branch of the pull request's name.
     let set_aside = match named {
+        Some(local) if pushable && from_fork && tracked_remote(local).is_none() => {
+            Some("isn't this pull request's")
+        }
         Some(local)
             if pushable
                 && checked_out(local.name.as_str()).is_none()
@@ -766,6 +776,60 @@ mod tests {
             plan(&target, &head, &git).unwrap().branch_input,
             "same-repository/feature/x",
             "a branch left without a worktree keeps its upstream"
+        );
+    }
+
+    /// Its `main` isn't the one here, whether or not that is checked out.
+    #[test]
+    fn a_forks_branch_never_takes_a_local_branch_that_shares_its_name() {
+        for upstream in [None, Some("refs/remotes/origin/main")] {
+            for checked_out in [true, false] {
+                let (mut target, mut head, mut git) = fixture();
+                head.repository.owner = "contributor".into();
+                head.branch = "main".into();
+                head.clone_url = "https://github.com/contributor/repo.git".into();
+                target.head_repository = Some(head.repository.clone());
+                target.head_ref_name = "main".into();
+                git.refs.push(local_branch("main", 'b', upstream));
+                if checked_out {
+                    git.worktrees = crate::repository::parse_worktree_list(
+                        format!(
+                            "worktree /repo\0HEAD {}\0branch refs/heads/main\0\0",
+                            "b".repeat(40)
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                }
+                for can_push in [true, false] {
+                    head.can_push = can_push;
+                    let prepared = plan(&target, &head, &git).unwrap();
+                    assert_eq!(prepared.branch_input, "pr/7");
+                    assert_eq!(prepared.existing_worktree, None);
+                    assert_eq!(prepared.existing_request, None);
+                    let consent = prepared.creation_consent.unwrap();
+                    assert!(!consent.tracks_remote());
+                    assert_eq!(consent.remote(), "pr-contributor");
+                }
+            }
+        }
+
+        let (mut target, mut head, mut git) = fixture();
+        head.repository.owner = "contributor".into();
+        head.clone_url = "https://github.com/contributor/repo.git".into();
+        target.head_repository = Some(head.repository.clone());
+        git.remotes.push(RemoteRecord {
+            name: "pr-contributor".into(),
+            fetch_url: Some(head.clone_url.clone()),
+            push_url: None,
+            gh_resolved: None,
+        });
+        let upstream = Some("refs/remotes/pr-contributor/feature/x");
+        git.refs.push(local_branch("feature/x", 'b', upstream));
+        assert_eq!(
+            plan(&target, &head, &git).unwrap().branch_input,
+            "pr-contributor/feature/x",
+            "the branch an earlier checkout of the fork left is used again"
         );
     }
 
