@@ -969,6 +969,8 @@ struct Target {
 pub(super) struct Dialog {
     targets: Vec<Target>,
     error: Option<String>,
+    /// Ends the checks of its worktrees with the dialog.
+    _checks: Vec<iced::task::Handle>,
 }
 
 impl Dialog {
@@ -1267,10 +1269,11 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
-            SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
-            _ => None,
-        }));
+        let (check, checks) =
+            self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
+                SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
+                _ => None,
+            }));
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1280,6 +1283,7 @@ impl Cagents {
                 let dialog = Dialog {
                     targets,
                     error: None,
+                    _checks: checks,
                 };
                 let confirmation = dialog.question().skippable();
                 self.sidebar_selection_ui.resolving = None;
@@ -1327,11 +1331,12 @@ impl Cagents {
             };
         }
         if matches!(action, Action::CheckAgain) {
-            let check = self.check_worktree_deletions(
+            let (check, checks) = self.check_worktree_deletions(
                 dialog
                     .worktrees()
                     .map(|(project, worktree, _)| (project, worktree)),
             );
+            dialog._checks = checks;
             self.sidebar_selection_ui.dialog = Some(dialog);
             let focus = iced::widget::operation::focus(close_focus_id());
             return Task::batch([focus.map(cosmic::Action::App), check]);

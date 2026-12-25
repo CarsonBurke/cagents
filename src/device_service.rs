@@ -2390,6 +2390,20 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// [`request_worktree_deletion`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_worktree_deletion_unless(
+    request: crate::worktree_deletion::Request,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Option<crate::worktree_deletion::Reply>, WorktreeDeletionError> {
+    let (mut client, _hang_up) =
+        connect_unless(cancel, reader_message).map_err(WorktreeDeletionError::Unreachable)?;
+    client
+        .worktree_deletion(request)
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
@@ -2417,12 +2431,14 @@ pub fn request_worktree_restore(
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons
 /// fall back to [`GitOperation::CheckWorktreeRemoval`] with no identity.
+/// `cancel` ends the wait.
 #[cfg(feature = "ui")]
 pub fn request_worktree_removal_check(
     root: PathBuf,
     name: String,
+    cancel: &crate::process::CancellationToken,
 ) -> Result<worktree_removal::CheckResult, String> {
-    let mut client = editor_client()?;
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
     request_worktree_removal_check_on(&mut client, root, name)
 }
 

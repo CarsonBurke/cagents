@@ -37,6 +37,35 @@ fn subject() -> Subject {
     }
 }
 
+/// Four closed questions must not keep the next one waiting for the minutes
+/// their reviews can take.
+#[tokio::test]
+async fn work_nobody_wants_is_cancelled_and_gives_its_turn_back() {
+    use cosmic::iced::futures::FutureExt;
+    let turns = tokio::sync::Semaphore::new(1);
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let mut running = Box::pin(while_wanted(&turns, move |cancel| {
+        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+        let _waker = cancel.register_signal(wake);
+        started.send(()).unwrap();
+        ended
+            .send(cancel.is_cancelled() || woken.recv_timeout(Duration::from_secs(30)).is_ok())
+            .unwrap();
+    }));
+    tokio::select! {
+        _ = &mut running => panic!("it ended by itself"),
+        begun = start => begun.unwrap(),
+    }
+    let mut waiting = Box::pin(while_wanted::<()>(&turns, |_| panic!("it had no turn")));
+    assert!(waiting.as_mut().now_or_never().is_none());
+
+    drop(waiting);
+    drop(running);
+    assert_eq!(turns.available_permits(), 1);
+    assert!(end.await.unwrap(), "the running one was cancelled");
+}
+
 #[test]
 fn the_ordinary_merged_worktree_takes_one_line() {
     let merged = inspected(|review, inspection| {
@@ -677,7 +706,7 @@ fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
     };
     let ask = || {
         review_unlocked(&subject, review, |subject| {
-            clear_abandoned_lock(subject, &store)
+            clear_abandoned_lock(subject, &store, &CancellationToken::new())
         })
     };
 
