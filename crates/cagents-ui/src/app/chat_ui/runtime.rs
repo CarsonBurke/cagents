@@ -2208,6 +2208,7 @@ impl Runtime {
             parked_queue: Vec::new(),
             composer_actions: false,
             composer_actions_query: String::new(),
+            composer_marked: None,
             composer_search_focused: false,
             mode_before_plan: None,
             mode_to_remember: None,
@@ -2276,6 +2277,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -2859,7 +2861,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
@@ -2989,12 +2990,18 @@ impl Runtime {
 
     /// Whether this conversation can be forked now: it is settled, between
     /// turns, with nothing of its own on the way that a fork would leave
-    /// behind. Fork and its fork points are offered on these terms, so a
-    /// press is never dropped for a reason they don't show.
-    pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
+    /// behind, and the projects a new chat goes in are loaded. Fork and its
+    /// fork points are offered on these terms, so a press is never dropped for
+    /// a reason they don't show.
+    pub(in crate::app) fn can_fork(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
-        self.composer_available(transitioning)
+        !waiting_for_workspace
+            && self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
@@ -3009,6 +3016,7 @@ impl Runtime {
     pub(in crate::app) fn composer_action_rows(
         &self,
         transitioning: bool,
+        waiting_for_workspace: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
@@ -3043,7 +3051,7 @@ impl Runtime {
             (
                 snapshot.capabilities.branch,
                 ComposerRow::Fork,
-                self.can_fork(transitioning),
+                self.can_fork(transitioning, waiting_for_workspace),
             ),
             (
                 snapshot.capabilities.compact,
@@ -3158,7 +3166,11 @@ impl Runtime {
 
     /// The `+` menu in the order it lists its entries, narrowed by its
     /// search, each with whether it can be pressed now.
-    pub(super) fn composer_menu(&self, transitioning: bool) -> Vec<(MenuEntry<'_>, bool)> {
+    pub(super) fn composer_menu(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Vec<(MenuEntry<'_>, bool)> {
         let query = self.composer_actions_search();
         // Every word searched for starts a word of what the row does.
         let found = |row: ComposerRow| {
@@ -3171,7 +3183,7 @@ impl Runtime {
         // Naming something changes only the draft, which stays editable
         // while a turn runs and while a message waits to go.
         let names = !transitioning && !self.closed_elsewhere && !self.disconnected;
-        self.composer_action_rows(transitioning)
+        self.composer_action_rows(transitioning, waiting_for_workspace)
             .into_iter()
             .filter(|(row, _)| found(*row))
             .map(|(row, enabled)| (MenuEntry::Row(row), enabled))
@@ -3181,6 +3193,83 @@ impl Runtime {
                     .map(|name| (MenuEntry::Named(name), names)),
             )
             .collect()
+    }
+
+    /// The controls of the `+` menu's `entries`, each the same node in every
+    /// snapshot: its search names the marked one as its active descendant. A
+    /// provider that lists a name twice gets a node for each row.
+    pub(super) fn composer_menu_controls(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+    ) -> Vec<widget::Id> {
+        let mut seen = HashMap::<&str, usize>::new();
+        entries
+            .iter()
+            .map(|(entry, _)| {
+                let control = match entry {
+                    MenuEntry::Row(row) => Cow::Borrowed(row.id()),
+                    MenuEntry::Named(name) => {
+                        let nth = seen.entry(&*name.insertion).or_insert(0);
+                        *nth += 1;
+                        Cow::Owned(format!("chat-actions-name-{nth}-{}", name.insertion))
+                    }
+                };
+                card_option_id(self.target.card, &control)
+            })
+            .collect()
+    }
+
+    /// Which of the `+` menu's `entries` its search marks, for Enter to take:
+    /// the one the arrows left it on, or else the first that can be pressed.
+    pub(super) fn composer_menu_choice(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+        controls: &[widget::Id],
+    ) -> Option<usize> {
+        self.composer_marked
+            .as_ref()
+            .and_then(|marked| controls.iter().position(|control| control == marked))
+            .filter(|index| entries[*index].1)
+            .or_else(|| entries.iter().position(|(_, enabled)| *enabled))
+    }
+
+    /// The row of the `+` menu its search marks, as it is listed now.
+    pub(super) fn composer_menu_marked(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Option<usize> {
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
+        let controls = self.composer_menu_controls(&entries);
+        self.composer_menu_choice(&entries, &controls)
+    }
+
+    /// Marks the next of the `+` menu's rows that can be pressed, or the
+    /// previous one, wrapping around, and says which row it is.
+    pub(super) fn step_composer_menu(
+        &mut self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+        backwards: bool,
+    ) -> Option<usize> {
+        let (row, control) = {
+            let entries = self.composer_menu(transitioning, waiting_for_workspace);
+            let controls = self.composer_menu_controls(&entries);
+            let marked = self.composer_menu_choice(&entries, &controls)?;
+            let count = entries.len();
+            let row = (1..=count)
+                .map(|step| {
+                    if backwards {
+                        (marked + count - step) % count
+                    } else {
+                        (marked + step) % count
+                    }
+                })
+                .find(|row| entries[*row].1)?;
+            (row, controls[row].clone())
+        };
+        self.composer_marked = Some(control);
+        Some(row)
     }
 
     /// Names `insertion` in the draft as a word of its own, through the same
@@ -3646,6 +3735,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
@@ -4161,7 +4251,12 @@ impl Runtime {
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
+            // A window held where they read is theirs to find unchanged.
+            if self.selected_subagent.is_none() && !self.window_held {
+                self.look_away();
+            }
             self.selected_subagent = selected;
+            self.look_back();
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();
         }

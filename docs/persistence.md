@@ -152,11 +152,11 @@ a hundredth of the transcripts.
   One only counts as deleted while the nearest folder left of its path is on the
   file system it was on, so a disk that isn't mounted loses nothing.
 - The daemon's `cagents-messages` thread is its only writer. It runs only once
-  a window asks (`Request::Messages`), at idle priority, the latest
-  conversations first, in steps of about 16 MiB, and ends when nothing is left
-  to read. The place reached is saved with the messages before it, so later
-  reads take only what was added. A transcript that was replaced, or written to
-  without growing, is read again from its start.
+  a window or a phone asks (`Request::Messages`, `Request::Search`), at idle
+  priority, the latest conversations first, in steps of about 16 MiB, and ends
+  when nothing is left to read. The place reached is saved with the messages
+  before it, so later reads take only what was added. A transcript that was
+  replaced, or written to without growing, is read again from its start.
 - A search looks through every message rather than keeping an index of words,
   so any part of a word is found, as in the rest of the picker. It answers
   with what has been read so far, and says how far that is. One search runs at a
@@ -495,6 +495,15 @@ twice:
 The daemon leaves `workspace-model.sqlite3.repaired` with what was lost and
 where the damaged file is kept. The first window on this computer to join takes
 it and tells the person.
+
+`chats.sqlite3`, `schedules.sqlite3`, `work.sqlite3` and `agent-attention.sqlite3`
+are repaired the same way, each on its own, and only the log says so. An
+update doesn't put that off. Without the rows that say what an agent was told of
+its pull request, no agent counts as handed one, so none is told twice. If some
+of what was read from transcripts is lost, it is read again for the
+conversations that a session names; the others lose their links to pull
+requests. What can't be told is which chats a person had stopped and which
+alerts were already shown, if those rows are lost.
 
 ## Conversation history retention
 

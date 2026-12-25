@@ -546,6 +546,19 @@ where
         }
     }
 
+    /// The accessibility nodes of the field's own menu while it is open over
+    /// the window, for the widget that makes the field's nodes to add. `tree`
+    /// is this widget's own, and `offset` moves what it lays out to where the
+    /// window shows it. A menu that is a popup of its own has its own tree.
+    #[cfg(feature = "a11y")]
+    pub fn open_menu_nodes(&self, tree: &Tree, offset: Vector) -> iced_accessibility::A11yTree
+    where
+        Message: Clone + 'static,
+    {
+        let menu = &tree.state.downcast_ref::<State>().menu_bar_state;
+        crate::widget::text_context_menu::overlay_nodes(self, tree, menu, offset)
+    }
+
     fn uses_popup_context_menu(&self) -> bool {
         #[cfg(all(wayland_platform, feature = "winit"))]
         if matches!(

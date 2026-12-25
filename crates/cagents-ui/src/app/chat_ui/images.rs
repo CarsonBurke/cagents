@@ -1179,12 +1179,36 @@ fn handle_bytes(handle: &iced::widget::image::Handle) -> usize {
         _ => 0,
     }
 }
-/// Retire the oldest application owners only until the requested admission
-/// can fit. Retained trees may still hold those bytes; the waiter observes the
-/// actual semaphore rather than treating this estimate as released capacity.
-pub(super) fn evict_ready(runtime: &mut Runtime, mut missing: usize) -> usize {
+/// Has the previews of `panes` make room for a picture the reader asked for,
+/// until `missing` bytes are free: first those scrolled out of view in any
+/// pane, then those on screen, each pane after the one before it. Returns how
+/// many bytes are still missing.
+pub(super) fn make_room<'a>(
+    panes: impl IntoIterator<Item = &'a mut Runtime>,
+    mut missing: usize,
+) -> usize {
+    let mut panes: Vec<_> = panes.into_iter().collect();
+    for on_screen in [false, true] {
+        for runtime in &mut panes {
+            if missing == 0 {
+                return 0;
+            }
+            missing = evict_ready(runtime, missing, on_screen);
+        }
+    }
+    missing
+}
+/// Retire the oldest application owners, of those `on_screen` or of the others,
+/// only until the requested admission can fit. Retained trees may still hold
+/// those bytes; the waiter observes the actual semaphore rather than treating
+/// this estimate as released capacity.
+fn evict_ready(runtime: &mut Runtime, mut missing: usize, on_screen: bool) -> usize {
+    let reading = runtime
+        .scroll_memory
+        .reading_rows(runtime.selected_subagent.as_deref());
     let order: Vec<_> = interest(runtime)
         .into_iter()
+        .filter(|item| reading.contains(&item.id) == on_screen)
         .map(|item| runtime.cache_key(item).to_owned())
         .collect();
     let mut evicted = false;
@@ -1576,6 +1600,19 @@ impl From<Loaded> for Viewed {
     }
 }
 
+/// How long the viewer waits for the memory a whole picture needs once
+/// previews have made room. What they held is free within a frame or two and
+/// another picture's decoding within seconds.
+const FULL_SIZE_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits until `give_up` for the memory `pressure` names, as
+/// [`Pressure::freed`] does. What is still missing then is returned.
+async fn freed_by(give_up: tokio::time::Instant, pressure: Pressure) -> Result<(), Pressure> {
+    tokio::time::timeout_at(give_up, pressure.clone().freed())
+        .await
+        .unwrap_or(Err(pressure))
+}
+
 fn next_viewer_serial() -> u64 {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -1586,6 +1623,9 @@ struct Reading {
     _task: iced::task::Handle,
     /// The memory it waits for, until enough was given back for it.
     lacking: Option<Pressure>,
+    /// When it stops waiting for memory, however often it is asked for again;
+    /// none until it was short of it.
+    give_up: Option<tokio::time::Instant>,
 }
 
 pub(in crate::app) struct Gallery {
@@ -1955,6 +1995,22 @@ impl Gallery {
     fn lacking(&self) -> Option<&Pressure> {
         self.reading.as_ref()?.lacking.as_ref()
     }
+    /// Whether its read has waited as long as it does for memory. The reader
+    /// asked for the picture, but another viewer may hold that memory for as
+    /// long as it is open.
+    fn gave_up(&self) -> bool {
+        self.reading
+            .as_ref()
+            .and_then(|reading| reading.give_up)
+            .is_some_and(|give_up| tokio::time::Instant::now() >= give_up)
+    }
+    /// Has the read under way wait for memory no longer.
+    #[cfg(test)]
+    pub(in crate::app) fn wait_no_longer(&mut self) {
+        let reading = self.reading.as_mut().expect("a read under way");
+        assert!(reading.give_up.is_some(), "a read short of memory");
+        reading.give_up = Some(tokio::time::Instant::now());
+    }
     /// [`Self::read`], once the memory `wait` names is free.
     fn read_whole(&mut self, host: ViewerHost, wait: Option<Pressure>) -> Task<Message> {
         let entry = &self.entries[self.selected];
@@ -1971,11 +2027,18 @@ impl Gallery {
         self.serial = serial;
         let id = entry.id.clone();
         let lacking = wait.clone().filter(Pressure::retained);
+        // A wait that goes on for more memory ends when it would have.
+        let wait = wait.map(|pressure| {
+            let since = self.reading.as_ref().and_then(|reading| reading.give_up);
+            let give_up = since.unwrap_or_else(|| tokio::time::Instant::now() + FULL_SIZE_WAIT);
+            (give_up, pressure)
+        });
+        let give_up = wait.as_ref().map(|(give_up, _)| *give_up);
         let (task, handle) = cosmic::task::future(async move {
             // Previews make what room they can. Another read can still take
             // it first, and they are then asked again.
-            if let Some(pressure) = wait
-                && let Err(pressure) = pressure.freed().await
+            if let Some((give_up, pressure)) = wait
+                && let Err(pressure) = freed_by(give_up, pressure).await
             {
                 let deferred = Viewed::Loaded(Loaded::Deferred(pressure));
                 return action(Action::ViewerLoaded(host, serial, id, deferred));
@@ -1989,6 +2052,7 @@ impl Gallery {
         self.reading = Some(Reading {
             _task: handle.abort_on_drop(),
             lacking,
+            give_up,
         });
         task
     }
@@ -2045,7 +2109,17 @@ impl Gallery {
                 match loaded {
                     Loaded::Ready(handle) => entry.set_full(Some(handle)),
                     Loaded::Failed(error) => entry.error = Some(error),
-                    Loaded::Unavailable | Loaded::Deferred(_) => {
+                    Loaded::Deferred(_) => {
+                        entry.error = Some(
+                            if entry.preview.is_some() {
+                                "Full-size copy unavailable. Other images are using the memory it needs. Close some, then open this one again."
+                            } else {
+                                "Other images are using the memory this one needs. Close some, then open it again."
+                            }
+                            .into(),
+                        );
+                    }
+                    Loaded::Unavailable => {
                         entry.error = Some("This image could not be read at full size.".into());
                     }
                 }
@@ -2706,22 +2780,17 @@ impl Cagents {
             ViewerHost::Pane(target) => Some(target),
             ViewerHost::Dialog => None,
         };
-        let mut missing = self.release_unseen_figures(pressure.missing(), own);
+        let missing = self.release_unseen_figures(pressure.missing(), own);
         let mut panes: Vec<_> = self
             .cards
             .values_mut()
             .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => Some(runtime),
+                CardRuntime::Chat(runtime) => Some(&mut **runtime),
                 _ => None,
             })
             .collect();
         panes.sort_by_key(|runtime| Some(runtime.target) == own);
-        for runtime in panes {
-            if missing == 0 {
-                break;
-            }
-            missing = evict_ready(runtime, missing);
-        }
+        let missing = make_room(panes, missing);
         if missing == 0
             && let Some(reading) = self
                 .image_viewer_mut(host)
@@ -2825,13 +2894,10 @@ impl Cagents {
                 serial,
                 ref id,
                 Viewed::Loaded(Loaded::Deferred(ref pressure)),
-            ) => {
-                if !self
-                    .image_viewer(host)
-                    .is_some_and(|gallery| gallery.awaits(serial, id))
-                {
-                    return Some(Task::none());
-                }
+            ) if self
+                .image_viewer(host)
+                .is_some_and(|gallery| gallery.awaits(serial, id) && !gallery.gave_up()) =>
+            {
                 let read = self
                     .image_viewer_mut(host)
                     .map_or_else(Task::none, |gallery| {
