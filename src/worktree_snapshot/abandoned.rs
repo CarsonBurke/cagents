@@ -3,6 +3,7 @@
 //! still knows them.
 use super::{ContentError, Snapshot, checked, git_command, succeeded};
 use crate::process::{CancellationToken, ProcessOutput};
+use cagents_os::credentials::without_credentials;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -169,7 +170,7 @@ fn complaint(output: &ProcessOutput, matters: impl Fn(&str) -> bool) -> Option<S
     String::from_utf8_lossy(&output.stderr)
         .lines()
         .find(|line| line.starts_with("error: ") && matters(line))
-        .map(str::to_owned)
+        .map(without_credentials)
 }
 
 /// Whether Git complains only that a repository this one borrows objects from
@@ -233,6 +234,12 @@ fn last_of(listed: &str) -> Vec<String> {
     }
     commits.retain(|commit| !parents.contains(commit));
     commits.into_iter().map(str::to_owned).collect()
+}
+
+/// The commits that the worktree whose Git directory is `admin` was at, by its
+/// own log.
+pub fn been_at(admin: &Path) -> Result<HashSet<Vec<u8>>, String> {
+    logged(&admin.join("logs/HEAD"))
 }
 
 /// Every commit a ref's `log` names, or none without one.

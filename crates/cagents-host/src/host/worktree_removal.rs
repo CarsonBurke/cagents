@@ -3,11 +3,9 @@
 //!
 //! A reservation is installed under the short control writer, so every launch
 //! admitted before it has already published its hosted record; launches after
-//! it see the reservation in `ensure_outside`. Unlike automatic cleanup, which
-//! waits for global quiescence, this lets the user remove one worktree while
-//! sessions elsewhere keep running. The removal itself runs outside control
-//! admission, so a daemon upgrade or shutdown is refused until it finishes,
-//! as for an account operation.
+//! it see the reservation in `ensure_outside`. Sessions elsewhere keep running.
+//! The removal itself runs outside control admission, so a daemon upgrade or
+//! shutdown is refused until it finishes, as for an account operation.
 use super::state::SharedHost;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use std::{

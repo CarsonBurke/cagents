@@ -1,7 +1,7 @@
 //! Edits Git was told not to look for.
 use super::{ContentError, checked, git_command};
 use crate::{process::CancellationToken, repository::git_read};
-use std::path::Path;
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 /// A tracked file in `worktree` that differs from its index entry though Git
 /// says nothing of it, as the entry is flagged skip-worktree or
@@ -39,12 +39,24 @@ pub fn hidden_edit(
         &git(&["update-index", "-z", "--index-info"]).stdin(flagged),
         cancellation,
     )?;
-    let edited = checked(
-        &git(&["diff", "--name-only", "-z", "--diff-filter=d"]).args(git_read::PLAIN_DIFF),
-        cancellation,
-    )?;
-    Ok(edited
-        .split(|byte| *byte == 0)
-        .find(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned()))
+    // Unless Git may refresh this index, it names every file whose times it
+    // doesn't know.
+    let changed = git(&["-c", "diff.autoRefreshIndex=true", "diff"])
+        .args(git_read::PLAIN_DIFF)
+        .args([
+            "--name-status",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ]);
+    // "<status>\0<path>\0"
+    let changed = checked(&changed, cancellation)?;
+    let fields = changed.split(|byte| *byte == 0).collect::<Vec<_>>();
+    Ok(fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        // One that isn't there lost nothing, unless a folder has its place.
+        .find(|[status, path]| *status != b"D" || worktree.join(OsStr::from_bytes(path)).is_dir())
+        .map(|[_, path]| String::from_utf8_lossy(path).into_owned()))
 }

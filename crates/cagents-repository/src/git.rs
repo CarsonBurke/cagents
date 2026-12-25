@@ -1,5 +1,6 @@
 //! Git remote records and branch-name validation shared with GitHub.
 
+use crate::process::shell_quote;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -14,16 +15,6 @@ pub struct RemoteRecord {
     /// which decides the repository gh commands in this checkout name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gh_resolved: Option<String>,
-}
-
-/// `word` as a shell reads it back, quoted only if it has to be.
-fn shell_word(word: &str) -> String {
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte);
-    if !word.is_empty() && word.bytes().all(plain) {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
 }
 
 /// What the lock of a worktree being created says, before the creation's ID.
@@ -66,8 +57,8 @@ pub fn lock_label(reason: Option<&str>) -> String {
 pub fn unlock_command(repository: &Path, path: &Path) -> String {
     format!(
         "`git -C {} worktree unlock -- {}`",
-        shell_word(&repository.to_string_lossy()),
-        shell_word(&path.to_string_lossy())
+        shell_quote(&repository.to_string_lossy()),
+        shell_quote(&path.to_string_lossy())
     )
 }
 
@@ -186,7 +177,7 @@ impl ValidationError {
         if !missing {
             return place;
         }
-        let path = shell_word(&path.to_string_lossy());
+        let path = shell_quote(&path.to_string_lossy());
         // Names the one worktree: `git worktree prune` would also forget others
         // whose folders are missing, such as those on a drive that isn't
         // mounted.

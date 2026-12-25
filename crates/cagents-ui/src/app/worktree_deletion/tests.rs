@@ -190,7 +190,7 @@ fn gone(label: &str, branch: BranchOutcome) -> Gone {
 /// Each report is of every deletion that finished so far, by name.
 #[test]
 fn the_notice_names_every_worktree_deleted_together() {
-    use BranchOutcome::{Deleted, Kept, Unknown};
+    use BranchOutcome::{Deleted, Kept, Unknown, Unstated};
     let said = |deleted: &[(&str, BranchOutcome)]| {
         let deleted: Vec<_> = deleted
             .iter()
@@ -214,6 +214,12 @@ fn the_notice_names_every_worktree_deleted_together() {
         said(&[("a", Kept), ("b", Deleted)]),
         "Deleted 2 worktrees: a and b. 1 branch was deleted too."
     );
+    // One on no branch had none to keep.
+    assert_eq!(said(&[("a", Unstated)]), "Deleted worktree a.");
+    assert_eq!(
+        said(&[("a", Unstated), ("b", Kept)]),
+        "Deleted 2 worktrees: a and b."
+    );
     // Its own warning says that nobody knows.
     assert_eq!(
         said(&[("a", Unknown), ("b", Kept)]),
@@ -224,6 +230,56 @@ fn the_notice_names_every_worktree_deleted_together() {
         said(&several),
         "Deleted 5 worktrees: a, b, c and 2 more; branches kept."
     );
+}
+
+/// A worktree on no branch isn't said to have kept one, however its deletion
+/// is learned of.
+#[test]
+fn a_deletion_tells_a_kept_branch_from_none() {
+    let on = |branch: Option<&str>| {
+        let branch = branch.map(str::to_owned);
+        let missing = Review {
+            content: Content::Missing {
+                branch: branch.clone(),
+                token: "token".into(),
+            },
+            ..inspected(|_, _| {})
+        };
+        [
+            inspected(|_, inspection| inspection.branch = branch),
+            missing,
+        ]
+    };
+    for (branch, outcome) in [
+        (Some("feature"), BranchOutcome::Kept),
+        (None, BranchOutcome::Unstated),
+    ] {
+        for review in on(branch) {
+            let answered = delete_reviewed(
+                &subject(),
+                &review,
+                false,
+                |_| {
+                    Ok(Some(Reply::Deleted(Box::new(Deleted {
+                        worktree: None,
+                        snapshot: None,
+                        deleted_branch: None,
+                        branch_error: None,
+                    }))))
+                },
+                || panic!("the answer says it is gone"),
+            );
+            assert_eq!(answered.unwrap().branch, outcome);
+            let lost = delete_reviewed(
+                &subject(),
+                &review,
+                false,
+                |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
+                || Ok(false),
+            );
+            assert_eq!(lost.unwrap().branch, outcome);
+        }
+    }
 }
 
 #[test]
@@ -344,7 +400,12 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
             |_| listed,
         )
     };
-    assert_eq!(delete(Ok(()), Ok(false)), Ok(Done::default()));
+    // It doesn't say whether the worktree was on a branch.
+    let deleted = Done {
+        branch: BranchOutcome::Unstated,
+        ..Done::default()
+    };
+    assert_eq!(delete(Ok(()), Ok(false)), Ok(deleted.clone()));
     // A refusal stands even where Git no longer lists the path, and asks
     // again; a lost reply is settled by what Git lists.
     assert_eq!(
@@ -353,7 +414,7 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
     );
     assert_eq!(
         delete(Err("connection lost".into()), Ok(false)),
-        Ok(Done::default())
+        Ok(deleted)
     );
     assert_eq!(
         delete(Err("connection lost".into()), Ok(true)),
@@ -396,7 +457,34 @@ fn commits_a_worktree_had_moved_away_from_are_not_called_unsaved() {
         },
         ..landed()
     };
-    for review in [landed(), nested, missing] {
+    // Whether its snapshot has such commits or nothing, as an older daemon's
+    // may, isn't known.
+    assert_eq!(Saved::from_review(&nested, None), None);
+    let nested = saved("feature", nested);
+    assert!(!nested.1.unsaved());
+    assert_eq!(
+        said(&[("feature", Kept)], std::slice::from_ref(&nested)),
+        "Deleted worktree feature. What Git could save of it is in a Git snapshot."
+    );
+    assert_eq!(
+        said(
+            &[("feature", Kept), ("other", Kept)],
+            std::slice::from_ref(&nested)
+        ),
+        "Deleted 2 worktrees: feature and other. \
+         What Git could save of feature is in a Git snapshot."
+    );
+    for other in [landed(), unsaved(|inspection| inspection.modified = 1)] {
+        assert_eq!(
+            said(
+                &[("feature", Kept), ("other", Kept)],
+                &[nested.clone(), saved("other", other)]
+            ),
+            "Deleted 2 worktrees: feature and other. \
+             What Git could save of 2 of them is in Git snapshots."
+        );
+    }
+    for review in [landed(), missing] {
         assert_eq!(Saved::from_review(&review, None), None);
         let saved = [saved("feature", review)];
         assert_eq!(
@@ -522,6 +610,7 @@ fn only_a_record_is_removed_to_free_its_branch() {
             sessions,
         }))
     };
+    let path = Path::new("/my work");
     let listed = || Ok(true);
     let delete = |consent: &Consent| {
         assert!(matches!(
@@ -530,10 +619,11 @@ fn only_a_record_is_removed_to_free_its_branch() {
         ));
         Ok(Done::default())
     };
-    let removed = remove_record(record(Vec::new()), delete, listed);
+    let removed = remove_record(path, record(Vec::new()), delete, listed);
     assert_eq!(removed, Ok(Box::default()));
     assert_eq!(
         remove_record(
+            path,
             record(Vec::new()),
             |_| Err(Failure::reconfirm("It changed.")),
             listed
@@ -552,13 +642,34 @@ fn only_a_record_is_removed_to_free_its_branch() {
         Answer::Refused("Git still keeps staged changes for it.".into()),
         Answer::DeviceRemovable(None),
     ] {
-        let kept = remove_record(answer, |_| panic!("nothing may be deleted"), listed);
+        let kept = remove_record(path, answer, |_| panic!("nothing may be deleted"), listed);
         assert!(kept.is_err(), "{kept:?}");
     }
+
+    // Only the person can know whether its disk will be back.
+    let disconnected = Answer::Reviewed(Arc::new(Review {
+        content: Content::Disconnected {
+            branch: Some("feature".into()),
+            token: "missing".into(),
+        },
+        merged_pull_request: None,
+        unpushed: None,
+        sessions: Vec::new(),
+    }));
+    let kept = remove_record(
+        path,
+        disconnected,
+        |_| panic!("nothing may be deleted"),
+        listed,
+    )
+    .unwrap_err();
+    assert!(kept.contains("a disk that isn't connected"), "{kept}");
+    assert!(kept.contains("`git worktree remove '/my work'`"), "{kept}");
 
     // A refusal counts as removed only if Git is known not to list it.
     let refused = |listed: Result<bool, String>| {
         remove_record(
+            path,
             Answer::Refused("Git no longer records it.".into()),
             |_| panic!("nothing may be deleted"),
             || listed,
@@ -686,7 +797,7 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
     for files in [0, 1] {
         assert_eq!(
             details(saved(detached(files)).unwrap()),
-            "To bring a worktree back with its work, run:\nfeature: cagents work restore snapshot"
+            "To bring a worktree back, run:\nfeature: cagents work restore snapshot"
         );
     }
     assert!(!stays(report(
@@ -811,6 +922,19 @@ fn a_group_totals_what_each_member_loses() {
             .lost
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
+    );
+    let disconnected = Review {
+        content: Content::Disconnected {
+            branch: None,
+            token: "token".into(),
+        },
+        ..missing
+    };
+    assert!(
+        consequences(&disconnected, Telling::Listed)
+            .lost
+            .iter()
+            .any(|said| said.starts_with("It may be on a disk that isn't connected."))
     );
 }
 

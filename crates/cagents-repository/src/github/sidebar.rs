@@ -108,7 +108,7 @@ pub struct SidebarValidator {
     answered: bool,
 }
 
-const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url additions deletions changedFiles headRepository{name owner{login}}";
+const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url additions deletions changedFiles headRepository{name owner{login}} baseRepository{isFork defaultBranchRef{name}}";
 
 /// What a project's sidebar shows of GitHub, read through its checkout's
 /// remotes by [`GitHubService::read_repository`].

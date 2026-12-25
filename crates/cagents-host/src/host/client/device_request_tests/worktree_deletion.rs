@@ -681,6 +681,32 @@ fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
     });
 }
 
+/// Unmounting a disk doesn't change its mount point. The person may still know
+/// that the worktree is gone.
+#[test]
+fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
+    isolated(|fixture| {
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let folder = std::fs::File::open(fixture.worktree.parent().unwrap()).unwrap();
+        folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let review = fixture.review();
+        assert!(
+            matches!(review.content, Content::Disconnected { .. }),
+            "{review:?}"
+        );
+        let admin = fixture.root.join(".git/worktrees/feature");
+        std::fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+        let refused =
+            self::review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let disk = refused.find("a disk that isn't connected").unwrap();
+        assert!(disk < refused.find("To bring that worktree back").unwrap());
+        std::fs::remove_file(admin.join("MERGE_HEAD")).unwrap();
+
+        fixture.deleted(&fixture.confirm(&review));
+        assert!(!fixture.registered());
+    });
+}
+
 #[test]
 fn a_missing_folder_on_a_branch_without_commits_can_be_reviewed() {
     isolated(|fixture| {
@@ -717,14 +743,23 @@ fn staged_work_outlives_a_missing_folder() {
 
         let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
-        let discard = format!(
-            "run `git -C '{}' worktree remove -- '{}'`",
-            fixture.root.display(),
-            fixture.worktree.display()
-        );
-        assert!(refused.contains(&discard), "{refused}");
         let refused = fixture.delete(&confirmed).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
+        let quoted = |path: &Path| crate::process::shell_quote(&path.to_string_lossy());
+        let remove = format!(
+            "`git -C {} worktree remove -- {}`",
+            quoted(&fixture.root),
+            quoted(&fixture.worktree)
+        );
+        let (keep, discard) = refused
+            .split_once("To discard staged changes, run ")
+            .unwrap();
+        assert!(
+            keep.contains("To bring that worktree back, run:\n"),
+            "{refused}"
+        );
+        assert!(!keep.contains("a disk that isn't connected"), "{refused}");
+        assert_eq!(discard, format!("{remove}."));
         assert!(fixture.registered());
     });
 }
