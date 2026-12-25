@@ -1702,6 +1702,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {

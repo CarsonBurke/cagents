@@ -42,6 +42,16 @@ impl Adapter for Codex {
             && self.execution.is_none()
     }
 
+    fn mode_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
+            || self
+                .mode_unreported
+                .as_ref()
+                .is_some_and(|(_, taken)| taken.elapsed() < MODE_REPORT_WAIT)
+    }
+
     fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
         if self.idle_retirement.goal_api_unavailable
             || self.idle_retirement.changed_settings
@@ -496,10 +506,7 @@ impl Adapter for Codex {
                 // sandbox's network access and writable roots. While another
                 // choice is on its way, this one may undo it, so it is sent.
                 if self.permission_mode.as_deref() == Some(mode.as_str())
-                    && !self
-                        .pending
-                        .values()
-                        .any(|pending| matches!(pending, Pending::PermissionMode))
+                    && !self.mode_pending()
                 {
                     return Ok(step);
                 }
@@ -507,7 +514,7 @@ impl Adapter for Codex {
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode)?;
+                }), Pending::PermissionMode { mode: mode.clone() })?;
                 self.confirmed_policy.ask(approval, sandbox);
                 self.idle_retirement.changed_settings = true;
             }

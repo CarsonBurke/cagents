@@ -519,21 +519,7 @@ impl Adapter for Acp {
     }
 
     fn permission_mode_settled(&self) -> bool {
-        self.was_ready
-            && self.restart_to.is_none()
-            && !self
-                .settings
-                .iter()
-                .any(|setting| matches!(setting, Setting::Mode(_)))
-            && !self.pending.values().any(|pending| {
-                matches!(
-                    pending,
-                    Pending::Setting {
-                        setting: Setting::Mode(_),
-                        ..
-                    }
-                )
-            })
+        self.was_ready && !self.mode_pending()
     }
 
     fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
@@ -675,6 +661,23 @@ impl Adapter for Acp {
                 .pending
                 .values()
                 .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+    }
+
+    fn mode_pending(&self) -> bool {
+        self.restart_to.is_some()
+            || self
+                .settings
+                .iter()
+                .any(|setting| matches!(setting, Setting::Mode(_)))
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Setting {
+                        setting: Setting::Mode(_),
+                        ..
+                    }
+                )
+            })
     }
 
     fn outcome_pending(&self) -> bool {

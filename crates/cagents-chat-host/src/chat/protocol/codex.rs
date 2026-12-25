@@ -770,6 +770,7 @@ fn create_inner(
             permission_mode: None,
             confirmed_policy: confirmed::ConfirmedPolicy::default(),
             restore,
+            mode_unreported: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -1062,8 +1063,11 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A `thread/settings/update` for permissions, until Codex answers.
-    PermissionMode,
+    /// A `thread/settings/update` for the permission `mode`, until Codex
+    /// answers.
+    PermissionMode {
+        mode: String,
+    },
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
     TurnModel {
@@ -1153,6 +1157,9 @@ const SANDBOXES: [(&str, &str); 3] = [
 ];
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// How long a permission mode Codex took is still expected in its report.
+const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permission mode a thread's approval policy and sandbox make: a named
 /// mode for its pair, and otherwise the pair as a launch spells it, such as
@@ -1313,6 +1320,10 @@ struct Codex {
     confirmed_policy: confirmed::ConfirmedPolicy,
     /// What to take the thread up with after a crash, until it is.
     restore: Option<confirmed::Restore>,
+    /// The mode Codex last took without reporting it yet, and when. Its
+    /// answer comes before the report, which may never come when the choice
+    /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
+    mode_unreported: Option<(String, std::time::Instant)>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,

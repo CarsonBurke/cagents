@@ -1321,16 +1321,24 @@ impl Codex {
                         )?;
                     }
                 }
-                kind @ (Pending::Other | Pending::PermissionMode) => {
+                Pending::PermissionMode { mode } => {
                     // An earlier change's reply says nothing of a later one.
-                    if matches!(kind, Pending::PermissionMode)
-                        && !self
-                            .pending
-                            .values()
-                            .any(|pending| matches!(pending, Pending::PermissionMode))
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
                     {
                         self.confirmed_policy.accepted();
                     }
+                    // The report may have come first. With another choice
+                    // still unreported, the mode shown may not be the last.
+                    if self.mode_unreported.is_some()
+                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    {
+                        self.mode_unreported = Some((mode, std::time::Instant::now()));
+                    }
+                }
+                Pending::Other => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
