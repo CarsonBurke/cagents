@@ -1996,3 +1996,20 @@ fn a_devices_toasts_are_known_after_reopening_until_they_are_gone() {
     let journal = Journal::open(&path).unwrap();
     assert_eq!(journal.device_toasts(), Ok(BTreeSet::from([left])));
 }
+
+#[test]
+fn a_request_still_unread_after_many_turns_is_known_as_told() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let session = TerminalId::new();
+    let mut asks = event(session, "saved-request:one");
+    asks.evidence.kind = Kind::Waiting;
+    let asked = journal.record(asks.clone(), false).unwrap().unwrap();
+    for turn in 0..KEYS_PER_SESSION {
+        journal
+            .record(event(session, &format!("turn {turn}")), false)
+            .unwrap();
+    }
+    assert_eq!(journal.list().unwrap()[0].id, asked.id);
+    assert_eq!(journal.has_told(&[session], &asks.evidence), Ok(true));
+}

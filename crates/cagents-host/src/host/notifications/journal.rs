@@ -1034,6 +1034,7 @@ impl Journal {
     }
 
     /// Whether any of `sessions` has had a notice of `evidence`, read or not.
+    /// A notice that later ones left in place can outlive its evidence.
     pub fn has_told(&self, sessions: &[TerminalId], evidence: &Evidence) -> Result<bool, String> {
         let evidence = serde_json::to_string(evidence).map_err(|error| error.to_string())?;
         for session in sessions {
@@ -1041,7 +1042,10 @@ impl Journal {
                 .0
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM attention_evidence
-                     WHERE session = ?1 AND evidence = ?2)",
+                     WHERE session = ?1 AND evidence = ?2)
+                     OR EXISTS(SELECT 1 FROM attention_notices
+                     WHERE session = ?1 AND CASE WHEN json_valid(event)
+                     THEN json_extract(event, '$.evidence') = ?2 ELSE 0 END)",
                     params![session.to_string(), evidence],
                     |row| row.get(0),
                 )
