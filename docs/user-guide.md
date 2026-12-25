@@ -695,9 +695,12 @@ menu.
 **Check out pull request** in the PR header opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
-instead. If a worktree already has the branch, you can update it or keep your
-local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
-bottom says how recent checkouts went, with **Open worktree**.
+instead, as you do if your own branch of that name has commits the pull request
+doesn't, or doesn't track the pull request, as `main` doesn't when a fork's pull
+request comes from its `main`. If a worktree already has the branch, you can
+update it or keep your local work. The checkout you had stays as it is. In
+ceditor, **Worktrees** at the bottom says how recent checkouts went, with **Open
+worktree**.
 
 ## Worktrees
 
