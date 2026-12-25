@@ -29,6 +29,11 @@ impl Worker {
             max_scrollback: config.max_scrollback_bytes,
         })
         .map_err(|error| format!("create Ghostty terminal: {error}"))?;
+        // What a handover needs to continue a sequence its last read cut in
+        // two. An image or a copied text can be longer than is worth keeping.
+        terminal
+            .keep_unfinished_input(64 << 10)
+            .map_err(|error| format!("configure terminal parser: {error}"))?;
         apply_theme(&mut terminal, config.theme)
             .map_err(|error| format!("configure terminal theme: {error}"))?;
         let scrollback_compression = scrollback_compression::IdleCompression::new(&terminal);

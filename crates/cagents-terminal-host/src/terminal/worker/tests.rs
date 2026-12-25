@@ -2100,6 +2100,32 @@ fn a_carried_terminal_keeps_its_process_and_screen_for_a_successor() {
 }
 
 #[test]
+fn a_terminal_carried_partway_through_a_sequence_finishes_it() {
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("holder.sock");
+    let session = shell_session(
+        "stty -echo; printf 'before\\033]2;carried ti'; \
+             read line; printf 'tle\\007after'; read line",
+    );
+    let first = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+    wait_for_text(&first, "before");
+    first.carry(socket.clone()).unwrap();
+    let config = TerminalConfig {
+        adoption: Some(socket),
+        ..TerminalConfig::default()
+    };
+    let second = TerminalHandle::spawn(session, config, |_| {}).unwrap();
+    second.input(b"\n".to_vec()).unwrap();
+    wait_for_text(&second, "beforeafter");
+    let events: Vec<_> = second.events().try_iter().collect();
+    assert!(
+        events.contains(&TerminalEvent::TitleChanged("carried title".into())),
+        "{events:?}"
+    );
+    second.shutdown().unwrap();
+}
+
+#[test]
 fn a_carried_terminal_keeps_receiving_conversation_reports_from_its_original_process() {
     if isolated_retirement_worker_case() {
         return;
