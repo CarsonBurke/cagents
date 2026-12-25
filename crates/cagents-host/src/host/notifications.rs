@@ -315,6 +315,13 @@ impl Pending {
         Ok(self.retired.pop_first())
     }
 
+    /// Mark one read notice in the journal; it stays queued if that fails.
+    fn commit_acknowledgement(&mut self, journal: &mut Journal, id: Uuid) -> Result<(), String> {
+        journal.acknowledge(id)?;
+        self.acknowledged.remove(&id);
+        Ok(())
+    }
+
     /// This batch's work with `newer`, a later batch, applied after it, as if
     /// both had been queued as one: a later retirement withdraws an earlier
     /// event for its session, and a later event replaces an earlier one, unless
@@ -1941,6 +1948,11 @@ fn settle_attention_at_shutdown(
     {
         tracing::warn!(%error, "accepted conversation reads could not settle during shutdown");
     }
+    for id in pending.acknowledged.clone() {
+        if let Err(error) = pending.commit_acknowledgement(journal, id) {
+            tracing::warn!(%error, "a read notice could not settle during shutdown");
+        }
+    }
     if let Err(error) = pending.flush_started_turns(journal) {
         tracing::warn!(%error, "confirmed turn attention could not settle during shutdown");
         return true;
@@ -2633,6 +2645,7 @@ async fn run(
         if pending.stopped {
             if !pending.cleared_waiting.is_empty()
                 || !pending.predecessor_reads.is_empty()
+                || !pending.acknowledged.is_empty()
                 || !pending.review_updates.is_empty()
                 || !pending.started_turns.is_empty()
                 || !pending.retained_turns.is_empty()
@@ -2912,18 +2925,24 @@ async fn run(
                 predecessor_retry = Some((due, error));
             }
         }
-        for id in std::mem::take(&mut pending.acknowledged) {
+        for id in pending.acknowledged.clone() {
             if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                 return;
             }
             delivery.retain(|_, notice| notice.id != id);
-            if let Err(error) = journal.acknowledge(id) {
-                snapshot.diagnostic = Some(error);
+            // A failure retries along with conversation reads, whose own
+            // failure in this pass already set the deadline.
+            if let Err(error) = pending.commit_acknowledgement(journal, id)
+                && predecessor_retry.is_none()
+            {
+                snapshot.diagnostic = Some(error.clone());
+                predecessor_retry = Some((Instant::now() + RETRY_DELAY, error));
             }
             if let Some(notice) = snapshot.notices.iter().find(|notice| notice.id == id) {
                 withdraw_notice(&mut withdrawals, notice);
             }
         }
+        deferred.acknowledged.extend(&pending.acknowledged);
         if settle_attention_at_shutdown(&shared, journal, &mut pending) {
             return;
         }
