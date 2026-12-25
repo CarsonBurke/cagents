@@ -371,20 +371,24 @@ fn delivery_lines(handed: &Handed) -> String {
 /// limit; or why the agent cagents hosts for it did not take it as a run, so
 /// it arrives as the sent line says a message to any session does.
 fn notice(handed: &Handed) -> Option<String> {
-    // An agent takes one past its limit only to go on under another account,
-    // and something else can hold it back as well.
-    let at_limit = match &handed.agent {
-        None => true,
-        Some(Handoff::Held { reason, .. }) => reason == HELD_AT_LIMIT,
-        Some(_) => false,
-    };
-    recipient_notice(&handed.delivery, at_limit).or_else(|| match &handed.agent {
-        Some(Handoff::Held { reason, .. }) => Some(format!(
-            "cagents did not start a run of that agent with it: {}.",
-            reason.trim_end_matches('.')
-        )),
+    let held = match &handed.agent {
+        Some(Handoff::Held { reason, .. }) => Some(reason.as_str()),
         _ => None,
-    })
+    };
+    let not_started = || {
+        held.map(|reason| {
+            format!(
+                "cagents did not start a run of that agent with it: {}.",
+                reason.trim_end_matches('.')
+            )
+        })
+    };
+    if held.is_some_and(|reason| reason != HELD_AT_LIMIT) {
+        return not_started();
+    }
+    // An agent takes one past its limit only to go on under another account.
+    let at_limit = handed.agent.is_none() || held.is_some();
+    recipient_notice(&handed.delivery, at_limit).or_else(not_started)
 }
 
 /// Why the recipient cannot act on a message now, when it cannot: its usage
@@ -976,6 +980,36 @@ mod tests {
                 "cagents did not start a run of that agent with it: The person closed its conversation."
             )
         );
+        // With no limit of its own, its account can still read as used up.
+        let mut unlimited = handed.clone();
+        let recipient = unlimited.delivery.recipient.as_mut().unwrap();
+        recipient.limit = None;
+        recipient.account = Some(SessionAccount {
+            id: cagents::account::Account::system(cagents::agent::Provider::Claude).id(),
+            label: None,
+            status: Some(cagents::account::UsageStatus::Limited),
+            remaining: Vec::new(),
+            stale: false,
+            observed_at: None,
+            ordinary_usage_allowed: None,
+        });
+        assert_eq!(
+            super::notice(&unlimited).as_deref(),
+            Some(
+                "cagents did not start a run of that agent with it: The person closed its conversation."
+            )
+        );
+        for agent in [
+            None,
+            Some(Handoff::Held {
+                agent: cagents::model::AgentId::new(),
+                reason: HELD_AT_LIMIT.into(),
+            }),
+        ] {
+            unlimited.agent = agent;
+            let said = super::notice(&unlimited).unwrap();
+            assert!(said.contains("account is out of allowance"), "{said}");
+        }
         handed.agent = None;
         let value = delivery_json(&handed);
         assert_eq!(value["recipient"]["id"], json!(id));
