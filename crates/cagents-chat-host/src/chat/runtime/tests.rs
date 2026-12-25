@@ -12171,6 +12171,11 @@ fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
             .unwrap(),
         IdleCloseOutcome::Changed
     );
+    // What a retained chat's helper runs when the switch spares nothing.
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Changed
+    );
     assert!(!handle.is_completed());
     handle.close().unwrap();
 }

@@ -38,7 +38,11 @@ impl Adapter for Codex {
     fn mode_pending(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending, Pending::PermissionMode))
+            .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
+            || self
+                .mode_unreported
+                .as_ref()
+                .is_some_and(|(_, taken)| taken.elapsed() < MODE_REPORT_WAIT)
     }
 
     fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
@@ -495,7 +499,7 @@ impl Adapter for Codex {
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode)?;
+                }), Pending::PermissionMode { mode })?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {

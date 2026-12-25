@@ -7759,6 +7759,8 @@ fn permission_picker_updates_both_codex_policies() {
                 .iter()
                 .any(|event| matches!(event, Event::PermissionMode(_)))
         );
+        // Taken, but the mode shown is still the one before.
+        assert!(adapter.mode_pending());
         let confirmed = adapter
             .receive(json!({"method":"thread/settings/updated","params":{
                 "threadId":"thread-exact",
@@ -7770,6 +7772,7 @@ fn permission_picker_updates_both_codex_policies() {
                 .events
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
+        assert!(!adapter.mode_pending());
     }
     // A pair that isn't a named mode is named as a launch spells it, and is
     // offered beside the named modes while the thread runs in it.
@@ -7826,7 +7829,6 @@ fn permission_picker_updates_both_codex_policies() {
     adapter
         .receive(json!({"id":step.writes[0]["id"], "result":{}}))
         .unwrap();
-    assert!(!adapter.mode_pending());
     // An update of other settings keeps the pair.
     let model_only = adapter
         .receive(json!({"method":"thread/settings/updated","params":{
@@ -7846,6 +7848,14 @@ fn permission_picker_updates_both_codex_policies() {
             .permission_modes
             .contains(&"untrusted/read-only".to_owned())
     );
+    // It says nothing of the choice, which a report that never comes doesn't
+    // hold for good.
+    assert!(adapter.mode_pending());
+    adapter.mode_unreported = adapter
+        .mode_unreported
+        .take()
+        .map(|(mode, taken)| (mode, taken.checked_sub(MODE_REPORT_WAIT).unwrap()));
+    assert!(!adapter.mode_pending());
     // While a choice is on its way, choosing the mode it leaves is sent, as
     // it may undo the first.
     let away = adapter

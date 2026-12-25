@@ -1686,7 +1686,12 @@ impl Actor {
             && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
         {
             decline("Idle provider retirement expired".into())
-        } else if matches!(request.mode, IdleClose::AccountSwitch(_)) && self.adapter.mode_pending()
+        } else if matches!(
+            request.mode,
+            // A retained chat's switch that leaves nothing running is a
+            // default close.
+            IdleClose::AccountSwitch(_) | IdleClose::Default
+        ) && self.adapter.mode_pending()
         {
             // The conversation goes on in the mode it shows. The answer
             // changes that, and the switch can be asked for from there.
