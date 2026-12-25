@@ -436,6 +436,23 @@ impl Runtime {
                 Action::ShowInInspector(self.target, crate::app::context_sections::Section::Agents),
             ),
         };
+        // The tip lists every failure whole; a screen reader, which the name
+        // tells how many there are, hears the start of the first.
+        let detail = Self::short_description(
+            &reasoning::one_line(&failed[0].detail),
+            FAILURE_SPOKEN_CHARS,
+        );
+        let spoken = if failed.len() == 1 {
+            detail
+        } else {
+            let task = Self::agent_failure_task(failed[0]);
+            let task = Self::short_description(&task, FAILURE_SPOKEN_CHARS);
+            if detail.is_empty() {
+                format!("First: {task}")
+            } else {
+                format!("First: {task}: {detail}")
+            }
+        };
         let tooltip = failed
             .iter()
             .map(|agent| {
@@ -457,6 +474,12 @@ impl Runtime {
         .padding(0)
         .class(crate::ui_controls::control_style(false, None))
         .on_press(action(on_press));
+        // With no error to tell, the tip is only the task the name gives.
+        let button = if spoken.is_empty() {
+            button
+        } else {
+            button.description(spoken)
+        };
         Some(crate::interaction::tooltip_above(button, tooltip))
     }
 
