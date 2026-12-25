@@ -1633,7 +1633,7 @@ fn the_chip_shows_an_agent_connected_while_its_engine_says_so() {
 #[test]
 fn browser_agent_label_never_falls_back_to_bare_browser() {
     assert_eq!(browser_agent_label("Researcher"), "Researcher · Browser");
-    for unusable in ["", "   ", "\u{200b}", "\n\t"] {
+    for unusable in ["", "   ", "\u{200e}", "\u{0007}", "\n\t"] {
         assert_eq!(
             browser_agent_label(unusable),
             "An agent · Browser",

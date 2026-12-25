@@ -2397,7 +2397,7 @@ fn unnamed_file_prompt_cli_spawn_uses_live_child_task_label() {
         Placement, State, Surface,
         children::{Child, ChildRun},
     };
-    use crate::chat::coordination::{Agent, Kind, Outcome, Run, Spawn, Text};
+    use crate::chat::coordination::{Delegate, Kind, Outcome, Run, Spawn, Text};
     use crate::model::{AgentId, ChannelId, RunId};
 
     let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
@@ -2411,11 +2411,11 @@ fn unnamed_file_prompt_cli_spawn_uses_live_child_task_label() {
     );
     let reading = Coordination {
         kind: Kind::Spawn(Spawn {
-            agents: vec![Agent {
+            agents: vec![Delegate {
                 name: String::new(),
                 kind: String::new(),
+                description: String::new(),
                 prompt: Text::File("brief.md".into()),
-                ..Agent::default()
             }],
             ..Spawn::default()
         }),
@@ -2426,8 +2426,9 @@ fn unnamed_file_prompt_cli_spawn_uses_live_child_task_label() {
             }),
             ..Outcome::default()
         },
+        subagents: Vec::new(),
         cli: true,
-        ..Coordination::default()
+        sequence: None,
     };
 
     // Before the daemon listing arrives, there is no inline prompt text.

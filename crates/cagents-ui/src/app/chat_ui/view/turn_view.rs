@@ -900,6 +900,9 @@ impl Runtime {
                 (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
                 self.hash_agent_state(agent, &mut hasher);
             }
+            for child in &self.activity.children {
+                (child.agent, &child.name, &child.task).hash(&mut hasher);
+            }
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
