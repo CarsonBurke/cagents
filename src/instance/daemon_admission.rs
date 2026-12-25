@@ -228,6 +228,11 @@ fn declaration_path_in(runtime: &Path) -> PathBuf {
 /// declaration before it proceeds undeclared.
 #[cfg(any(feature = "host", test))]
 const DECLARATION_PATIENCE: Duration = Duration::from_millis(250);
+/// How long a starting daemon waits for starting windows, which share the
+/// launch fence until they have their lease. That takes milliseconds, but can
+/// include [`PEER_NAMING_PATIENCE`] and the wait for a saved window's claim.
+#[cfg(any(feature = "host", test))]
+const STARTING_WINDOW_PATIENCE: Duration = Duration::from_secs(5);
 /// How often a starting window checks whether an admission has finished.
 const ADMISSION_POLL: Duration = Duration::from_millis(50);
 /// A starting window waits for an admission as long as the daemon may take to
@@ -259,10 +264,16 @@ impl AdmissionFence {
     }
 
     pub(super) fn acquire_in(runtime: &Path) -> io::Result<Self> {
+        Self::acquire_within(runtime, Duration::ZERO)
+    }
+
+    /// Waits up to `patience` for starting windows to let go of the fence. An
+    /// update or another admission holds it exclusively and refuses at once.
+    fn acquire_within(runtime: &Path, patience: Duration) -> io::Result<Self> {
         // Declare before taking the fence: a window must never see it held by
         // this admission without the declaration.
         let declaration = declare_admission(runtime);
-        let fence = owned_lock(&fence_path_in(runtime), libc::LOCK_EX | libc::LOCK_NB)?;
+        let fence = acquire_exclusive_within(&fence_path_in(runtime), patience, thread::sleep)?;
         Ok(Self {
             _fence: fence,
             _declaration: declaration,
@@ -603,7 +614,7 @@ impl DaemonAdmissionGuard {
             }
         } else {
             DaemonLaunch::Owned {
-                _fence: AdmissionFence::acquire_in(&runtime)?,
+                _fence: AdmissionFence::acquire_within(&runtime, STARTING_WINDOW_PATIENCE)?,
             }
         };
         let legacy = admit_windows(&runtime)?;
@@ -949,8 +960,15 @@ mod tests {
             );
             return;
         }
-        // A daemon started on its own holds the fence until it is ready.
+        // A daemon started on its own waits for a window that is still
+        // opening, then holds the fence until it is ready.
+        let opening = owned_lock(&fence_path().unwrap(), libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        let opened = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(opening);
+        });
         let mut daemon = Some(DaemonAdmissionGuard::acquire().unwrap());
+        opened.join().unwrap();
         let mut checks = 0;
         let lease = WindowLease::acquire_waiting(false, None, &mut |_| {
             checks += 1;
@@ -1045,6 +1063,31 @@ mod tests {
             fence_holder(runtime.path()).unwrap(),
             FenceHolder::Nobody(_)
         ));
+    }
+
+    #[test]
+    fn an_admission_waits_only_for_windows_and_only_so_long() {
+        let runtime = tempfile::tempdir().unwrap();
+        let fence = fence_path_in(runtime.path());
+        let refused = |patience| {
+            AdmissionFence::acquire_within(runtime.path(), patience)
+                .err()
+                .expect("the fence is held")
+                .kind()
+        };
+        let window = owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            refused(Duration::from_millis(40)),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        drop(window);
+
+        let _update = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        let started = Instant::now();
+        assert_eq!(refused(Duration::from_secs(60)), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

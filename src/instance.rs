@@ -394,7 +394,18 @@ fn destination_socket_name(destination: &crate::notifications::Destination) -> S
     }
 }
 
-fn acquire_window_slot(path: &Path, mut wait: impl FnMut(Duration)) -> io::Result<OwnedLock> {
+/// Window leases are exclusive. Only shared status probes get a retry.
+fn acquire_window_slot(path: &Path, wait: impl FnMut(Duration)) -> io::Result<OwnedLock> {
+    acquire_exclusive_within(path, PEER_PROBE_ALLOWANCE, wait)
+}
+
+/// Take the lock at `path` exclusively, waiting up to `patience` while others
+/// only share it. Another exclusive holder refuses at once.
+fn acquire_exclusive_within(
+    path: &Path,
+    patience: Duration,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<OwnedLock> {
     let started = std::time::Instant::now();
     loop {
         let lock = open_owned_lock(path)?;
@@ -403,8 +414,7 @@ fn acquire_window_slot(path: &Path, mut wait: impl FnMut(Duration)) -> io::Resul
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
-        // Window leases are exclusive. Only shared status probes get a retry.
-        let remaining = PEER_PROBE_ALLOWANCE.saturating_sub(started.elapsed());
+        let remaining = patience.saturating_sub(started.elapsed());
         if remaining.is_zero() || exclusive_lock_is_held(&lock)? {
             return Err(io::Error::from_raw_os_error(libc::EWOULDBLOCK));
         }

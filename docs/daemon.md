@@ -876,6 +876,10 @@ is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
 
+The other way round, a window that is still opening shares the fence until it
+has its lease. A starting daemon waits up to five seconds for such windows, and
+ends at once when an update or another admission holds the fence.
+
 An incompatible window, or an older window without this capability, refuses
 startup before socket or daemon state changes. Close that window through the
 reviewed handoff before starting the replacement. Unlocked stale lease records
