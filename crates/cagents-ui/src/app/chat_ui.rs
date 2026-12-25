@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_menu;
 mod field_value;
 mod file_suggestions;
 mod filed_turn;
@@ -254,6 +255,7 @@ mod thumbnails;
 mod tool_text;
 mod turn;
 mod unanswered;
+pub(super) use request_keys::SECOND_PRESS;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
@@ -781,6 +783,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -1328,6 +1333,8 @@ pub(super) struct State {
     pub(super) dictation: dictation::Shared,
     /// The turn that filed a candidate, while the reader is on the way to it.
     filed_turn: filed_turn::State,
+    /// The session links being looked for, by the ID or start of one in them.
+    session_links_sought: HashSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1410,6 +1417,7 @@ impl Default for State {
             copied_images: None,
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
+            session_links_sought: HashSet::new(),
         }
     }
 }
@@ -1543,6 +1551,8 @@ impl State {
             unsent_answers: _,
             // One wish for the window, which lapses by itself.
             filed_turn: _,
+            // Each goes with its answer.
+            session_links_sought: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -2417,6 +2427,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn working(&self) -> bool {
         self.working
+    }
+    fn being_written(&self, item: &chat::Item) -> bool {
+        self.working && self.provider == Provider::Claude && item.being_written()
     }
     fn settled(&self, key: &str) -> bool {
         self.settled_folds.contains(key)
@@ -3834,7 +3847,8 @@ impl Queued {
 /// provider keeps no queue of its own.
 ///
 /// Each stays its own entry so one can be revised or dropped without the
-/// others; they are sent together, as one prompt, when the turn ends.
+/// others; they are sent together, as one prompt, when the turn ends. A
+/// command goes by itself: see [`Runtime::next_followups`].
 struct Followup {
     id: u64,
     text: String,
@@ -3875,6 +3889,15 @@ impl Followup {
             resumes_work: false,
         }
     }
+}
+
+/// Whether `text` is one of the provider's commands. The provider reads one
+/// only where a message begins, and takes all that follows for its arguments.
+fn is_command(text: &str, snapshot: &Snapshot) -> bool {
+    matches!(
+        slash_invocation(text, snapshot),
+        Some(SlashInvocation::Command(_))
+    )
 }
 
 /// Held follow-ups as the one prompt they are sent as: their text in order,
@@ -4513,8 +4536,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4746,10 +4772,9 @@ pub(super) struct Runtime {
     /// The card whose answers have the keyboard, and which of them, as it
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
-    /// Until when the composer ignores Enter and Escape: see
-    /// [`request_keys::SECOND_PRESS`]. With the count of the pointer's presses
-    /// then, as the next press ends it sooner.
-    composer_rests: std::cell::Cell<Option<(Instant, u64)>>,
+    /// The keys that do nothing pressed again, and until when: see
+    /// [`request_keys::SECOND_PRESS`].
+    composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -4953,6 +4978,10 @@ pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// What the open `+` menu, or its fork chooser, holds.
 const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
@@ -5486,4 +5515,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }

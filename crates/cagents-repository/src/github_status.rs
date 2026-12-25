@@ -227,7 +227,8 @@ pub(crate) fn reported(detail: &str) -> String {
     }
 }
 
-fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
+/// The rate limit a request that failed met, by what speaks of one.
+pub(crate) fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
     let body = response_body(stdout);
     let headers = String::from_utf8_lossy(&stdout[..stdout.len() - body.len()]);
     // Partial GraphQL data may contain arbitrary titles and check names. Only
@@ -238,6 +239,8 @@ fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<Rate
             value.get("message").unwrap_or(&serde_json::Value::Null),
             value.get("errors").unwrap_or(&serde_json::Value::Null)
         ),
+        // JSON cut short, as when the read was cancelled, is still mostly data.
+        Err(_) if body.trim_ascii_start().starts_with(b"{") => String::new(),
         Err(_) => String::from_utf8_lossy(body).into_owned(),
     };
     RateLimit::classify_for(
@@ -2454,6 +2457,16 @@ mod tests {
             b"GraphQL: Forbidden",
             "graphql",
         ).is_none());
+        // Nor does one cut short, though its headers and another page still do.
+        let cut = br#"{"data":{"repository":{"pullRequest":{"title":"Fix API rate limit exceeded"#;
+        assert!(classify_failure(cut, b"", "graphql").is_none());
+        let refused = [
+            b"HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n".as_slice(),
+            cut.as_slice(),
+        ]
+        .concat();
+        assert!(classify_failure(&refused, b"", "graphql").is_some());
+        assert!(classify_failure(b"<p>secondary rate limit</p>", b"", "graphql").is_some());
     }
 
     #[test]

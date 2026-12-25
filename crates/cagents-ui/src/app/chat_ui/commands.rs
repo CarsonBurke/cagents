@@ -117,6 +117,8 @@ pub(super) struct PendingCommand {
     /// The publication on screen as the reader pressed Stop, where the turn
     /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
+    /// The turns the provider had started when this went.
+    turns: u64,
 }
 
 impl PendingCommand {
@@ -167,6 +169,7 @@ impl PendingCommand {
             held: false,
             at_once: false,
             saw: None,
+            turns: 0,
         }
     }
 
@@ -314,6 +317,15 @@ impl Choice {
             Self::PermissionMode(mode) => snapshot.permission_mode.as_ref() == Some(mode),
         }
     }
+}
+
+/// Whether the provider answers `command` with its permission settings, in a
+/// later report than its answer to the command.
+pub(super) fn reports_permission_settings(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::RefreshPermissions | Command::UpdatePermissionSettings { .. }
+    )
 }
 
 /// The model and reasoning effort a conversation is set to.
@@ -770,6 +782,8 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 enum Effect {
     Outgoing(Outgoing),
     Choice(Choice),
+    /// The permission settings of a conversation that reported none yet.
+    PermissionSettings,
 }
 
 struct Settling {
@@ -791,6 +805,16 @@ impl Settling {
             || snapshot.exited
             || (snapshot.generation > self.after
                 && (snapshot.error != self.error || self.accepted.elapsed() >= CHOICE_PATIENCE))
+    }
+
+    /// Whether permission settings the provider was asked for are no longer
+    /// to be waited for: `snapshot` reports them, or an error since, or they
+    /// have had their time to come.
+    fn permission_settings_settled_by(&self, snapshot: &Snapshot) -> bool {
+        snapshot.permissions.is_some()
+            || snapshot.exited
+            || (snapshot.error.is_some() && snapshot.error != self.error)
+            || self.accepted.elapsed() >= CHOICE_PATIENCE
     }
 }
 
@@ -820,9 +844,21 @@ pub(super) struct Commands {
     unconfirmed: Vec<Unconfirmed>,
     /// Whether a look back at those still being delivered is on its way.
     asks_delivering: bool,
+    /// The held provider command that went last, until its turn has begun.
+    turn_after: Option<TurnAfter>,
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
+}
+
+/// A turn that a held provider command may start. Codex answers `/goal
+/// resume`, and shows it, before it starts the goal's turn.
+struct TurnAfter {
+    /// The turns there were when the command went.
+    turns: u64,
+    went: Instant,
+    /// The chat that looks again once [`TURN_PATIENCE`] is over.
+    looking: Option<Target>,
 }
 
 /// Where a message not confirmed stands, as its row says.
@@ -942,6 +978,9 @@ impl Commands {
     pub(super) fn age(&mut self, by: Duration) {
         for settling in &mut self.settling {
             settling.accepted = settling.accepted.checked_sub(by).unwrap();
+        }
+        if let Some(after) = &mut self.turn_after {
+            after.went = after.went.checked_sub(by).unwrap();
         }
     }
 
@@ -1088,6 +1127,28 @@ impl Commands {
             })
     }
 
+    /// What waits for the turn that the held command before it may start,
+    /// where `snapshot` doesn't show that turn and it may still begin.
+    pub(super) fn wait_for_command_turn(
+        &mut self,
+        target: Target,
+        snapshot: &Snapshot,
+    ) -> Option<Task<Message>> {
+        let after = self.turn_after.as_mut()?;
+        let left = TURN_PATIENCE.saturating_sub(after.went.elapsed());
+        if snapshot.turn_generation != after.turns || left.is_zero() {
+            self.turn_after = None;
+            return None;
+        }
+        if after.looking.replace(target) == Some(target) {
+            return Some(Task::none());
+        }
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            Message::ChatUi(Action::DispatchQueued(target))
+        }))
+    }
+
     /// Whether a permission mode chosen here has yet to reach the provider,
     /// or was taken so lately that its report may still be on its way.
     pub(super) fn permission_mode_coming(&self) -> bool {
@@ -1097,6 +1158,20 @@ impl Commands {
                 matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
                     && settling.accepted.elapsed() < CHOICE_PATIENCE
             })
+    }
+
+    /// Whether the provider's permission settings were asked for, or a change
+    /// to them, and a conversation that shows none has yet to report them.
+    pub(super) fn permission_settings_coming(&self) -> bool {
+        self.iter().any(|pending| {
+            pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        }) || self
+            .settling
+            .iter()
+            .any(|settling| matches!(settling.effect, Effect::PermissionSettings))
     }
 
     /// Whether the message in flight is one the provider answers from
@@ -1218,6 +1293,7 @@ impl Commands {
             for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 outgoing.leaves_after(snapshot, items);
             }
+            pending.turns = snapshot.turn_generation;
             let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
             if delivery.is_some() {
@@ -1435,6 +1511,14 @@ impl Commands {
         if let Some(choice) = pending.choice.clone() {
             self.settling.push(settling(Effect::Choice(choice)));
         }
+        if snapshot.permissions.is_none()
+            && pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        {
+            self.settling.push(settling(Effect::PermissionSettings));
+        }
     }
 
     /// Lets go of what `snapshot` now shows. A choice the provider took
@@ -1451,6 +1535,11 @@ impl Commands {
             match settling.effect {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
+                        self.settling.push(settling);
+                    }
+                }
+                Effect::PermissionSettings => {
+                    if !settling.permission_settings_settled_by(snapshot) {
                         self.settling.push(settling);
                     }
                 }
@@ -1745,7 +1834,7 @@ impl Commands {
             .iter()
             .filter_map(|settling| match &settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
     }
 
@@ -1760,7 +1849,7 @@ impl Commands {
             .iter_mut()
             .filter_map(|settling| match &mut settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
             .chain(
                 self.in_flight
@@ -1849,7 +1938,7 @@ impl Commands {
                     .rev()
                     .filter_map(|settling| match &settling.effect {
                         Effect::Choice(choice) => Some(choice),
-                        Effect::Outgoing(_) => None,
+                        Effect::Outgoing(_) | Effect::PermissionSettings => None,
                     }),
             )
             .find(|choice| matches!(choice, Choice::Model { .. }) == model)
@@ -1899,10 +1988,7 @@ impl Runtime {
     /// it to write again, whatever becomes of it here. Returns whether
     /// follow-ups went.
     pub(super) fn let_go_as_unconfirmed(&mut self, pending: &mut PendingCommand) -> bool {
-        let before = self.followups.len();
-        self.followups
-            .retain(|followup| !pending.followups.contains(&followup.id));
-        let went = self.followups.len() != before;
+        let went = self.followups_went(pending);
         let first = match pending.queued {
             Some(QueuedStep::Prompt) => self.queued.take(),
             _ => None,
@@ -1921,6 +2007,36 @@ impl Runtime {
         }
         self.prepare_local_prompt();
         went
+    }
+
+    /// Lets go of the held follow-ups `pending` carried, which the provider
+    /// took or may have taken. Returns whether there were any.
+    pub(super) fn followups_went(&mut self, pending: &PendingCommand) -> bool {
+        let (went, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| pending.followups.contains(&followup.id));
+        self.followups = left;
+        if went.is_empty() {
+            return false;
+        }
+        self.commands.turn_after = went
+            .iter()
+            .any(|followup| is_command(&followup.text, &self.snapshot))
+            .then(|| TurnAfter {
+                turns: pending.turns,
+                went: Instant::now(),
+                looking: None,
+            });
+        // The update stopped the turn before these. One stopped from here on
+        // is stopped by someone.
+        let mut held_for_update = false;
+        for followup in &mut self.followups {
+            held_for_update |= std::mem::take(&mut followup.held_for_update);
+        }
+        if held_for_update {
+            self.followups_go = Some(pending.turns);
+        }
+        true
     }
 
     /// Whether `unconfirmed` can be sent again now: nobody can say what
@@ -3096,6 +3212,95 @@ mod tests {
             .map(|message| (message.outgoing.delivery, chat::sent::Became::Unknown))
             .collect();
         drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(target, answers))));
+    }
+
+    /// Another window can put the conversation in a new pane, which is
+    /// connected here already. A message of the old pane's that is still not
+    /// confirmed moves there, and the daemon is asked about it once from
+    /// there: the answer to the old pane's question finds no pane.
+    #[test]
+    fn a_message_moved_to_a_connected_pane_is_asked_about_from_there() {
+        use crate::workspace_model::views::{Pane, Scope, View};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let old = live_chat(&mut app, Some(KNOWN_THREAD));
+        sending(&mut app, old, "Only once");
+        settle(
+            &mut app,
+            old,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let runtime = chat_runtime(&app, old);
+        let [asked] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        let key = asked.outgoing.delivery;
+
+        // The new pane shows the same conversation, connected and idle.
+        let snapshot = runtime.snapshot.as_ref().clone();
+        let mut state = app.card_state(old).unwrap().clone();
+        state.id = CardId::new();
+        let new = state.id;
+        let CardKind::Chat(session) = &state.kind else {
+            panic!("the card holds a chat");
+        };
+        let target = Target {
+            card: new,
+            generation: 1,
+        };
+        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+        let runtime = Runtime::live_for_test(target, session.clone(), handle);
+        assert!(runtime.is_connected_live());
+        app.cards.insert(new, CardRuntime::Chat(Box::new(runtime)));
+        let pane = Pane::from_card(&state, None).unwrap();
+        let channel = crate::model::ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(state);
+        durable.channels.push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: crate::model::ProjectId::new(),
+            title: "Shared chat".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![old, new],
+            focused: None,
+            checkout: None,
+        });
+        let mut view = View::empty(channel);
+        view.revision = 1;
+        view.panes.push(pane.clone());
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model.views = vec![view];
+        app.shared_views
+            .initialize(Scope::Channel(channel), vec![pane]);
+        // The old pane was shared before the new one took its place. One that
+        // wasn't would be published as a pane of its own instead.
+        app.shared_views.attached.insert(old);
+
+        drop(app.reconcile_shared_views());
+        assert!(!app.cards.contains_key(&old), "the new pane took its place");
+        let moved = |app: &Cagents| {
+            let runtime = chat_runtime(app, new);
+            assert!(runtime.commands.is_idle(), "nothing is sent again");
+            let [kept] = runtime.commands.unconfirmed() else {
+                panic!("it moved once");
+            };
+            assert_eq!(kept.outgoing.delivery, key);
+            (kept.doubt, runtime.standing(kept))
+        };
+        assert_eq!(moved(&app), (Doubt::Asked, Standing::Checking));
+
+        // Not asked again while that question is out.
+        drop(app.reconcile_shared_views());
+        assert_eq!(moved(&app).0, Doubt::Asked);
+        let runtime = chat_runtime_mut(&mut app, new);
+        assert!(runtime.commands.ask_unconfirmed().is_empty());
+
+        nobody_knows(&mut app, new);
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
+        drop(app.reconcile_shared_views());
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
     }
 
     /// The daemon that was sent a message is asked what became of it, and
@@ -4975,6 +5180,139 @@ mod tests {
             Some(Command::Prompt { text, .. }) => Some(text),
             _ => None,
         }
+    }
+
+    const GOAL: &str = "/goal resume";
+
+    /// [`holding_for_the_next_turn`] with a provider that has `/goal`.
+    fn holding_a_goal(held: &[&str]) -> (Cagents, CardId) {
+        let (mut app, card, _) = holding_for_the_next_turn(held);
+        publish(&mut app, card, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        (app, card)
+    }
+
+    fn held_texts(app: &Cagents, card: CardId) -> Vec<&str> {
+        chat_runtime(app, card)
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect()
+    }
+
+    /// Joined with what was written around it, a command would take that for
+    /// its arguments or be read as words.
+    #[test]
+    fn a_held_command_goes_by_itself_in_its_turn() {
+        let (mut app, card) = holding_a_goal(&[
+            "Check the logs",
+            "and the build",
+            GOAL,
+            "also run the tests",
+        ]);
+        end_turn(&mut app, card, "Ready");
+        let turns = [
+            ("Check the logs\nand the build", 2),
+            (GOAL, 1),
+            ("also run the tests", 0),
+        ];
+        for (sent, left) in turns {
+            assert_eq!(going(chat_runtime(&app, card)), Some(sent));
+            settle(&mut app, card, Ok(()));
+            assert_eq!(held_texts(&app, card).len(), left);
+            let row = user_text(&format!("u-{left}"), sent);
+            // Codex shows a command it took before it starts the turn.
+            if sent == GOAL {
+                let row = row.clone();
+                publish(&mut app, card, |snapshot| snapshot.items.push(row));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.commands.outgoing().count(), 0, "it is shown");
+                assert!(runtime.commands.in_flight().is_none(), "its turn is next");
+            }
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                if sent != GOAL {
+                    snapshot.items.push(row);
+                }
+            });
+            assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+            end_turn(&mut app, card, "Ready");
+        }
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    }
+
+    /// `/goal pause` starts no turn. What waits behind it goes all the same.
+    #[test]
+    fn what_waits_behind_a_command_without_a_turn_goes_in_the_end() {
+        let (mut app, card) = holding_a_goal(&["/goal pause", "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some("/goal pause"));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", "/goal pause"));
+        });
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .age(TURN_PATIENCE);
+        drop(app.update(Message::ChatUi(Action::DispatchQueued(target))));
+        assert_eq!(going(chat_runtime(&app, card)), Some("also run the tests"));
+    }
+
+    /// The update stopped the turn before what it held, which goes on. The
+    /// turn that the first of it starts is the reader's to stop, wherever.
+    #[test]
+    fn a_stop_elsewhere_after_an_update_leaves_the_rest_to_the_reader() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        for followup in &mut app.chat_runtime_mut(target).unwrap().followups {
+            followup.held_for_update = true;
+        }
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", GOAL));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(!runtime.followups_wait_for_reader(), "nobody stopped it");
+
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.detail = "Working".into();
+        });
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes by itself");
+        assert!(runtime.followups_wait_for_reader());
+        assert_eq!(held_texts(&app, card), ["also run the tests"]);
+    }
+
+    /// The composer would make one message of a refused command and what
+    /// waits behind it, and so another command.
+    #[test]
+    fn a_refused_held_command_keeps_what_waits_behind_it_apart() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Err("No goal is set.".into()));
+        // Nothing goes until the reader says so.
+        publish(&mut app, card, |_| {});
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups_wait_for_reader());
+        assert!(runtime.composer.text().trim().is_empty());
+        assert_eq!(held_texts(&app, card), [GOAL, "also run the tests"]);
     }
 
     /// Stop means nothing written before it starts work: what the window

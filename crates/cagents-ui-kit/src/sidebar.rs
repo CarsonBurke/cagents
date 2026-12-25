@@ -3147,8 +3147,10 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
-    /// Undoing a discard.
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    /// Keeping one side of a conflicted file.
+    ResolveConflict,
     Commit,
     Push,
     /// Reading what the remote holds, without changing the branch.
@@ -3176,6 +3178,7 @@ impl MutationKind {
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
             Self::RestoreDiscarded => "Restoring…",
+            Self::ResolveConflict => "Resolving…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Fetch => "Fetching…",
@@ -3204,7 +3207,11 @@ impl MutationKind {
     pub fn rewrites_files(self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+            Self::Discard
+                | Self::RestoreDiscarded
+                | Self::ResolveConflict
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 

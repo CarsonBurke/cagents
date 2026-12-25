@@ -12,7 +12,16 @@ clipboard, and a page's file input opens the system's file dialog.
 
 A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
-forward history.
+forward history. What was typed in the page isn't part of that, so a page the
+person has typed or pasted into stays open instead, until another document
+replaces it: a link, a reload or a form the page submits by loading its answer.
+An anchor, a route the page's own script changes to, a frame inside the page
+and a form sent by script leave it open, since the UI can't tell whether the
+text is still wanted. Only keys that change the text of a focused field count,
+so shortcuts, Enter, keys that scroll the page and the address bar don't. At
+most four pages stay open off screen for this alone, beyond the panes the
+window keeps live; past that, the one typed in longest ago hibernates and its
+text is lost. Closing the pane, a restart or a crash loses it too.
 
 A window a page opens gets a pane of its own, beside the page's, and the two
 stay connected as in any browser: a sign-in's popup reaches the page that opened
@@ -254,7 +263,7 @@ Chromium's subprocesses.
     forwarding the navigation request's `User-Agent` header. That carries
     the agent profile's cookies and redirects, enforces the preview size
     limit, and checks that the bytes are a PDF before opening it in the
-    app's own viewer. A PDF inside a frame of an agent's page stays blank,
+    app's own viewer. A reload that loads puts that away and fetches again. A PDF inside a frame of an agent's page stays blank,
     and the agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - CEF can't be given a browser's session history, so a reopened pane's
@@ -313,7 +322,7 @@ Chromium's subprocesses.
   download finishes, the UI checks that the file is the one it named, at the
   size reported, and moves it into the Downloads folder. A strip under the
   page lists the pane's downloads, newest first, keeping the last eight that
-  ended. A running download offers Cancel; a saved one offers Open and Show
+  ended and any whose file couldn't be moved there. A running download offers Cancel; a saved one offers Open and Show
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person

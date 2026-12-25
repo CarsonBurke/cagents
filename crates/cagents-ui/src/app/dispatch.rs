@@ -646,29 +646,11 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
-                // Projects tend to sit side by side; the first one opened
-                // comes from somewhere under home.
-                let beside = (!crate::device::is_remote())
-                    .then(|| self.sidebar_model.projects.last())
-                    .flatten()
-                    .and_then(|project| project.folder().parent())
-                    .map(std::path::Path::to_owned);
-                cosmic::task::future(async {
-                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
-                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
-                    dialog = dialog.directory(start);
-                }
-                let result = match dialog.open_folder().await {
-                    Ok(response) => response
-                        .url()
-                        .to_file_path()
-                        .map(Some)
-                        .map_err(|()| "It isn't on this computer.".into()),
-                    Err(file_chooser::Error::Cancelled) => Ok(None),
-                    Err(error) => Err(error.to_string()),
-                };
-                Message::RepositorySelected(result)
-            })
+                let beside = self.folder_beside_projects();
+                cosmic::task::future(async move {
+                    let chosen = project_ui::pick_folder("Open project folder", beside).await;
+                    Message::RepositorySelected(chosen)
+                })
             }
             Message::RepositorySelected(result) => match result {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
@@ -890,7 +872,7 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(key) = self.staging_worktree(card, stage) else {
+                let Some(key) = self.staging_worktree(card, source_control_binding::stage_refused(stage)) else {
                     return Task::none();
                 };
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
@@ -918,7 +900,7 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(key) = self.staging_worktree(card, stage) else {
+                let Some(key) = self.staging_worktree(card, source_control_binding::stage_refused(stage)) else {
                     return Task::none();
                 };
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
@@ -977,6 +959,21 @@ impl Cagents {
                     }
                     None => Task::none(),
                 }
+            }
+            Message::Repository(RepositoryAction::ResolveConflict { card, shown, keep }) => {
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                let Some(key) = self.staging_worktree(card, "The conflict wasn’t resolved") else {
+                    return Task::none();
+                };
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                    return Task::none();
+                };
+                let Some(request) = runtime.conflict_resolution(&shown, keep) else {
+                    return Task::none();
+                };
+                self.resolve_conflict_task(key, request)
             }
             Message::Repository(RepositoryAction::LinesRefused { reason, .. }) => {
                 self.status = Some(TransientNotice::warning(
@@ -1386,42 +1383,6 @@ impl Cagents {
                     iced::exit()
                 }
             },
-            Message::NewWindow => {
-                // The new window reads settings from disk, so it must see
-                // the drafts this one has not yet saved.
-                let drafts = self.flush_settings_drafts();
-                self.persist();
-                let save = self.capture_workspace_save();
-                let source = instance::window_slot().to_owned();
-                let open = cosmic::task::future(async move {
-                    let (saved, result) = flush_workspace(save).await;
-                    let result = match result {
-                        Ok(()) => tokio::task::spawn_blocking(move || {
-                            instance::launch_window(true, None, Some(&source))
-                                .map_err(|error| error.to_string())
-                        })
-                        .await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result),
-                        Err(error) => Err(error),
-                    };
-                    Message::NewWindowOpened { saved, result }
-                });
-                Task::batch([drafts, open])
-            }
-            Message::NewWindowOpened { saved, result } => {
-                if let Ok(saved) = saved {
-                    self.acknowledge_settings_save(saved);
-                }
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open a new window. Try again.",
-                        error,
-                    ));
-                }
-                Task::none()
-            }
             Message::SettingsFileChecked { generation, problem } => {
                 self.settings_file_checked(generation, problem);
                 Task::none()
@@ -2872,15 +2833,18 @@ impl Cagents {
                 self.pull_request_dictation_dismiss();
                 Task::none()
             }
+            Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestCreated {
                 mut dialog,
+                submission,
                 generation,
                 result,
             } => {
+                self.resolve_notice(NoticeKey::PullRequestCreation(submission));
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
-                Ok(PullRequestCreationOutcome::Created { url, .. }) => {
+                Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
                     )));
@@ -2888,13 +2852,8 @@ impl Cagents {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
                     };
-                    // The device's next read would show it; this one shows
-                    // it now.
-                    let reread = if crate::device::is_remote() {
-                        self.read_device_github(dialog.project_id, false)
-                    } else {
-                        Task::none()
-                    };
+                    let reread = self
+                        .show_created_pull_request(dialog.project_id, pull_request.as_deref());
                     // Only the page waits for an open dialog: the form this
                     // answers may itself be open again.
                     let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
@@ -3660,6 +3619,14 @@ impl Cagents {
                 report,
                 undo,
             } => {
+                // Chosen in the file's pane, which needn't have Changes beside
+                // it.
+                let resolved = match &undo {
+                    Ok(Some(undo)) if undo.conflict && report.is_none() => {
+                        undo.paths.first().cloned()
+                    }
+                    _ => None,
+                };
                 match undo {
                     Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
                     Ok(None) => {}
@@ -3671,7 +3638,14 @@ impl Cagents {
                             .push(*lost);
                     }
                 }
-                handled!(self.index_mutation_settled(key, operation, report, false))
+                let settled = handled!(self.index_mutation_settled(key, operation, report, false));
+                if let Some(path) = resolved {
+                    self.status = Some(TransientNotice::success(
+                        Raised::Asked,
+                        format!("Resolved {path}. You can undo it in Changes."),
+                    ));
+                }
+                settled
             }
             Message::LostDiscardsRead { key, lost, result } => {
                 match result {
@@ -3768,9 +3742,27 @@ impl Cagents {
         });
     }
 
+    /// Files and shows what an update that owes no projection said: a gate's
+    /// refusal, or a handler's reason for returning early. Nothing else would
+    /// before the next update that projects, and until then a later notice
+    /// could replace it. It settles the notices alone, as they are drawn from
+    /// their log rather than from anything projected.
+    fn show_unprojected_notice(&mut self, notice_control: Option<NoticeSeverity>) -> Task<Message> {
+        self.report_status_notice();
+        self.resolve_card_notices();
+        self.settle_notice_row();
+        self.settle_notice_details();
+        self.sync_notice_countdown();
+        // In this order, as after a projection.
+        let control = self.retire_notice_control(notice_control);
+        Task::batch([control, self.reconcile_notice_popup()])
+    }
+
     /// Projects, once, what this update's message and those its handlers
     /// dispatched within it owe, then settles what every update leaves
     /// behind: notices, the close queue, attention and keyboard focus.
+    /// A message refused, or left by its handler, before it owed a projection
+    /// gets none; what it said is still filed and shown.
     pub(super) fn finish_update(
         &mut self,
         task: Task<Message>,
@@ -3788,7 +3780,10 @@ impl Cagents {
         #[rustfmt::skip]
         let task = (|| {
         let Some(OwedProjection { mut projection, mut camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
-            return task;
+            if self.status.is_none() {
+                return task;
+            }
+            return Task::batch([task, self.show_unprojected_notice(notice_control)]);
         };
         let scoped_source = matches!(projection, Projection::ScopedChrome(_))
             .then(|| Arc::downgrade(&self.durable));
@@ -3962,6 +3957,7 @@ impl Cagents {
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
         let saved_views = projection_stage!("chat_saved_views", self.open_saved_views());
+        let arrived = projection_stage!("resume_arrival", self.arrive_from_resume());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
@@ -3990,6 +3986,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            arrived,
             installs,
             start_page,
         ])
