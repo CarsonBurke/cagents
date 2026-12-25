@@ -411,18 +411,24 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+A pane opened beside one whose inspector already shows the same worktree starts
+with its own closed.
+
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- **Environment** always heads the inspector. Its header names the device the
-  pane works on, or shows only its icon in a narrow inspector, and ends with
-  the pane's controls: a new terminal in its folder, open in your editor, show
-  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
-  upstream.
-- **Source control**, **Files** and **Search** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it shows a worktree of the chat's work
+- The header names the pane's branch and ends with the **⋯** menu and the
+  inspector toggle. The menu opens a terminal in the pane's folder, opens the
+  folder in your editor or the file manager, copies the branch, and shows the
+  folder's details: the project, its path and the branch with its upstream. For
+  a pane on another device the header names that device instead. It names the
+  pane's folder when the section beneath shows a different worktree, or when you
+  moved another section above that one. Press either for the same details.
+- **Source control**, **Files** and **Search** share one section, behind a
+  switch in the inspector's header, or in the section's own when the header
+  names a device or a folder. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
@@ -562,10 +568,12 @@ of the one that was open. One opened from [Candidates](#candidates) goes on to
 the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile.
 
-A pull request opens on its description. Its start is shown whole, and so is a
-section of a few lines of text. A longer one is a single line, the heading and the first
-sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
-them all, and descriptions you read later start the way you left it. Choosing a
+A pull request opens on its description. Its start is shown whole, and so are the
+section that says what changes, under a heading such as **What changes** or
+**Summary**, and any of a few lines of text. A longer one is a single line, the
+heading and the first sentence, which opens in place when you press it. **Expand
+all sections**, above the description or, with the files hidden, in the **…**
+menu, opens them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
@@ -713,7 +721,7 @@ menu.
 
 ### Work on a pull request's code
 
-**Check out pull request** in the PR header opens the pull request's own branch in
+**Check out pull request** in the header's **…** menu opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead, as you do if your own branch of that name has commits the pull request
@@ -1792,13 +1800,14 @@ thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, and while
-subagents of the run before it are still at work. A row that waits for more than its
-turn says that it is held up, or that it waits for an automation to be on, and
-hovering over it says why. While an item waits you can move it or take it off the
-queue; while an agent works on it, choose **Stop its run** first. The queue is kept
-when cagents restarts. An item whose pull request merged or closed before its turn
-is marked finished without a run. Finished items stay listed for 30 days.
+while another agent is working in its worktree or needs you there, while one a usage
+limit stopped there is to go on by itself, and while subagents of the run before it
+are still at work. A row that waits for more than its turn says that it is held up, or
+that it waits for an automation to be on, and hovering over it says why. While an item
+waits you can move it or take it off the queue; while an agent works on it, choose
+**Stop its run** first. The queue is kept when cagents restarts. An item whose pull
+request merged or closed before its turn is marked finished without a run. Finished
+items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
@@ -2139,6 +2148,14 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A page out of view for a while is unloaded to save memory, and loads again,
+scrolled where you left it, when you come back. One you have typed or pasted
+into stays loaded until it goes to another page or reloads, so a half-written
+form is still there. Ticked boxes, choices from a list and attached files alone
+don't keep a page loaded. At most four pages out of view are kept this way: with
+a fifth, the one you typed in longest ago is unloaded and its text is lost.
+Closing the pane or restarting cagents loses it too.
+
 ## Native agent chat
 
 A chat shows an agent's messages, tool activity and questions in the window,
@@ -2296,9 +2313,10 @@ it.
 Opening an image shows it over the chat. An outline shows that a key brought the
 keyboard to it, and the line below the image says which keys act there. **Left**
 and **Right** go through the images beside it, or through all the pictures of
-the answer it is in, and **Tab** goes on to the commands above it. **Escape**
-closes it, from the message box too. Closed with a key, it returns the keyboard
-to the thumbnail a key opened it from, and brings that back into view.
+the answer it is in, with any that arrive while it is open, and **Tab** goes on
+to the commands above it. **Escape** closes it, from the message box too. Closed
+with a key, it returns the keyboard to the thumbnail a key opened it from, and
+brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
@@ -2413,8 +2431,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
@@ -2643,7 +2662,9 @@ path.
   copy the selected text. Double-click selects a word; triple-click selects
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
-  focus. Each code block also has its own **Copy** button.
+  focus. Each code block also has its own **Copy** button. On Linux, a middle
+  click pastes the text you last selected with the pointer, whatever you last
+  copied.
 - With chat focused, `Ctrl+F` searches the whole chat: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
@@ -2655,7 +2676,9 @@ path.
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. Right-click the
+  message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
+  the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.

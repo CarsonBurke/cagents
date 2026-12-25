@@ -10,7 +10,10 @@ use crate::index::DiscardedFile;
 
 use cagents::{
     fs_safety::{self, FileRevision, Root},
-    repository::{RepoPath, SavedDiscard},
+    repository::{
+        ConflictSide, RepoPath, SavedDiscard, ShownConflict,
+        conflict::{ABSENT, fingerprint},
+    },
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -36,8 +39,15 @@ const LEFT: &str = "left-by-git";
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
 const ASIDE: &str = "replaced-";
+/// The conflict a batch chose a side of, by its [`ConflictRecord`].
+const CONFLICT: &str = "conflict";
+/// What a manifest starts with.
+const FORMAT: &str = "cagents-discard-v1";
+/// The same for a batch with a [`CONFLICT`]. An older version would put its
+/// file back and leave the path resolved, so it is to pass this over.
+const CONFLICT_FORMAT: &str = "cagents-discard-v2";
 /// What a batch holds besides one entry for each path.
-const RECORDS: usize = 3;
+const RECORDS: usize = 4;
 /// More copies than this are flushed together rather than one by one.
 #[cfg(target_os = "linux")]
 const FLUSH_TOGETHER: usize = 64;
@@ -190,7 +200,31 @@ impl Store {
     }
 
     pub(super) fn begin(&self, checkout: &Root, paths: &[RepoPath]) -> io::Result<Batch> {
-        let manifest = encode_manifest(checkout, paths)?;
+        self.begin_batch(checkout, paths, None)
+    }
+
+    /// A batch for the one `path` whose conflict `record` is.
+    pub(super) fn begin_conflict(
+        &self,
+        checkout: &Root,
+        path: &RepoPath,
+        record: &ConflictRecord,
+    ) -> io::Result<Batch> {
+        self.begin_batch(checkout, std::slice::from_ref(path), Some(record))
+    }
+
+    fn begin_batch(
+        &self,
+        checkout: &Root,
+        paths: &[RepoPath],
+        conflict: Option<&ConflictRecord>,
+    ) -> io::Result<Batch> {
+        let version = if conflict.is_some() {
+            CONFLICT_FORMAT
+        } else {
+            FORMAT
+        };
+        let manifest = encode_manifest(version, checkout, paths)?;
         let mut held = Vec::new();
         for id in self.batches()? {
             let batch = self.batch(&id)?;
@@ -231,6 +265,9 @@ impl Store {
             .map_err(io::Error::other)?;
         receipt.write_all(&manifest)?;
         receipt.sync_all()?;
+        if let Some(record) = conflict {
+            write_record(&directory, CONFLICT, &serde_json::to_vec(record)?)?;
+        }
         fs_safety::open_or_create_within(&directory, OsStr::new(PENDING), 0o600)
             .map_err(io::Error::other)?;
         fs_safety::sync_directory(&directory)?;
@@ -256,6 +293,9 @@ impl Store {
                 let saved = SavedDiscard {
                     recovery: id.into_string().expect("validated ASCII batch ID"),
                     paths: paths.into_iter().map(|(_, path)| path).collect(),
+                    // One this can't read is still listed, and says so when it is
+                    // to be put back.
+                    conflict: fs_safety::metadata_beneath(&batch, Path::new(CONFLICT)).is_ok(),
                 };
                 recoveries.push((batch.metadata()?.modified()?, saved));
             }
@@ -427,8 +467,8 @@ impl Quota {
 fn past_limit() -> io::Error {
     io::Error::other(format!(
         "one discard can save at most {} MB in {MAX_FILES} files for undo, and this would pass \
-         that storage limit; discard fewer files, or use git restore in a terminal, which can't \
-         be undone",
+         that storage limit; take fewer files at once, or use Git in a terminal, which can't be \
+         undone",
         MAX_BYTES / (1024 * 1024)
     ))
 }
@@ -598,6 +638,17 @@ impl Batch {
         Ok(())
     }
 
+    /// Names a path whose file stays as it is, for a batch that holds only
+    /// its [`ConflictRecord`]. [`forget_nothing`] takes the name back.
+    pub(super) fn save_nothing(&mut self, position: usize) -> io::Result<()> {
+        self.remaining.reserve(0)?;
+        let slot = OsString::from(position.to_string());
+        fs_safety::open_or_create_within(&self.directory, &absence(&slot), 0o600)
+            .map_err(io::Error::other)?;
+        self.kept = true;
+        Ok(())
+    }
+
     /// Drops the copy of a path the discard will not touch after all.
     pub(super) fn forget(&self, position: usize) -> io::Result<()> {
         let slot = OsString::from(position.to_string());
@@ -625,13 +676,28 @@ impl Batch {
             .iter()
             .map(|(position, written)| format!("{position} {written}\n"))
             .collect::<String>();
-        let (mut file, temporary) =
-            fs_safety::create_temporary_in(&self.directory, 0o600).map_err(io::Error::other)?;
-        file.write_all(receipt.as_bytes())?;
-        file.sync_all()?;
-        fs_safety::rename_within(&self.directory, &temporary, OsStr::new(LEFT))
-            .map_err(io::Error::other)?;
-        fs_safety::sync_directory(&self.directory)
+        write_record(&self.directory, LEFT, receipt.as_bytes())
+    }
+
+    /// The [`fingerprint`] of what was saved for `position`.
+    pub(super) fn saved(&self, position: usize) -> io::Result<String> {
+        fingerprint(&self.directory, Path::new(&position.to_string()))
+    }
+
+    /// Puts back what [`Self::preserve`] took from `path`, unless something
+    /// stands there by now, and leaves nothing to undo.
+    pub(super) fn put_back(
+        &mut self,
+        checkout: &Root,
+        position: usize,
+        path: &RepoPath,
+    ) -> io::Result<()> {
+        let slot = OsString::from(position.to_string());
+        move_into_place(&self.directory, &slot, checkout, path)?;
+        // The file is back whether or not the disk says so.
+        let _ = sync_restored(&self.directory, checkout, std::slice::from_ref(path));
+        self.kept = false;
+        Ok(())
     }
 
     /// Makes the copies [`Self::save`] took durable, before Git replaces the
@@ -673,7 +739,7 @@ impl Batch {
     ) -> io::Result<()> {
         let mut kept = false;
         for (position, path) in saved {
-            let copy = fingerprint(&self.directory, Path::new(&position.to_string()))?;
+            let copy = self.saved(position)?;
             // One that can't be read is no reason to give up its copy.
             if fingerprint(checkout, path.as_path()).is_ok_and(|now| now == copy) {
                 self.forget(position)?;
@@ -837,6 +903,16 @@ impl Batch {
     }
 }
 
+/// Writes a record that is there whole or not at all.
+fn write_record(batch: &Root, name: &str, contents: &[u8]) -> io::Result<()> {
+    let (mut file, temporary) =
+        fs_safety::create_temporary_in(batch, 0o600).map_err(io::Error::other)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    fs_safety::rename_within(batch, &temporary, OsStr::new(name)).map_err(io::Error::other)?;
+    fs_safety::sync_directory(batch)
+}
+
 /// Where a copy's original is.
 #[derive(Clone, Copy, PartialEq)]
 enum Original {
@@ -851,44 +927,11 @@ fn changed_while_saving() -> io::Error {
     io::Error::other("the file changed while it was being copied")
 }
 
-/// The [`fingerprint`] of a directory, which says nothing of what is in it.
-pub(super) const NOT_A_FILE: &str = "other";
-
-/// The [`fingerprint`] of a path with nothing there.
-const ABSENT: &str = "absent";
-
 /// The entry that says a tracked path had no file when it was discarded.
 fn absence(slot: &OsStr) -> OsString {
     let mut name = OsString::from("absent-");
     name.push(slot);
     name
-}
-
-/// What stands at `path`, exactly enough to notice any later change Git would
-/// see. Of a file's mode that is only whether its owner may run it.
-pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
-    let metadata = match fs_safety::metadata_beneath(root, path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => return Ok(ABSENT.into()),
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    if metadata.is_symlink() {
-        let target = fs_safety::read_link_beneath(root, path).map_err(io::Error::other)?;
-        return Ok(format!(
-            "link:{}",
-            blake3::hash(target.as_os_str().as_bytes())
-        ));
-    }
-    if !metadata.is_file() {
-        return Ok(NOT_A_FILE.into());
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(fs_safety::open_beneath(root, path).map_err(io::Error::other)?)?;
-    Ok(format!(
-        "file:{:o}:{}",
-        metadata.mode() & 0o100,
-        hasher.finalize()
-    ))
 }
 
 /// Removes the folders above `path` that are now empty, never the checkout
@@ -1037,6 +1080,11 @@ pub(super) fn restore_path(
     Ok(())
 }
 
+/// Ends the undo of a [`Batch::save_nothing`].
+pub(super) fn forget_nothing(batch: &Root, slot: &OsStr) -> io::Result<()> {
+    fs_safety::unlink_within(batch, &absence(slot)).map_err(io::Error::other)
+}
+
 /// Says what to do about a file or link that has taken the place of a folder
 /// above `path`. Undo never goes through one, whatever this sees.
 fn check_folders(checkout: &Root, path: &RepoPath) -> io::Result<()> {
@@ -1098,7 +1146,8 @@ fn replace(
 
 /// Deletes the file set aside while it is still what Git wrote, and has.
 fn drop_gits(batch: &Root, aside: &OsStr, left: &str) -> io::Result<()> {
-    if fingerprint(batch, Path::new(aside))? == left {
+    // Where nothing was left there is nothing to have set aside.
+    if left != ABSENT && fingerprint(batch, Path::new(aside))? == left {
         fs_safety::unlink_within(batch, aside).map_err(io::Error::other)?;
     }
     Ok(())
@@ -1138,6 +1187,18 @@ fn newer_kept(batch: &Root, aside: &OsStr, remedy: &str) -> io::Error {
         "a newer version of the file is kept in {}; {remedy}",
         batch.path().join(aside).display()
     ))
+}
+
+/// `reason`, with where the saved file is, for one that can't be put back any
+/// more.
+pub(super) fn still_kept(batch: &Root, slot: &OsStr, reason: &str) -> String {
+    match fs_safety::metadata_beneath(batch, Path::new(slot)) {
+        Ok(_) => format!(
+            "{reason}. The file as it was is kept in {}; copy it from there if you need it",
+            batch.path().join(slot).display()
+        ),
+        Err(_) => reason.to_owned(),
+    }
 }
 
 fn return_file(batch: &Root, slot: &OsStr, checkout: &Root, path: &RepoPath) -> io::Result<()> {
@@ -1182,6 +1243,31 @@ fn not_moved(error: fs_safety::ResolveError, batch: &Root, entry: &OsStr) -> io:
         ));
     }
     io::Error::other(error)
+}
+
+/// Moves the file Git wrote for `path` in `export` to the checkout, never over
+/// anything there.
+pub(super) fn place(export: &Root, checkout: &Root, path: &RepoPath) -> io::Result<()> {
+    let (folder, name) =
+        fs_safety::open_parent_beneath(export, path.as_path()).map_err(io::Error::other)?;
+    let written =
+        fs_safety::metadata_beneath(&folder, Path::new(&name)).map_err(io::Error::other)?;
+    if written.is_file() {
+        let file = fs_safety::open_beneath(&folder, Path::new(&name)).map_err(io::Error::other)?;
+        let around = nearest_folder(checkout, path)?.metadata()?;
+        if around.mode() & 0o2000 != 0 {
+            // A file made in a folder shared by a group is the group's. The
+            // file matters more than that.
+            let _ = std::os::unix::fs::fchown(&file, None, Some(around.gid()));
+        }
+        file.sync_all()?;
+    }
+    let destination = path.as_path();
+    let parent = destination.parent().expect("validated repository path");
+    let parent =
+        fs_safety::create_directories_beneath(checkout, parent, 0o777).map_err(io::Error::other)?;
+    let to = destination.file_name().expect("validated repository path");
+    fs_safety::publish_new_between(&folder, &name, &parent, to).map_err(io::Error::other)
 }
 
 /// Dates a file now. A build since the discard has seen the path without this
@@ -1237,13 +1323,12 @@ fn is_batch_id(name: &OsStr) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 
-fn encode_manifest(checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
+fn encode_manifest(format: &str, checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
     if paths.len() > MAX_FILES {
         return Err(past_limit());
     }
     let metadata = checkout.metadata()?;
-    let mut bytes =
-        format!("cagents-discard-v1 {} {}\0", metadata.dev(), metadata.ino()).into_bytes();
+    let mut bytes = format!("{format} {} {}\0", metadata.dev(), metadata.ino()).into_bytes();
     bytes.extend_from_slice(checkout.path().as_os_str().as_bytes());
     bytes.push(0);
     for path in paths {
@@ -1264,8 +1349,14 @@ fn is_from(stamp: &[u8], path: &[u8], checkout: &Root) -> io::Result<bool> {
     }
     let recorded = std::str::from_utf8(stamp)
         .ok()
-        .and_then(|stamp| stamp.strip_prefix("cagents-discard-v1 ")?.split_once(' '))
-        .and_then(|(device, inode)| Some((device.parse::<u64>().ok()?, inode.parse::<u64>().ok()?)))
+        .and_then(|stamp| {
+            let (format, stamp) = stamp.split_once(' ')?;
+            let (device, inode) = stamp.split_once(' ')?;
+            if ![FORMAT, CONFLICT_FORMAT].contains(&format) {
+                return None;
+            }
+            Some((device.parse::<u64>().ok()?, inode.parse::<u64>().ok()?))
+        })
         .ok_or_else(|| io::Error::other("unknown discard recovery manifest"))?;
     Ok(recorded == identity(&checkout.metadata()?))
 }
@@ -1313,6 +1404,27 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
         }
     }
     Ok(Some(paths))
+}
+
+/// A conflict one side of which was chosen: everything needed to tell whether
+/// it can still be put back, and to do so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ConflictRecord {
+    pub(super) shown: ShownConflict,
+    pub(super) keep: ConflictSide,
+    /// Whether the file was replaced or taken away, rather than only the
+    /// index changed, as for a submodule.
+    pub(super) file: bool,
+}
+
+pub(super) fn conflict_record(batch: &Root) -> io::Result<Option<ConflictRecord>> {
+    let mut record = match fs_safety::open_beneath(batch, Path::new(CONFLICT)) {
+        Ok(record) => record,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let bytes = fs_safety::read_bounded(&mut record, MAX_MANIFEST)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 /// What Git wrote at each tracked path of the batch, by slot. A path without
@@ -1573,9 +1685,11 @@ mod tests {
         let paths = (0..=MAX_FILES)
             .map(|number| RepoPath::parse(number.to_string()).unwrap())
             .collect::<Vec<_>>();
-        let refused = encode_manifest(&checkout, &paths).unwrap_err().to_string();
-        assert!(refused.contains("discard fewer files"), "{refused}");
-        assert!(encode_manifest(&checkout, &paths[1..]).is_ok());
+        let refused = encode_manifest(FORMAT, &checkout, &paths)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("take fewer files"), "{refused}");
+        assert!(encode_manifest(FORMAT, &checkout, &paths[1..]).is_ok());
     }
 
     #[test]
