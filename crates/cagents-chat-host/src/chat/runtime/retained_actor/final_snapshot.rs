@@ -471,6 +471,7 @@ pub(super) fn close_proved_with_scope(
     }
     Ok(true)
 }
+/// Daemons of every version refuse a longer retirement, so this can't grow.
 const MAX_RETIREMENT: usize = 256 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Retirement {
@@ -482,7 +483,47 @@ struct Retirement {
 fn retirement_path(record: &Record) -> Result<PathBuf, String> {
     Ok(path(record)?.with_extension("retired"))
 }
-pub(super) fn publish_retirement(receipt: RetirementReceipt) -> Result<(), String> {
+/// The retirement of an actor whose owner names it `current`, within the
+/// length its readers accept. The oldest other aliases are left out when they
+/// don't all fit: the final receipt lists every one, and readers take them
+/// from there. An older daemon reads only those kept here.
+fn retirement_bytes(
+    receipt: RetirementReceipt,
+    current: &chat::Session,
+) -> Result<Vec<u8>, String> {
+    let encode =
+        |retirement: &Retirement| serde_json::to_vec(retirement).map_err(|error| error.to_string());
+    let mut retirement = Retirement {
+        protocol: PROTOCOL,
+        semantic_acknowledged: true,
+        receipt,
+    };
+    let mut bytes = encode(&retirement)?;
+    let mut excess = bytes.len().saturating_sub(MAX_RETIREMENT);
+    if excess > 0 {
+        let mut kept = Vec::new();
+        for alias in std::mem::take(&mut retirement.receipt.previous_sources) {
+            if excess > 0 && &alias != current {
+                let length = serde_json::to_vec(&alias)
+                    .map_err(|error| error.to_string())?
+                    .len();
+                excess = excess.saturating_sub(length);
+            } else {
+                kept.push(alias);
+            }
+        }
+        retirement.receipt.previous_sources = kept;
+        bytes = encode(&retirement)?;
+    }
+    if bytes.len() > MAX_RETIREMENT {
+        return Err("Retained semantic retirement proof is oversized".into());
+    }
+    Ok(bytes)
+}
+pub(super) fn publish_retirement(
+    receipt: RetirementReceipt,
+    current: &chat::Session,
+) -> Result<(), String> {
     let path = retirement_path(&receipt.identity.record)?;
     #[cfg(target_os = "macos")]
     let path = if receipt.detached_cleanup_proved {
@@ -490,16 +531,7 @@ pub(super) fn publish_retirement(receipt: RetirementReceipt) -> Result<(), Strin
     } else {
         path.with_extension("retired-spared")
     };
-    let bytes = serde_json::to_vec(&Retirement {
-        protocol: PROTOCOL,
-        semantic_acknowledged: true,
-        receipt,
-    })
-    .map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_RETIREMENT {
-        return Err("Retained semantic retirement proof is oversized".into());
-    }
-    save_at(&path, &bytes)
+    save_at(&path, &retirement_bytes(receipt, current)?)
 }
 pub(super) fn retirement_proved(
     identity: &ActorIdentity,
@@ -572,7 +604,8 @@ fn inspect_retirement_with_proof(
     if bytes.len() > MAX_RETIREMENT {
         return Err("Retained semantic retirement proof is oversized".into());
     }
-    let saved: Retirement = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let mut saved: Retirement =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if saved.receipt.proof.boot_id != current.boot_id || !saved.receipt.proof.is_complete() {
         return Err(
             "Retained semantic retirement belongs to another boot or incomplete attachment".into(),
@@ -589,6 +622,16 @@ fn inspect_retirement_with_proof(
     validate_retired_publication(&final_receipt, &saved.receipt)?;
     if registry::retirement_pending(record).map_err(|error| error.to_string())? {
         return Ok(RetirementInspection::ExitedUnproved);
+    }
+    // The retirement may name only the newest aliases; see `retirement_bytes`.
+    let kept = std::mem::replace(
+        &mut saved.receipt.previous_sources,
+        std::mem::take(&mut final_receipt.previous_sources),
+    );
+    for alias in kept {
+        if !saved.receipt.previous_sources.contains(&alias) {
+            saved.receipt.previous_sources.push(alias);
+        }
     }
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
@@ -945,18 +988,21 @@ pub mod fixture {
             true,
         )
         .unwrap();
-        publish_retirement(RetirementReceipt {
-            #[cfg(target_os = "macos")]
-            detached_cleanup_proved: true,
-            installed: true,
-            identity: identity.clone(),
-            proof: proof.clone(),
-            source: source.clone(),
-            previous_sources: Vec::new(),
-            launch_account_scope: scope.cloned().map_err(str::to_owned),
-            confirmed_session: Some(session),
-            paired_holder: None,
-        })
+        publish_retirement(
+            RetirementReceipt {
+                #[cfg(target_os = "macos")]
+                detached_cleanup_proved: true,
+                installed: true,
+                identity: identity.clone(),
+                proof: proof.clone(),
+                source: source.clone(),
+                previous_sources: Vec::new(),
+                launch_account_scope: scope.cloned().map_err(str::to_owned),
+                confirmed_session: Some(session),
+                paired_holder: None,
+            },
+            &source,
+        )
         .unwrap();
         if stage == Stage::DiscoveryPending {
             identity.record.create(&directory).unwrap();
@@ -1586,7 +1632,7 @@ os.waitpid(pid,0)
             confirmed_session: source.launch.session_id.clone(),
             paired_holder: None,
         };
-        publish_retirement(receipt.clone()).unwrap();
+        publish_retirement(receipt.clone(), &source).unwrap();
         assert!(matches!(
             inspect_retirement(&identity.record, &proof).unwrap(),
             RetirementInspection::Running
@@ -1732,7 +1778,7 @@ os.waitpid(pid,0)
         )
         .unwrap();
         assert!(inspect_retirement(&identity.record, &proof).is_err());
-        publish_retirement(receipt).unwrap();
+        publish_retirement(receipt, &source).unwrap();
         let mut invalid_provider = identity.record.clone();
         invalid_provider.root.pid = -1;
         assert!(inspect_retirement(&invalid_provider, &proof).is_err());
@@ -1754,6 +1800,110 @@ os.waitpid(pid,0)
         );
         drop(parent);
         assert!(!helper.is_current());
+    }
+
+    #[test]
+    fn a_retirement_with_more_aliases_than_fit_is_still_proved_with_all_of_them() {
+        const EXACT: &str = "chat::runtime::retained_actor::final_snapshot::tests::a_retirement_with_more_aliases_than_fit_is_still_proved_with_all_of_them";
+        const ROOT: &str = "CAGENTS_RETIREMENT_ALIASES_FIXTURE";
+        if std::env::var_os(ROOT).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROOT, directory.path())
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated retirement failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let actor = RemoteActor::fixture();
+        let mut identity = actor.identity();
+        identity.record.holder = reaped_process();
+        identity.record.root = reaped_process();
+        let proof = actor.proof();
+        let mut source = super::super::transport::fixture_source();
+        source.id = identity.record.terminal;
+        source.proof = Some(proof.clone());
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        // One alias per daemon that owned the chat. The current descriptor
+        // comes first, where only its name can save it.
+        let mut current = source.clone();
+        current.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        let mut aliases = vec![current.clone()];
+        for daemon in 0..400 {
+            let mut alias = source.clone();
+            let mut issued = proof.clone();
+            issued.host_incarnation =
+                crate::model::HostIncarnation::new(format!("daemon-{daemon}"));
+            alias.proof = Some(issued);
+            alias.launch.recipe.arguments = vec!["x".repeat(1024)];
+            aliases.push(alias);
+        }
+        assert!(serde_json::to_vec(&aliases).unwrap().len() > MAX_RETIREMENT);
+        std::fs::create_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &aliases,
+            None,
+            Err("fixture unknown account"),
+            None,
+            &Snapshot {
+                exited: true,
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+        publish_retirement(
+            RetirementReceipt {
+                #[cfg(target_os = "macos")]
+                detached_cleanup_proved: true,
+                installed: true,
+                identity: identity.clone(),
+                proof: proof.clone(),
+                source: source.clone(),
+                previous_sources: aliases.clone(),
+                launch_account_scope: Err("fixture unknown account".into()),
+                confirmed_session: None,
+                paired_holder: None,
+            },
+            &current,
+        )
+        .unwrap();
+
+        // An older daemon reads this file alone, and only up to this length.
+        let written = std::fs::read(retirement_path(&identity.record).unwrap()).unwrap();
+        assert!(written.len() <= MAX_RETIREMENT);
+        let older: Retirement = serde_json::from_slice(&written).unwrap();
+        assert!(validate_retirement(&older, &identity.record, &proof, Some(&identity)).is_ok());
+        assert!(older.receipt.previous_sources.contains(&current));
+        assert!(older.receipt.previous_sources.contains(&aliases[400]));
+        assert!(!older.receipt.previous_sources.contains(&aliases[1]));
+
+        let RetirementInspection::Verified(retired) =
+            inspect_retirement(&identity.record, &proof).unwrap()
+        else {
+            panic!("the retirement must be proved");
+        };
+        assert_eq!(retired.receipt().previous_sources, aliases);
     }
 
     #[test]

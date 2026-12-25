@@ -28,8 +28,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::super::terminal_output;
-use super::recorded_agents;
+use super::{errors::error_report, recorded_agents};
+use crate::agent::Provider;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
+use crate::chat::failure::mark_provider_error;
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role,
@@ -754,6 +756,7 @@ impl IdentityRecord<'_> {
             | RecordKind::Aborted
             | RecordKind::Error
             | RecordKind::Compacted => None,
+            RecordKind::TurnEnd if payload.error.is_some() => None,
             RecordKind::TurnStart
             | RecordKind::TurnEnd
             | RecordKind::RawOutput
@@ -772,6 +775,7 @@ struct IdentityPayload<'a> {
     kind: Cow<'a, str>,
     id: Option<String>,
     item: Option<IdentityItem>,
+    error: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -829,7 +833,8 @@ fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
         match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
             RecordKind::TurnEnd => {
                 let answer = payload["last_agent_message"].as_str().unwrap_or_default();
-                turn.answered = !failed && !answer.trim().is_empty();
+                turn.answered =
+                    !failed && !payload["error"].is_object() && !answer.trim().is_empty();
                 return Ok(turn);
             }
             RecordKind::Aborted => return Ok(turn),
@@ -1193,6 +1198,16 @@ fn parse_from(
             started_at: None,
             at: at(),
         };
+        let failure = |error: &Value| {
+            let content = ItemContent::Text {
+                text: error_report(error),
+                thinking: false,
+                phase: Phase::Commentary,
+            };
+            let mut failure = item(line_id(), (Role::System, content));
+            mark_provider_error(Provider::Codex, &mut failure);
+            failure
+        };
         match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
             RecordKind::Message => {
                 if let Some(entry) = message(payload) {
@@ -1220,7 +1235,13 @@ fn parse_from(
                 turn.finish(&mut raw_tools);
                 placing.begin();
             }
-            RecordKind::TurnEnd => placing = TurnWork::default(),
+            // What failed a turn is saved in the record of its end alone.
+            RecordKind::TurnEnd => {
+                placing = TurnWork::default();
+                if payload["error"].is_object() {
+                    items.push(failure(&payload["error"]));
+                }
+            }
             RecordKind::RawCall => {
                 let call = (
                     Role::Assistant,
@@ -1323,16 +1344,7 @@ fn parse_from(
                     ),
                 ))
             }
-            RecordKind::Error => items.push(item(
-                line_id(),
-                (
-                    Role::System,
-                    notice(
-                        "Codex error",
-                        payload["message"].as_str().unwrap_or_default(),
-                    ),
-                ),
-            )),
+            RecordKind::Error => items.push(failure(payload)),
             // Modern summaries are encrypted for the model; older ones are text.
             RecordKind::Compacted => items.push(item(
                 line_id(),
@@ -2521,6 +2533,39 @@ mod tests {
             crate::chat::STOPPED_BY_UPDATE_NOTICE
         ));
         assert_eq!(items, expected);
+    }
+
+    #[test]
+    fn a_failed_turn_says_what_it_failed_on_and_can_be_found_by_it() {
+        let saved = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            message("user", "Run the checks"),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,
+                "error":{"message":"Your workspace is out of credits.","codex_error_info":"usage_limit_exceeded"}}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            message("user", "Again"),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}),
+        ]);
+        let items = parse(saved.as_bytes());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].id, "line-2");
+        let live = error_report(&json!({"message":"Your workspace is out of credits.",
+            "codexErrorInfo":"usageLimitExceeded","additionalDetails":null}));
+        assert_eq!(
+            crate::chat::failure::provider_error_text(Provider::Codex, &items[1]),
+            Some(live.as_str())
+        );
+        let hints: Vec<_> = saved
+            .lines()
+            .enumerate()
+            .map(|(line, record)| {
+                serde_json::from_str::<IdentityRecord<'_>>(record)
+                    .unwrap()
+                    .hint(line)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(hints, [false, true, true, false, true, false]);
     }
 
     #[test]

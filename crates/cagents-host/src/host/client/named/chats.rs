@@ -57,6 +57,19 @@ pub(super) fn settle(
     reply::<ChatSettle>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn reopens(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatReopens { chat } = payload::<ChatReopens>(frame)?;
+    // It changes nothing until this connection's own close, which is admitted
+    // then, so it doesn't wait for other work here.
+    host.client_standing().reopens(client_id, chat);
+    reply::<ChatReopens>(frame, proof, (), Vec::new())
+}
+
 pub(super) fn limit_waits(
     host: &SharedHost,
     client_id: ClientId,

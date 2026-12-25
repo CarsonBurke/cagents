@@ -1451,22 +1451,25 @@ impl Server {
                 let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
                 journal.seal_for_retirement()?;
                 let source = published_source(&self.source, confirmed.as_deref(), &continuity);
-                final_snapshot::publish_retirement(RetirementReceipt {
-                    installed: self.installed,
-                    identity: self.identity.clone(),
-                    proof: self.proof.clone(),
-                    source,
-                    previous_sources,
-                    launch_account_scope: self
-                        .actor
-                        .launch_account_scope()
-                        .cloned()
-                        .map_err(str::to_owned),
-                    confirmed_session: confirmed,
-                    paired_holder: self.paired_holder.clone(),
-                    #[cfg(target_os = "macos")]
-                    detached_cleanup_proved: self.actor.detached_cleanup_proved(),
-                })?;
+                final_snapshot::publish_retirement(
+                    RetirementReceipt {
+                        installed: self.installed,
+                        identity: self.identity.clone(),
+                        proof: self.proof.clone(),
+                        source,
+                        previous_sources,
+                        launch_account_scope: self
+                            .actor
+                            .launch_account_scope()
+                            .cloned()
+                            .map_err(str::to_owned),
+                        confirmed_session: confirmed,
+                        paired_holder: self.paired_holder.clone(),
+                        #[cfg(target_os = "macos")]
+                        detached_cleanup_proved: self.actor.detached_cleanup_proved(),
+                    },
+                    &self.source,
+                )?;
                 self.retirement_published = true;
                 if self.installed {
                     journal.allow_retired_cache_removal()?;

@@ -1,4 +1,7 @@
-use super::tests::{assert_send_refusal, chat_runtime as runtime, report_codex_quota};
+use super::tests::{
+    assert_send_refusal, chat_runtime as runtime, chat_runtime_mut as runtime_mut,
+    report_codex_quota,
+};
 use super::*;
 use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::workspace_model::{
@@ -756,7 +759,15 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
     assert_eq!(restored.chat_drafts[&card], "First prompt remains local");
     assert_eq!(restored.chat_draft_attachments[&card], images);
     assert_eq!(runtime(&app, card).session, source);
+    // The project list, clicked open as the message went, is not drawn once the
+    // chat starts, so it must not go on taking the composer's Enter.
+    runtime_mut(&mut app, card).scope_picker = Some(new_chat_scope::ScopePicker {
+        kind: new_chat_scope::ScopeKind::Project,
+        query: None,
+    });
+    assert!(runtime(&app, card).has_open_menu());
     let start = app.draft_start_checkpointed(target, attempt, result);
+    assert!(!runtime(&app, card).has_open_menu());
     // The channel's seed is still unacknowledged, so the registry does not
     // list the pane yet: the message waits for it rather than starting.
     assert!(app.first_send_held(card));
