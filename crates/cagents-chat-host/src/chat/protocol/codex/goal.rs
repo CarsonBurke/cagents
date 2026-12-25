@@ -420,6 +420,9 @@ impl Codex {
             .find(|frame| frame["method"] == "turn/interrupt")
             .and_then(|frame| frame["params"]["turnId"].as_str())
             .map(str::to_owned);
+        if between {
+            self.stop_queue();
+        }
         self.idle_retirement.refresh_goal();
         let mut pause = Step::default();
         let paused = self.call(
@@ -455,15 +458,25 @@ impl Codex {
     ) -> Result<(), String> {
         match frame.get("error") {
             // The goal had begun another turn before cagents heard of it. A
-            // held stop goes to its turn by itself.
+            // held stop goes to its turn by itself. It is the same stop, so a
+            // message queued since still goes after it.
             None if !held && self.turn().is_some() && self.turn() != interrupted => {
-                let interrupt = self.command(Command::Interrupt)?;
-                step.writes.extend(interrupt.writes);
+                let params = json!({"threadId":self.thread,"turnId":self.turn()});
+                self.call(step, "turn/interrupt", params, Pending::Other)?;
             }
             None => {}
             // It ended before the stop reached it, so nothing goes on.
             Some(error) if has_no_goal(error) => {}
             Some(error) => step.events.push(not_paused(reason(error))),
+        }
+        if !self.activity.is_busy() {
+            if interrupted.is_some() {
+                // The turn ended before the stop reached it, and Codex goes on
+                // to its queue.
+                self.stopped = None;
+            } else {
+                self.read_stopped_queue(step);
+            }
         }
         Ok(())
     }

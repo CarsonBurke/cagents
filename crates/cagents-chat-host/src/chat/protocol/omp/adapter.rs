@@ -230,6 +230,7 @@ impl Adapter for Omp {
                 let typed = message.clone();
                 let mut message = message;
                 let mut images = Vec::new();
+                let mut room = super::super::file_references::MAX_INLINE_IMAGES;
                 let mut listed = Vec::new();
                 for (attachment, path, mime) in prepared {
                     let path = match path {
@@ -244,12 +245,15 @@ impl Adapter for Omp {
                     };
                     // An image within OMP's inline limit goes as pixels; any
                     // other file, a larger image, or one past those the image
-                    // list captions, goes by its path, unread.
+                    // list captions or the frame has room for, goes by its
+                    // path, unread.
                     let inline = if mime.is_some()
                         && listed.len() < super::super::image_references::MAX_IMAGE_LIST
                     {
                         super::super::file_references::read_inline_image(
-                            &path, MAX_IMAGE, u32::MAX,
+                            &path,
+                            MAX_IMAGE.min(super::super::file_references::encodes_within(room)),
+                            u32::MAX,
                         )
                         .map_err(|e| e.to_string())?
                     } else {
@@ -258,7 +262,9 @@ impl Adapter for Omp {
                     match inline {
                         Some((mime,bytes)) => {
                             listed.push((attachment.reference.as_ref(), path));
-                            images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
+                            let data = STANDARD.encode(bytes);
+                            room -= data.len();
+                            images.push(json!({"type":"image","mimeType":mime,"data":data}));
                         }
                         // A stored image keeps the label the message names
                         // it by, so the agent knows which numbered image the
