@@ -1201,7 +1201,7 @@ fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
             assert_eq!(request, Request::ShowRun { id: run_id });
             Ok(Response::RunStatus(Box::new(running.clone())))
         },
-        mail: |limit| {
+        mail: |limit: Instant| {
             let remaining = limit.saturating_duration_since(Instant::now());
             thread::sleep(remaining + Duration::from_millis(5));
             Err(AppError::new(
