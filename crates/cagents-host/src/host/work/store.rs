@@ -265,7 +265,11 @@ impl Store {
         for row in rows {
             let (repository, item, placement) = row.map_err(failed)?;
             let column = placement.parse();
-            crate::host::try_out::saw("pins", &format!("{repository:?}{item}"), column.is_ok());
+            crate::host::try_out::saw(
+                "pins",
+                &format!("{}\n{item}", String::from_utf8_lossy(&repository)),
+                column.is_ok(),
+            );
             if let Ok(column) = column {
                 pins.insert((path(repository), item), column);
             }

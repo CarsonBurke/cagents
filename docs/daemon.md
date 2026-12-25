@@ -712,9 +712,9 @@ the room the databases take, and apart from the data directory. It holds:
 `--back` needs that file complete and every database it lists. It refuses a new
 version that can't open a database or read a row which the installed one can,
 and one that leaves either so that the installed one no longer can. What the
-installed version can't use anyway is no reason, so in doubt `--back` looks at
-a fresh copy of the original. The new version alone refuses only over the
-workspace store, without which nothing starts.
+installed version can't read, open or change anyway is no reason, so in doubt
+`--back` looks at a fresh copy of the original. The new version can't tell, so
+it refuses nothing over what it can't use itself.
 
 Later versions may add fields to the file, which older ones ignore, but never
 change or drop one. A file without `unopened` says that all were opened.

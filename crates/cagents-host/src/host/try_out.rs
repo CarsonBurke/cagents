@@ -175,12 +175,15 @@ impl std::fmt::Display for Outcome {
 /// `error` without what it quotes, which can be what a person saved: a record
 /// that can't be read is refused with the value that was in the way.
 fn unquoted(error: &str) -> String {
-    match (error.find('"'), error.rfind('"')) {
-        (Some(first), Some(last)) if first < last => {
-            format!("{}…{}", &error[..=first], &error[last..])
+    let mut error = error.to_owned();
+    for quote in ['"', '`'] {
+        if let (Some(first), Some(last)) = (error.find(quote), error.rfind(quote))
+            && first < last
+        {
+            error.replace_range(first + 1..last, "…");
         }
-        _ => error.to_owned(),
     }
+    error
 }
 
 /// What the copies in DIR are, once a version has tried them to the end. Until
@@ -276,6 +279,10 @@ thread_local! {
 
 /// Notes, if this thread tries a database, whether a list could `read` row
 /// `id` of `table` or goes on without it.
+///
+/// Another version compares what it saw by these names. So what a list calls
+/// its `table`, and what it makes an `id` of, stays as 0.2.20 has it, or a row
+/// that is lost between the two goes unnoticed.
 pub(super) fn saw(table: &str, id: &str, read: bool) {
     ROWS.with_borrow_mut(|rows| {
         let Some(rows) = rows else { return };
@@ -461,10 +468,11 @@ fn try_out_in(data: &Path, directory: &Path) -> Tried {
             }
             Err(error) => {
                 let refusal = Refusal::of_version("can't open", store, &error, &directory);
-                if refusal.passing || store.is_workspace() {
+                if refusal.passing {
                     return Err(refusal);
                 }
-                // The marker says which, but not why.
+                // Only the installed version can tell whether it does. The
+                // marker says which, but not why.
                 eprintln!("cagentsd: {}", refusal.reason);
                 marker.unopened.insert(store.name.clone());
             }
@@ -494,12 +502,6 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
         }
     }
     check_room(&copies, &stores, &directory, TIMES_BACK)?;
-    let own = TempDir::with_prefix_in("own-", &directory).map_err(unreadable)?;
-    // The databases as this version makes them, and copies for it to change.
-    let (new, changed) = (own.path().join("new"), own.path().join("changed"));
-    for own in [&new, &changed] {
-        secure_file::prepare_private_directory(own).map_err(unreadable)?;
-    }
     let mut layouts = None;
     for store in &stores {
         let copy = copies.join(&store.name);
@@ -526,8 +528,7 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
             Ok(read) => read,
             Err(error) => {
                 let refusal = blamed(error);
-                if refusal.passing || store.is_workspace() || original(&BTreeSet::new())?.is_some()
-                {
+                if refusal.passing || original(&BTreeSet::new())?.is_some() {
                     return Err(refusal);
                 }
                 // Before the update it couldn't either.
@@ -556,32 +557,80 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
                 crate::version()
             )));
         }
-        let (new, changed) = (new.join(&store.name), changed.join(&store.name));
-        (store.read)(&new).map_err(blamed)?;
-        copy_of(&copy, &changed).map_err(|error| {
-            Refusal::passing(format!("A copy of {} can't be made: {error}", store.holds))
-        })?;
-        (store.write)(&changed).map_err(blamed)?;
-        try_deleting(&changed, &new).map_err(blamed)?;
+        if let Err(error) = try_changing(store, &copy, &directory)? {
+            let refusal = blamed(error);
+            // Damage that nobody finds until a write comes across it can stand
+            // in the way there as well.
+            if refusal.passing || changes_original(store, data, &directory)? {
+                return Err(refusal);
+            }
+        }
     }
     Ok(layouts)
 }
 
-/// What this version reads of the original of `store` in `data`, from a copy no
-/// other version had, with the rows of `asked` it finds there. None if it can't
-/// open it.
+/// Whether this version can change the database at `copy` as it does in use,
+/// and delete all of it that it knows. The copy itself stays as it is.
+fn try_changing(
+    store: &Store,
+    copy: &Path,
+    directory: &Path,
+) -> Result<Result<(), String>, Refusal> {
+    let own = TempDir::with_prefix_in("own-", directory).map_err(unreadable)?;
+    // The database as this version makes it, and a copy for it to change.
+    let (new, changed) = (own.path().join("new"), own.path().join("changed"));
+    for own in [&new, &changed] {
+        secure_file::prepare_private_directory(own).map_err(unreadable)?;
+    }
+    let (new, changed) = (new.join(&store.name), changed.join(&store.name));
+    copy_of(copy, &changed).map_err(|error| {
+        Refusal::passing(format!("A copy of {} can't be made: {error}", store.holds))
+    })?;
+    Ok((store.read)(&new)
+        .and_then(|()| (store.write)(&changed))
+        .and_then(|()| try_deleting(&changed, &new)))
+}
+
+/// Whether [`try_changing`] succeeds with the original of `store` in `data`,
+/// opened by no other version before.
+fn changes_original(store: &Store, data: &Path, directory: &Path) -> Result<bool, Refusal> {
+    let (_own, copy) = own_original(store, data, directory)?;
+    let changed = match (store.read)(&copy) {
+        Ok(()) => try_changing(store, &copy, directory)?,
+        unopened => unopened,
+    };
+    match changed.map_err(|error| Refusal::of_version("can't change", store, &error, directory)) {
+        Ok(()) => Ok(true),
+        Err(refusal) if refusal.passing => Err(refusal),
+        Err(_) => Ok(false),
+    }
+}
+
+/// A copy of the original of `store` in `data` that no other version had, for
+/// as long as the directory with it is kept. Where there is none, or a damaged
+/// one, there is no copy either, and a start makes a new one.
+fn own_original(
+    store: &Store,
+    data: &Path,
+    directory: &Path,
+) -> Result<(TempDir, PathBuf), Refusal> {
+    let own = TempDir::with_prefix_in("original-", directory).map_err(unreadable)?;
+    let copies = own.path().join(DATA);
+    secure_file::prepare_private_directory(&copies).map_err(unreadable)?;
+    let copy = copies.join(&store.name);
+    copy_original(store, data, &copy)?;
+    Ok((own, copy))
+}
+
+/// What this version reads of the original of `store` in `data`, with the rows
+/// of `asked` it finds there. None if it can't open it.
 fn read_original(
     store: &Store,
     data: &Path,
     directory: &Path,
     asked: &BTreeSet<Row>,
 ) -> Result<Option<Rows>, Refusal> {
-    let own = TempDir::with_prefix_in("original-", directory).map_err(unreadable)?;
-    let copies = own.path().join(DATA);
-    secure_file::prepare_private_directory(&copies).map_err(unreadable)?;
-    let copy = copies.join(&store.name);
-    // Where there is none, or a damaged one, a start makes a new one.
-    copy_original(store, data, &copy)?;
+    let (_own, copy) = own_original(store, data, directory)?;
     match store.try_reading(&copy, Rows::of(store, asked)) {
         Ok((_, rows)) => Ok(Some(rows)),
         Err(error) => {
@@ -762,9 +811,13 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Copies the original of `store` in `data` to `to`. False if there is none, or
 /// if it is damaged: SQLite can still read much of such a file, so what goes
-/// wrong with it later would seem to be a version's fault.
+/// wrong with it later would seem to be a version's fault. A link counts as
+/// none, since every version refuses to open one.
 fn copy_original(store: &Store, data: &Path, to: &Path) -> Result<bool, Refusal> {
     let original = data.join(&store.name);
+    if original.is_symlink() {
+        return Ok(false);
+    }
     let copied = copy_of(&original, to);
     let damage = match copied {
         Ok(false) => return Ok(false),

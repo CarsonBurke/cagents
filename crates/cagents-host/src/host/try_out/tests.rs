@@ -184,68 +184,68 @@ fn the_service_goes_on_writing_while_it_is_copied() {
 }
 
 #[test]
-fn a_database_only_a_newer_version_can_use_is_a_reason() {
-    let (_root, data, copies) = directories();
-    let registry = data.join(model::FILE_NAME);
-    drop(model::Registry::at(&registry).unwrap());
-    change(&registry, "PRAGMA user_version = 9999");
+fn a_store_that_neither_version_opens_is_no_reason() {
+    for name in [model::FILE_NAME, candidates::FILE_NAME] {
+        let (_root, data, copies) = saved();
+        change(&data.join(name), "PRAGMA user_version = 9999");
 
-    let refused = try_out_in(&data, &copies).unwrap_err();
+        try_out_in(&data, &copies).unwrap();
 
-    let reason = format!(
-        "cagents {} can't open your projects and agents: ",
-        crate::version()
-    );
-    assert!(refused.reason.starts_with(&reason), "{}", refused.reason);
-    assert!(!refused.passing);
+        let marker = Marker::read(&copies).unwrap();
+        assert!(marker.stores.contains(&PathBuf::from(name)));
+        assert_eq!(marker.unopened, BTreeSet::from([PathBuf::from(name)]));
+        try_back_in(&data, &copies).unwrap();
+
+        // The newer version may well open it.
+        mark(&copies, |marker| marker.unopened.clear());
+        try_back_in(&data, &copies).unwrap();
+    }
 }
 
+/// Every version refuses to follow it, so none can be tried on what it names.
 #[test]
-fn a_store_beside_it_that_neither_version_opens_is_no_reason() {
-    let (_root, data, copies) = directories();
+fn a_store_that_is_a_link_is_no_reason() {
+    let (root, data, copies) = saved();
     let candidates = data.join(candidates::FILE_NAME);
-    candidates::try_out(&candidates).unwrap();
-    change(&candidates, "PRAGMA user_version = 9999");
+    let elsewhere = root.path().join("elsewhere.sqlite3");
+    fs::rename(&candidates, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &candidates).unwrap();
+    assert!(candidates::try_out(&candidates).is_err());
 
     try_out_in(&data, &copies).unwrap();
 
-    let marker = Marker::read(&copies).unwrap();
-    let candidates = PathBuf::from(candidates::FILE_NAME);
-    assert_eq!(marker.stores, [candidates.clone()]);
-    assert_eq!(marker.unopened, BTreeSet::from([candidates]));
-    try_back_in(&data, &copies).unwrap();
-
-    // The newer version may well open it.
-    mark(&copies, |marker| marker.unopened.clear());
+    assert!(!copy_in(&copies, candidates::FILE_NAME).exists());
     try_back_in(&data, &copies).unwrap();
 }
 
 #[test]
-fn a_store_beside_it_that_only_the_installed_version_opens_is_a_reason() {
-    let (_root, data, copies) = tried();
-    mark(&copies, |marker| {
-        marker.unopened.insert(candidates::FILE_NAME.into());
-    });
-    let refused = try_back_in(&data, &copies).unwrap_err();
-    assert_eq!(
-        refused.reason,
-        format!(
-            "cagents {NEWER} can't open candidates, which cagents {} can.",
-            crate::version()
-        )
-    );
-    assert!(!refused.passing);
+fn a_store_that_only_the_installed_version_opens_is_a_reason() {
+    for (name, holds) in [
+        (candidates::FILE_NAME, "candidates"),
+        (model::FILE_NAME, "your projects and agents"),
+    ] {
+        let (_root, data, copies) = tried();
+        mark(&copies, |marker| {
+            marker.unopened.insert(name.into());
+        });
+        let refused = try_back_in(&data, &copies).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            format!(
+                "cagents {NEWER} can't open {holds}, which cagents {} can.",
+                crate::version()
+            )
+        );
+        assert!(!refused.passing);
 
-    // One that the newer version opens, but leaves in a layout of its own.
-    mark(&copies, |marker| marker.unopened.clear());
-    change(
-        &copy_in(&copies, candidates::FILE_NAME),
-        "PRAGMA user_version = 9999",
-    );
-    let refused = try_back_in(&data, &copies).unwrap_err();
-    let reason = format!("cagents {} can't go on with candidates: ", crate::version());
-    assert!(refused.reason.starts_with(&reason), "{}", refused.reason);
-    assert!(!refused.passing);
+        // One that the newer version opens, but leaves in a layout of its own.
+        mark(&copies, |marker| marker.unopened.clear());
+        change(&copy_in(&copies, name), "PRAGMA user_version = 9999");
+        let refused = try_back_in(&data, &copies).unwrap_err();
+        let reason = format!("cagents {} can't go on with {holds}: ", crate::version());
+        assert!(refused.reason.starts_with(&reason), "{}", refused.reason);
+        assert!(!refused.passing);
+    }
 }
 
 #[test]
@@ -646,6 +646,15 @@ fn what_stands_in_the_way_of_a_write_is_a_reason() {
         );
     }
     try_back_in(&data, &copies).unwrap();
+
+    // What was in the way before the update isn't the newer version's doing.
+    for database in [
+        data.join(schedules::FILE_NAME),
+        copy_in(&copies, schedules::FILE_NAME),
+    ] {
+        change(&database, &trigger("DELETE"));
+    }
+    try_back_in(&data, &copies).unwrap();
 }
 
 #[test]
@@ -654,6 +663,10 @@ fn a_reason_leaves_out_what_an_error_quotes() {
     assert_eq!(
         unquoted(&error),
         "invalid type: string \"…\", expected a map"
+    );
+    assert_eq!(
+        unquoted(&format!("invalid row: unknown kind `{SECRET}`")),
+        "invalid row: unknown kind `…`"
     );
     assert_eq!(unquoted("database is locked"), "database is locked");
 }
