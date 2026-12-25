@@ -709,6 +709,8 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
 pub(super) struct SourceControlMutation {
     pub(super) id: uuid::Uuid,
     pub(super) kind: MutationKind,
+    /// The operation the worktree was in the middle of as this began.
+    pub(super) during: Option<crate::repository::OperationKind>,
     pub(super) commit_revision: Option<u64>,
     pub(super) cancellation: CancellationToken,
     pub(super) wait: sidebar::MutationWait,

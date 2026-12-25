@@ -2785,7 +2785,7 @@ fn stashes_view<'a>(
                 .width(Length::Fill)
                 .into(),
                 command(
-                    0,
+                    STASH_RESTORE,
                     panel_icon_action(
                         Icon::Undo,
                         format!("Restore {}", stash.message),
@@ -2800,7 +2800,7 @@ fn stashes_view<'a>(
                     ),
                 ),
                 command(
-                    1,
+                    STASH_DELETE,
                     panel_icon_action(
                         Icon::Delete,
                         format!("Delete {}…", stash.message),
@@ -3486,6 +3486,10 @@ fn passing_step<'a>(
     )
 }
 
+/// The controls of a stash's row.
+const STASH_RESTORE: u8 = 0;
+const STASH_DELETE: u8 = 1;
+
 /// Names a stash's Restore, the first control of its row. The scope is the
 /// stashes' own, so that no file's row hands the keyboard to one.
 fn stash_mark(key: &ActiveWorktreeKey, stash: &Stash) -> RowMark {
@@ -3496,14 +3500,15 @@ fn stash_mark(key: &ActiveWorktreeKey, stash: &Stash) -> RowMark {
         group: list,
         kind: RowKind::Item,
         key: mark_hash(stash.oid.as_str()),
-        control: 0,
+        control: STASH_RESTORE,
     }
 }
 
 /// Marks `button`, control `control` of the stash `at` in `stashes`, so that
 /// the keyboard stays with that stash as others come and go. Once it has gone,
-/// the keyboard goes on to the same button of the next one, or the one before
-/// it, and from the last to the files.
+/// Delete hands on to the next one's, or to that of the one before it, and from
+/// the last to the files. Restore goes to the files it brought back at once,
+/// where the same key pressed again restores no other stash over them.
 fn passing_to_stashes<'a>(
     key: &ActiveWorktreeKey,
     stashes: &[RowMark],
@@ -3512,20 +3517,22 @@ fn passing_to_stashes<'a>(
     button: Element<'a, SidebarAction>,
 ) -> Element<'a, SidebarAction> {
     let own = stashes[at].control(control);
-    let next = stashes.get(at + 1);
-    let before = at.checked_sub(1).map(|before| &stashes[before]);
+    let mut wanted = vec![own];
+    if control == STASH_DELETE {
+        let next = stashes.get(at + 1);
+        let before = at.checked_sub(1).map(|before| &stashes[before]);
+        wanted.extend(
+            next.into_iter()
+                .chain(before)
+                .map(|mark| mark.control(control)),
+        );
+    }
     passing_control(
         marked_control(button, own),
         Passing {
             about: mark_hash((own.key, control)),
             scope: mark_hash(key),
-            wanted: std::iter::once(own)
-                .chain(
-                    next.into_iter()
-                        .chain(before)
-                        .map(|mark| mark.control(control)),
-                )
-                .collect(),
+            wanted,
         },
     )
 }
@@ -5363,8 +5370,8 @@ pub fn git_confirmation_dialog<'a>(
             (
                 format!("Abort the {noun} in {worktree}?"),
                 format!(
-                    "{worktree} returns to where it was before the {noun} began. \
-                     Conflicts you resolved and changes you staged for it are lost."
+                    "The {noun} ends unfinished. Conflicts you resolved and changes \
+                     you staged for it can be lost."
                 ),
                 "There is no undo for this.",
                 "Abort",

@@ -877,11 +877,19 @@ impl Cagents {
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
+                let handed_on = crate::interaction::take_keyboard_handed_on();
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
-                        iced::widget::operation::focus(pending.initial_focus())
-                            .map(cosmic::Action::App)
+                        // From the Delete of a stash that went, the keyboard
+                        // goes on to the next one's.
+                        let focus = match pending {
+                            sidebar::GitConfirmation::DropStash { .. } if handed_on => {
+                                sidebar::git_confirmation_cancel_id()
+                            }
+                            _ => pending.initial_focus(),
+                        };
+                        iced::widget::operation::focus(focus).map(cosmic::Action::App)
                     })
             }
             SidebarAction::RequestDiscard { .. } => {

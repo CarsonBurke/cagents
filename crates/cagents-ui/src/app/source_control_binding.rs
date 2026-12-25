@@ -903,11 +903,16 @@ impl Cagents {
             return None;
         }
         let id = uuid::Uuid::new_v4();
+        let during = self
+            .source_control_model(key)
+            .and_then(|source| source.operation.as_ref())
+            .map(|operation| operation.kind);
         self.source_control_mutations.insert(
             key.canonical_path.clone(),
             SourceControlMutation {
                 id,
                 kind,
+                during,
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,

@@ -15220,11 +15220,6 @@ fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
             "Deleted the stash",
         ),
         (
-            MutationKind::Abort,
-            MutationOperation::Abort(None),
-            "Aborted, and your files are as they were before",
-        ),
-        (
             MutationKind::Continue,
             MutationOperation::Continue(None),
             "Continued past that step",
@@ -15245,6 +15240,64 @@ fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
     }
 }
 
+/// Git keeps the commits of the steps already done, and is out of the
+/// operation by the time it is said, so the notice names that and no more.
+#[test]
+fn aborting_says_which_operation_ended() {
+    use crate::repository::{InProgressOperation, OperationKind};
+    for (kind, said) in [
+        (OperationKind::Merge, "Aborted the merge"),
+        (OperationKind::Rebase, "Aborted the rebase"),
+        (OperationKind::CherryPick, "Aborted the cherry-pick"),
+        (OperationKind::Revert, "Aborted the revert"),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let key = install_panel(&mut app);
+        app.active_workspace = Some(key.canonical_path.clone());
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.operation = Some(InProgressOperation {
+            kind,
+            pending_commit: false,
+            sequence: true,
+            subject: None,
+            progress: None,
+            message: None,
+        });
+        let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+        app.sidebar_model.source_control.as_mut().unwrap().operation = None;
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(notice(&app), Some(said));
+    }
+}
+
+/// The keyboard goes on from the Delete of a stash that went to the next
+/// one's, where the same key pressed again only asks. Someone who went there
+/// themselves is asked as ever.
+#[test]
+fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let request = Message::Sidebar(SidebarAction::RequestDropStash {
+        key,
+        stash: crate::repository::Stash {
+            oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            branch: None,
+            message: "notes.md".into(),
+            unix_seconds: 0,
+        },
+    });
+    crate::interaction::note_keyboard_handed_on();
+    for expected in [
+        sidebar::git_confirmation_cancel_id(),
+        sidebar::git_confirmation_confirm_id(),
+    ] {
+        let opened = app.update(request.clone());
+        assert_eq!(task_focuses(opened, &expected), (true, false));
+        drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+    }
+}
+
 /// "Amend last commit" goes as the commit box comes, so the keyboard goes to
 /// the message. The box's own checkbox stays and keeps it.
 #[test]
@@ -15262,6 +15315,22 @@ fn amending_the_last_commit_by_keyboard_goes_on_to_its_message() {
     assert!(task_focuses_unheld(amend(&mut app, true), &message));
     assert!(!task_focuses_unheld(amend(&mut app, false), &message));
     assert_eq!(task_focuses(amend(&mut app, true), &message), (false, true));
+
+    // Asked in a pane's own panel, it goes to the message there.
+    let card = CardId::new();
+    let own = sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+    assert_ne!(own, message);
+    let asked = || {
+        Message::InspectorSidebar(
+            card,
+            SidebarAction::AmendChanged {
+                key: key.clone(),
+                amend: true,
+            },
+        )
+    };
+    assert!(task_focuses_unheld(app.update(asked()), &own));
+    assert!(!task_focuses_unheld(app.update(asked()), &message));
 }
 
 /// Both write the worktree's files, and an undo changes the rows a click

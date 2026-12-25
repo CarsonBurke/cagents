@@ -106,6 +106,59 @@ fn notes_input_keeps_the_last_press_wherever_it_lands() {
     );
 }
 
+/// A press where the keyboard was handed on may be meant for the control that
+/// went. Once the reader moves or takes the pointer, they are where they chose.
+#[test]
+fn the_keyboard_is_handed_on_until_the_reader_moves() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse};
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        super::notes_input(cosmic::iced::widget::Space::new().width(40).height(40)),
+        Size::new(200.0, 200.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let key = |key: Key| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    for (event, handed_on) in [
+        (key(Key::Named(Named::Enter)), true),
+        (key(Key::Character(" ".into())), true),
+        (key(Key::Named(Named::Shift)), true),
+        (key(Key::Named(Named::Tab)), false),
+        (key(Key::Named(Named::ArrowDown)), false),
+        (
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            false,
+        ),
+    ] {
+        super::note_keyboard_handed_on();
+        let _ = ui.update(
+            std::slice::from_ref(&event),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::<()>::new(),
+        );
+        assert_eq!(super::take_keyboard_handed_on(), handed_on, "{event:?}");
+        assert!(!super::take_keyboard_handed_on(), "answered once");
+    }
+}
+
 /// After a popover closed with the pointer, Tab moves on from its opener
 /// as from focus there, without the opener being focused and ringed.
 /// Shift+Tab goes back from it, either end wraps, and only the next

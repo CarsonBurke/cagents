@@ -489,12 +489,19 @@ impl Cagents {
             MutationKind::Stash => Some("Stashed your changes"),
             MutationKind::RestoreStash => Some("Restored the stash"),
             MutationKind::DropStash => Some("Deleted the stash"),
-            MutationKind::Abort => Some("Aborted, and your files are as they were before"),
             // Git may have stopped again at a later step.
             MutationKind::Continue => Some("Continued past that step"),
             MutationKind::Skip => Some("Skipped that step"),
             _ => None,
         };
+        // Git may keep the commits of the steps already done, so this says no
+        // more than that.
+        let aborted = (kind == MutationKind::Abort && report.is_none()).then(|| {
+            mutation.during.map_or_else(
+                || "Aborted".to_owned(),
+                |operation| format!("Aborted the {}", operation.noun()),
+            )
+        });
         // Of several clicked in turn, the last.
         let indexed = match mutation.kind {
             _ if report.is_some() || mutation.queue.questioned => None,
@@ -599,7 +606,7 @@ impl Cagents {
         }
         if let Some(notice) = outran_cancel {
             self.status = Some(TransientNotice::warning(Raised::Asked, notice));
-        } else if let Some(done) = done {
+        } else if let Some(done) = aborted.or_else(|| done.map(str::to_owned)) {
             self.status = Some(TransientNotice::success(Raised::Asked, done));
         } else if let Some(indexed) = indexed {
             self.status = Some(

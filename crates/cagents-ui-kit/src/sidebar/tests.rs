@@ -7785,59 +7785,83 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
 }
 
+/// Its files are what someone who restored a stash wants next, and the same
+/// key pressed again must not restore another over them. Someone who deletes
+/// one may well go on to the next.
 #[test]
-fn a_stash_that_goes_leaves_the_keyboard_on_the_same_button_of_the_next() {
+fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     let stash = |seed: u8| Stash {
         oid: oid_of(seed),
         branch: Some("main".into()),
         message: format!("stash {seed}"),
         unix_seconds: 0,
     };
+    let button = |command, seed: u8| {
+        let suffix = format!("{}.{}", main_key().worktree_id, oid_of(seed).as_str());
+        PanelScope::Standalone.entity(command, suffix)
+    };
+    let restore = |seed| button("panel.stash.restore", seed);
+    let delete = |seed| button("panel.stash.delete", seed);
+    let list = |panel: &mut PanelKeys, seeds: &[u8]| {
+        panel.state.apply(&SidebarAction::StashesRead {
+            key: main_key(),
+            stashes: Some(seeds.iter().map(|seed| stash(*seed)).collect()),
+        });
+    };
     let idle = changed_files(&[], &["a.rs"]);
     let clean = changed_files(&[], &[]);
-    for (command, kind) in [
-        ("panel.stash.restore", MutationKind::RestoreStash),
-        ("panel.stash.delete", MutationKind::DropStash),
+    for (control, kind) in [
+        (restore(2), MutationKind::RestoreStash),
+        (delete(2), MutationKind::DropStash),
     ] {
-        let button = |seed: u8| {
-            let suffix = format!("{}.{}", main_key().worktree_id, oid_of(seed).as_str());
-            PanelScope::Standalone.entity(command, suffix)
-        };
-        let list = |panel: &mut PanelKeys, seeds: &[u8]| {
-            panel.state.apply(&SidebarAction::StashesRead {
-                key: main_key(),
-                stashes: Some(seeds.iter().map(|seed| stash(*seed)).collect()),
-            });
-        };
         let mut panel = PanelKeys::new();
         list(&mut panel, &[1, 2, 3]);
-        panel.focus_control(&idle, &button(2));
-
+        panel.focus_control(&idle, &control);
         // One made meanwhile takes the first place, and Git's work none.
         list(&mut panel, &[4, 1, 2, 3]);
-        assert_eq!(panel.focused_id(&idle), Some(button(2)));
+        assert_eq!(panel.focused_id(&idle).as_ref(), Some(&control));
         let mut source = idle.clone();
         source.set_mutation(Some(kind));
-        assert_eq!(panel.focused_id(&source), Some(button(2)));
+        assert_eq!(panel.focused_id(&source).as_ref(), Some(&control));
+        assert!(!crate::interaction::take_keyboard_handed_on());
 
         list(&mut panel, &[4, 1, 3]);
-        assert_eq!(panel.focused_id(&idle), Some(button(3)));
-        list(&mut panel, &[4, 1]);
-        assert_eq!(panel.focused_id(&idle), Some(button(1)));
-        list(&mut panel, &[]);
-        panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+        if kind == MutationKind::RestoreStash {
+            panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+        } else {
+            assert_eq!(panel.focused_id(&idle), Some(delete(3)));
+            assert!(crate::interaction::take_keyboard_handed_on());
+            list(&mut panel, &[4, 1]);
+            assert_eq!(panel.focused_id(&idle), Some(delete(1)));
+            list(&mut panel, &[]);
+            panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+        }
+        let _ = crate::interaction::take_keyboard_handed_on();
 
         // With no file listed, the open view's tab stands in.
         let mut panel = PanelKeys::new();
-        list(&mut panel, &[1]);
-        panel.focus_control(&clean, &button(1));
+        list(&mut panel, &[2]);
+        panel.focus_control(&clean, &control);
         list(&mut panel, &[]);
         assert_eq!(
             panel.focused_id(&clean).as_ref(),
             Some(clean.chrome.changes_tab_id(ChangesTab::Changes)),
-            "{command}"
+            "{kind:?}"
         );
+        assert!(!crate::interaction::take_keyboard_handed_on());
     }
+
+    // Nor does it go to another stash the keyboard was on before.
+    let mut panel = PanelKeys::new();
+    list(&mut panel, &[1, 2]);
+    panel.focus_control(&idle, &delete(1));
+    panel.focus_control(
+        &idle,
+        &PanelScope::Standalone.entity("panel.commit.amend", main_key().worktree_id),
+    );
+    panel.focus_control(&idle, &restore(2));
+    list(&mut panel, &[1]);
+    panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
 }
 
 /// Continue takes Skip's place in the banner, where the same key pressed
