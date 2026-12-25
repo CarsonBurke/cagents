@@ -5730,19 +5730,20 @@ impl RepositoryRuntime {
         }
     }
 
-    /// That the file on disk is newer than the text [`Self::closing_save`]
-    /// writes over it, unless [`Self::save_error`] says so already.
+    /// That the file on disk is another version than the text
+    /// [`Self::closing_save`] writes over it, mostly a newer one, unless
+    /// [`Self::save_error`] says so already.
     pub fn newer_on_disk(&self) -> Option<&'static str> {
-        match &self.document {
-            DocumentState::Editable(document)
-                if self.save_replaces_disk()
-                    && document.disk_version.is_some()
-                    && !document.save_was_refused_for_newer() =>
-            {
-                Some(NEWER_ON_DISK)
-            }
-            _ => None,
-        }
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let version = document.disk_version.as_ref()?;
+        (self.save_replaces_disk() && !document.save_was_refused_for_newer()).then_some(
+            match version.origin {
+                DiskVersionOrigin::Recovered => OTHER_ON_DISK,
+                DiskVersionOrigin::Changed | DiskVersionOrigin::Undone => NEWER_ON_DISK,
+            },
+        )
     }
 }
 
