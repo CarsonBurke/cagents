@@ -8182,7 +8182,7 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(
         unavailable.reason,
         format!(
-            "{} isn't there. If it's on another drive, connect the drive, then try again.",
+            "{} isn't there. If you moved or renamed it, move it back. If it's on another drive, connect the drive, then try again.",
             repository.display()
         )
     );

@@ -65,6 +65,11 @@ are listed there too, if there are any.
   remove and reopen the project to enable Git features; existing open folder
   projects keep their identity and channels. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
+- If you move or rename a project's folder, or its drive isn't connected, the
+  project stays in the list and says that the folder isn't there. Move the folder
+  back or connect the drive, and the project returns with its channels.
+  **Try again** reads it at once. Opening the folder at its new place adds it as
+  another project, without those channels, and **Remove** deletes them.
 
 ### Trust a project in chats
 

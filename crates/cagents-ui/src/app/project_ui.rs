@@ -2855,17 +2855,43 @@ impl Cagents {
         iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App)
     }
 
+    /// How many channels the person loses with the project. The removal deletes
+    /// an automation's internal channel too, but the person never sees it, so
+    /// it isn't counted.
+    fn removal_channel_count(&self, removal: &ProjectRemoval) -> usize {
+        let internal = self.internal_channels();
+        removal
+            .channels
+            .iter()
+            .filter(|id| !internal.contains(id))
+            .count()
+            + removal.local_channels.len()
+    }
+
     /// What removing the project leaves where it is.
     fn project_removal_kept(&self, removal: &ProjectRemoval) -> String {
         // A project that could not be read may have no folder left to
         // keep, so its dialog says why it could not be read and promises
         // only that removing it touches nothing on disk.
         match self.project_removal_read_failure(removal) {
-            Some(reason) => format!(
-                "Couldn’t read this project. {} Any project files stay {}.",
-                crate::ui_controls::sentence(reason),
-                files_stay()
-            ),
+            Some(reason) => {
+                let kept = format!(
+                    "Couldn’t read this project. {} Any project files stay {}.",
+                    crate::ui_controls::sentence(reason),
+                    files_stay()
+                );
+                // Someone who moved the folder may mean to remove the project
+                // and open it at its new place, which starts without channels.
+                match self.removal_channel_count(removal) {
+                    0 => kept,
+                    1 => format!(
+                        "{kept} Opening the folder again won’t bring back the project’s channel."
+                    ),
+                    _ => format!(
+                        "{kept} Opening the folder again won’t bring back the project’s channels."
+                    ),
+                }
+            }
             None => match removal.kind {
                 ProjectKind::Folder => {
                     format!("The folder and its files stay {}.", files_stay())
@@ -3273,15 +3299,6 @@ impl Cagents {
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
-            // The removal deletes an automation's internal channel too, but
-            // the person never sees it, so it isn't counted.
-            let internal = self.internal_channels();
-            let count = removal
-                .channels
-                .iter()
-                .filter(|id| !internal.contains(id))
-                .count()
-                + removal.local_channels.len();
             let mut rows = vec![
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
@@ -3296,7 +3313,7 @@ impl Cagents {
                         .display()
                         .to_string(),
                 ),
-                super::notice_body(removal_note(1, count)),
+                super::notice_body(removal_note(1, self.removal_channel_count(removal))),
                 super::notice_detail(self.project_removal_kept(removal)),
             ];
             if let Some(reason) = workspace_hold {
