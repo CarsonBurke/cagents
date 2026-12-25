@@ -1208,14 +1208,22 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
 /// when the limit's summary names that model, as "Claude Opus limit reached"
 /// names the Opus weekly window. An account-wide window bears on an unnamed
 /// limit or one naming its own window kind, so a spent session window does not
-/// date a weekly limit refusal.
+/// date a weekly limit refusal. A pool window without a separate model scope
+/// (Antigravity's `WindowKind::Scoped` pools, already narrowed to the model's
+/// pool) bears on either kind.
 fn bears_on(summary: &str, kind: crate::account::WindowKind, scope: Option<&str>) -> bool {
     if let Some(scope) = scope {
         return summary.to_lowercase().contains(&scope.to_lowercase());
     }
     match crate::chat::failure::named_limit(summary) {
-        Some("session") => kind == crate::account::WindowKind::Session,
-        Some("weekly") => kind == crate::account::WindowKind::Weekly,
+        Some("session") => matches!(
+            kind,
+            crate::account::WindowKind::Session | crate::account::WindowKind::Scoped
+        ),
+        Some("weekly") => matches!(
+            kind,
+            crate::account::WindowKind::Weekly | crate::account::WindowKind::Scoped
+        ),
         _ => true,
     }
 }

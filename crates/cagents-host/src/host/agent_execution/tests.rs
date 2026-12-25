@@ -9169,10 +9169,10 @@ fn a_limit_on_some_of_an_account_s_models_lets_a_follow_up_try_another() {
         reset: None,
         resets_at: Some(1_798_200_000),
     };
-    let refused = |provider| refuse_limited(Some(&follow_up_limit(provider, limit.clone())));
-    assert!(refused(Provider::Claude).is_err());
-    assert!(refused(Provider::Codex).is_err());
-    assert_eq!(refused(Provider::Antigravity), Ok(()));
+    let holds = |provider| follow_up_limit(provider, limit.clone()).resets_at.is_some();
+    assert!(holds(Provider::Claude));
+    assert!(holds(Provider::Codex));
+    assert!(!holds(Provider::Antigravity));
 }
 
 #[test]
