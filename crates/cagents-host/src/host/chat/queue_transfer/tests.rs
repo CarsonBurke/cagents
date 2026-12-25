@@ -611,6 +611,41 @@ fn an_executions_receipt_is_replaced_when_its_chat_is_described_anew() {
     }
 }
 
+/// A resumed Codex chat keeps its conversation, though little else of how it
+/// was described when it crashed.
+#[test]
+fn a_crashed_codex_chats_receipt_is_found_once_it_runs_again() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut crashed = archived_source();
+    crashed.launch.provider = crate::agent::Provider::Codex;
+    crashed.launch.session_id = Some("thread".into());
+    let mut resumed = crashed.clone();
+    resumed.launch.recipe.arguments.push("resumed".into());
+    resumed.proof.as_mut().unwrap().host_incarnation = "a later daemon".into();
+    let execution = Uuid::new_v4();
+    let archive = Archive::new(root.path(), "b".into());
+    archive
+        .retain(crashed.clone(), crashed, execution, [1; 32], b"held")
+        .unwrap();
+
+    let restarted = Archive::new(root.path(), "b".into());
+    assert_eq!(
+        restarted.prior_execution(&resumed, &resumed, Uuid::new_v4()),
+        Some(execution)
+    );
+    let mut other = resumed.clone();
+    other.launch.session_id = Some("another thread".into());
+    assert_eq!(
+        restarted.prior_execution(&other, &other, Uuid::new_v4()),
+        None
+    );
+    restarted.commit(&resumed, None, [1; 32]).unwrap();
+    assert_eq!(
+        restarted.read(&resumed, Some(execution)).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+}
+
 #[test]
 fn archive_v1_receipt_golden_bytes() {
     use crate::digest::hex;

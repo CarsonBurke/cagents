@@ -822,6 +822,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn codex_agent(
         host: &SharedHost,
+        request: Submit,
+        root: &std::path::Path,
+    ) -> (crate::model::AgentId, chat::Session, Handle) {
+        codex_agent_of(host, &Authority::default(), request, root)
+    }
+
+    /// The same, started by whoever `owner` stands for.
+    #[cfg(target_os = "linux")]
+    fn codex_agent_of(
+        host: &SharedHost,
+        owner: &Authority,
         mut request: Submit,
         root: &std::path::Path,
     ) -> (crate::model::AgentId, chat::Session, Handle) {
@@ -861,7 +872,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             unreachable!();
         };
         spec.provider = Provider::Codex;
-        let accepted = agent_execution::submit(host, &Authority::default(), request).unwrap();
+        let accepted = agent_execution::submit(host, owner, request).unwrap();
         let run = settled(host, accepted.run.id);
         assert_eq!(
             run.state,
@@ -1024,14 +1035,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         );
     }
 
-    /// Queues a message behind a turn that is still going when Codex crashes.
+    /// Queues `texts` behind a turn that is still going when Codex crashes.
     #[cfg(target_os = "linux")]
-    fn queue_message(handle: &Handle, root: &std::path::Path) {
+    fn queue_messages(handle: &Handle, root: &std::path::Path, texts: &[&str]) {
         std::fs::write(root.join("home/.codex/fixture-turn-pause"), "60").unwrap();
-        for (text, mode) in [
-            ("Fix the test", chat::PromptMode::Send),
-            ("Then update the docs", chat::PromptMode::Queue),
-        ] {
+        let queued = texts.iter().map(|text| (*text, chat::PromptMode::Queue));
+        for (text, mode) in std::iter::once(("Fix the test", chat::PromptMode::Send)).chain(queued)
+        {
             handle
                 .command(chat::Command::Prompt {
                     text: text.into(),
@@ -1044,9 +1054,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             || {
                 handle
                     .snapshot(None)
-                    .is_some_and(|snapshot| snapshot.queued_messages.len() == 1)
+                    .is_some_and(|snapshot| snapshot.queued_messages.len() == texts.len())
             },
-            "the message was not queued",
+            "the messages were not queued",
         );
     }
 
@@ -1065,7 +1075,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let root = path.parent().unwrap();
         std::fs::write(root.join("home/.codex/fixture-queue.json"), "[]").unwrap();
         let (_, source, handle) = codex_agent(&host, request, root);
-        queue_message(&handle, root);
+        queue_messages(&handle, root, &["Then update the docs"]);
         // An account move still owes the conversation another mode.
         {
             let registry = agent_execution::registry(&host).unwrap();
@@ -1158,8 +1168,8 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         std::fs::write(&queue, "[]").unwrap();
         let (agent, source, handle) = codex_agent(&host, request, root);
         let current = || host.lock().unwrap().chats[&source.id].current_session();
-        queue_message(&handle, root);
-        crash_codex(&host, &source, &handle, &CrashResume::Queued);
+        queue_messages(&handle, root, &["Then update the docs"]);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(1));
 
         // A message to the agent gives the queued one to nobody.
         let prompt = agent_execution::submit(
@@ -1175,6 +1185,11 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         .unwrap();
         let refused = settled(&host, prompt.run.id);
         assert_eq!(refused.state, State::Failed, "{refused:?}");
+        let way_on = format!(
+            "Resuming puts them back in the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            source.id
+        );
+        assert!(format!("{refused:?}").contains(&way_on), "{refused:?}");
         assert!(
             std::fs::read_to_string(&queue)
                 .unwrap()
@@ -1196,6 +1211,125 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert!(snapshot.queued_messages.is_empty());
         assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
         assert!(!home.join("fixture-queue-ran.json").exists());
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// `cagents resume` shows nobody the queued messages, so they are saved for
+    /// the next window that does before Codex loses them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft() {
+        use crate::agent_execution::{Operation, Reply};
+        use crate::host::chat::{CrashResume, queue_transfer::Archive};
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let queue = home.join("fixture-queue.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&queue, "[]").unwrap();
+        // What an agent that asks for approval gives its Codex agents.
+        std::fs::write(
+            home.join("fixture-permissions.json"),
+            r#"{"approvalPolicy":"untrusted","sandbox":{"type":"workspaceWrite","writableRoots":[],
+                "networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}"#,
+        )
+        .unwrap();
+        let mut starts = request.clone();
+        starts.idempotency_key = "its owner".into();
+        let Destination::New(spec) = &mut starts.destination else {
+            unreachable!();
+        };
+        spec.permission_mode = Some("default".into());
+        let owner = agent_execution::submit(&host, &Authority::default(), starts).unwrap();
+        assert_eq!(settled(&host, owner.run.id).state, State::Succeeded);
+        let owner = agent_execution::tests::agent_authority(&host, owner.agent.id);
+        let (_, source, handle) = codex_agent_of(&host, &owner, request, root);
+        let texts = ["Then update the docs", "Then open a pull request"];
+        queue_messages(&handle, root, &texts);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(2));
+        let kept = std::fs::read_to_string(&queue).unwrap();
+        let resume = || {
+            let operation = Operation::Resume(source.id.to_string());
+            match agent_execution::process(&host, owner.clone(), operation) {
+                Ok(Reply::Resumed(resumed)) => Ok(resumed),
+                Ok(reply) => panic!("{reply:?}"),
+                Err(refused) => Err(refused),
+            }
+        };
+
+        // This daemon has nowhere to save them yet.
+        let unsaved = resume().unwrap_err();
+        assert!(unsaved.contains("they stay queued"), "{unsaved}");
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), kept);
+        assert_eq!(
+            std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap(),
+            ""
+        );
+
+        let runtime = root.join("receipts");
+        std::fs::create_dir(&runtime).unwrap();
+        let install = |runtime: &std::path::Path| {
+            let state = host.lock().unwrap();
+            let boot = state.proof().boot_id.clone();
+            state
+                .exited_queue_archive
+                .replace(Arc::new(Archive::new(runtime, boot)));
+        };
+        install(&runtime);
+        let resumed = resume().unwrap();
+        assert!(!resumed.already_running);
+        assert_eq!(
+            resumed.note.as_deref(),
+            Some("The 2 messages still queued went back to the chat's draft, unsent.")
+        );
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
+        assert!(!home.join("fixture-queue-ran.json").exists());
+
+        // The next window to show the chat hears of them, also from a daemon
+        // that has started since.
+        let (current, resident) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            assert!(!record.handle().is_completed());
+            (record.current_session(), record.execution_instance())
+        };
+        for _ in 0..2 {
+            let ended = host
+                .exited_queue_archive()
+                .prior_execution(&current, &current, resident)
+                .expect("nothing says that messages were kept");
+            let ServerResponse::ChatExitedQueue {
+                queued: Some(page), ..
+            } = crate::host::chat::process(
+                &host,
+                17,
+                ClientRequest::ChatReadExitedQueue {
+                    source: current.clone(),
+                    execution: Some(ended),
+                },
+            )
+            .unwrap()
+            else {
+                panic!("the queued messages were not kept");
+            };
+            let kept: chat::ExitedQueue = postcard::from_bytes(&page.bytes).unwrap();
+            assert_eq!(
+                kept.messages
+                    .iter()
+                    .map(|message| message.text.as_str())
+                    .collect::<Vec<_>>(),
+                texts
+            );
+            install(&runtime);
+        }
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);

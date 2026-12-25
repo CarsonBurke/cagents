@@ -5883,7 +5883,7 @@ fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
 }
 
 /// The live session an agent runs in, with the authority it was issued.
-fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
+pub(in crate::host) fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
     let session = registry.agent(agent).unwrap().session.unwrap();

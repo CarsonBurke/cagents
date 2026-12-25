@@ -155,10 +155,10 @@ pub(in crate::host) enum CrashResume {
     /// turn since. A message doesn't start it once more; pressing Resume chat
     /// or running `cagents resume` does, whoever runs it.
     Repeated,
-    /// Messages were still queued with it. A window that shows the chat has
-    /// them, and gives them back to the person once it runs again. Nothing
-    /// else could, so nothing else starts it.
-    Queued,
+    /// This many messages were still queued with it, and would go back to the
+    /// chat's draft. A message doesn't cause that; pressing Resume chat or
+    /// running `cagents resume` does, whoever runs it.
+    Queued(usize),
     /// It can't, for good. Says what to do instead.
     Refused(String),
 }
@@ -169,12 +169,12 @@ pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Opti
         return refusal(&state, source).map(CrashResume::Refused);
     };
     if source.launch.provider == Provider::Codex
-        && state
-            .chats
-            .get(&source.id)
-            .is_some_and(|record| !record.handle().stopped_queue().is_empty())
+        && let Some(record) = state.chats.get(&source.id)
     {
-        return Some(CrashResume::Queued);
+        let queued = record.handle().stopped_queue().len();
+        if queued > 0 {
+            return Some(CrashResume::Queued(queued));
+        }
     }
     match resume.basis {
         ResumeBasis::Crashed { repeated: true, .. } => Some(CrashResume::Repeated),

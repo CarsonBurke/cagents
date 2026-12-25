@@ -495,7 +495,8 @@ pub(super) fn resume(
         if retry_refused_initial_prompt(host, &registry, authority, &origin, resumed.session)
             .is_err()
         {
-            resumed.note = Some(
+            add_note(
+                &mut resumed.note,
                 "The conversation reopened, but its original prompt could not be submitted.".into(),
             );
         }
@@ -902,11 +903,22 @@ fn describe_agent_binding(
         .filter(|agent| !agent.closed);
     resumed.agent = bound.map(|agent| agent.id);
     if let Some(id) = expected.filter(|_| resumed.agent.is_none()) {
-        resumed.note.get_or_insert_with(|| format!(
-            "Its agent {id} did not take the reopened conversation over, so prompts for that agent still cannot reach it"
-        ));
+        add_note(
+            &mut resumed.note,
+            format!(
+                "Its agent {id} did not take the reopened conversation over, so prompts for that agent still cannot reach it"
+            ),
+        );
     }
     Ok(())
+}
+
+/// Adds to what a resume already has to say.
+fn add_note(note: &mut Option<String>, more: String) {
+    *note = Some(match note.take() {
+        Some(said) => format!("{} {more}", said.trim_end()),
+        None => more,
+    });
 }
 
 pub(super) struct Reopened {
@@ -1067,12 +1079,23 @@ fn reopen_at(
         .then(|| super::super::chat::crash_resume(host, source))
         .flatten();
     if let Some(super::super::chat::CrashResume::Refused(reason)) = &crashed {
-        return Err(reason.clone());
+        return Err(match bound.as_ref().filter(|agent| !agent.closed) {
+            Some(agent) => format!(
+                "{reason}. Whoever started this agent can instead run `cagents agent close {}`, then start another",
+                agent.id
+            ),
+            None => reason.clone(),
+        });
     }
-    if crashed == Some(super::super::chat::CrashResume::Queued) {
+    let queued = match crashed {
+        Some(super::super::chat::CrashResume::Queued(queued)) => Some(queued),
+        _ => None,
+    };
+    if queued.is_some() && !matches!(basis, Basis::Explicit(_)) {
         return Err(format!(
-            "{} stopped with messages still queued, so it was not started again. Close its chat, then reopen it with Resume chat in the new tab (+) menu; Codex then runs those messages",
-            source.launch.provider.label()
+            "{} stopped with messages still queued, so it was not started again. Resuming puts them back in the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            source.launch.provider.label(),
+            source.id
         ));
     }
     if crashed == Some(super::super::chat::CrashResume::Repeated)
@@ -1107,7 +1130,12 @@ fn reopen_at(
         save_pane(host, &registry, expected_pane, &session);
         return Ok(Reopened {
             session,
-            note: None,
+            note: queued.map(|queued| match queued {
+                1 => "The message still queued went back to the chat's draft, unsent.".to_owned(),
+                _ => format!(
+                    "The {queued} messages still queued went back to the chat's draft, unsent."
+                ),
+            }),
             starting: Some(false),
             boot: None,
         });

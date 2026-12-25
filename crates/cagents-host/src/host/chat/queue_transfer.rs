@@ -247,8 +247,24 @@ struct Receipt {
 
 impl Receipt {
     fn names(&self, source: &Session) -> bool {
-        &self.original == source || &self.current == source
+        [&self.original, &self.current]
+            .into_iter()
+            .any(|saved| saved == source || same_codex_chat(saved, source))
     }
+}
+
+/// Only a crashed Codex chat leaves a receipt, and it is described otherwise
+/// once it runs again, or under another daemon. Its conversation stays.
+fn same_codex_chat(saved: &Session, source: &Session) -> bool {
+    let boot = |session: &Session| session.proof.as_ref().map(|proof| proof.boot_id.clone());
+    saved.launch.provider == crate::agent::Provider::Codex
+        && source.launch.provider == saved.launch.provider
+        && saved.id == source.id
+        && saved.launch.session_id.is_some()
+        && saved.launch.session_id == source.launch.session_id
+        && saved.terminal.is_none()
+        && source.terminal.is_none()
+        && boot(saved) == boot(source)
 }
 
 struct ArchivedTransfer {
@@ -958,6 +974,12 @@ impl Archive {
         attached: &Session,
         resident: Uuid,
     ) -> Option<Uuid> {
+        if !self.is_loaded() {
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.load() {
+                tracing::warn!(%error, "could not look for an earlier provider's queued input");
+            }
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())

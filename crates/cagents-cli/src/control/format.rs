@@ -352,6 +352,14 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         return Some(start);
     }
 
+    if let Some((reason, tail)) = message.rsplit_once("`cagents agent close ")
+        && let Some(agent) = tail.strip_suffix("`, then start another")
+        && agent.parse::<cagents::model::AgentId>().is_ok()
+        && reason.ends_with(". Whoever started this agent can instead run ")
+    {
+        return Some(reason.len());
+    }
+
     let (reason, tail) = message.rsplit_once("`cagents resume ")?;
     let (session, rest) = tail.split_once('`')?;
     session.parse::<cagents::model::TerminalId>().ok()?;
@@ -367,6 +375,12 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         ),
         " to reopen the conversation and its terminal before sending a prompt" => {
             reason == "Run " || reason.ends_with("Cannot reopen the agent's conversation: Run ")
+        }
+        ", then send the message again" => {
+            reason.ends_with("so it was not started once more. Run ")
+                || reason.ends_with(
+                    "so it was not started again. Resuming puts them back in the chat's draft, unsent. Run ",
+                )
         }
         " again to restore the paired terminal" => reason.ends_with(". Run "),
         _ => false,
@@ -511,6 +525,12 @@ mod tests {
             format!(
                 "Cannot reopen the agent's conversation: Run `cagents resume {session}` to reopen the conversation and its terminal before sending a prompt"
             ),
+            format!(
+                "Codex stopped again before it finished a turn, so it was not started once more. Run `cagents resume {session}`, then send the message again"
+            ),
+            format!(
+                "Codex stopped with messages still queued, so it was not started again. Resuming puts them back in the chat's draft, unsent. Run `cagents resume {session}`, then send the message again"
+            ),
         ] {
             assert_eq!(
                 qualify(&message),
@@ -536,6 +556,13 @@ mod tests {
                 "`cagents daemon status`",
                 "`cagents --device=-desk daemon status`"
             )
+        );
+        let refused = format!(
+            "Muse stopped, and this chat can't start it again. Whoever started this agent can instead run `cagents agent close {session}`, then start another"
+        );
+        assert_eq!(
+            qualify(&refused),
+            refused.replace("`cagents agent", "`cagents --device=-desk agent")
         );
         let at_maximum = "No room for another chat: the limit is reached.\n\nClose a chat you have finished with, then try again; `cagents chat capacity` lists the open ones. Chats that only show saved history don't count.";
         assert_eq!(
