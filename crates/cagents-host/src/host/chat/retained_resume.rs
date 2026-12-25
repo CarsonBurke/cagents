@@ -36,6 +36,26 @@ pub(super) enum SuccessorSettings {
     Antigravity(antigravity::ResumeSettings),
 }
 
+impl SuccessorSettings {
+    pub(super) fn permission_mode(&self) -> Option<&str> {
+        match self {
+            Self::Claude(settings) => settings.permission_mode(),
+            Self::Antigravity(settings) => Some(settings.policy.mode()),
+        }
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub(super) fn in_permission_mode(self, mode: String) -> Self {
+        match self {
+            Self::Claude(settings) => Self::Claude(settings.in_permission_mode(mode)),
+            Self::Antigravity(mut settings) => {
+                settings.policy = settings.policy.in_mode(mode);
+                Self::Antigravity(settings)
+            }
+        }
+    }
+}
+
 /// A prepared successor carries the same issued recipe. Get its private
 /// overlay from the authenticated final receipt of the closest predecessor
 /// that confirmed this exact conversation. That predecessor used this physical
@@ -1029,6 +1049,7 @@ pub(super) fn prepare_resume_verified_for_start(
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
     let mut after = None;
     let mut matched = false;
+    let mut unopened = None;
     let mut archived_history = None;
     // Only this boot can have surviving writers, including writers from
     // earlier daemon incarnations in this boot.
@@ -1138,6 +1159,13 @@ pub(super) fn prepare_resume_verified_for_start(
             if unconfirmed_retired_startup(&ownership, &retirement, &verified)
                 .map_err(SetupError::Invalid)?
             {
+                if super::ran_in_daemon(source.launch.provider)
+                    && source.terminal.is_none()
+                    && ownership.source().terminal.is_none()
+                    && ran_exactly(&ownership, source)
+                {
+                    unopened = Some(ownership);
+                }
                 continue;
             }
             let receipt = verified.receipt();
@@ -1188,6 +1216,19 @@ pub(super) fn prepare_resume_verified_for_start(
             matched = true;
             archived_history = archived;
         }
+    }
+    // A pane taken over from a daemon that ran its provider itself has its
+    // conversation's name before any helper opened it. Where none has since,
+    // each of them ended, and no other process has the pane. A conversation
+    // that began in a helper is resumed only from one that had opened it.
+    if !matched && let Some(ownership) = &unopened {
+        if selects_account_home(source.launch.provider) {
+            let captured = ownership.scope().map_err(
+                |_| "This conversation's ended process has no captured physical account identity",
+            )?;
+            same_account_home_for_start(source, captured)?;
+        }
+        matched = true;
     }
     if let Some(archived) = &archived_history {
         registry

@@ -3,7 +3,11 @@
 //! A supervisor starts the daemon again whenever it ends without a word. A
 //! daemon that is meant to stop therefore says so before anything else can end
 //! it: from the signal handler itself, since whoever asked with `SIGTERM` may
-//! follow with `SIGKILL`.
+//! follow with `SIGKILL`. One sent right away can still overtake the handler,
+//! and then the daemon comes back.
+//!
+//! A stop that startup recovery puts off isn't taken back: the daemon ends as
+//! soon as it may, and until then it isn't started again either.
 
 use std::{
     io,
@@ -14,6 +18,9 @@ use std::{
 /// Set to `off`, nobody starts the daemon again. For fixtures that kill it and
 /// look at what is left, or start the next one themselves.
 pub const SUPERVISOR_ENV: &str = "CAGENTS_DAEMON_SUPERVISOR";
+/// For how many seconds a version that took another's place is on trial. For
+/// fixtures that can't wait a minute after each update.
+pub const TRIAL_ENV: &str = "CAGENTS_DAEMON_TRIAL_SECONDS";
 
 /// `{"leaving":true}` as a frame of the channel to the supervisor. A signal
 /// handler can't encode one.
@@ -93,7 +100,7 @@ impl Supervision {
                 channel,
                 LEAVING.as_ptr().cast(),
                 LEAVING.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                crate::descriptor_frame::SEND_FLAGS,
             );
         }
         errno::set_errno(saved);

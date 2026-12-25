@@ -61,6 +61,8 @@ impl StateStore {
     ///
     /// What the window's writer still has to save must be saved before. As it
     /// waits for the database too, nobody can wait for it while this lasts.
+    /// What the window keeps in [`Carried`](super::Carried) isn't part of this:
+    /// that has to be on disk before, and nothing handed over until the end.
     pub fn lend(&self) -> Result<Lent<'_>> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;

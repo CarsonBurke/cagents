@@ -78,6 +78,8 @@ case "$1 $2" in
         case $4 in
             repos/*/*)
                 case $4 in
+                    repos/*/environments/update-status) cat "$FIXTURE/environment" ;;
+                    repos/*/environments/update-status/deployment-branch-policies) cat "$FIXTURE/policies" ;;
                     repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
                     repos/*/actions/runs/*/attempts/*/jobs)
                         attempt=${4%/jobs}
@@ -864,7 +866,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
         # A later release does not read this one.
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\nv0.3.0\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\nv0.3.0\n")
         sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
         result = self.run_actions("require-update-sources", sha, "0.2.5")
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -890,7 +892,7 @@ class ReleaseActions(unittest.TestCase):
         self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
         self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
         maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
-        (self.root / "published").write_text("v0.2.3\nv0.2.4\n")
+        (self.root / "published").write_text("update-status\nv0.2.3\nv0.2.4\n")
         # Main still declaring a published version, as between a publication
         # and its bump, is no exemption.
         sha = self.release_commit("0.2.4", "security", protocol=11, released=(9,), retired=(10,))
@@ -1902,6 +1904,55 @@ class ReleaseActions(unittest.TestCase):
         self.assertFalse((self.root / "secrets/RELEASE_SIGNING_KEY").exists())
         self.assertFalse((self.root / "secrets/RELEASE_KEYGEN_TOKEN").exists())
         self.assertIn("secret delete RELEASE_KEYGEN_TOKEN --env release-keygen", (self.root / "gh.log").read_text())
+
+    def test_status_keygen_stores_a_key_for_statuses_beside_that_of_releases(self):
+        (self.root / "environment").write_text('{"deployment_branch_policy": {"custom_branch_policies": true}}')
+        (self.root / "policies").write_text('{"branch_policies": [{"name": "main", "type": "branch"}]}')
+        secrets = self.root / "secrets"
+        secrets.mkdir()
+        (secrets / "RELEASE_SIGNING_KEY").write_text("the release key")
+
+        def run():
+            (secrets / "RELEASE_KEYGEN_TOKEN").write_text("token")
+            result = self.run_actions("status-keygen", actions=None, env={"GH_TOKEN": "token"})
+            self.assertFalse((secrets / "RELEASE_KEYGEN_TOKEN").exists())
+            self.assertEqual(list((self.root / "scratch").iterdir()), [])
+            return result
+
+        # Never into an environment that any branch can use, or that is not there.
+        (self.root / "policies").rename(self.root / "kept")
+        self.assertIn('cannot read which branches may use', run().stderr)
+        (self.root / "policies").write_text('{"branch_policies": []}')
+        self.assertIn("must be for the branch main alone", run().stderr)
+        (self.root / "kept").rename(self.root / "policies")
+        (self.root / "list-fails").touch()
+        self.assertIn("cannot list the update-status environment secrets", run().stderr)
+        (self.root / "list-fails").unlink()
+        self.assertFalse((secrets / "UPDATE_STATUS_SIGNING_KEY").exists())
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private = (secrets / "UPDATE_STATUS_SIGNING_KEY").read_text()
+        self.assertIn("OPENSSH PRIVATE KEY", private)
+        self.assertNotIn(private.splitlines()[1], result.stdout + result.stderr)
+        self.assertIn("secret set UPDATE_STATUS_SIGNING_KEY --env update-status", (self.root / "gh.log").read_text())
+        key = self.root / "stored"
+        key.write_text(private)
+        key.chmod(0o600)
+        public = subprocess.run(["ssh-keygen", "-y", "-f", str(key)], check=True, text=True,
+                                capture_output=True).stdout.split()[:2]
+        self.assertIn(f"scripts/release-status delegate '{' '.join(public)}' --key KEY", result.stdout)
+        # What releases may trust stays as it is.
+        self.assertFalse((self.root / "variables").exists())
+        self.assertEqual((secrets / "RELEASE_SIGNING_KEY").read_text(), "the release key")
+        self.assertIn("the update-status environment has a signing key already", run().stderr)
+        self.assertEqual((secrets / "UPDATE_STATUS_SIGNING_KEY").read_text(), private)
+
+    def test_the_key_workflow_makes_either_key_and_only_from_main(self):
+        workflow = (ROOT / ".github/workflows/release-signing-key.yml").read_text()
+        self.assertIn("        options:\n          - keygen\n          - status-keygen\n        default: keygen\n", workflow)
+        self.assertIn("    if: github.ref == 'refs/heads/main'\n", workflow)
+        self.assertIn("          COMMAND: ${{ inputs.command }}\n        run: scripts/release-actions \"$COMMAND\"", workflow)
 
     def test_release_actions_avoids_bash4_features_for_macos_bash32(self):
         # macOS runners invoke scripts/release-actions with system Bash 3.2,

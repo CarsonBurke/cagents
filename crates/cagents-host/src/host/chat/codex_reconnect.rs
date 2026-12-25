@@ -70,7 +70,7 @@ fn matches_saved_chat(
 
 /// A missing holder for an exact managed chat leaves the saved thread
 /// available for an explicit reopen. Launch still needs ordinary admission.
-pub(super) fn can_reopen_saved_chat(host: &SharedHost, source: &Session) -> bool {
+pub(in crate::host) fn can_reopen_saved_chat(host: &SharedHost, source: &Session) -> bool {
     if source.launch.provider != Provider::Codex || source.launch.session_id.is_none() {
         return false;
     }
@@ -214,6 +214,7 @@ pub(in crate::host) fn reopen_parked(
         None,
         None,
         Some(&reconnect),
+        None,
         None,
     )?
     .into_response(host)?;
@@ -382,6 +383,7 @@ fn restore_managed(
         None,
         None,
         Some(&reconnect),
+        None,
         None,
     )
     .and_then(|started| started.into_response(host));

@@ -2,6 +2,7 @@
 """Contracts of tests/fixtures/computers-ssh.py, the ssh between the computers of scripts/prove-update."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,6 +42,15 @@ class Ssh(unittest.TestCase):
         ran = self.run_ssh("laptop", "echo $$; cut -d' ' -f22 /proc/$$/stat")
         pid, started = ran.stdout.split()
         self.assertEqual((self.here / "ssh.log").read_text(), f"laptop {pid} {started}\n")
+
+    @unittest.skipUnless(Path(f"/run/user/{os.getuid()}/systemd/private").exists(), "needs a user service manager")
+    def test_apart_it_descends_from_no_program_of_this_computer(self):
+        (self.here / "apart").touch()
+        ran = self.run_ssh("laptop", "echo ${WHO}; cat; echo $PPID; echo why >&2; exit 3", input="typed\n")
+        who, typed, parent = ran.stdout.split()
+        self.assertEqual((ran.returncode, who, typed, ran.stderr), (3, "laptop", "typed", "why\n"))
+        self.assertEqual(Path(f"/proc/{parent}/comm").read_text(), "systemd\n")
+        self.assertRegex((self.here / "ssh.log").read_text(), r"^laptop \d+ \d+\n$")
 
     def test_one_that_is_unknown_or_asleep_is_not_reached(self):
         self.assertEqual(self.run_ssh("server", "true").returncode, 255)

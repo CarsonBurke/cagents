@@ -122,6 +122,8 @@ where
                 pointer_buttons: 0,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
+                maximize_when_shown: false,
+                restored_fullscreen: crate::visibility::X11RestoredFullscreen::None,
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -286,6 +288,12 @@ where
     /// Whether the platform reports that the window can be seen, and whether
     /// it has presented, which together decide whether it draws a frame.
     pub visibility: crate::visibility::Visibility,
+    /// Whether a withheld window asks for being maximized again once it is
+    /// shown.
+    pub maximize_when_shown: bool,
+    /// Saved outer position of an X11 window that opened full screen, to
+    /// restore once its first full screen ends.
+    pub(crate) restored_fullscreen: crate::visibility::X11RestoredFullscreen,
 }
 
 impl<P, C> Window<P, C>

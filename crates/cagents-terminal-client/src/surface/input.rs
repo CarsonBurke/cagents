@@ -280,10 +280,14 @@ impl PendingInput {
     }
 
     pub fn paste(&self, text: String, origin: PasteOrigin) -> Result<(), TerminalSendError> {
+        self.0.terminal.note_reader_move();
         self.0.finish(Some(Input::Paste(text, origin)))
     }
 
     pub fn key(&self, key: KeyInput) -> Result<(), TerminalSendError> {
+        if !matches!(key.action, KeyAction::Release) {
+            self.0.terminal.note_reader_move();
+        }
         self.0.finish(Some(Input::Key(key)))
     }
 

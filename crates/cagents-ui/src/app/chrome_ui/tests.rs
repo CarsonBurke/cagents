@@ -3409,9 +3409,17 @@ fn a_tabs_description_repeats_nothing_its_name_says() {
             crate::agent::ActivityState::Question,
         ),
     );
-    let marked = app.tab_attention(card).description();
+    let marked = app.tab_attention(card).pane_description();
     let (name, description) = tab(&app, card);
     assert!(name.ends_with(&marked), "{name}");
+    assert_eq!(description, "");
+
+    app.sidebar_state.clear_agent_activity(card);
+    app.sidebar_state
+        .restore_unread_updates(std::collections::BTreeMap::from([(card, None)]));
+    let (name, description) = tab(&app, card);
+    assert!(name.ends_with(", Unread"), "{name}");
+    assert!(!name.contains("1 unread chat"), "{name}");
     assert_eq!(description, "");
 }
 

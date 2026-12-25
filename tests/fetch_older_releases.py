@@ -60,7 +60,8 @@ class OlderReleases(unittest.TestCase):
                             "TMPDIR": str(self.root), "HOME": str(self.root)}
 
     def publish(self, version: str, key: str = "trusted", *, state: str = "",
-                metadata: str = "release-metadata-2.json", names: str | None = None) -> Path:
+                metadata: str = "release-metadata-2.json", names: str | None = None,
+                namespace: str = "cagents-release") -> Path:
         """Publishes both archives of VERSION and signed METADATA, which NAMES a version."""
         release = self.github / f"v{version}"
         release.mkdir()
@@ -70,7 +71,7 @@ class OlderReleases(unittest.TestCase):
             path.write_bytes(f"{version} for {target}".encode())
             assets[path.name] = {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         (release / metadata).write_text(json.dumps({"version": names or version, "assets": assets}))
-        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-release", "-f", str(self.root / key),
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", namespace, "-f", str(self.root / key),
                         str(release / metadata)], check=True, capture_output=True, timeout=HANG_GUARD)
         if state:
             (release / state).touch()
@@ -102,6 +103,9 @@ class OlderReleases(unittest.TestCase):
             self.publish(version)
         self.publish("0.2.10", state="draft")
         self.publish("0.2.6", metadata="release-metadata.json")
+        # Published, but no release of cagents.
+        (self.github / "update-status").mkdir()
+        (self.github / "update-status/cagents-update-status.json").touch()
         self.assertEqual(self.fetched(), self.archives("0.2.9", "0.2.8"))
         # By number, not by text, and never what this one replaces.
         self.assertEqual(self.fetched(version="0.2.12"), self.archives("0.2.11", "0.2.9"))
@@ -127,7 +131,10 @@ class OlderReleases(unittest.TestCase):
         self.publish("0.2.8")
         unsigned = "v0.2.9 has no metadata of its own signed by a key this source trusts"
         for label, options, change, warning in (
+            # Such as the one that signs update statuses.
             ("another key", {"key": "stranger"}, None, unsigned),
+            ("a signature for a status", {"namespace": "cagents-status"}, None, unsigned),
+            ("a signature for a status key", {"namespace": "cagents-status-key"}, None, unsigned),
             ("another version's metadata", {"names": "0.2.7"}, None, unsigned),
             ("changed metadata", {}, lambda path: path.write_text(path.read_text() + " "), unsigned),
             ("no signature", {}, lambda path: path.with_name(f"{path.name}.sig").unlink(), "cannot download"),

@@ -352,6 +352,11 @@ pub enum Taken {
     Unconfirmed,
 }
 
+/// Why an agent that a usage limit stops can't take a message as a run. Its
+/// sender is told of the limit itself instead.
+pub const HELD_AT_LIMIT: &str =
+    "A usage limit stops its conversation; it receives the message once the limit resets";
+
 /// How an agent cagents hosts takes a message: as its next run, so its owner
 /// sees the work and its outcome like any prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1666,6 +1671,14 @@ mod tests {
             assert!(looks_like_recorded(&given.text));
             let opened = open_recorded(&given.text, &given.lengths).unwrap();
             assert_eq!(opened[0].body, message.body.trim_end());
+            let before = opened;
+
+            // A power cut can have it given twice.
+            let note = note + crate::chat::GIVEN_AGAIN;
+            let given = seal.unseal_run(&stored).unwrap().given_late(&note);
+            assert!(given.text.contains(crate::chat::GIVEN_AGAIN));
+            let opened = open_recorded(&given.text, &given.lengths).unwrap();
+            assert_eq!(opened, before);
         }
     }
 

@@ -38,7 +38,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -1943,7 +1943,7 @@ impl HeldChild {
 
     #[cfg(target_os = "macos")]
     pub(super) fn foreground_group(&self, master: &PtyMaster) -> Option<libc::pid_t> {
-        use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+        use std::os::unix::ffi::OsStrExt;
 
         // Darwin restricts TIOCGPGRP to the process's own controlling tty.
         // Read the held root's controlling tty instead and match it to the
@@ -2169,8 +2169,8 @@ impl Residence {
         let metadata = match std::fs::symlink_metadata(&socket) {
             Ok(metadata) => metadata,
             Err(error) => {
-                let _ = std::fs::remove_file(&socket);
-                let _ = record.remove_record(&directory);
+                drop(listener);
+                record.remove(&directory);
                 return Err(error.to_string());
             }
         };
@@ -2197,7 +2197,9 @@ impl Residence {
         let path = registry::socket(&self.directory, self.record.terminal);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata)
-                if metadata.dev() == self.socket_device && metadata.ino() == self.socket_inode =>
+                if metadata.file_type().is_socket()
+                    && metadata.dev() == self.socket_device
+                    && metadata.ino() == self.socket_inode =>
             {
                 match std::fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3607,7 +3609,18 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    inspect_until(socket, expected, proof, Instant::now() + HANDOVER_TIMEOUT)
+}
+
+/// [`inspect`] of a holder that has until `deadline` to answer.
+pub fn inspect_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    deadline: Instant,
+) -> Result<(Recovery, bool), String> {
+    let (mut recovery, lost, _, archives_history) =
+        inspect_replay_until(socket, expected, proof, false, deadline)?;
     let raw = recovery.clone();
     if !archives_history {
         recovery.archived_history = recovery.legacy_history(expected)?.flatten();
@@ -3670,10 +3683,20 @@ fn inspect_replay(
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    inspect_replay_until(socket, expected, proof, omit_history, deadline)
+}
+
+fn inspect_replay_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    omit_history: bool,
+    deadline: Instant,
+) -> Result<(Recovery, bool, bool, bool), String> {
     if !expected.holder.is_current() {
         return Err("holder socket does not belong to the recorded process".into());
     }
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let control = crate::daemon::holder_registry::connect_until(socket, deadline)
         .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;

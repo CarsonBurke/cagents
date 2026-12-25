@@ -1,0 +1,1109 @@
+#!/usr/bin/python3
+"""Make, sign, check and publish the status that says which versions of cagents
+were taken back, and which one is offered early.
+
+Installed builds from 0.2.20 on read it at one address that never moves: the
+asset cagents-update-status.json of the release `update-status`, a prerelease
+that is never the latest and holds no cagents. That file is
+
+  {"signed": "<the status, as a string>", "signatures": "<armored signatures>",
+   "key": {"signed": "<a statement>", "signatures": "<armored signatures>"}}
+
+signed over exactly that string (`ssh-keygen -Y sign -n cagents-status`), either
+by a release key, and then without `key`, or by the status key. No build knows a
+status key: `key` is a release key's statement (`-n cagents-status-key`) that it
+signs the statuses of one turn. A turn is the time it began, in UTC, and status
+202612250515.2 is the second of its turn; a later turn outdoes all of an earlier
+one, so a release key ends what a status key did by beginning the next. The
+statements are in packaging/update-status-keys, and the newest one counts.
+See docs/releasing.md#the-update-status.
+
+  make [--withdraw V --reason TEXT [--target PLATFORM]... [--go-back]]...
+       [--restore V]... [--candidate V|none] [--latest V|none]
+       [--new-turn] [--keep V|all]... [--status-key] --output DOCUMENT
+        write the status that follows the published one, with these changes, and
+        print it with its SHA-256. --withdraw takes V back, for every platform
+        unless some are named; --go-back also asks computers that run it to
+        leave it. --restore undoes that. --candidate offers V early, to those
+        who asked for it. --latest notes the version offered to everybody.
+        --new-turn begins one, for a release key to sign; of a status that a
+        status key signed, --keep says what still counts in it. --status-key
+        makes what the status key can sign
+  sign DOCUMENT --output STATUS [--key KEY]...
+        sign it with KEY (default: CAGENTS_RELEASE_SIGNING_KEY), or with several
+        during a change of keys: release keys, or the status key
+  delegate PUBLIC_KEY [--key KEY]...
+        let PUBLIC_KEY ("ssh-ed25519 AAAA...") sign the statuses of a turn that
+        begins now: write the statement, signed with the release key KEY
+  delegate --again [--key KEY]...
+        add a signature to the newest statement, for builds that trust another
+        release key than those before
+  check [STATUS]
+        read STATUS, or the published one, as an installed build does, and as
+        each release would, and print what it says and who signed it
+  publish STATUS [--yes]
+        check it again, against what GitHub has now, and replace the published
+        one. Run again after a failure, it goes on from where it stopped
+"""
+
+import argparse
+import base64
+import difflib
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import script_loader  # noqa: E402
+
+release = script_loader.load_sibling(__file__, "release_metadata", "release-metadata")
+Refused = release.Refused
+
+ROOT = Path(__file__).resolve().parent.parent
+REPOSITORY = os.environ.get("CAGENTS_RELEASE_GITHUB_REPOSITORY", release.REPOSITORY)
+KEYS = "src/update/release-keys.pub"
+TAG = "update-status"
+STATUS = "cagents-update-status.json"
+# The statements about status keys, each named after its turn. Nothing is built from them.
+STATEMENTS = "packaging/update-status-keys"
+# What a new status is called until all of it is there; only then does it take
+# the place of the old one, so nothing ever loses the newest number.
+UPLOADING = "cagents-update-status.uploading.json"
+# What the app reads (crates/cagents-stage/src/feed.rs and
+# crates/cagents-install/src/signature.rs).
+PRODUCT = "cagents"
+SCHEMA = 1
+NAMESPACE = "cagents-status"
+KEY_NAMESPACE = "cagents-status-key"
+LIMIT = 256 << 10
+MAX_SIGNATURES = 4
+MAX_NUMBER = (1 << 64) - 1
+REASON_LIMIT = 300
+PLATFORMS = (release.TARGET, release.DARWIN_TARGET)
+# The first version that reads a status.
+FIRST_READER = (0, 2, 20)
+# What scripts/publish-release leaves in the description of a release it offers.
+OFFERED_MARKER = "<!-- offered to everybody -->"
+
+BEGIN, END = "-----BEGIN SSH SIGNATURE-----", "-----END SSH SIGNATURE-----"
+KEY_TYPES = (b"ssh-ed25519", b"sk-ssh-ed25519@openssh.com")
+USER_PRESENT = 0x01
+
+
+class Unreadable(Refused):
+    """There should be a status, but no installed build could read it; RAW is what is there instead."""
+
+    def __init__(self, said: str, raw: bytes = b"") -> None:
+        super().__init__(said)
+        self.raw = raw
+
+
+class Statement(NamedTuple):
+    """A release key's word that another key signs the statuses of one turn."""
+    turn: int
+    key: str
+    envelope: dict
+
+
+class Status(NamedTuple):
+    document: dict
+    text: str
+    key: str
+    # Unless a release key signed it.
+    statement: Statement | None
+
+
+class Published(NamedTuple):
+    status: Status
+    raw: bytes
+    asset: dict
+    # What is in it that nothing here would write, though installed builds read it.
+    strange: str | None
+
+    def entries(self) -> dict[str, dict]:
+        return {entry["version"]: entry for entry in self.status.document["withdrawn"]}
+
+
+# Signatures
+
+
+def trusted_keys(listed: str | None = None) -> list[str]:
+    """The `TYPE BASE64 [COMMENT]` lines in LISTED, or those that this checkout's builds trust."""
+    lines = (line.strip() for line in ((ROOT / KEYS).read_text() if listed is None else listed).splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def wire_strings(blob: bytes, count: int) -> tuple[list[bytes], bytes]:
+    """COUNT length-prefixed strings from the start of BLOB, and what follows them."""
+    found = []
+    for _ in range(count):
+        size = int.from_bytes(blob[:4], "big")
+        if len(blob) < 4 + size or len(blob) < 4:
+            raise Refused("a signature is malformed")
+        found.append(blob[4:4 + size])
+        blob = blob[4 + size:]
+    return found, blob
+
+
+def split_signatures(armored: str) -> list[str]:
+    """The armored signatures, between which only whitespace may stand."""
+    blocks, rest = [], armored.strip()
+    while rest:
+        end = rest.find(END)
+        if not rest.startswith(BEGIN) or end < 0:
+            raise Refused("the signatures are malformed")
+        end += len(END)
+        blocks.append(rest[:end])
+        rest = rest[end:].lstrip()
+    if not blocks:
+        raise Refused("there is no signature")
+    if len(blocks) > MAX_SIGNATURES:
+        raise Refused(f"there are more than {MAX_SIGNATURES} signatures")
+    return blocks
+
+
+def read_key(line: str) -> str:
+    """The public key in LINE as `TYPE BASE64`, if it is one that builds read."""
+    kind, encoded = (line.split() + ["", ""])[:2]
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+        (named, point), rest = wire_strings(blob, 2)
+        if kind.startswith("sk-"):
+            _, rest = wire_strings(rest, 1)
+    except (ValueError, Refused):
+        named = point = rest = b""
+    if named not in KEY_TYPES or named != kind.encode() or len(point) != 32 or rest \
+            or base64.b64encode(blob).decode() != encoded:
+        raise Refused(f"it is no public key like 'ssh-ed25519 AAAA...': {line!r}")
+    return f"{kind} {encoded}"
+
+
+def verify_one(message: bytes, block: str, namespace: str, keys: list[str], others: str) -> str:
+    try:
+        blob = base64.b64decode("".join(block[len(BEGIN):-len(END)].split()), validate=True)
+    except ValueError:
+        raise Refused("a signature is malformed") from None
+    if blob[:10] != b"SSHSIG" + (1).to_bytes(4, "big"):
+        raise Refused("a signature is malformed")
+    (public, named, _, _, signature), rest = wire_strings(blob[10:], 5)
+    if rest:
+        raise Refused("a signature is malformed")
+    if named != namespace.encode():
+        raise Refused(f"it is signed as {named.decode(errors='replace')!r}, not as {namespace!r}")
+    key = next((line for line in keys if line.split()[1] == base64.b64encode(public).decode()), None)
+    if key is None:
+        raise Refused(f"it is signed by {others}")
+    (kind, _), rest = wire_strings(signature, 2)
+    if kind not in KEY_TYPES or len(rest) != (5 if kind.startswith(b"sk-") else 0):
+        raise Refused("a signature is malformed")
+    # ssh-keygen accepts a security key that nobody touched; installed builds don't.
+    if rest and not rest[0] & USER_PRESENT:
+        raise Refused("it was signed without touching the security key")
+    with tempfile.TemporaryDirectory(prefix="cagents-status-") as folder:
+        allowed, sig = Path(folder, "allowed"), Path(folder, "signature")
+        allowed.write_text(f'cagents namespaces="{namespace}" {" ".join(key.split()[:2])}\n')
+        sig.write_text(block + "\n")
+        verified = subprocess.run(
+            ["ssh-keygen", "-q", "-Y", "verify", "-f", str(allowed), "-I", "cagents", "-n", namespace, "-s", str(sig)],
+            input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if verified.returncode != 0:
+        raise Refused("a signature does not match what it is said to sign")
+    return key
+
+
+def verify(message: bytes, armored: str, namespace: str, keys: list[str],
+           others: str = f"a key that {KEYS} does not list") -> str:
+    """The one of KEYS that signed MESSAGE. One is enough, as for an installed
+    build: during a change of keys the others are for other builds."""
+    refusal = None
+    for block in split_signatures(armored):
+        try:
+            return verify_one(message, block, namespace, keys, others)
+        except Refused as error:
+            refusal = refusal or error
+    raise refusal
+
+
+def sign_with(keys: list[str] | None, message: bytes, namespace: str) -> str:
+    """Armored signatures of MESSAGE by each of the private KEYS."""
+    keys = keys or list(filter(None, [os.environ.get("CAGENTS_RELEASE_SIGNING_KEY")]))
+    if not keys:
+        raise Refused("name the key with --key or CAGENTS_RELEASE_SIGNING_KEY")
+    if len(keys) > MAX_SIGNATURES:
+        raise Refused(f"installed builds read at most {MAX_SIGNATURES} signatures")
+    signatures = ""
+    for key in keys:
+        # A security key asks for its touch on the terminal.
+        signed = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", namespace, "-f", key],
+                                input=message, stdout=subprocess.PIPE)
+        if signed.returncode != 0:
+            raise Refused(f"cannot sign with {key}")
+        signatures += signed.stdout.decode()
+    return signatures
+
+
+# The status
+
+
+def unique(fields: list[tuple[str, object]]) -> dict[str, object]:
+    found = dict(fields)
+    if len(found) != len(fields):
+        raise Refused("a field is there twice")
+    return found
+
+
+def decode(text: str) -> dict:
+    try:
+        value = json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Refused("it is not JSON") from None
+    if not isinstance(value, dict):
+        raise Refused("it is not a JSON object")
+    return value
+
+
+def require_fields(value: object, required: set[str], optional: set[str], where: str) -> None:
+    """An installed build passes over a field it does not know, so a wrong name
+    would say nothing at all."""
+    if not isinstance(value, dict):
+        raise Refused(f"{where} is not a JSON object")
+    if unknown := sorted(value.keys() - required - optional):
+        raise Refused(f"{where} has unknown fields: {', '.join(map(ascii, unknown))}")
+    if missing := sorted(required - value.keys()):
+        raise Refused(f"{where} lacks {', '.join(missing)}")
+
+
+def require_version(value: object, where: str) -> tuple[int, int, int]:
+    key = release.version_key(value)
+    if key is None:
+        raise Refused(f"{where} is not a version like 0.2.21: {value!r}")
+    return key
+
+
+def require_ours(document: dict) -> None:
+    if document.get("product") != PRODUCT or type(document.get("schema")) is not int or document["schema"] != SCHEMA:
+        raise Refused(f"it is not of {PRODUCT} in schema {SCHEMA}")
+
+
+def require_count(document: dict, name: str, least: int) -> None:
+    value = document.get(name)
+    if type(value) is not int or not least <= value <= MAX_NUMBER:
+        raise Refused(f"its {name} is not a whole number from {least} to {MAX_NUMBER}: {value!r}")
+
+
+def read_document(text: str) -> dict:
+    """The status TEXT holds, if it is one an installed build reads as meant."""
+    document = decode(text)
+    require_fields(document, {"product", "schema", "turn", "number", "withdrawn"}, {"latest", "candidate"}, "the status")
+    require_ours(document)
+    require_count(document, "turn", 1)
+    require_count(document, "number", 1)
+    for name in ("latest", "candidate"):
+        if name in document:
+            require_version(document[name], name)
+    if not isinstance(document["withdrawn"], list):
+        raise Refused("withdrawn is not a list")
+    for entry in document["withdrawn"]:
+        require_fields(entry, {"version", "reason"}, {"go_back", "targets"}, "a withdrawn version")
+        version = entry["version"]
+        require_version(version, "a withdrawn version")
+        reason = entry["reason"]
+        if not isinstance(reason, str) or not reason.isprintable() or reason != reason.strip() \
+                or not 0 < len(reason) <= REASON_LIMIT:
+            raise Refused(f"the reason for taking back {version} is not one line of 1 to {REASON_LIMIT} characters")
+        if not isinstance(entry.get("go_back", False), bool):
+            raise Refused(f"go_back of {version} is neither true nor false")
+        # Without a platform it would concern all of them, which an empty list may not have meant.
+        targets = entry.get("targets", list(PLATFORMS))
+        if not isinstance(targets, list) or not targets or any(target not in PLATFORMS for target in targets) \
+                or len(set(targets)) != len(targets):
+            raise Refused(f"the targets of {version} are not among {', '.join(PLATFORMS)}: {targets!r}")
+    versions = [entry["version"] for entry in document["withdrawn"]]
+    if len(set(versions)) != len(versions):
+        raise Refused("a version is taken back twice")
+    return document
+
+
+def write_document(document: dict) -> str:
+    """DOCUMENT as the text to sign, the same for the same status."""
+    ordered = {name: document[name] for name in ("product", "schema", "turn", "number", "latest", "candidate")
+               if name in document}
+    ordered["withdrawn"] = [
+        {name: entry[name] for name in ("version", "reason", "go_back", "targets") if name in entry}
+        for entry in sorted(document["withdrawn"], key=lambda entry: release.version_key(entry["version"]))]
+    return json.dumps(ordered, indent=2, ensure_ascii=False) + "\n"
+
+
+def taken_back(document: dict) -> set[str]:
+    """The versions withdrawn for every platform there is."""
+    return {entry["version"] for entry in document["withdrawn"] if set(entry.get("targets", PLATFORMS)) == set(PLATFORMS)}
+
+
+def label(document: dict) -> str:
+    return f"{document['turn']}.{document['number']}"
+
+
+def signed_bytes(envelope: object) -> bytes:
+    """What the signatures in ENVELOPE are over."""
+    if not isinstance(envelope, dict) \
+            or not all(isinstance(envelope.get(name), str) for name in ("signed", "signatures")):
+        raise Refused("signed and signatures are not both strings")
+    try:
+        return envelope["signed"].encode()
+    except UnicodeEncodeError:
+        raise Refused("it is not UTF-8") from None
+
+
+def parse_statement(envelope: object) -> Statement:
+    """What ENVELOPE says of a status key, whoever signed it."""
+    statement = decode(signed_bytes(envelope).decode())
+    require_fields(statement, {"product", "schema", "turn", "key"}, set(), "it")
+    require_ours(statement)
+    require_count(statement, "turn", 1)
+    if not isinstance(statement["key"], str) or read_key(statement["key"]) != statement["key"]:
+        raise Refused("its key is more than a type and a key")
+    return Statement(statement["turn"], statement["key"], envelope)
+
+
+def read_statement(envelope: object, keys: list[str]) -> Statement:
+    """What ENVELOPE says of a status key, if one of the release KEYS signed it."""
+    try:
+        verify(signed_bytes(envelope), envelope["signatures"], KEY_NAMESPACE, keys)
+        return parse_statement(envelope)
+    except Refused as error:
+        raise Refused(f"the statement about its key does not count: {error}") from None
+
+
+def accept(raw: bytes, keys: list[str] | None = None) -> Status:
+    """The status in the published file RAW, as an installed build that trusts
+    the release KEYS reads it, so without a word on what it passes over."""
+    keys = trusted_keys() if keys is None else keys
+    if len(raw) > LIMIT:
+        raise Refused(f"it is larger than {LIMIT} bytes, which no installed build reads")
+    try:
+        envelope = decode(raw.decode())
+    except UnicodeDecodeError:
+        raise Refused("it is not UTF-8") from None
+    signed = signed_bytes(envelope)
+    statement = None
+    try:
+        key = verify(signed, envelope["signatures"], NAMESPACE, keys)
+    except Refused:
+        if envelope.get("key") is None:
+            raise
+        statement = read_statement(envelope["key"], keys)
+        key = verify(signed, envelope["signatures"], NAMESPACE, [statement.key], "another key than its statement names")
+    document = {"turn": 0, "withdrawn": [], **decode(envelope["signed"])}
+    require_ours(document)
+    require_count(document, "turn", 0)
+    require_count(document, "number", 0)
+    if statement is not None and statement.turn != document["turn"]:
+        raise Refused(f"it is of turn {document['turn']}, but its key signs turn {statement.turn}")
+    withdrawn = document["withdrawn"]
+    if not isinstance(withdrawn, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get("version"), str) and isinstance(entry.get("reason"), str)
+            for entry in withdrawn):
+        raise Refused("withdrawn is not a list of versions with reasons")
+    return Status(document, envelope["signed"], key, statement)
+
+
+def read_status(raw: bytes) -> Status:
+    """The status in the published file RAW, if installed builds accept it and nothing in it is lost on them."""
+    status = accept(raw)
+    require_fields(json.loads(raw), {"signed", "signatures"}, {"key"}, "the file")
+    read_document(status.text)
+    if status.statement is not None:
+        require_status_key_can_say(status.document)
+    return status
+
+
+def require_status_key_can_say(document: dict) -> None:
+    """Builds pass over this word of a status key, so that whoever steals it cannot send computers back."""
+    if versions := [entry["version"] for entry in document["withdrawn"] if entry.get("go_back")]:
+        raise Refused(f"only a release key can ask computers to go back from a version ({', '.join(versions)}): make and "
+                      "sign this status by hand")
+
+
+# Turns
+
+
+def stamp(moment: datetime) -> int:
+    return int(moment.strftime("%Y%m%d%H%M"))
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def require_begun(document: dict) -> None:
+    if document["turn"] > stamp(now()):
+        raise Refused(f"turn {document['turn']} begins later than now, {stamp(now())} in UTC, and until then no other could "
+                      "outdo it; look at the clock")
+
+
+def statements() -> list[Statement]:
+    """Those signed so far, oldest first. Release keys may have changed since the older ones."""
+    found = []
+    for path in (ROOT / STATEMENTS).glob("*.json"):
+        try:
+            statement = parse_statement(decode(path.read_text()))
+            if path.stem != str(statement.turn):
+                raise Refused(f"it is about turn {statement.turn}")
+            require_begun(statement._asdict())
+        except Refused as error:
+            raise Refused(f"{STATEMENTS}/{path.name}: {error}") from None
+        found.append(statement)
+    if len({statement.key for statement in found}) != len(found):
+        raise Refused(f"two statements in {STATEMENTS} name the same key")
+    return sorted(found)
+
+
+def newest_statement() -> Statement:
+    known = statements()
+    if not known:
+        raise Refused(f"{STATEMENTS} has no statement that lets a status key sign, so only a release key can sign a status; "
+                      "see docs/releasing.md#the-update-status")
+    return read_statement(known[-1].envelope, trusted_keys())
+
+
+# GitHub
+
+
+def gh(*arguments: str) -> bytes:
+    environment = {**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"}
+    environment.pop("GH_DEBUG", None)
+    done = subprocess.run(["gh", *arguments], env=environment, stdin=subprocess.DEVNULL, capture_output=True)
+    if done.returncode != 0:
+        said = done.stderr.decode(errors="replace").strip().splitlines()
+        raise Refused(f"gh {' '.join(arguments[:4])} failed: {said[0] if said else f'exit {done.returncode}'}")
+    return done.stdout
+
+
+def api(path: str, *arguments: str) -> bytes:
+    return gh("api", "--hostname", "github.com", f"repos/{REPOSITORY}/{path}", *arguments)
+
+
+def releases() -> list[dict]:
+    return [entry for page in json.loads(api("releases?per_page=100", "--paginate", "--slurp")) for entry in page]
+
+
+def offered() -> str:
+    """The version offered to everybody, which GitHub alone decides."""
+    tag = json.loads(api("releases/latest"))["tag_name"]
+    if release.version_key(tag.removeprefix("v")) is None or not tag.startswith("v"):
+        raise Refused(f"GitHub's latest release is {tag}, which is no version of {PRODUCT}; make the newest version "
+                      f"the latest first: gh release edit vVERSION -R {REPOSITORY} --latest")
+    return tag.removeprefix("v")
+
+
+def published_release(listing: list[dict], version: str) -> dict:
+    """The published release of VERSION, offered to everybody or not."""
+    found = [entry for entry in listing if entry["tag_name"] == f"v{version}" and not entry["draft"]]
+    if len(found) != 1:
+        raise Refused(f"{version} is not published on GitHub")
+    return found[0]
+
+
+def asset_bytes(asset: dict, limit: int) -> bytes:
+    if asset["size"] > limit:
+        raise Refused(f"{asset['name']} is larger than {limit} bytes")
+    raw = api(f"releases/assets/{asset['id']}", "-H", "Accept: application/octet-stream")
+    if len(raw) != asset["size"]:
+        raise Refused(f"GitHub served {len(raw)} of the {asset['size']} bytes of {asset['name']}")
+    return raw
+
+
+def require_complete(listing: list[dict], version: str) -> None:
+    """Refuse VERSION unless GitHub has every file that its signed metadata
+    names, and both platforms' file lists and pieces are among them."""
+    assets = {asset["name"]: asset for asset in published_release(listing, version)["assets"]}
+    # Its own metadata is under the newest name; the older names are for older builds.
+    names = [name for name in assets if release.PUBLISHED_METADATA.fullmatch(name) and not name.endswith(".sig")]
+    own = max(names, key=lambda name: int((release.PUBLISHED_METADATA.fullmatch(name)[1] or "-1")[1:]), default=None)
+    if own is None or f"{own}.sig" not in assets:
+        raise Refused(f"the release of {version} has no signed metadata")
+    raw = asset_bytes(assets[own], release.METADATA_LIMIT)
+    try:
+        verify(raw, asset_bytes(assets[f"{own}.sig"], LIMIT).decode(errors="replace"), "cagents-release", trusted_keys())
+        metadata = decode(raw.decode(errors="replace"))
+    except Refused as error:
+        raise Refused(f"{own} of {version} is not to be trusted: {error}") from None
+    if metadata.get("version") != version or metadata.get("repository") != release.REPOSITORY:
+        raise Refused(f"{own} of {version} is that of another release")
+    named = metadata["assets"]
+    if missing := sorted(release.desktop_file_lists(version) - named.keys()):
+        raise Refused(f"{version} has no {', '.join(missing)}, which builds update from")
+    for name, file in named.items():
+        served = assets.get(name, {})
+        if (served.get("state"), served.get("size"), served.get("digest")) \
+                != ("uploaded", file["size"], f"sha256:{file['sha256']}"):
+            raise Refused(f"{name} of {version} on GitHub is not the file its metadata names")
+
+
+def status_release(listing: list[dict]) -> dict | None:
+    found = [entry for entry in listing if entry["tag_name"] == TAG]
+    if not found:
+        return None
+    if len(found) > 1 or found[0]["draft"]:
+        raise Refused(f"there must be one release {TAG}, and no draft of it")
+    if not found[0]["prerelease"]:
+        raise Refused(f"the release {TAG} is not a prerelease, so GitHub could offer it as the latest one: "
+                      f"gh release edit {TAG} -R {REPOSITORY} --prerelease")
+    return found[0]
+
+
+def published_status(entry: dict | None) -> Published | None:
+    """The status that release ENTRY holds; None if there never was one."""
+    if entry is None:
+        # GitHub keeps the tag of a release that somebody deletes.
+        if any(ref["ref"] == f"refs/tags/{TAG}" for ref in json.loads(api(f"git/matching-refs/tags/{TAG}"))):
+            raise Unreadable(f"the release {TAG} is gone, for its tag is still there")
+        return None
+    assets = {asset["name"]: asset for asset in entry["assets"] if asset["state"] == "uploaded"}
+    # Publishing that stopped after the old one was gone left the new one complete, under this name.
+    asset = assets.get(STATUS) or assets.get(UPLOADING)
+    if asset is None:
+        raise Unreadable(f"the release {TAG} has no {STATUS}")
+    if asset["size"] > LIMIT:
+        raise Unreadable(f"the published {STATUS} is larger than installed builds read")
+    raw = asset_bytes(asset, LIMIT)
+    try:
+        status, strange = accept(raw), None
+    except Refused as error:
+        raise Unreadable(f"no installed build accepts the published {STATUS}: {error}", raw) from None
+    try:
+        read_status(raw)
+    except Refused as error:
+        strange = str(error)
+    return Published(status, raw, asset, strange)
+
+
+def spent(listing: list[dict], version: str) -> str | None:
+    """Why the published VERSION is not to be offered to anybody again."""
+    if f"v{version}" in release.ABANDONED_TAGS:
+        return "it was given up"
+    if OFFERED_MARKER in (published_release(listing, version).get("body") or ""):
+        return "it was offered to everybody before"
+    return None
+
+
+def leads_to(listing: list[dict], version: str) -> set[str]:
+    """The releases that VERSION's names to builds of each trust generation: it
+    is what they are offered while it is the latest."""
+    metadata = (asset for asset in published_release(listing, version)["assets"]
+                if release.PUBLISHED_METADATA.fullmatch(asset["name"]) and not asset["name"].endswith(".sig"))
+    return {str(decode(asset_bytes(asset, release.METADATA_LIMIT).decode(errors="replace")).get("version"))
+            for asset in metadata}
+
+
+def require_true(document: dict, before: Published | None, listing: list[dict], latest: str) -> None:
+    """Refuse DOCUMENT when it says something of GitHub's releases that isn't so."""
+    known = before.entries() if before else {}
+    for entry in document["withdrawn"]:
+        # One that was taken back before may be gone from GitHub since.
+        if entry["version"] not in known:
+            published_release(listing, entry["version"])
+    withdrawn = taken_back(document)
+    if unnamed := [entry["tag_name"].removeprefix("v") for entry in listing
+                   if entry["prerelease"] and not entry["draft"] and OFFERED_MARKER in (entry.get("body") or "")
+                   and entry["tag_name"].removeprefix("v") not in withdrawn]:
+        raise Refused(f"{', '.join(unnamed)} was offered to everybody and is a prerelease now, so it was taken back on "
+                      "GitHub: this status has to take it back too, on every platform")
+    # The installers and builds before 0.2.20 know nothing but GitHub's latest release.
+    first = 'first follow "Taking a release back" in docs/releasing.md'
+    if latest in withdrawn:
+        raise Refused(f"GitHub offers {latest} to everybody; {first}")
+    if withdrawn and (led := sorted(leads_to(listing, latest) & withdrawn)):
+        raise Refused(f"GitHub's latest release, {latest}, leads builds of an older trust generation to {led[0]}; {first}")
+    if "latest" in document and document["latest"] != latest:
+        raise Refused(f"GitHub offers {latest} to everybody, not {document['latest']}")
+    candidate = document.get("candidate")
+    if candidate is not None:
+        if candidate in withdrawn:
+            raise Refused(f"the candidate {candidate} is taken back")
+        if release.version_key(candidate) <= release.version_key(latest):
+            raise Refused(f"the candidate {candidate} is not newer than {latest}, which everybody is offered")
+        if why := spent(listing, candidate):
+            raise Refused(f"{candidate} cannot be the candidate: {why}")
+        require_complete(listing, candidate)
+
+
+# Commands
+
+
+def glimpse(raw: bytes) -> str:
+    """What RAW says, for a person to look at. Anybody may have written it, so it is all escaped."""
+    try:
+        return json.dumps(json.loads(json.loads(raw)["signed"]), indent=2)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return ascii(raw[:2000])
+
+
+def difference(before: Published, text: str) -> str:
+    """What TEXT changes in the published status."""
+    old = glimpse(before.raw) if before.strange else before.status.text
+    lines = difflib.unified_diff(old.splitlines(), text.splitlines(), lineterm="", n=1)
+    return "\n".join(line for line in lines if not line.startswith(("---", "+++", "@@")))
+
+
+def carried_on(arguments: argparse.Namespace, before: Published, document: dict) -> dict:
+    """DOCUMENT, the first of a turn, with what still counts of the published status."""
+    published, entries, keep = before.status.document, before.entries(), arguments.keep
+    whole = before.strange is None and (before.status.statement is None and not keep or keep == ["all"])
+    if whole:
+        return {**json.loads(before.status.text), **{name: document[name] for name in ("turn", "number")}}
+    if unknown := [version for version in keep if version not in entries]:
+        raise Refused(f"the published status {label(published)} does not take back {', '.join(unknown)}")
+    # A status key signed it, so whoever stole that key may have written it.
+    named = {*keep, *arguments.restore, *(entry["version"] for entry in arguments.withdraw)}
+    # No build has a version that isn't one, and no command line can name every string.
+    if left := [version for version in entries if version not in named and release.version_key(version) is not None]:
+        print(f"The published status {label(published)}, signed by {signer(before.status)}:\n\n"
+              f"{glimpse(before.raw) if before.strange else before.status.text}")
+        raise Refused("say of each version that the published status takes back whether that still counts, with --keep or "
+                      + (f"--restore: {' '.join(map(ascii, left))}" if before.strange else
+                         f"--restore: {' '.join(left)}. Or keep all it says: --keep all")
+                      + ("" if before.strange or not arguments.status_key else
+                         ". The workflow has no --keep, so do that by hand: make --status-key --keep all, signed with a release "
+                         "key. The workflow goes on from there"))
+    # Builds pass over go_back from a status key, and a release key may be about to sign this.
+    document["withdrawn"] = [{name: value for name, value in entries[version].items()
+                              if name != "go_back" or before.status.statement is None} for version in dict.fromkeys(keep)]
+    return document
+
+
+def next_status(arguments: argparse.Namespace, before: Published | None, lost: Unreadable | None) -> dict:
+    """The status that follows the published one and says the same."""
+    turns = [statement.turn for statement in statements()]
+    if lost is not None and not arguments.new_turn:
+        raise Refused(f"{lost}. Installed builds may know a newer one than any that is made now, so begin a new turn by "
+                      "hand, with --new-turn, and name every version that is still taken back")
+    if arguments.status_key:
+        turn = newest_statement().turn
+    elif arguments.new_turn:
+        turn = stamp(now())
+        if turn <= max([*turns, before.status.document["turn"] if before else 0]):
+            raise Refused(f"it is {turn} in UTC, and a turn has begun since then: wait a minute, or look at the clock")
+    else:
+        turn = before.status.document["turn"] if before else max(turns, default=stamp(now()))
+    if before is not None and turn < before.status.document["turn"]:
+        raise Refused(f"the status key signs turn {turn}, which is over: the published status is "
+                      f"{label(before.status.document)}. Sign by hand, or make a new status key; see "
+                      "docs/releasing.md#the-update-status")
+    if before is None or turn > before.status.document["turn"]:
+        document = {"product": PRODUCT, "schema": SCHEMA, "turn": turn, "number": 1, "withdrawn": []}
+        print(f"Status {label(document)} begins a turn.")
+        if arguments.new_turn and turns:
+            print("If a status key leaked, the published status may lack what the thief left out: compare this one with the "
+                  "summaries of earlier runs of the workflow.")
+            if before is None or max(turns) >= before.status.document["turn"]:
+                print(f"This ends turn {max(turns)} of the status key too, and the workflow then needs a new key. If that key "
+                      "did not leak and a status is published, use --status-key instead of --new-turn.")
+        if before is not None:
+            return carried_on(arguments, before, document)
+        if lost is not None:
+            print(f"Nothing is carried on, for {lost}. This is what is there:\n\n{glimpse(lost.raw)}")
+        if arguments.keep:
+            raise Refused("there is no published status to keep anything of; name what is still taken back with --withdraw")
+        return document
+    published = label(before.status.document)
+    if arguments.keep:
+        raise Refused("--keep is for a new turn; until then everything is kept that --restore does not name")
+    if before.strange is not None:
+        raise Refused(f"installed builds read the published status {published}, but nothing here would have written it: "
+                      f"{before.strange}. Begin a new turn, with --new-turn")
+    document = json.loads(before.status.text)
+    if document["number"] == MAX_NUMBER:
+        raise Refused(f"no number is higher than that of the published status {published}. Begin a new turn, with --new-turn")
+    document["number"] += 1
+    print(f"Status {label(document)} follows the published {published}.")
+    return document
+
+
+def withdraw(arguments: argparse.Namespace, before: Published | None, document: dict) -> None:
+    """Change what DOCUMENT takes back, never dropping what the published status says without being told to."""
+    versions = {entry["version"]: entry for entry in document["withdrawn"]}
+    published = before.entries() if before else {}
+    for version in arguments.restore:
+        if version not in versions and version not in published:
+            raise Refused(f"{version} is not taken back")
+        versions.pop(version, None)
+    for entry in arguments.withdraw:
+        version = entry["version"]
+        old = published.get(version)
+        if old is not None and version not in arguments.restore and before.strange is None:
+            ended = [target for target in old.get("targets", PLATFORMS) if target not in entry.get("targets", PLATFORMS)]
+            if ended:
+                raise Refused(f"{version} is taken back on {' and '.join(ended)} already, which this would end. Name every "
+                              f"platform, or add --restore {version} if it should end")
+            if old.get("go_back") and not entry.get("go_back"):
+                raise Refused(f"computers are asked to go back from {version} already, which this would end. Add --go-back, "
+                              f"or --restore {version} if it should end")
+        versions[version] = entry
+    document["withdrawn"] = list(versions.values())
+
+
+def make(arguments: argparse.Namespace) -> None:
+    listing, latest = releases(), offered()
+    before = lost = None
+    try:
+        before = published_status(status_release(listing))
+    except Unreadable as error:
+        lost = error
+    document = next_status(arguments, before, lost)
+    withdraw(arguments, before, document)
+    for name, value in (("candidate", arguments.candidate), ("latest", arguments.latest)):
+        if value == "none":
+            document.pop(name, None)
+        elif value is not None:
+            document[name] = value
+    read_document(write_document(document))
+    # What the last status said may have been overtaken since; asked for now, it is refused below instead.
+    candidate = document.get("candidate")
+    if candidate is not None and arguments.candidate is None and (
+            candidate in taken_back(document) or release.version_key(candidate) <= release.version_key(latest)
+            or spent(listing, candidate)):
+        del document["candidate"]
+        print(f"{candidate} is no candidate any more: everybody was offered it, or {latest}, or it was taken back.")
+    if document.get("latest", latest) != latest and arguments.latest is None:
+        print(f"GitHub now offers {latest} to everybody, not {document.pop('latest')}, so the note of it is dropped.")
+    if arguments.status_key:
+        require_status_key_can_say(document)
+    require_true(document, before, listing, latest)
+    # A statement that a new release key signed too has to reach the builds that trust only that one.
+    renewed = arguments.status_key and before is not None \
+        and json.loads(before.raw).get("key") != newest_statement().envelope
+    if before is not None and not renewed \
+            and {**document, "number": before.status.document["number"]} == before.status.document:
+        raise Refused("that changes nothing in the published status")
+    if partly := next((entry for entry in document["withdrawn"] if entry["version"] == latest), None):
+        print(f"GitHub offers {latest} to everybody, so on {' and '.join(partly['targets'])} the installer and builds "
+              "before 0.2.20 still get it.")
+    text = write_document(document)
+    with arguments.output.open("x") as output:
+        output.write(text)
+    if before is not None:
+        print(f"\nWhat it changes in the published status:\n{difference(before, text)}")
+    print(f"\n{text}\nSHA-256 of {arguments.output}: {hashlib.sha256(text.encode()).hexdigest()}")
+
+
+def sign(arguments: argparse.Namespace) -> None:
+    message = arguments.document.read_bytes()
+    text = message.decode()
+    document = read_document(text)
+    require_begun(document)
+    envelope = {"signed": text, "signatures": sign_with(arguments.key, message, NAMESPACE)}
+    try:
+        verify(message, envelope["signatures"], NAMESPACE, trusted_keys())
+    except Refused:
+        if not statements():
+            raise
+        envelope["key"] = newest_statement().envelope
+    raw = (json.dumps(envelope) + "\n").encode()
+    status = read_status(raw)
+    with arguments.output.open("xb") as output:
+        output.write(raw)
+    print(f"Installed builds accept status {label(document)}, signed by {signer(status)}: {arguments.output}")
+
+
+def delegate(arguments: argparse.Namespace) -> None:
+    known = statements()
+    if arguments.again:
+        if not known:
+            raise Refused(f"{STATEMENTS} has no statement to sign again")
+        text, signatures = known[-1].envelope["signed"], known[-1].envelope["signatures"]
+    else:
+        key, begins, signatures = read_key(arguments.public_key), stamp(now()), ""
+        if key in map(read_key, trusted_keys()):
+            raise Refused("that is a release key, which signs statuses without a statement")
+        if turn := next((statement.turn for statement in known if statement.key == key), None):
+            raise Refused(f"that key had turn {turn} already. If a turn is over because its key leaked, that key must not "
+                          "get another; make a new one")
+        if known and begins <= known[-1].turn:
+            raise Refused(f"it is {begins} in UTC, and turn {known[-1].turn} has begun: wait a minute, or look at the clock")
+        text = json.dumps({"product": PRODUCT, "schema": SCHEMA, "turn": begins, "key": key}, separators=(",", ":"))
+    added = sign_with(arguments.key, text.encode(), KEY_NAMESPACE)
+    read_statement({"signed": text, "signatures": added}, trusted_keys())
+    statement = read_statement({"signed": text, "signatures": signatures + added}, trusted_keys())
+    path = ROOT / STATEMENTS / f"{statement.turn}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(statement.envelope) + "\n")
+    print(f"{statement.key}\nsigns the statuses of turn {statement.turn}, and nothing else, until a release key begins a "
+          f"later one. Commit {path.relative_to(ROOT)}; the workflow takes it from main.")
+
+
+def key_name(line: str) -> str:
+    return " ".join(line.split()[2:]) or line
+
+
+def signer(status: Status) -> str:
+    if status.statement is None:
+        return f"the release key {key_name(status.key)}"
+    return f"the status key {status.key}, which a release key lets sign turn {status.statement.turn}"
+
+
+def deaf(raw: bytes, listing: list[dict]) -> str | None:
+    """Which releases would not accept RAW, for the release keys they trust."""
+    versions = [entry["tag_name"].removeprefix("v") for entry in listing if not entry["draft"]
+                and (release.version_key(entry["tag_name"].removeprefix("v")) or (0,)) >= FIRST_READER]
+    if not versions:
+        return None
+    owner, name = REPOSITORY.split("/")
+    asked = " ".join(f'v{at}: object(expression: "v{version}:{KEYS}") {{ ... on Blob {{ text }} }}'
+                     for at, version in enumerate(versions))
+    answer = json.loads(gh("api", "--hostname", "github.com", "graphql", "-f",
+                           f'query={{ repository(owner: "{owner}", name: "{name}") {{ {asked} }} }}'))["data"]["repository"]
+    # Hardly ever do two releases trust different keys.
+    accepted: dict[str, bool] = {}
+    refused = []
+    for at, version in enumerate(versions):
+        listed = (answer.get(f"v{at}") or {}).get("text", "")
+        if listed not in accepted:
+            try:
+                accept(raw, trusted_keys(listed))
+                accepted[listed] = True
+            except Refused:
+                accepted[listed] = False
+        if not accepted[listed]:
+            refused.append(version)
+    if not refused:
+        return None
+    return (f"{', '.join(refused)} would not accept it, for want of a release key that they trust. Add a signature by one; "
+            "see docs/releasing.md#the-update-status")
+
+
+def check(arguments: argparse.Namespace) -> None:
+    if arguments.status is None:
+        found = published_status(status_release(releases()))
+        if found is None:
+            raise Refused("no status is published")
+        if found.strange is not None:
+            print(glimpse(found.raw))
+            raise Refused(f"installed builds accept it, but nothing here would have written it: {found.strange}")
+        raw = found.raw
+    else:
+        raw = arguments.status.read_bytes()
+    status = read_status(raw)
+    print(f"Installed builds accept status {label(status.document)}, signed by {signer(status)}:\n\n{status.text}")
+    if refusal := deaf(raw, releases()):
+        raise Refused(refusal)
+
+
+def find_asset(entry: dict, name: str) -> dict | None:
+    return next((asset for asset in entry["assets"] if asset["name"] == name), None)
+
+
+def delete_asset(asset: dict) -> None:
+    api(f"releases/assets/{asset['id']}", "--method", "DELETE")
+
+
+def rename_asset(asset: dict) -> None:
+    api(f"releases/assets/{asset['id']}", "--method", "PATCH", "-f", f"name={STATUS}")
+
+
+def replace_status(entry: dict | None, raw: bytes) -> None:
+    """Make RAW the status that release ENTRY holds. At every moment one of its
+    assets is a complete status with the newest number."""
+    if entry is None:
+        entry = json.loads(api(
+            "releases", "--method", "POST", "-f", f"tag_name={TAG}", "-f", "target_commitish=main",
+            "-f", "name=Update status", "-F", "prerelease=true", "-F", "draft=false", "-f", "make_latest=false",
+            "-f", "body=This is no version of cagents. Installed versions read here which versions were taken back."))
+    old = find_asset(entry, STATUS)
+    leftover = find_asset(entry, UPLOADING)
+    if leftover is not None:
+        delete_asset(leftover)
+    with tempfile.TemporaryDirectory(prefix="cagents-status-") as folder:
+        path = Path(folder, UPLOADING)
+        path.write_bytes(raw)
+        gh("release", "upload", TAG, str(path), "--repo", REPOSITORY)
+    now = json.loads(api(f"releases/{entry['id']}"))
+    new = find_asset(now, UPLOADING)
+    if new is None or new["state"] != "uploaded" or asset_bytes(new, LIMIT) != raw:
+        raise Refused("GitHub does not serve the status as it was uploaded; the old one still counts. Run this again")
+    current = find_asset(now, STATUS)
+    if (current and current["id"]) != (old and old["id"]):
+        if current is None:
+            # Somebody else is between deleting the old one and renaming theirs, or took this one for a leftover.
+            raise Refused("the published status is gone since this began; run this again")
+        delete_asset(new)
+        raise Refused("another status was published meanwhile; make this one again, from that one")
+    if current is not None:
+        delete_asset(current)
+    rename_asset(new)
+
+
+def require_newer(document: dict, before: Published | None, lost: Unreadable | None) -> None:
+    """Refuse DOCUMENT unless it is the next of the published one's turn, or the first of a later one."""
+    require_begun(document)
+    if before is not None:
+        published = before.status.document
+        if (document["turn"], document["number"]) != (published["turn"], published["number"] + 1) \
+                and not (document["turn"] > published["turn"] and document["number"] == 1):
+            raise Refused(f"status {label(document)} does not follow the published {label(published)}; make it again")
+    elif document["number"] != 1 or lost is not None and document["turn"] < stamp(now() - timedelta(hours=1)):
+        # Installed builds may know a newer one of that turn, which nobody can see any more.
+        raise Refused(f"{lost or 'no status is published'}, so only the first status of a new turn can take its place, "
+                      "within an hour; make one with --new-turn")
+
+
+def require_kept(document: dict, before: Published | None, ended: list[str]) -> None:
+    """Refuse the first DOCUMENT of a turn if it takes back less than BEFORE, which may be newer than what it was made
+    from, except for the versions ENDED. Within a turn the number tells."""
+    if before is None or document["turn"] == before.status.document["turn"]:
+        return
+    kept = {entry["version"]: entry for entry in document["withdrawn"]}
+    less = {}
+    for entry in before.status.document["withdrawn"]:
+        version, new = entry["version"], kept.get(entry["version"])
+        if version in ended or release.version_key(version) is None:
+            continue
+        name = ascii(version) if before.strange else version
+        old = entry["targets"] if isinstance(entry.get("targets"), list) else PLATFORMS
+        gone = [target for target in PLATFORMS if target in old and (new is None or target not in new.get("targets", PLATFORMS))]
+        if gone:
+            less[name] = f"takes back {name} on {' and '.join(gone)}"
+        # Builds pass over that word of a status key.
+        elif new is not None and entry.get("go_back") and not new.get("go_back") and before.status.statement is None:
+            less[name] = f"asks computers to go back from {name}"
+    if less:
+        raise Refused(f"the published status {label(before.status.document)} {', '.join(less.values())}, which this would end. "
+                      f"Make it again from that one, or publish it with {' '.join(f'--restore {name}' for name in less)}")
+
+
+def publish(arguments: argparse.Namespace) -> None:
+    raw = arguments.status.read_bytes()
+    status = read_status(raw)
+    document = status.document
+
+    def compare() -> tuple[str, dict | None, Published | None, Unreadable | None, list[dict]]:
+        """What GitHub has now, if this may still follow it."""
+        listing, latest = releases(), offered()
+        entry, before, lost = status_release(listing), None, None
+        try:
+            before = published_status(entry)
+        except Unreadable as error:
+            lost = error
+        if before is None or before.raw != raw:
+            require_newer(document, before, lost)
+            require_kept(document, before, arguments.restore)
+            require_true(document, before, listing, latest)
+        return latest, entry, before, lost, listing
+
+    latest, entry, before, lost, listing = compare()
+    if before is None or before.raw != raw:
+        print(f"{status.text}\nSigned by {signer(status)}. Every installed cagents from 0.2.20 on reads and keeps this.")
+        if lost is not None:
+            print(f"{lost}; this one takes its place.")
+        if before is not None:
+            print(f"What it changes in the published status:\n{difference(before, status.text)}")
+            if before.status.statement is not None and before.status.statement.turn == document["turn"]:
+                print("The published status is signed by the status key, and this one stays in its turn. If that key has "
+                      "leaked, whoever has it can follow with another: then begin a new turn instead, with make --new-turn.")
+        try:
+            refusal = deaf(raw, listing)
+        except Refused as error:
+            refusal = f"Cannot tell whether every release would accept it: {error}"
+        if refusal:
+            print(refusal)
+        if not arguments.yes:
+            try:
+                answer = input(f"Type {label(document)} to publish it: ")
+            except EOFError:
+                answer = ""
+            if answer != label(document):
+                raise Refused("not published")
+            # That may have taken a while.
+            shown = before
+            latest, entry, before, _, _ = compare()
+            if (before and before.raw) != (shown and shown.raw):
+                raise Refused("another status was published meanwhile, so this changes something else than it said; run this again")
+    if before is not None and before.asset["name"] == UPLOADING:
+        # An earlier run stopped just before this.
+        rename_asset(before.asset)
+        entry = json.loads(api(f"releases/{entry['id']}"))
+    if before is None or before.raw != raw:
+        replace_status(entry, raw)
+    elif leftover := find_asset(entry, UPLOADING):
+        delete_asset(leftover)
+
+    after = published_status(status_release(releases()))
+    if after is None or after.raw != raw or after.asset["name"] != STATUS:
+        raise Refused("GitHub does not list the status as published; run this again")
+    if offered() != latest:
+        raise Refused(f"GitHub no longer offers {latest} to everybody; look at that first")
+    print(f"Published status {label(document)}: https://github.com/{REPOSITORY}/releases/download/{TAG}/{STATUS}")
+
+
+class Withdraw(argparse.Action):
+    """Another version to take back."""
+
+    def __call__(self, parser, namespace, version, option_string=None):
+        namespace.withdraw = [*namespace.withdraw, {"version": version}]
+
+
+class OfWithdrawn(argparse.Action):
+    """Something about the version that the --withdraw before it names."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        if not namespace.withdraw:
+            parser.error(f"{option_string} goes after --withdraw")
+        entry = namespace.withdraw[-1]
+        if self.dest == "targets":
+            entry.setdefault("targets", []).append(value)
+        else:
+            entry[self.dest] = value if self.dest == "reason" else True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    make_parser = commands.add_parser("make")
+    make_parser.add_argument("--withdraw", metavar="VERSION", action=Withdraw, default=[])
+    make_parser.add_argument("--reason", action=OfWithdrawn)
+    make_parser.add_argument("--target", dest="targets", action=OfWithdrawn, choices=PLATFORMS)
+    make_parser.add_argument("--go-back", action=OfWithdrawn, nargs=0)
+    make_parser.add_argument("--restore", metavar="VERSION", action="append", default=[])
+    make_parser.add_argument("--candidate", metavar="VERSION|none")
+    make_parser.add_argument("--latest", metavar="VERSION|none")
+    make_parser.add_argument("--new-turn", action="store_true")
+    make_parser.add_argument("--keep", metavar="VERSION|all", action="append", default=[])
+    make_parser.add_argument("--status-key", action="store_true")
+    make_parser.add_argument("--output", type=Path, required=True)
+    sign_parser = commands.add_parser("sign")
+    sign_parser.add_argument("document", type=Path)
+    sign_parser.add_argument("--key", action="append")
+    sign_parser.add_argument("--output", type=Path, required=True)
+    delegate_parser = commands.add_parser("delegate")
+    delegated = delegate_parser.add_mutually_exclusive_group(required=True)
+    delegated.add_argument("public_key", nargs="?")
+    delegated.add_argument("--again", action="store_true")
+    delegate_parser.add_argument("--key", action="append")
+    check_parser = commands.add_parser("check")
+    check_parser.add_argument("status", type=Path, nargs="?")
+    publish_parser = commands.add_parser("publish")
+    publish_parser.add_argument("status", type=Path)
+    publish_parser.add_argument("--restore", metavar="VERSION", action="append", default=[])
+    publish_parser.add_argument("--yes", action="store_true")
+    arguments = parser.parse_args()
+    if arguments.command == "make":
+        if not all("reason" in entry for entry in arguments.withdraw):
+            make_parser.error("--withdraw needs a --reason after it")
+        if arguments.new_turn and arguments.status_key:
+            make_parser.error("the status key signs the turn of its statement; --new-turn is for a release key")
+    try:
+        {"make": make, "sign": sign, "delegate": delegate, "check": check, "publish": publish}[arguments.command](arguments)
+    except (Refused, OSError, UnicodeDecodeError) as error:
+        print(f"release-status: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

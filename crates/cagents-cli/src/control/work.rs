@@ -98,17 +98,27 @@ impl Daemon {
     /// directory; none outside every one. A remote device's projects are not
     /// where this shell runs, so there it finds none.
     fn here(&mut self) -> Result<Option<PathBuf>, AppError> {
+        Ok(match self.here_scope()? {
+            CurrentScope::Git(repository) => Some(repository),
+            CurrentScope::Folder(_) | CurrentScope::OnlyFolders | CurrentScope::Unplaced => None,
+        })
+    }
+
+    /// How the current directory relates to the daemon's open projects, placed
+    /// as the daemon places a session's directory. A remote device's projects
+    /// are not where this shell runs, so there it is always unplaced.
+    fn here_scope(&mut self) -> Result<CurrentScope, AppError> {
         if cagents::device::is_remote() {
-            return Ok(None);
+            return Ok(CurrentScope::Unplaced);
         }
         let Ok(directory) = std::env::current_dir() else {
-            return Ok(None);
+            return Ok(CurrentScope::Unplaced);
         };
         let (_, projects) = self
             .client
             .read_workspace_projects()
             .map_err(protocol_error)?;
-        Ok(containing(&directory, &projects))
+        Ok(classify_directory(&directory, &projects))
     }
 
     fn send(&mut self, request: Request, timeout: Duration) -> Result<Response, AppError> {
@@ -125,19 +135,58 @@ impl Daemon {
     }
 }
 
+/// How the current directory relates to the daemon's open projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CurrentScope {
+    /// Inside an open Git repository (identified by its repository key).
+    Git(PathBuf),
+    /// Inside an open plain folder (not a Git repository), or outside every
+    /// open project when a single plain folder is the only open project.
+    Folder(String),
+    /// Outside every open project when every open project is a plain folder.
+    OnlyFolders,
+    /// Outside every open project, with at least one Git project or none open.
+    Unplaced,
+}
+
+fn classify_directory(
+    directory: &Path,
+    projects: &[cagents::workspace_model::ModelProject],
+) -> CurrentScope {
+    if let Some(repository) = cagents::project_location::place_among(directory, projects).project
+        && let Some(project) = projects
+            .iter()
+            .find(|project| project.repository == repository)
+    {
+        return match project.kind {
+            cagents::model::ProjectKind::Git => CurrentScope::Git(repository),
+            cagents::model::ProjectKind::Folder => CurrentScope::Folder(project.name.clone()),
+        };
+    }
+    if !projects.is_empty()
+        && projects
+            .iter()
+            .all(|project| project.kind == cagents::model::ProjectKind::Folder)
+    {
+        return match projects {
+            [only] => CurrentScope::Folder(only.name.clone()),
+            _ => CurrentScope::OnlyFolders,
+        };
+    }
+    CurrentScope::Unplaced
+}
+
 /// The repository key of the open Git project `directory` is in. An open
 /// folder has no worktrees, so it widens the listing like no project.
+#[cfg(test)]
 fn containing(
     directory: &Path,
     projects: &[cagents::workspace_model::ModelProject],
 ) -> Option<PathBuf> {
-    let repository = cagents::project_location::place_among(directory, projects).project?;
-    projects
-        .iter()
-        .any(|project| {
-            project.repository == repository && project.kind == cagents::model::ProjectKind::Git
-        })
-        .then_some(repository)
+    match classify_directory(directory, projects) {
+        CurrentScope::Git(repository) => Some(repository),
+        CurrentScope::Folder(_) | CurrentScope::OnlyFolders | CurrentScope::Unplaced => None,
+    }
 }
 
 /// A local worktree path can be resolved against this shell's filesystem.
@@ -1390,10 +1439,9 @@ fn decide_removal(
     } else {
         Keep::Nothing
     };
-    plan.permits(keep, arguments.delete_branch)
-        .map_err(|reason| {
-            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
-        })?;
+    if let Some(refusal) = refused_plan(plan, &described, keep, arguments.delete_branch) {
+        return Err(AppError::new("work_removal_refused", refusal));
+    }
     let token = match (arguments.token.as_deref(), plan.inspection.token.as_deref()) {
         (Some(expected), Some(current)) if expected != current => {
             return Err(AppError::new(
@@ -1569,6 +1617,21 @@ fn snapshots_output(
     }
 }
 
+/// What to print instead of removing, when `keep` and `delete_branch` don't
+/// allow it. A blocked worktree's plan already says why.
+fn refused_plan(
+    plan: &RemovalPlan,
+    described: &str,
+    keep: Keep,
+    delete_branch: bool,
+) -> Option<String> {
+    let reason = plan.permits(keep, delete_branch).err()?;
+    Some(match plan.inspection.verdict {
+        Verdict::Blocked(_) => described.to_owned(),
+        _ => format!("{described}\n\n{reason}"),
+    })
+}
+
 /// The plan's verdict, then what it counted and what removal deletes.
 fn plan_human(plan: &RemovalPlan) -> String {
     let inspection = &plan.inspection;
@@ -1711,9 +1774,15 @@ fn list(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect(context, false)?;
-    let placed = match (&arguments.project, arguments.all) {
-        (None, false) => daemon.here()?,
-        _ => None,
+    let current_scope = match (&arguments.project, arguments.all) {
+        (None, false) => daemon.here_scope()?,
+        _ => CurrentScope::Unplaced,
+    };
+    let (placed, non_git) = match &current_scope {
+        CurrentScope::Git(repository) => (Some(repository.clone()), NonGitContext::None),
+        CurrentScope::Folder(name) => (None, NonGitContext::Folder(name.as_str())),
+        CurrentScope::OnlyFolders => (None, NonGitContext::OnlyFolders),
+        CurrentScope::Unplaced => (None, NonGitContext::None),
     };
     let program = super::format::program();
     let named = arguments
@@ -1775,6 +1844,7 @@ fn list(
         project: named.as_deref(),
         all: arguments.all,
         placed: placed.is_some(),
+        non_git,
         current: current.as_deref(),
         holders: &holders,
         holders_unavailable: holders_unavailable.as_deref(),
@@ -1830,6 +1900,17 @@ fn pin(
     })
 }
 
+/// Why the listing has no Git work board for the current directory or workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonGitContext<'a> {
+    None,
+    /// The current directory is inside an open plain-folder project, or a single
+    /// plain folder is the only open project.
+    Folder(&'a str),
+    /// Multiple open projects are all plain folders.
+    OnlyFolders,
+}
+
 /// How a board is listed: the column it was filtered to, how many cards
 /// of each column to show, how the command that listed it named this
 /// program and its projects, so a hint can extend it, whether its project
@@ -1843,6 +1924,7 @@ struct Listing<'a> {
     project: Option<&'a str>,
     all: bool,
     placed: bool,
+    non_git: NonGitContext<'a>,
     /// The worktree this shell is in, if the board has its card.
     current: Option<&'a Path>,
     holders: &'a Holders,
@@ -2238,17 +2320,31 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             ),
         ));
     }
-    if sections.is_empty() {
-        let mut empty = match listing.column {
-            Some(column) => format!("No cards in {}", column.label()),
-            None => "No cards".into(),
+    let empty_board = sections.is_empty();
+    if empty_board {
+        let empty = match listing.non_git {
+            NonGitContext::Folder(name) => format!(
+                "Project {} is not a Git repository, so it has no work board.",
+                super::format::plain(name)
+            ),
+            NonGitContext::OnlyFolders => {
+                "None of the open projects are Git repositories, so there is no work board."
+                    .to_owned()
+            }
+            NonGitContext::None => {
+                let mut empty = match listing.column {
+                    Some(column) => format!("No cards in {}", column.label()),
+                    None => "No cards".into(),
+                };
+                if let Some(project) = single {
+                    empty.push_str(&format!(
+                        " in project {}",
+                        super::format::plain(&project.name)
+                    ));
+                }
+                empty
+            }
         };
-        if let Some(project) = single {
-            empty.push_str(&format!(
-                " in project {}",
-                super::format::plain(&project.name)
-            ));
-        }
         sections.push(empty);
     }
     let notes = board
@@ -2307,6 +2403,13 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             "The background service is still reading what earlier chats did, so a card may miss its holder."
                 .to_owned()
         }))
+        .chain(match listing.non_git {
+            NonGitContext::Folder(name) if !empty_board => Some(format!(
+                "Project {} is not a Git repository, so it has no work board; showing other open projects.",
+                super::format::plain(name)
+            )),
+            _ => None,
+        })
         .collect::<Vec<_>>();
     let mut footer = Vec::new();
     if let Some(project) = single.filter(|_| !board.items.is_empty()) {
@@ -2383,7 +2486,11 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             "shows one and who worked on it",
         ));
     }
-    if listing.placed {
+    if listing.placed
+        || (empty_board
+            && matches!(listing.non_git, NonGitContext::Folder(_))
+            && !board.projects.is_empty())
+    {
         steps.push((format!("{program} work --all"), "lists every project"));
     }
     if columns.contains(&Column::Landed) {

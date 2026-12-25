@@ -64,7 +64,17 @@ it then.
 
 On X11 `GetMode` answers with the full screen state the window manager has given
 the window. Upstream answers with what the application asked for last, whatever
-the window manager has done since.
+the window manager has done since. `x11_visibility` also watches `_NET_WM_STATE`
+for `_NET_WM_STATE_MAXIMIZED_HORZ`, `_NET_WM_STATE_MAXIMIZED_VERT`, and
+`_NET_WM_STATE_FULLSCREEN` transitions (ignoring unrelated state churn such as
+`_NET_WM_STATE_FOCUSED`) and broadcasts `window::Event::StateChanged`, so a
+state change that keeps the window's size is not missed. When an X11 window
+opens full screen with a validated specific position (`X11RestoredFullscreen`),
+leaving that first full screen into a non-maximized window moves it back to its
+saved position if the current monitor still contains it, because X11 window
+managers may otherwise place a window created directly in full screen at the
+monitor's corner. The `window_visibility` contract in `cagents-iced-contracts`
+covers `visibility::X11FillState` and `visibility::X11RestoredFullscreen`.
 
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
@@ -431,7 +441,8 @@ windows: a toplevel is on the screen from its first frame on. A window opened
 with it off now has its surface and renderer made and draws nothing until
 `window::set_mode` shows it, and it then appears with its first frame, on every
 platform. The window that takes over from another version's opens this way, so
-that making the graphics device is over before it is asked to appear. The
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
 `window_visibility` contract covers the rule. Remove this when the pinned
 dependency can hold back a window's first frame.
 
@@ -447,3 +458,22 @@ copies or map rebuilds. This guards against
 `accesskit_consumer::tree::State::update` panicking on duplicate child IDs.
 Covered by `a11y::tests` in `vendor/iced-winit/src/a11y.rs`. Remove this
 backport when the pinned dependency guarantees valid AccessKit snapshots.
+
+## Holding and replaying user input while a window stands still
+
+While an application holds input through `iced_runtime::window::hold_input`
+(used when a window stands still during a version hand-over and queues its
+application messages), `input_hold::InputHoldQueue` holds keyboard, pointer,
+touch, input-method, drag-and-drop, file-drop, focus/unfocus and accessibility
+events in arrival order with each event's cursor position (coalescing
+consecutive `CursorMoved` events per window) rather than dispatching them
+against frozen application state, and notifies the registered observer of each
+held event so the application can withdraw the hand-over at once. Non-input
+window lifecycle events (such as close, resize, move and occlusion) still pass
+through. Once `iced_runtime::window::release_input` is called, pending
+application messages settle first and each held event is replayed in order,
+running `update` and rebuilding the view between events that produce messages
+so controlled one-line text inputs keep every keystroke, edit and submission
+rather than overwriting earlier keys with the last one. Covered by
+`input_hold` in `crates/iced-contracts`. Remove this when the pinned dependency
+offers equivalent held-input replay.
