@@ -786,33 +786,11 @@ fn run(
     inherited: Inherited,
     first_frame_probe: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Behind a keeper this is the display to draw at.
-    let Inherited {
-        wayland,
-        words,
-        tried,
-    } = inherited;
-    // A keeper speaks with every program of its window, also with one that
-    // takes nothing over.
-    let keeper = wayland.is_some();
-    let words = match words {
-        Some(words) if options.take_over || keeper => {
-            let (speaker, listener) = cagents::window_words::on(words)?;
-            Some(Words {
-                speaker,
-                listener,
-                keeper,
-            })
-        }
-        _ if options.take_over => return Err("there is no window to take over".into()),
-        _ => None,
+    let host = match &inherited.words {
+        Some(words) => Some(cagents::window_words::on(words.try_clone()?)?.0),
+        None => None,
     };
-    let host = words.as_ref().map(|words| words.speaker.clone());
-    let result = if keeper {
-        Err("this version can't draw a window that is kept for it".into())
-    } else {
-        open(options, words, tried, first_frame_probe)
-    };
+    let result = open(options, inherited, first_frame_probe);
     if let (Some(host), Err(error)) = (host, &result) {
         let _ = host.say(Word::Cant(error.to_string()));
     }
@@ -820,12 +798,10 @@ fn run(
 }
 
 /// Opens the window, or takes it over from another program, and runs until it
-/// closes. `words` are with the window's host, if it has one yet, and `tried`
-/// is what [`cagents::window_words::TRIED`] said.
+/// closes.
 fn open(
     options: Options<'_>,
-    mut words: Option<Words>,
-    tried: Option<u32>,
+    inherited: Inherited,
     first_frame_probe: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Options {
@@ -874,6 +850,24 @@ fn open(
         command.args(std::env::args_os().skip(1));
         return Err(command.exec().into());
     }
+    // A keeper speaks with every program of its window, also with one that
+    // takes nothing over.
+    let keeper = inherited.wayland.is_some();
+    if keeper {
+        return Err("this version can't draw a window that is kept for it".into());
+    }
+    let mut words = match inherited.words {
+        Some(words) if takes_over || keeper => {
+            let (speaker, listener) = cagents::window_words::on(words)?;
+            Some(Words {
+                speaker,
+                listener,
+                keeper,
+            })
+        }
+        _ if takes_over => return Err("there is no window to take over".into()),
+        _ => None,
+    };
     // An application opened from the Dock may hold 256 descriptors, and a
     // process may watch only a twelfth as many directories, which is less than
     // one project has. Linux limits watches on their own. The staged window
@@ -1022,7 +1016,7 @@ fn open(
         restored.succession = Some(Succession::of(
             std::sync::Arc::clone(&hold),
             opening.clone(),
-            tried,
+            inherited.tried,
             words,
             facts,
         )?);
