@@ -173,7 +173,14 @@ impl Cagents {
             }),
             _ => result,
         };
-        if result.is_err() && attempt.shared_attachment.is_some() {
+        if let Err(failure) = &result
+            && attempt.shared_attachment.is_some()
+        {
+            tracing::warn!(
+                card = %target.card,
+                error = %failure.message,
+                "a chat its shared view moved on did not reattach"
+            );
             // Unproved lineage cannot bind the saved Content to the
             // canonical actor. Keep it as an inert copy and leave
             // reconnection explicit; no provider restart is authorized.
@@ -192,9 +199,18 @@ impl Cagents {
                 })
                 .cloned()
             {
-                let retained = self.retain_unresolved_shared_upgrade(&pane);
+                // The card already shows what its view lists, and storage
+                // still holds the source this attempt saved in its place.
+                // Where storage itself refused the change, what it holds
+                // stays.
+                if !attempt.upgrade_unsaved
+                    && let CardKind::Chat(canonical) = &pane.kind
+                {
+                    self.adopt_shared_chat_identity(target.card, &attempt.session, canonical);
+                }
+                let (retained, _) = self.retain_unresolved_shared_upgrade(&pane);
                 self.persist();
-                return retained.0;
+                return retained;
             }
             return Task::none();
         }
