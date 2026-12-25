@@ -595,6 +595,8 @@ pub(super) fn paired_source() -> crate::chat::Session {
     source
 }
 
+/// With no daemon to ask, a chat whose provider can outlive it wasn't
+/// refused: its stop is still to be sent, and is once a daemon answers.
 #[test]
 fn pane_close_without_a_daemon_only_settles_an_unretained_chat() {
     let root = tempfile::tempdir().unwrap();
@@ -604,10 +606,186 @@ fn pane_close_without_a_daemon_only_settles_an_unretained_chat() {
     source.native_continuity = crate::chat::NativeContinuity::Durable {
         provider_version: "fixture".into(),
     };
-    assert!(connect_for_chat_close(&socket, &source).is_err());
-    source.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
-    assert!(connect_for_chat_close(&socket, &source).is_err());
-    assert!(connect_for_chat_close(&socket, &paired_source()).is_err());
+    for source in [source, retained_claude(), paired_source()] {
+        match connect_for_chat_close(&socket, &source) {
+            Err(ChatCloseConnectError::Unanswered(reason)) => {
+                assert!(awaits_service_to_stop(&reason), "{reason}");
+            }
+            Err(refused) => panic!("{refused:?}"),
+            Ok(_) => panic!("nothing says it stopped"),
+        }
+    }
+}
+
+/// What a stop sent some time after it was asked for ends, `asked_at` as
+/// [`chat_to_stop`] takes it, with a daemon that answers `steps`.
+fn stops_now(
+    source: &crate::chat::Session,
+    asked_at: Option<std::time::SystemTime>,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerResponse,
+    )>,
+) -> Result<crate::chat::Session, ChatCloseConnectError> {
+    let (mut client, server) = scripted_daemon(source, steps);
+    let result = chat_to_stop(&mut client, source, asked_at);
+    drop(client);
+    server.join().unwrap();
+    result
+}
+
+/// The requests that read what `live` holds, answered with `snapshot`.
+fn reads_chat(
+    live: &crate::chat::Session,
+    snapshot: crate::chat::Snapshot,
+) -> Vec<(
+    crate::terminal::ipc::ClientRequest,
+    crate::terminal::ipc::ServerResponse,
+)> {
+    use crate::terminal::ipc::{ClientRequest, ServerResponse};
+    vec![
+        (ClientRequest::ChatList, listed(vec![live.clone()])),
+        (
+            ClientRequest::ChatAttach {
+                session: live.clone(),
+            },
+            ServerResponse::ChatAttached {
+                session: live.clone(),
+                snapshot,
+            },
+        ),
+        (
+            ClientRequest::ChatDetach { chat_id: live.id },
+            ServerResponse::Detached,
+        ),
+    ]
+}
+
+/// `chat` as a daemon that started since hosts it: under its own proof.
+fn hosted_again(chat: &crate::chat::Session) -> crate::chat::Session {
+    let mut live = chat.clone();
+    live.proof.as_mut().unwrap().host_incarnation =
+        crate::model::HostIncarnation::new("the next daemon");
+    live
+}
+
+/// A stop kept while no daemon ran names the chat as the next daemon hosts
+/// it, which refuses any other name for it, or as it closed when none does.
+#[test]
+fn a_kept_stop_ends_the_chat_the_next_daemon_hosts() {
+    use crate::terminal::ipc::ClientRequest;
+    let source = retained_claude();
+    let live = hosted_again(&source);
+    let asked_at = std::time::SystemTime::now();
+    assert_eq!(
+        stops_now(
+            &source,
+            Some(asked_at),
+            reads_chat(&live, Default::default())
+        ),
+        Ok(live.clone())
+    );
+    assert_eq!(
+        stops_now(
+            &source,
+            Some(asked_at),
+            vec![(ClientRequest::ChatList, listed(vec![]))]
+        ),
+        Ok(source.clone())
+    );
+    // Asked for again by the person, it goes to the same chat unread.
+    assert_eq!(
+        stops_now(
+            &source,
+            None,
+            vec![(ClientRequest::ChatList, listed(vec![live.clone()]))]
+        ),
+        Ok(live)
+    );
+}
+
+/// A kept stop never ends another conversation, or one that went on without
+/// it: opened again or moved to another account.
+#[test]
+fn a_kept_stop_leaves_a_chat_that_went_on_alone() {
+    use crate::terminal::ipc::ClientRequest;
+    let source = retained_claude();
+    let live = hosted_again(&source);
+    let mut replaced = live.clone();
+    replaced.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let mut moved = live.clone();
+    moved
+        .launch
+        .recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "/accounts/other".into());
+    let mut elsewhere = live;
+    elsewhere.id = TerminalId::new();
+    for (chat, reason) in [
+        (replaced, CHAT_REPLACED),
+        (moved, CHAT_WENT_ON_ELSEWHERE),
+        (elsewhere, CHAT_WENT_ON_ELSEWHERE),
+    ] {
+        assert_eq!(
+            stops_now(
+                &source,
+                Some(std::time::SystemTime::now()),
+                vec![(ClientRequest::ChatList, listed(vec![chat]))]
+            ),
+            Err(ChatCloseConnectError::Refused(reason.into()))
+        );
+    }
+}
+
+/// A message sent since the person ended the chat, from any window, or one
+/// still waiting in it, means someone wants it: a kept stop leaves it. What
+/// they sent before, or what the agent said since, doesn't.
+#[test]
+fn a_kept_stop_leaves_a_chat_that_got_a_message_since() {
+    use crate::chat::{Item, ItemContent, QueuedMessage, Role, Snapshot};
+    const NOW: u64 = 1_000_000_000;
+    let source = retained_claude();
+    let live = hosted_again(&source);
+    let asked_at = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let said = |role, seconds_ago: u64| Snapshot {
+        sampled_at: Some(NOW),
+        items: vec![std::sync::Arc::new(Item {
+            started_at: Some(NOW - seconds_ago * 1000),
+            id: "said".into(),
+            role,
+            content: ItemContent::Text {
+                text: "carry on".into(),
+                thinking: false,
+                phase: Default::default(),
+            },
+            at: None,
+        })],
+        ..Default::default()
+    };
+    let queued = Snapshot {
+        queued_messages: vec![QueuedMessage {
+            id: "queued".into(),
+            text: "then this".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        ..said(Role::User, 90)
+    };
+    for (snapshot, left_for) in [
+        (said(Role::User, 90), None),
+        (said(Role::Assistant, 5), None),
+        (said(Role::User, 5), Some(CHAT_MESSAGED_SINCE)),
+        (queued, Some(CHAT_HAS_QUEUE)),
+    ] {
+        assert_eq!(
+            stops_now(&source, Some(asked_at), reads_chat(&live, snapshot)),
+            left_for.map_or_else(
+                || Ok(live.clone()),
+                |reason| Err(ChatCloseConnectError::Refused(reason.into()))
+            )
+        );
+    }
 }
 
 /// A daemon that takes the connection and goes before answering was never

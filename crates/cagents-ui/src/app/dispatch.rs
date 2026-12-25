@@ -3418,6 +3418,8 @@ impl Cagents {
                         rejoin,
                         self.release_owed_terminals(),
                         self.recheck_unavailable_saved_terminals(),
+                        // And the closed chats it couldn't be asked to stop.
+                        self.resume_stopping_chats_on(crate::device::DeviceKey::Primary),
                     ])
                 } else {
                     rejoin

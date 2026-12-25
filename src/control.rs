@@ -2121,7 +2121,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
-    pub(crate) fn capture_chat_snapshot(
+    pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {

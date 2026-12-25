@@ -3081,7 +3081,11 @@ notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
-still working. It asks first. A terminal that runs an agent follows the same
+still working. It asks first. If the background service doesn't answer, cagents
+says so and stops the chat once it does; **Keep it running** in that notice, or
+opening the chat again, takes the stop back. A chat that went on meanwhile, with
+a new message or on another account, isn't stopped, and neither is one whose
+window closed first: the notice then offers **Stop it** and **Open**. A terminal that runs an agent follows the same
 rule while the agent is known to be working or waiting for you.
 
 A chat that loses its connection, as when the
