@@ -1228,9 +1228,13 @@ mod tests {
         );
     }
 
+    /// The attempt that is out for `card` brings back the conversation it
+    /// asked for, or a first one.
     fn reconnect(app: &mut Cagents, card: CardId) {
-        let target = attempt(app, card).expect("an attempt is out");
-        let handle = fixture_handle(app, card, Some("thread"));
+        let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+        let target = attempt.target;
+        let thread = attempt.session.launch.session_id.clone();
+        let handle = fixture_handle(app, card, thread.as_deref().or(Some("thread")));
         answer_start(app, target, Ok(handle));
     }
 
