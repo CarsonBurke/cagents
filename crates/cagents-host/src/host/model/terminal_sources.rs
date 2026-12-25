@@ -306,11 +306,9 @@ impl SourceAdmission<'_> {
         {
             return Ok(None);
         }
-        let record_ended = !views::ended_terminal(saved) && views::ended_terminal(session);
         if !saved.same_terminal(session)
             || (saved.resume_hint == session.resume_hint
-                && saved.transcript_path == session.transcript_path
-                && !record_ended)
+                && saved.transcript_path == session.transcript_path)
         {
             return Ok(None);
         }
@@ -319,9 +317,6 @@ impl SourceAdmission<'_> {
         let mut updated = saved.clone();
         updated.resume_hint = session.resume_hint.clone();
         updated.transcript_path = session.transcript_path.clone();
-        if record_ended {
-            updated.continuity = session.continuity.clone();
-        }
         view.panes[index].kind = CardKind::Terminal(updated);
         views::update_terminal_source(
             &tx,

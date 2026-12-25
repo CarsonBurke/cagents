@@ -796,11 +796,6 @@ pub(super) fn record_event_from(
             record.running = false;
             record.last_exit = Some(exit);
         }
-        if (root_ended || completed)
-            && let Some(updates) = host.services().terminal_metadata()
-        {
-            updates.offer(terminal_id);
-        }
         if !matches!(
             wire_event,
             WireTerminalEvent::ClipboardText { .. }

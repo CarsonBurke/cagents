@@ -139,7 +139,7 @@ pub(super) fn migrate_terminal_sources(tx: &rusqlite::Transaction<'_>) -> Result
     Ok(())
 }
 
-pub(super) fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
+fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
     use crate::model::TerminalContinuity;
     match &session.continuity {
         TerminalContinuity::RelaunchAvailable {

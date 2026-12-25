@@ -169,6 +169,20 @@ fn apply_in_place(file: &File, recorded: &[u8]) -> io::Result<u64> {
     Ok(recorded.len() as u64)
 }
 
+/// Puts the compacted output in place of what `file` holds, then lets go of
+/// its staged copy. Whatever fails, doing it again is safe.
+fn apply_staged(
+    file: &File,
+    parent: &crate::fs_safety::Root,
+    staged_name: &OsStr,
+    recorded: &[u8],
+) -> io::Result<u64> {
+    let written = apply_in_place(file, recorded)?;
+    unlink_staged(parent, staged_name)?;
+    crate::fs_safety::sync_directory(parent)?;
+    Ok(written)
+}
+
 fn unlink_staged(parent: &crate::fs_safety::Root, staged_name: &OsStr) -> io::Result<()> {
     match crate::fs_safety::unlink_within(parent, staged_name) {
         Ok(()) => Ok(()),
@@ -241,31 +255,29 @@ impl TranscriptWriter {
         })?;
         // Clean any interrupted Phase 1 temporary before recovering or appending.
         let _ = crate::fs_safety::unlink_within(&parent, &tmp_name);
-        let written = if let Some(staged) =
-            read_staged(&parent, &staged_name, staged_read_limit(max_bytes)).map_err(|error| {
-                format!("read staged transcript for {}: {error}", path.display())
-            })? {
-            let written = apply_in_place(&file, &staged).map_err(|error| {
-                format!("recover staged transcript {}: {error}", path.display())
-            })?;
-            unlink_staged(&parent, &staged_name).map_err(|error| {
-                format!(
-                    "remove recovered staged transcript for {}: {error}",
-                    path.display()
-                )
-            })?;
-            crate::fs_safety::sync_directory(&parent).map_err(|error| {
-                format!(
-                    "sync transcript directory {}: {error}",
-                    parent_path.display()
-                )
-            })?;
-            written
-        } else {
-            file.metadata()
-                .map_err(|error| format!("inspect transcript {}: {error}", path.display()))?
-                .len()
-        };
+        let mut written = file
+            .metadata()
+            .map_err(|error| format!("inspect transcript {}: {error}", path.display()))?
+            .len();
+        // Nothing about a compaction that was cut short keeps the terminal
+        // from starting.
+        let mut staged_pending = false;
+        match read_staged(&parent, &staged_name, staged_read_limit(max_bytes)) {
+            Ok(None) => {}
+            Ok(Some(staged)) => match apply_staged(&file, &parent, &staged_name, &staged) {
+                Ok(applied) => written = applied,
+                Err(error) => {
+                    tracing::warn!(%error, %terminal, "could not finish compacting terminal output");
+                    staged_pending = true;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, %terminal, "could not read compacted terminal output");
+                let mut aside = staged_name.clone();
+                aside.push(".unreadable");
+                let _ = crate::fs_safety::rename_within_or_errno(&parent, &staged_name, &aside);
+            }
+        }
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (wake, woken) = crossbeam_channel::bounded(1);
         let given = Arc::clone(&pending);
@@ -280,7 +292,7 @@ impl TranscriptWriter {
                     staged_name: &staged_name,
                     written,
                     max_bytes,
-                    staged_pending: false,
+                    staged_pending,
                     #[cfg(test)]
                     fail_phase2_once: false,
                 };
@@ -387,9 +399,7 @@ impl Log<'_> {
             self.staged_name,
             staged_read_limit(self.max_bytes),
         )? {
-            self.written = apply_in_place(self.file, &staged)?;
-            unlink_staged(self.parent, self.staged_name)?;
-            crate::fs_safety::sync_directory(self.parent)?;
+            self.written = apply_staged(self.file, self.parent, self.staged_name, &staged)?;
         } else {
             crate::fs_safety::sync_directory(self.parent)?;
             self.written = self.file.metadata()?.len();
@@ -434,10 +444,25 @@ impl Log<'_> {
             let _ = crate::fs_safety::unlink_within(self.parent, self.tmp_name);
             return Err(error);
         }
-        self.staged_pending = true;
-        crate::fs_safety::sync_directory(self.parent)?;
         // Phase 2: apply in place so `<terminal>.log` keeps its inode for
         // `LOCK_EX` and `ValidatedTranscript`, then retire the staged copy.
+        // `bytes` are recorded in that copy from here on, so a failure is not
+        // the caller's: it would record them a second time.
+        self.staged_pending = true;
+        match self.apply_compacted(&recorded) {
+            Ok(written) => {
+                self.written = written;
+                self.staged_pending = false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not finish compacting terminal output");
+            }
+        }
+        Ok(true)
+    }
+
+    fn apply_compacted(&mut self, recorded: &[u8]) -> io::Result<u64> {
+        crate::fs_safety::sync_directory(self.parent)?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_phase2_once) {
             // Simulate a mid-Phase-2 failure after partial overwrite.
@@ -445,11 +470,7 @@ impl Log<'_> {
             self.file.write_all_at(&recorded[..partial], 0)?;
             return Err(io::Error::other("injected phase 2 transcript failure"));
         }
-        self.written = apply_in_place(self.file, &recorded)?;
-        unlink_staged(self.parent, self.staged_name)?;
-        crate::fs_safety::sync_directory(self.parent)?;
-        self.staged_pending = false;
-        Ok(true)
+        apply_staged(self.file, self.parent, self.staged_name, recorded)
     }
 }
 
@@ -551,10 +572,12 @@ mod tests {
         log.fail_phase2_once = true;
         // Triggers compaction (> 64 bytes); Phase 1 succeeds, Phase 2 fails
         // after partial overwrite.
-        let err = log
-            .add(b"line-0005\nline-0006\nline-0007\nline-0008\n", false)
-            .unwrap_err();
-        assert!(err.to_string().contains("injected phase 2"));
+        // The staged copy holds the output, so the writer isn't told to give
+        // it again.
+        assert!(
+            log.add(b"line-0005\nline-0006\nline-0007\nline-0008\n", false)
+                .unwrap()
+        );
         assert!(log.staged_pending);
         let staged_path = staged_compaction_path(&path).unwrap();
         assert!(staged_path.exists());
@@ -571,10 +594,34 @@ mod tests {
         let final_bytes = fs::read(&path).unwrap();
         assert!(final_bytes.starts_with(TRANSCRIPT_TRUNCATED_MARKER));
         assert!(final_bytes.ends_with(b"line-0009\n"));
-        assert!(
+        assert_eq!(
             final_bytes
                 .windows(b"line-0008\n".len())
-                .any(|window| window == b"line-0008\n")
+                .filter(|window| *window == b"line-0008\n")
+                .count(),
+            1
         );
+    }
+
+    #[test]
+    fn a_compacted_copy_nobody_can_read_keeps_no_terminal_from_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(temp.path()).unwrap();
+        let path = temp.path().join("terminal.log");
+        let file = open_private_read_write_file(&path).unwrap();
+        file.write_all_at(b"intact\n", 0).unwrap();
+        drop(file);
+        let staged = staged_compaction_path(&path).unwrap();
+        fs::create_dir(&staged).unwrap();
+
+        assert_eq!(
+            prior_output::recorded(&path).unwrap(),
+            (false, b"intact\n".to_vec())
+        );
+        let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1024).unwrap();
+        writer.send(b"more\n".to_vec()).unwrap();
+        writer.finish();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"intact\nmore\n");
     }
 }
