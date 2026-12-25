@@ -197,10 +197,21 @@ impl Codex {
             // The composer that wrote the message waits for this answer.
             let prompt = matches!(
                 pending,
-                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd(_)
+                Pending::Turn {
+                    from_queue: false,
+                    ..
+                } | Pending::Steer
             )
             .then(|| string(&frame, "id").map(str::to_owned))
             .transpose()?;
+            if matches!(pending, Pending::Turn { .. })
+                && let Some(seq) = frame["id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("cagents-"))
+                    .and_then(|seq| seq.parse::<u64>().ok())
+            {
+                self.clear_staged_turn(seq);
+            }
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -242,6 +253,7 @@ impl Codex {
                                 .into(),
                         ));
                     }
+                    self.reserve_queued_turn();
                 }
                 if let Pending::LoginRecovery {
                     failure, revision, ..
@@ -403,9 +415,12 @@ impl Codex {
                     && error["code"].as_i64() == Some(-32601)
                 {
                     self.queue_available = false;
+                    self.queue_empty = true;
                     self.queue_listing.clear();
-                    step.events.push(Event::QueueChanged(Vec::new()));
+                    self.server_queue.clear();
+                    self.queue_changed(&mut step);
                     step.events.push(Event::Capabilities(self.capabilities()));
+                    self.reserve_queued_turn();
                     return Ok(step);
                 }
                 // A server too old to keep a queue left nothing in it, nor is
@@ -578,11 +593,29 @@ impl Codex {
                     }
                     _ => message,
                 };
+                let turn_blocking = matches!(pending, Pending::Turn { .. }).then(|| {
+                    errors::blocking_turn_failure(&message)
+                        .or_else(|| errors::blocking_turn_failure(&errors::error_report(error)))
+                });
+                let prompt_is_none = prompt.is_none();
                 if let Some(request) = prompt {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                         request,
                         result: Err(message.clone()),
                     });
+                }
+                if let Pending::Turn { revision, .. } = &pending
+                    && *revision == self.lifecycle_revision
+                    && !self.is_child
+                    && !step.suppress_current_notification
+                    && (prompt_is_none || !self.local_queue.is_empty())
+                {
+                    let mut notice = provider_error_notice(message.clone());
+                    if let Event::Item(item) = &mut notice {
+                        let req_id = frame["id"].as_str().unwrap_or(&id);
+                        item.id = format!("codex-error:request:{req_id}");
+                    }
+                    step.events.push(notice);
                 }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
@@ -599,8 +632,15 @@ impl Codex {
                 if releases_reservation {
                     self.publish_released_start(&mut step);
                 }
-                // What was queued behind it waits for it no longer.
-                if matches!(pending, Pending::Turn { .. }) {
+                // What was queued behind it waits for it no longer, unless a
+                // blocking auth or usage-limit failure holds the queue.
+                if let Pending::Turn { revision, .. } = &pending {
+                    if let Some(Some(kind)) = turn_blocking {
+                        self.hold_local_queue_for_failure(kind, &mut step);
+                    } else if *revision == self.lifecycle_revision && !self.activity.is_busy() {
+                        self.release_local_queue_after_stop(&mut step);
+                        self.reserve_queued_turn();
+                    }
                     self.read_stopped_queue(&mut step);
                 }
                 return Ok(step);
@@ -1148,6 +1188,7 @@ impl Codex {
                     tier,
                     mut early,
                     terminal_ids_overflowed,
+                    from_queue: _,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
@@ -1307,8 +1348,8 @@ impl Codex {
                         self.publish_compaction(&mut step);
                     }
                     self.reread(&mut step)?;
+                    self.reserve_queued_turn();
                 }
-                Pending::QueueAdd(_) => self.read_queue(&mut step)?,
                 Pending::QueueStart(..) => {
                     self.turn_taken_up(&frame["id"]);
                     self.read_queue(&mut step)?;
@@ -1903,6 +1944,9 @@ impl Codex {
                 // While another turn is current it can't take over.
                 let no_current = self.turn_boundary.current().is_none();
                 if method == "turn/started" {
+                    if std::mem::take(&mut self.queued_turn_reserved) {
+                        self.activity.set_reserved(false);
+                    }
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
@@ -2181,8 +2225,24 @@ impl Codex {
                         },
                     });
                 }
+                let remembered_error = (method == "turn/completed")
+                    .then(|| {
+                        self.turn_error
+                            .take_if(|(turn, _)| turn == turn_id)
+                            .map(|(_, message)| message)
+                    })
+                    .flatten();
+                let remembered_blocking = (method == "turn/completed")
+                    .then(|| {
+                        self.turn_blocking_failure
+                            .take_if(|(turn, _)| turn == turn_id)
+                            .map(|(_, kind)| kind)
+                    })
+                    .flatten();
+                let mut blocking_failure = remembered_blocking;
                 if turn["error"].is_object() {
                     let message = errors::error_report(&turn["error"]);
+                    blocking_failure = errors::blocking_turn_failure(&message).or(blocking_failure);
                     // Codex repeats a child's final error notification in the
                     // turn's failed completion; one failure keeps one item.
                     let reported = self
@@ -2203,18 +2263,44 @@ impl Codex {
                             fatal: false,
                         });
                     }
+                } else if method == "turn/completed"
+                    && !self.is_child
+                    && turn["status"] == "failed"
+                    && let Some(message) = remembered_error
+                {
+                    blocking_failure = errors::blocking_turn_failure(&message).or(blocking_failure);
+                    if current && !compacts {
+                        step.events.push(turn_failure(turn_id, message.clone()));
+                    }
+                    step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    });
                 }
                 if method == "turn/completed" {
                     self.finish_execution(turn, &mut step, false)?;
                     if current {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.turn_boundary.retire();
-                        self.queue_after_turn(turn["status"] == "interrupted", &mut step);
+                        let interrupted = turn["status"] == "interrupted";
+                        if let Some(kind) = blocking_failure {
+                            self.hold_local_queue_for_failure(kind, &mut step);
+                            if interrupted {
+                                self.queue_after_turn(true, &mut step);
+                            } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
+                                let caps_before = self.capabilities();
+                                self.stopped = None;
+                                self.publish_queue_capabilities(caps_before, &mut step);
+                            }
+                        } else {
+                            self.queue_after_turn(interrupted, &mut step);
+                        }
                     }
                     if current
                         && prediction_turn
                         && turn["status"] == "completed"
                         && !self.is_child
+                        && !self.queued_turn_reserved
                         && !self.predictions_unsupported
                         && self.pending.len() < MAX_PENDING
                         && !self
@@ -2507,8 +2593,25 @@ impl Codex {
                         None => provider_error_notice(message),
                     });
                 } else {
+                    let message = errors::error_report(error);
+                    let blocking = errors::blocking_turn_failure(&message);
+                    if let Some(turn_id) = params["turnId"].as_str()
+                        && !turn_id.is_empty()
+                        && (self.turn_boundary.current() == Some(turn_id)
+                            || self.turn_boundary.errored() == Some(turn_id))
+                    {
+                        self.turn_error = Some((turn_id.to_owned(), message.clone()));
+                        if let Some(kind) = blocking {
+                            self.turn_blocking_failure = Some((turn_id.to_owned(), kind));
+                            self.hold_local_queue_for_failure(kind, &mut step);
+                        }
+                    } else if params["turnId"].is_null()
+                        && let Some(kind) = blocking
+                    {
+                        self.hold_local_queue_for_failure(kind, &mut step);
+                    }
                     step.events.push(Event::Error {
-                        message: errors::error_report(error),
+                        message,
                         fatal: false,
                     });
                 }

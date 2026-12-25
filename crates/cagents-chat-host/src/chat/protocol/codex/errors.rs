@@ -35,6 +35,24 @@ pub(super) fn error_report(error: &Value) -> String {
     }
 }
 
+/// The blocking failure kind of a main-turn error report that should hold the
+/// local queue instead of auto-advancing the next queued prompt.
+pub(super) fn blocking_turn_failure(report: &str) -> Option<chat::failure::FailureKind> {
+    if chat::requires_sign_in(crate::agent::Provider::Codex, report) {
+        return Some(chat::failure::FailureKind::Authentication);
+    }
+    chat::failure::Failure::parse(crate::agent::Provider::Codex, report)
+        .map(|failure| failure.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                chat::failure::FailureKind::Authentication
+                    | chat::failure::FailureKind::AccountLimit
+                    | chat::failure::FailureKind::NoAllowance
+            )
+        })
+}
+
 /// What `codexErrorInfo`, or a record's `codex_error_info`, says for certain
 /// about the account and its model. A run can move to another account on it,
 /// so what another account may not mend keeps only its words: a rate limit

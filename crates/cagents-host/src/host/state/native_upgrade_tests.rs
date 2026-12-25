@@ -200,6 +200,7 @@ fn codex_server_fixture(mode: &str) {
     environment.insert("CAGENTS_UPGRADE_NAMES_MODE".into(), "readOnly".into());
     let setting = match mode {
         "server-ends-asking-for-approval" => Some(("CAGENTS_UPGRADE_IN_TURN", "approval")),
+        "server-ends-with-a-queue" => Some(("CAGENTS_UPGRADE_IN_TURN", "queue")),
         "server-ends-with-a-goal"
         | "server-ends-with-a-goal-and-its-holder"
         | "server-hangs-up-with-a-goal"
@@ -363,7 +364,6 @@ fn codex_server_fixture(mode: &str) {
         "server-ends-with-a-queue" => {
             prompt(HELD_PROMPT);
             wait_until(|| handle.update_activity().0, "the turn did not start");
-            send(QUEUED_PROMPT, crate::chat::PromptMode::Queue).unwrap();
             shows(
                 &|snapshot| !snapshot.queued_messages.is_empty(),
                 "the message was not queued",
@@ -4036,6 +4036,15 @@ fn provider() {
                             }));
                         }
                     }
+                    if in_turn.as_deref() == Ok("queue") {
+                        queue.push(json!({"id":"queued",
+                            "clientUserMessageId":"queued",
+                            "input":[{"type":"text","text":QUEUED_PROMPT}]}));
+                        follows = Some(json!({
+                            "method":"thread/queue/changed",
+                            "params":{"threadId":thread}
+                        }));
+                    }
                     if in_turn.as_deref() == Ok("goal") {
                         follows = Some(json!({
                             "method":"thread/goal/updated",
@@ -4068,12 +4077,6 @@ fn provider() {
                         }
                     }
                     break;
-                }
-                "thread/queue/add" => {
-                    queue.push(json!({"id":"queued",
-                        "clientUserMessageId":frame["params"]["clientUserMessageId"],
-                        "input":frame["params"]["input"]}));
-                    json!({})
                 }
                 "thread/queue/list" => json!({"data":queue,"nextCursor":null}),
                 "thread/read" => json!({"thread":{"id":thread,"turns":[]}}),

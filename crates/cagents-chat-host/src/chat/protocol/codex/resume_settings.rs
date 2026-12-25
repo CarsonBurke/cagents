@@ -3853,13 +3853,17 @@ mod tests {
                 continue;
             }
             chat.reply("thread/settings/update", json!({}));
-            assert!(chat.sent("thread/queue/add").is_empty());
+            assert!(!chat.codex.queued_turn_pending());
             chat.tell("turn/completed", "completed");
+            assert!(!chat.codex.queued_turn_pending());
             // Once nothing began by itself for a moment.
             let quiet = chat.codex.outcome_deadline().unwrap();
             let step = chat.codex.expire_outcome(quiet).unwrap();
             chat.note(step);
-            assert_eq!(chat.sent("thread/queue/add").len(), 1);
+            assert!(chat.codex.queued_turn_pending());
+            let started = chat.codex.prepare_queued_turn().unwrap();
+            chat.note(started);
+            assert_eq!(chat.sent("turn/start").len(), 1);
         }
     }
 

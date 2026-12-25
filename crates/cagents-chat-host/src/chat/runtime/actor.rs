@@ -15,6 +15,12 @@ fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize
                         .and_then(|id| id.rsplit_once('-'))
                         .and_then(|(_, seq)| seq.parse::<u64>().ok())
                         == Some(request))
+                || (frame["method"] == "turn/start"
+                    && frame["id"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("cagents-"))
+                        .and_then(|seq| seq.parse::<u64>().ok())
+                        == Some(request))
         })
         .ok_or_else(|| "Missing the write of a prompt held for recovery".into())
 }

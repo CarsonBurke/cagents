@@ -107,12 +107,10 @@ impl Codex {
     pub(super) fn queue_goes_on(&self) -> bool {
         self.submissions.next_queued().is_some()
             || self.queue_stale
-            || self.pending.values().any(|pending| {
-                matches!(
-                    pending,
-                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
-                )
-            })
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::QueueStart(..) | Pending::QueueList(_)))
     }
 
     /// Whether `mode` allows all that the mode shown does, so that no turn

@@ -106,6 +106,17 @@ impl Codex {
         if !self.ready || self.is_child || self.unloaded {
             return;
         }
+        if std::mem::take(&mut self.capabilities_dirty) {
+            let caps = self.capabilities();
+            if !step
+                .events
+                .iter()
+                .rev()
+                .any(|event| matches!(event, Event::Capabilities(existing) if *existing == caps))
+            {
+                step.events.push(Event::Capabilities(caps));
+            }
+        }
         let left = self.left_to_do();
         if left != self.left_told {
             self.left_told.clone_from(&left);

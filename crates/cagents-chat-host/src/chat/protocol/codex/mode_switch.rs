@@ -444,6 +444,7 @@ impl Codex {
                 // One that rested for the mode follows.
                 self.set_goal_going(step);
                 self.settle_begun(&step.writes);
+                self.reserve_queued_turn();
                 return Ok(());
             }
             Stage::Mode(_) => {}
@@ -974,6 +975,12 @@ impl Codex {
         let Some(switch) = self.switch.take() else {
             return;
         };
+        if !self.local_queue.is_empty() {
+            let caps_before = self.capabilities();
+            self.local_queue_state
+                .escalate(super::LocalQueueState::ForReader);
+            self.publish_queue_capabilities(caps_before, step);
+        }
         self.show_mode_it_has(step);
         self.tell_unconfirmed(step);
         if self.unconfirmed.is_none() {
@@ -1152,6 +1159,7 @@ impl Codex {
                 !chat::rests_codex_goal(text)
             }
             Command::StartQueued { .. }
+            | Command::SendQueuedNow
             | Command::Compact
             | Command::Branch { .. }
             | Command::ResumeAfterLogin { .. } => true,

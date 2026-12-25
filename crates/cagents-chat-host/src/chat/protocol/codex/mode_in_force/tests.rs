@@ -527,7 +527,8 @@ fn a_turn_in_the_mode_before_takes_no_message_and_leaves_the_rest_usable() {
     assert!(!codex.courier_steers());
     for text in ["First", "Second"] {
         let queued = says(&mut codex, text, PromptMode::Queue).unwrap();
-        assert_eq!(sent(&queued), ["thread/queue/add"]);
+        assert!(queued.writes.is_empty());
+        assert!(queued.prompt_queued);
     }
     let paused = says(&mut codex, "/goal pause", PromptMode::Steer).unwrap();
     assert_eq!(paused.writes[0]["params"]["status"], "paused");
@@ -543,14 +544,16 @@ fn a_turn_in_the_mode_before_takes_no_message_and_leaves_the_rest_usable() {
 }
 
 #[test]
-fn a_message_queued_before_the_answer_goes_to_the_queue_right_after_it() {
+fn a_message_queued_before_the_answer_waits_locally_for_the_mode() {
     let mut codex = with_goal();
     codex.queue_available = true;
     let asked = read_only(&mut codex);
     begins(&mut codex, "late");
     let queued = says(&mut codex, "Next", PromptMode::Queue).unwrap();
     assert!(queued.writes.is_empty());
-    assert_eq!(sent(&answer(&mut codex, &asked)), ["thread/queue/add"]);
+    assert!(queued.prompt_queued);
+    assert!(sent(&answer(&mut codex, &asked)).is_empty());
+    assert!(!codex.queued_turn_pending());
 }
 
 /// Nothing begins turns by itself here, and Codex can still refuse the mode.
@@ -565,47 +568,48 @@ fn queued_before_the_answer() -> (Codex, Value) {
     assert_eq!(sent(&steered), ["turn/steer"]);
     let queued = says(&mut codex, "Next", PromptMode::Queue).unwrap();
     assert!(queued.writes.is_empty());
+    assert!(queued.prompt_queued);
     (codex, asked)
 }
 
-/// The message comes back with the reason, and Codex never had it.
-fn came_back(codex: &mut Codex, step: &Step) {
-    let begins_none = |step: &Step| !sends_turn(step) && !sent(step).contains(&"thread/queue/add");
-    assert!(begins_none(step));
-    let Some(PromptAcknowledgement::Settled {
-        result: Err(reason),
-        ..
-    }) = &step.prompt_acknowledgement
-    else {
-        panic!("the message didn't come back");
-    };
-    assert!(reason.contains("wasn't sent"), "{reason}");
+/// The locally queued message is held for the reader and never starts in yolo.
+fn stays_held(codex: &mut Codex, step: &Step) {
+    assert!(!sends_turn(step));
+    assert!(codex.capabilities().queue_holds);
     assert_eq!(shown(codex), Some("yolo"));
-    assert!(begins_none(&ends(codex, "running")));
+    assert!(!sends_turn(&ends(codex, "running")));
+    assert!(!codex.queued_turn_pending());
 }
 
 #[test]
-fn a_message_queued_during_a_turn_goes_to_the_queue_once_codex_takes_the_mode() {
+fn a_message_queued_during_a_turn_starts_once_codex_takes_the_mode() {
     let (mut codex, asked) = queued_before_the_answer();
-    assert_eq!(sent(&answer(&mut codex, &asked)), ["thread/queue/add"]);
+    assert!(sent(&answer(&mut codex, &asked)).is_empty());
+    updated(&mut codex);
+    ends(&mut codex, "running");
+    assert_eq!(shown(&codex), Some("readOnly"));
+    assert!(codex.queued_turn_pending());
+    let started = codex.prepare_queued_turn().unwrap();
+    assert_eq!(sent(&started), ["turn/start"]);
 }
 
 #[test]
-fn a_message_queued_during_a_turn_comes_back_where_codex_refuses_the_mode() {
+fn a_message_queued_during_a_turn_stays_held_where_codex_refuses_the_mode() {
     let (mut codex, asked) = queued_before_the_answer();
     let refused = refuse(&mut codex, &asked);
-    came_back(&mut codex, &refused);
+    stays_held(&mut codex, &refused);
 }
 
 #[test]
-fn a_message_queued_during_a_turn_comes_back_where_codex_does_not_answer() {
+fn a_message_queued_during_a_turn_stays_held_where_codex_does_not_answer() {
     let (mut codex, asked) = queued_before_the_answer();
     let at = codex.outcome_deadline().expect("it waits only so long");
     let given_up = codex.expire_outcome(at).expect("it is given up");
-    came_back(&mut codex, &given_up);
-    // An answer after all doesn't send it.
+    stays_held(&mut codex, &given_up);
+    // An answer after all doesn't auto-send a reader-held message.
     let late = answer(&mut codex, &asked);
-    assert!(!sent(&late).contains(&"thread/queue/add"));
+    assert!(!sends_turn(&late));
+    assert!(!codex.queued_turn_pending());
 }
 
 #[test]

@@ -1000,29 +1000,25 @@ fn queue(codex: &mut Codex) -> Step {
 fn a_message_queued_before_the_choice_begins_in_the_mode() {
     let mut codex = with_profile();
     turn(&mut codex, "running", "turn/started", "inProgress");
-    let queued = queue(&mut codex);
-    assert_eq!(sent(&queued), ["thread/queue/add"]);
-    let added = answer(&mut codex, &queued.writes[0]);
-    assert!(queue_holds(&mut codex, added, &["first"]).is_empty());
+    // An external server-side queue holds "first" and "second", while locally
+    // queued messages wait in cagents until both server queue and profile settle.
+    let changed = queue_changed(&mut codex);
+    assert!(queue_holds(&mut codex, changed, &["first"]).is_empty());
 
     let chosen = choose(&mut codex, "readOnly");
     assert_eq!(
         chosen.writes[0]["params"]["sandboxPolicy"]["type"],
         "readOnly"
     );
-    // Another goes to the queue behind the mode, and doesn't wait for more.
-    assert!(queue(&mut codex).writes.is_empty());
+    let local = queue(&mut codex);
+    assert!(local.writes.is_empty() && local.prompt_queued);
     let taken = answer(&mut codex, &chosen.writes[0]);
-    assert_eq!(sent(&taken), ["thread/queue/add"]);
-    let added = answer(&mut codex, &taken.writes[0]);
-    assert!(queue_holds(&mut codex, added, &["first", "second"]).is_empty());
+    assert!(taken.writes.is_empty());
+    let changed = queue_changed(&mut codex);
+    assert!(queue_holds(&mut codex, changed, &["first", "second"]).is_empty());
     report(&mut codex, "on-request", "readOnly", None);
-    let third = queue(&mut codex);
-    assert_eq!(sent(&third), ["thread/queue/add"]);
-    let added = answer(&mut codex, &third.writes[0]);
-    assert!(queue_holds(&mut codex, added, &["first", "second"]).is_empty());
 
-    // The profile isn't named while the queue can go on.
+    // The profile isn't named while the server queue can go on.
     for (id, left) in [
         ("running", &["first", "second"][..]),
         ("first", &["second"]),
@@ -1042,7 +1038,11 @@ fn a_message_queued_before_the_choice_begins_in_the_mode() {
             .any(|frame| frame["params"]["permissions"] == PROFILE);
         assert_eq!(named, id == "second", "{id}");
         if named {
+            assert!(!codex.queued_turn_pending());
             by_way_of_the_profile(&mut codex, &ended, "readOnly");
+            assert!(codex.queued_turn_pending());
+            let started = codex.prepare_queued_turn().unwrap();
+            assert_eq!(sent(&started), ["turn/start"]);
         }
     }
 }
@@ -1571,30 +1571,20 @@ fn a_second_choice_that_is_refused_leaves_the_first_with_the_profile() {
     report(&mut codex, "on-request", "readOnly", None);
     let second = choose(&mut codex, "workspaceWrite");
     assert_eq!(sent(&second), ["thread/settings/update"]);
-    assert!(queue(&mut codex).writes.is_empty());
-    assert!(codex.keeps_another().is_err());
+    let local = queue(&mut codex);
+    assert!(local.writes.is_empty() && local.prompt_queued);
     let refused = refuse(&mut codex, &second.writes[0], -32600, "no");
     assert!(last_error(&refused).ends_with("no"));
-    assert!(codex.keeps_another().is_ok());
-    // The message was meant for a mode that allows more, so it goes on in this.
-    let goes_on = queue_holds(&mut codex, refused, &[]);
-    assert_eq!(goes_on.len(), 1);
-    assert_eq!(goes_on[0]["method"], "thread/queue/add");
-    let added = answer(&mut codex, &goes_on[0]);
-    assert!(queue_holds(&mut codex, added, &["next"]).is_empty());
+    // The message was meant for a mode that allows more, so it stays eligible
+    // to run once readOnly and its profile settle after "running" finishes.
+    assert!(refused.writes.is_empty());
     assert_eq!(codex.next_mode_told.as_deref(), Some("readOnly"));
     let ended = turn(&mut codex, "running", "turn/completed", "completed");
-    assert!(
-        ended
-            .writes
-            .iter()
-            .all(|frame| frame["params"]["permissions"] != PROFILE)
-    );
-    let mut began = turn(&mut codex, "next", "turn/started", "inProgress");
-    began.writes.extend(queue_changed(&mut codex).writes);
-    assert!(queue_holds(&mut codex, began, &[]).is_empty());
-    let ended = turn(&mut codex, "next", "turn/completed", "completed");
+    assert!(!codex.queued_turn_pending());
     by_way_of_the_profile(&mut codex, &ended, "readOnly");
+    assert!(codex.queued_turn_pending());
+    let started = codex.prepare_queued_turn().unwrap();
+    assert_eq!(sent(&started), ["turn/start"]);
 }
 
 /// Full access that was chosen while the profile was on its way is asked for

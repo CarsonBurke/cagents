@@ -5,8 +5,8 @@
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::change_description::{file_change_description, may_replace};
 use super::{
-    Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
-    TransportSpec,
+    Adapter, EmbeddedFrame, HeldPrompt, HeldStop, ProcessSpec, PromptAcknowledgement, QueuedInput,
+    ServerIdentity, Step, TransportSpec,
 };
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
@@ -160,7 +160,100 @@ fn details_beyond(conveyed: &[&str], params: &Value) -> serde_json::Map<String, 
 }
 
 const MAX_PENDING: usize = 128;
+const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
 const MAX_EARLY_TURNS: usize = 8;
+
+/// Monotonic tag giving each Codex adapter instance its own local queue ID namespace.
+static LOCAL_QUEUE_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Why locally buffered Codex messages in `local_queue` are waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LocalQueueState {
+    /// Queued for the next turn: auto-advances via `prepare_queued_turn`
+    /// once the current turn finishes without a Stop or a blocking failure.
+    #[default]
+    NextTurn,
+    /// Held after a sign-in failure. Stays idle until sign-in recovery is
+    /// confirmed while idle, or until the reader sends/starts/removes it.
+    ForSignIn,
+    /// Held after a usage limit (`AccountLimit` or `NoAllowance`). Stays idle
+    /// on this account until carried onto another account, released on same-
+    /// account reset, or until the reader sends/starts/removes it.
+    ForUsageLimit,
+    /// Held for the reader after a Stop or failed narrower permission change.
+    /// Strictly outranks `ForUsageLimit` and `ForSignIn`, and is never
+    /// downgraded by login recovery or account switch.
+    ForReader,
+}
+
+impl LocalQueueState {
+    pub(super) fn is_held_for_reader(self) -> bool {
+        matches!(
+            self,
+            Self::ForReader | Self::ForUsageLimit | Self::ForSignIn
+        )
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::NextTurn => 0,
+            Self::ForSignIn => 1,
+            Self::ForUsageLimit => 2,
+            Self::ForReader => 3,
+        }
+    }
+
+    pub(super) fn escalate(&mut self, next: Self) {
+        if next.rank() > self.rank() {
+            *self = next;
+        }
+    }
+}
+
+pub(super) struct LocalQueued {
+    pub(super) id: String,
+    pub(super) text: String,
+    pub(super) attachments: Vec<Attachment>,
+    pub(super) preview: chat::QueuedMessage,
+    pub(super) bytes: usize,
+    pub(super) written_after_stop: bool,
+}
+
+impl LocalQueued {
+    pub(super) fn new(
+        id: String,
+        text: String,
+        attachments: Vec<Attachment>,
+        bytes: usize,
+        written_after_stop: bool,
+    ) -> Self {
+        let preview = QueuedInput::new(
+            id.clone(),
+            text.clone(),
+            attachments.clone(),
+            chat::QueueDelivery::NextTurn,
+        )
+        .preview;
+        Self {
+            id,
+            text,
+            attachments,
+            preview,
+            bytes,
+            written_after_stop,
+        }
+    }
+
+    pub(super) fn recovery(&self) -> chat::QueuedMessage {
+        chat::QueuedMessage {
+            id: self.id.clone(),
+            text: self.text.clone(),
+            editable: true,
+            delivery: self.preview.delivery,
+            attachments: self.attachments.clone(),
+        }
+    }
+}
 const MAX_MODELS: usize = 512;
 const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
@@ -906,6 +999,16 @@ fn create_inner(
             queue_empty: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
+            server_queue: Vec::new(),
+            local_queue: VecDeque::new(),
+            local_queue_tag: LOCAL_QUEUE_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            next_local_queued: 0,
+            local_queue_state: LocalQueueState::NextTurn,
+            queued_turn_reserved: false,
+            staged_queue: None,
+            capabilities_dirty: false,
+            turn_error: None,
+            turn_blocking_failure: None,
             skills_stale: false,
             skill_paths: Vec::new(),
             materialized: launch.session_id.is_some(),
@@ -1141,6 +1244,7 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
+        from_queue: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1199,9 +1303,6 @@ enum Pending {
         model: Option<String>,
         reasoning: Option<String>,
     },
-    /// The person's message for Codex's queue, whose answer says whether the
-    /// queue took it.
-    QueueAdd(std::time::Instant),
     /// Starting the turn of a message the queue already holds.
     /// With the ID of the message where cagents goes on with the queue by
     /// itself, and not the reader.
@@ -1278,8 +1379,7 @@ const QUEUE_PENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5
 impl Pending {
     fn queue_since(&self) -> Option<std::time::Instant> {
         match self {
-            Self::QueueAdd(since)
-            | Self::QueueStart(since, _)
+            Self::QueueStart(since, _)
             | Self::QueueDelete { since, .. }
             | Self::QueueList(since) => Some(*since),
             _ => None,
@@ -1942,6 +2042,23 @@ struct Codex {
     queue_empty: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
+    /// Finalized server-side queue from the last completed `thread/queue/list`.
+    server_queue: Vec<chat::QueuedMessage>,
+    /// Locally buffered messages queued for future turns (never sent via `thread/queue/add`).
+    local_queue: VecDeque<LocalQueued>,
+    local_queue_tag: u64,
+    next_local_queued: u64,
+    local_queue_state: LocalQueueState,
+    /// A locally queued turn is reserved for `prepare_queued_turn`.
+    queued_turn_reserved: bool,
+    /// Staged `turn/start` request sequence and local entry until `queued_turn_written`.
+    staged_queue: Option<(u64, LocalQueued)>,
+    /// Capabilities changed outside a step (e.g. `stop_queue` or `login_recovered`).
+    capabilities_dirty: bool,
+    /// Latest non-retry `"error"` notification for a turn, fallback if `turn/completed` omits it.
+    turn_error: Option<(String, String)>,
+    /// Blocking failure kind seen on a non-retry `"error"` notification for a turn.
+    turn_blocking_failure: Option<(String, chat::failure::FailureKind)>,
     /// Whether the catalog was invalidated again while a request for it was
     /// still outstanding, so exactly one refetch follows that answer.
     skills_stale: bool,

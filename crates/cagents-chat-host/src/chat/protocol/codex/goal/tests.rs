@@ -320,21 +320,25 @@ fn goal_commands_work_beside_a_running_turn() {
             .receive(turn("turn/started", "one", "inProgress"))
             .unwrap();
         let mut send = |text: &str| {
-            let step = codex
+            codex
                 .command(Command::Prompt {
                     text: text.into(),
                     attachments: Vec::new(),
                     mode,
                 })
-                .unwrap();
-            step.writes[0]["method"].as_str().unwrap().to_owned()
+                .unwrap()
         };
-        assert_eq!(send("/goal Fix the build"), "thread/goal/set");
+        assert_eq!(
+            send("/goal Fix the build").writes[0]["method"],
+            "thread/goal/set"
+        );
         for message in ["/goals", "/goalpost now", "the /goal"] {
-            assert!(
-                ["turn/steer", "thread/queue/add"].contains(&send(message).as_str()),
-                "{message}"
-            );
+            let step = send(message);
+            if mode == PromptMode::Steer {
+                assert_eq!(step.writes[0]["method"], "turn/steer", "{message}");
+            } else {
+                assert!(step.writes.is_empty() && step.prompt_queued, "{message}");
+            }
         }
     }
 }

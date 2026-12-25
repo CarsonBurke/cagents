@@ -1594,6 +1594,7 @@ impl Codex {
     fn goal_stop_settled(&mut self, interrupted: Option<&str>, step: &mut Step) {
         if !self.activity.is_busy() {
             self.read_stopped_queue(step);
+            self.release_local_queue_after_stop(step);
             if interrupted.is_some()
                 && !self.goals.may_have_begun()
                 && let Some(stopped) = &self.stopped

@@ -1268,19 +1268,242 @@ impl Codex {
         !self.activity.is_busy()
             && !self.compaction_pending()
             && self.submissions.next_queued().is_none()
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::QueueStart(..) | Pending::QueueList(_)))
+    }
+
+    pub(super) fn queue_listing(&self) -> Event {
+        Event::QueueChanged(
+            self.server_queue
+                .iter()
+                .cloned()
+                .chain(self.local_queue.iter().map(|entry| entry.preview.clone()))
+                .take(chat::QueuedMessage::LIMIT)
+                .collect(),
+        )
+    }
+
+    pub(super) fn queue_changed(&self, step: &mut Step) {
+        step.events.push(self.queue_listing());
+    }
+
+    pub(super) fn holds_local_queue_for_reader(&self) -> bool {
+        (!self.local_queue.is_empty() && self.local_queue_state.is_held_for_reader())
+            || (!self.server_queue.is_empty() && self.stopped.is_some())
+    }
+
+    pub(super) fn publish_queue_capabilities(&mut self, before: Capabilities, step: &mut Step) {
+        let after = self.capabilities();
+        let dirty = std::mem::take(&mut self.capabilities_dirty);
+        if (after != before || dirty)
+            && !step
+                .events
+                .iter()
+                .rev()
+                .any(|event| matches!(event, Event::Capabilities(caps) if *caps == after))
+        {
+            step.events.push(Event::Capabilities(after));
+        }
+    }
+
+    pub(super) fn hold_local_queue_for_failure(
+        &mut self,
+        kind: chat::failure::FailureKind,
+        step: &mut Step,
+    ) {
+        let state = match kind {
+            chat::failure::FailureKind::Authentication => LocalQueueState::ForSignIn,
+            chat::failure::FailureKind::AccountLimit | chat::failure::FailureKind::NoAllowance => {
+                LocalQueueState::ForUsageLimit
+            }
+            _ => return,
+        };
+        if !self.local_queue.is_empty() {
+            let caps_before = self.capabilities();
+            self.local_queue_state.escalate(state);
+            self.publish_queue_capabilities(caps_before, step);
+        }
+    }
+
+    pub(super) fn clear_staged_turn(&mut self, request: u64) {
+        if self
+            .staged_queue
+            .as_ref()
+            .is_some_and(|(seq, _)| *seq == request)
+        {
+            self.staged_queue = None;
+        }
+    }
+
+    pub(super) fn can_prepare_reserved_turn(&self) -> bool {
+        self.ready
+            && !self.is_child
+            && !self.unloaded
+            && self.direct_input
+            && !self.local_queue.is_empty()
+            && self.local_queue_state == LocalQueueState::NextTurn
+            && self.staged_queue.is_none()
+            && !self.activity.turn_is_busy()
+            && !self.activity.is_compacting()
+            && !self.stop_unconfirmed()
+            && !self.compaction_pending()
+            && !self
+                .tracked_compaction
+                .as_ref()
+                .is_some_and(|compaction| !compaction.uncertain)
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
+                    Pending::Turn { .. }
+                        | Pending::QueueStart(..)
+                        | Pending::QueueList(_)
+                        | Pending::LoginRecovery { .. }
                 )
             })
+            && !self.mode_pending()
+            && self.unconfirmed.is_none()
+            && !self.confirmed_policy.on_the_way()
+            && self.server_queue.is_empty()
+            && !self.queue_stale
+            && self.execution.is_none()
+    }
+
+    pub(super) fn can_auto_advance_local_queue(&self) -> bool {
+        !self.activity.is_busy() && !self.queued_turn_reserved && self.can_prepare_reserved_turn()
+    }
+
+    pub(super) fn can_start_local_queue(&self) -> Result<(), String> {
+        if !self.direct_input {
+            return Err("Codex queue controls are unavailable".into());
+        }
+        if self.stop_unconfirmed() {
+            return Err(adapter::STILL_STOPPING.into());
+        }
+        if self.unloaded
+            || self.activity.is_busy()
+            || self.compaction_admission_pending()
+            || self.mode_pending()
+            || self.unconfirmed.is_some()
+            || self.confirmed_policy.on_the_way()
+        {
+            return Err("Codex can start a queued message only while idle".into());
+        }
+        if !self.server_queue.is_empty() {
+            return Err("Wait for Codex's earlier queued messages before starting this one".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_queued_turn(&mut self) {
+        if self.can_auto_advance_local_queue() {
+            self.queued_turn_reserved = true;
+            self.activity.set_reserved(true);
+        }
+    }
+
+    pub(super) fn release_local_queue_after_stop(&mut self, step: &mut Step) {
+        if self.stop_unconfirmed() || self.activity.is_busy() {
+            return;
+        }
+        if self
+            .local_queue
+            .iter()
+            .any(|entry| entry.written_after_stop)
+        {
+            if self.local_queue_state == LocalQueueState::ForReader {
+                let caps_before = self.capabilities();
+                self.local_queue_state = LocalQueueState::NextTurn;
+                self.publish_queue_capabilities(caps_before, step);
+            }
+            self.reserve_queued_turn();
+        }
+    }
+
+    pub(super) fn begin_local_queued_turn(
+        &mut self,
+        entry: LocalQueued,
+        caps_before: Capabilities,
+        step: &mut Step,
+    ) -> Result<(), (LocalQueued, String)> {
+        let input = match self.input(entry.text.clone(), entry.attachments.clone()) {
+            Ok(input) => input,
+            Err(error) => return Err((entry, error)),
+        };
+        let client = uuid::Uuid::new_v4().to_string();
+        let mut params = json!({
+            "threadId": self.thread,
+            "clientUserMessageId": client,
+            "input": input,
+        });
+        if self.selection_dirty {
+            params["model"] = json!(self.selected);
+            params["effort"] = json!(self.reasoning);
+        }
+        let next_notification_revision = self.notification_revision.wrapping_add(1);
+        if let Err(error) = self.call(
+            step,
+            "turn/start",
+            params,
+            Pending::Turn {
+                revision: self.lifecycle_revision,
+                notification_revision: next_notification_revision,
+                model: self.selected.clone(),
+                reasoning: self.reasoning.clone(),
+                tier: self.service_tier.clone(),
+                early: BTreeMap::new(),
+                terminal_ids_overflowed: false,
+                from_queue: true,
+            },
+        ) {
+            return Err((entry, error));
+        }
+        self.notification_revision = next_notification_revision;
+        let seq = self.next_id;
+        let request = format!("cagents-{seq}");
+        self.held_stop = HeldStop::None;
+        for queued in &mut self.local_queue {
+            queued.written_after_stop = false;
+        }
+        self.submissions.sent(client, request, input);
+        self.goals.turn_prompted();
+        self.activity.set_reserved(true);
+        self.turn_boundary.retire();
+        self.suggestion_turn = None;
+        self.prediction_turn = None;
+        self.staged_queue = Some((seq, entry));
+        step.held_prompt = Some(HeldPrompt::Turn(seq));
+        // QueueChanged MUST come first for Store::apply_queued_turn, followed
+        // only by events permitted by Store::apply_queued_turn.
+        self.queue_changed(step);
+        step.events.push(Event::PromptSuggestionCleared);
+        step.events.push(Event::Status {
+            busy: true,
+            detail: "Waiting for Codex to acknowledge the prompt".into(),
+        });
+        self.publish_queue_capabilities(caps_before, step);
+        Ok(())
     }
 
     pub(super) fn stop_queue(&mut self) {
+        let held_before = self.holds_local_queue_for_reader();
         self.stopped = Some(Stopped {
             after: self.next_id,
             written: Vec::new(),
         });
+        if std::mem::take(&mut self.queued_turn_reserved) {
+            self.activity.set_reserved(false);
+        }
+        for entry in &mut self.local_queue {
+            entry.written_after_stop = false;
+        }
+        if !self.local_queue.is_empty() {
+            self.local_queue_state.escalate(LocalQueueState::ForReader);
+        }
+        if self.holds_local_queue_for_reader() != held_before {
+            self.capabilities_dirty = true;
+        }
     }
 
     /// Codex took up `request`, which starts a turn, and goes on to its queue
@@ -1292,7 +1515,14 @@ impl Codex {
         if let Some(stopped) = &self.stopped
             && number.is_some_and(|number| number > stopped.after)
         {
+            let held_before = self.holds_local_queue_for_reader();
             self.stopped = None;
+            for entry in &mut self.local_queue {
+                entry.written_after_stop = false;
+            }
+            if self.holds_local_queue_for_reader() != held_before {
+                self.capabilities_dirty = true;
+            }
         }
     }
 
@@ -1300,21 +1530,39 @@ impl Codex {
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
+            } else if !self.local_queue.is_empty()
+                && !self
+                    .local_queue
+                    .iter()
+                    .any(|entry| entry.written_after_stop)
+            {
+                let caps_before = self.capabilities();
+                self.local_queue_state.escalate(LocalQueueState::ForReader);
+                self.publish_queue_capabilities(caps_before, step);
             }
             self.read_stopped_queue(step);
-        } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
-            // A goal can have begun another turn, which such a stop is for.
-            self.stopped = None;
+            self.release_local_queue_after_stop(step);
+        } else {
+            if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
+                // A goal can have begun another turn, which such a stop is for.
+                let caps_before = self.capabilities();
+                self.stopped = None;
+                self.publish_queue_capabilities(caps_before, step);
+            }
+            self.release_local_queue_after_stop(step);
+            self.reserve_queued_turn();
         }
     }
 
-    /// Reads the queue, to start it if a message was written since the stop.
+    /// Reads the queue, to start it if a server-side message was written since
+    /// the stop.
     pub(super) fn read_stopped_queue(&mut self, step: &mut Step) {
-        if self
-            .stopped
-            .as_ref()
-            .is_some_and(|stopped| !stopped.written.is_empty())
-            && let Err(error) = self.read_queue(step)
+        if self.stopped.as_ref().is_some_and(|stopped| {
+            stopped
+                .written
+                .iter()
+                .any(|id| !id.starts_with("codex-queued:"))
+        }) && let Err(error) = self.read_queue(step)
         {
             tracing::debug!(%error, "Could not read the queue to start after a stop");
         }
@@ -1483,13 +1731,18 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            let caps_before = self.capabilities();
             self.queue_empty = self.queue_listing.is_empty();
             self.submissions
                 .listed(std::mem::take(&mut self.queue_inputs));
-            step.events
-                .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
+            self.server_queue = std::mem::take(&mut self.queue_listing);
+            self.queue_changed(step);
+            self.publish_queue_capabilities(caps_before, step);
             self.tell_blocked_messages(step)?;
             self.start_stopped_queue(step)?;
+            if self.server_queue.is_empty() {
+                self.reserve_queued_turn();
+            }
         }
         Ok(())
     }
@@ -1565,7 +1818,7 @@ impl Codex {
             .and_then(|id| self.models.iter().find(|model| &model.id == id));
         Capabilities {
             steer: self.ready && self.direct_input,
-            queue: self.ready && self.direct_input && self.queue_available,
+            queue: self.ready && self.direct_input,
             // Any file can go by its path; whether an image goes as pixels
             // is up to the model (see `reads_images`).
             attachments: self.direct_input,
@@ -1597,10 +1850,12 @@ impl Codex {
             },
             skill_reach: SkillReach::Anywhere,
             branch: self.direct_input,
-            queue_remove: self.queue_available
-                && !self.queue_delete_unsupported
-                && self.direct_input,
-            queue_start: self.queue_available && self.direct_input,
+            queue_remove: self.direct_input
+                && (!self.local_queue.is_empty()
+                    || (self.queue_available && !self.queue_delete_unsupported)),
+            queue_start: self.direct_input
+                && (!self.local_queue.is_empty() || self.queue_available),
+            queue_holds: self.direct_input && self.holds_local_queue_for_reader(),
             stop_subagent: self.ready,
             side_questions: self.ready
                 && self.direct_input
@@ -2325,6 +2580,7 @@ impl Codex {
         self.attached = false;
         // Nothing of its queue is started any more.
         self.stopped = None;
+        self.queued_turn_reserved = false;
         self.subagent_waiting = false;
         self.subagent_detail = if method == "thread/deleted" {
             "Removed by Codex"

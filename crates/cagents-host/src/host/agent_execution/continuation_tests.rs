@@ -14635,3 +14635,197 @@ fn failed_move_fallback_with_earlier_archived_prompt_returns_merged_queue_by_exe
     assert!(read_by_exec().is_none());
     assert!(chat.read_exited_queue(&original_session).is_none());
 }
+
+#[cfg(target_os = "linux")]
+fn codex_turn_audit_count(home: &Path) -> usize {
+    let text = std::fs::read_to_string(home.join("fixture-turn-audit.json")).unwrap();
+    serde_json::from_str::<Vec<serde_json::Value>>(&text)
+        .unwrap()
+        .len()
+}
+
+/// A Codex prompt held locally for a usage limit moves with the conversation
+/// onto another account, runs once each in order, and neither stays waiting
+/// nor triggers an extra continuation prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_prompt_held_for_a_limit_goes_on_under_another_account_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_codex_prompt_held_for_a_limit_goes_on_under_another_account_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::codex();
+    chat.install_exited_queue_archive();
+    let default_home = chat.accounts.default.resolved_home().unwrap();
+    let other_home = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(
+        default_home.join("fixture-rate-limits.json"),
+        r#"{"ordinaryUsageAllowed":false}"#,
+    )
+    .unwrap();
+    std::fs::write(default_home.join("fixture-enforce-usage"), "").unwrap();
+    std::fs::write(default_home.join("fixture-turn-pause"), "2").unwrap();
+    std::fs::write(default_home.join("fixture-turn-audit.json"), "[]").unwrap();
+    std::fs::write(other_home.join("fixture-turn-pause"), "0").unwrap();
+    std::fs::write(other_home.join("fixture-turn-audit.json"), "[]").unwrap();
+    chat.accounts
+        .keep(&chat.accounts.default, UsageStatus::Limited, 1.0);
+    // Keep Account B temporarily out of usage so we can prove [P1, P2] stay
+    // held on Account A before automatic carryover moves them to Account B.
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
+
+    let original = chat.handle(chat.chat.id);
+    eventually("Codex becoming ready", || original.is_ready());
+    chat.prompt(chat.chat.id, "Fix the build");
+    eventually("Codex turn 1 open and session confirmed", || {
+        let snapshot = original.snapshot(None).unwrap();
+        snapshot.busy && snapshot.turn_confirmed && original.confirmed_session_id().is_some()
+    });
+    chat.queue_prompt(chat.chat.id, "P1");
+    chat.queue_prompt(chat.chat.id, "P2");
+    let original_session = chat.session(chat.chat.id);
+
+    eventually(
+        "Codex Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    assert!(!original.takes_courier());
+    assert!(original.takes_courier_for_limit_move());
+    assert_eq!(codex_turn_audit_count(&default_home), 1);
+    let held_on_a: Vec<_> = original
+        .snapshot(None)
+        .unwrap()
+        .queued_messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(held_on_a, ["P1", "P2"]);
+
+    // Give Account B room and let automatic continuation carry [P1, P2] on.
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.1);
+    chat.look_now();
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually(
+        "P1 and P2 running on Codex Account B and settling idle",
+        || codex_turn_audit_count(&other_home) == 2 && next.takes_courier(),
+    );
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(codex_turn_audit_count(&other_home), 2);
+    let conversation = next.confirmed_session_id().unwrap();
+    let rollout = file_named(
+        &other_home.join("sessions"),
+        &format!("-{conversation}.jsonl"),
+    );
+    let rollout_text = std::fs::read_to_string(rollout).unwrap();
+    assert_eq!(rollout_text.matches("\"P1\"").count(), 1);
+    assert_eq!(rollout_text.matches("\"P2\"").count(), 1);
+    assert!(
+        rollout_text.find("\"P1\"").unwrap() < rollout_text.find("\"P2\"").unwrap(),
+        "P1 must run before P2 on Account B"
+    );
+    assert!(
+        !rollout_text.contains(chat::CONTINUE_ON_ACCOUNT),
+        "carried queue must not also trigger CONTINUE_ON_ACCOUNT"
+    );
+    assert!(next.is_idle());
+    assert!(next.snapshot(None).unwrap().queued_messages.is_empty());
+    let successor_session = chat.session(successor);
+    assert!(chat.read_exited_queue(&original_session).is_none());
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(chat.wait().is_none());
+}
+
+/// When a Codex chat's own account resets while a local queue is held for a
+/// usage limit, the actor-guarded `send_limit_held_queue_now` runs [P1, P2]
+/// once each without sending `CONTINUE_PAST_LIMIT`.
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_same_account_reset_sends_limit_held_queue_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::codex_same_account_reset_sends_limit_held_queue_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::codex();
+    let default_home = chat.accounts.default.resolved_home().unwrap();
+    std::fs::write(
+        default_home.join("fixture-rate-limits.json"),
+        r#"{"ordinaryUsageAllowed":false}"#,
+    )
+    .unwrap();
+    std::fs::write(default_home.join("fixture-enforce-usage"), "").unwrap();
+    std::fs::write(default_home.join("fixture-turn-pause"), "2").unwrap();
+    std::fs::write(default_home.join("fixture-turn-audit.json"), "[]").unwrap();
+    chat.accounts
+        .keep(&chat.accounts.default, UsageStatus::Limited, 1.0);
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Limited, 1.0);
+
+    let original = chat.handle(chat.chat.id);
+    eventually("Codex becoming ready", || original.is_ready());
+    chat.prompt(chat.chat.id, "Fix the build");
+    eventually("Codex turn 1 open and session confirmed", || {
+        let snapshot = original.snapshot(None).unwrap();
+        snapshot.busy && snapshot.turn_confirmed && original.confirmed_session_id().is_some()
+    });
+    chat.queue_prompt(chat.chat.id, "P1");
+    chat.queue_prompt(chat.chat.id, "P2");
+
+    eventually(
+        "Codex Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    assert!(chat.wait().is_some());
+    assert_eq!(codex_turn_audit_count(&default_home), 1);
+
+    // Account A's usage resets: clear the fixture limit and notify the host.
+    std::fs::write(
+        default_home.join("fixture-rate-limits.json"),
+        r#"{"ordinaryUsageAllowed":true}"#,
+    )
+    .unwrap();
+    std::fs::write(default_home.join("fixture-turn-pause"), "0").unwrap();
+    chat.account_is_back();
+    eventually(
+        "P1 and P2 running on Codex Account A after reset and settling idle",
+        || {
+            chat.scan();
+            codex_turn_audit_count(&default_home) == 3 && original.takes_courier()
+        },
+    );
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    assert_eq!(codex_turn_audit_count(&default_home), 3);
+    let conversation = original.confirmed_session_id().unwrap();
+    let rollout = file_named(
+        &default_home.join("sessions"),
+        &format!("-{conversation}.jsonl"),
+    );
+    let rollout_text = std::fs::read_to_string(rollout).unwrap();
+    assert_eq!(rollout_text.matches("\"P1\"").count(), 1);
+    assert_eq!(rollout_text.matches("\"P2\"").count(), 1);
+    assert!(
+        rollout_text.find("\"P1\"").unwrap() < rollout_text.find("\"P2\"").unwrap(),
+        "P1 must run before P2 after Account A reset"
+    );
+    assert!(
+        !rollout_text.contains(chat::CONTINUE_PAST_LIMIT),
+        "limit-held queue must not also send CONTINUE_PAST_LIMIT"
+    );
+    assert!(original.is_idle());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+}

@@ -479,6 +479,24 @@ impl Actor {
             }
         };
         self.step(initial)?;
+        let mut flushing_queued_turn: Option<super::QueuedPromptWrite> = None;
+        let outcome = self.serve_websocket_loop(&mut socket, &mut flushing_queued_turn);
+        if let Some(queued_turn) = flushing_queued_turn.take() {
+            self.pending.push_front(super::QueuedWrite {
+                bytes: Vec::new(),
+                expendable: false,
+                queued_turn: Some(queued_turn),
+                on_flush: Vec::new(),
+            });
+        }
+        outcome
+    }
+
+    fn serve_websocket_loop(
+        &mut self,
+        socket: &mut tungstenite::WebSocket<Stream>,
+        flushing_queued_turn: &mut Option<super::QueuedPromptWrite>,
+    ) -> Result<(), String> {
         let startup_started = Instant::now();
         let mut startup_progress = None;
         let mut flushing = false;
@@ -543,24 +561,49 @@ impl Actor {
             if !flushing && !close_sent && !peer_closed {
                 idle_close_granted = self.drain_commands(closing.is_some())?;
                 if let Some(super::QueuedWrite {
-                    bytes, on_flush, ..
+                    bytes,
+                    expendable,
+                    queued_turn,
+                    on_flush,
                 }) = self.pending.pop_front()
                 {
                     self.queued -= bytes.len();
-                    let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+                    let text = match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            if let Some(queued_turn) = queued_turn {
+                                self.pending.push_front(super::QueuedWrite {
+                                    bytes: Vec::new(),
+                                    expendable,
+                                    queued_turn: Some(queued_turn),
+                                    on_flush: Vec::new(),
+                                });
+                            }
+                            return Err(error.to_string());
+                        }
+                    };
                     // WouldBlock means tungstenite has accepted and buffered this
                     // frame. Never send it again; flush before accepting another.
                     match socket.write(Message::Text(text.into())) {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
                         Err(error) => {
+                            if let Some(queued_turn) = queued_turn {
+                                self.pending.push_front(super::QueuedWrite {
+                                    bytes: Vec::new(),
+                                    expendable,
+                                    queued_turn: Some(queued_turn),
+                                    on_flush: Vec::new(),
+                                });
+                            }
                             drop(on_flush);
                             self.fail_pending_acks();
-                            self.read_remaining(&mut socket);
+                            self.read_remaining(socket);
                             return Err(connection_lost(format!("Codex WebSocket write: {error}")));
                         }
                     }
                     flushing_acks.extend(on_flush);
+                    *flushing_queued_turn = queued_turn;
                     flushing = true;
                 }
             }
@@ -573,19 +616,38 @@ impl Actor {
                         } else {
                             Some(Instant::now())
                         };
+                        if let Some(prompt) = flushing_queued_turn.take() {
+                            self.adapter.queued_turn_written(prompt.request);
+                        }
                         if !flushing_acks.is_empty() {
                             let flushed = std::mem::take(&mut flushing_acks);
                             self.complete_flushed(flushed);
                         }
                     }
                     Err(WsError::ConnectionClosed) => {
+                        if let Some(queued_turn) = flushing_queued_turn.take() {
+                            self.pending.push_front(super::QueuedWrite {
+                                bytes: Vec::new(),
+                                expendable: false,
+                                queued_turn: Some(queued_turn),
+                                on_flush: Vec::new(),
+                            });
+                        }
                         return self.websocket_closed(busy || !flushing_acks.is_empty());
                     }
                     Err(error) if would_block(&error) => {}
                     Err(error) => {
+                        if let Some(queued_turn) = flushing_queued_turn.take() {
+                            self.pending.push_front(super::QueuedWrite {
+                                bytes: Vec::new(),
+                                expendable: false,
+                                queued_turn: Some(queued_turn),
+                                on_flush: Vec::new(),
+                            });
+                        }
                         flushing_acks.clear();
                         self.fail_pending_acks();
-                        self.read_remaining(&mut socket);
+                        self.read_remaining(socket);
                         return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
                     }
                 }
@@ -612,7 +674,7 @@ impl Actor {
                             // final events, but admit no further requests.
                             step.writes.clear();
                         }
-                        self.provider_step(step)?;
+                        self.provider_step_inner(step, !(close_sent || peer_closed))?;
                         startup_progress = Some(Instant::now());
                         read_again = true;
                     }
@@ -782,7 +844,7 @@ impl Actor {
                 .and_then(|frame| self.adapter.receive(frame));
             let Ok(mut step) = step else { return };
             step.writes.clear();
-            if self.provider_step(step).is_err() {
+            if self.provider_step_inner(step, false).is_err() {
                 return;
             }
         }
