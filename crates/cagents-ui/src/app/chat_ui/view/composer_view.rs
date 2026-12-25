@@ -37,7 +37,6 @@ impl Runtime {
                     severity,
                     crate::app::notice_body("Could not load earlier history"),
                     Some(retry.into()),
-                    false,
                 ))
                 .max_width(super::super::layout::READING_COLUMN),
             )
@@ -57,7 +56,7 @@ impl Runtime {
     /// cannot take the pane from the conversation it is about.
     ///
     /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`pinned_plan`] says for how long it is shown.
+    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
     pub(super) fn plan_view(&self) -> Option<Element<'_, Message>> {
         let working = self.plan_shown()?;
         Some(plan_card(&self.snapshot.plan, working))
@@ -69,7 +68,7 @@ impl Runtime {
         if self.selected_subagent.is_some() {
             return None;
         }
-        pinned_plan(&self.snapshot, self.plan_turn)
+        self.snapshot.pinned_plan(self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -233,6 +232,7 @@ impl Runtime {
                     "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
+                .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
             .padding(iced::Padding::from([space::XS, COMPOSER_PADDING]))
@@ -1081,11 +1081,17 @@ impl Runtime {
                     })
                 })
                 .map(|mode| chat::permission_mode::label(provider, mode));
-            let label = mode.unwrap_or(if must_choose {
-                "Choose permissions"
+            let label: Cow<'a, str> = match mode {
+                Some(mode) => mode.to_owned().into(),
+                None if must_choose => "Choose permissions".into(),
+                None if chosen.is_none() => chat::permission_mode::own(provider).into(),
+                None => "Permissions".into(),
+            };
+            let name = if must_choose {
+                "Choose permissions".to_owned()
             } else {
-                "Permissions"
-            });
+                format!("Choose permissions, now {label}")
+            };
             if transitioning {
                 controls.push(footer_cell(design::caption(label)));
             } else {
@@ -1105,10 +1111,7 @@ impl Runtime {
                         step::GAP_XS,
                     ),
                 )
-                .name(mode.map_or_else(
-                    || "Choose permissions".to_owned(),
-                    |mode| format!("Choose permissions, now {mode}"),
-                ))
+                .name(name)
                 .id(card_control_id(
                     target.card,
                     super::super::PERMISSION_PICKER_CONTROL,

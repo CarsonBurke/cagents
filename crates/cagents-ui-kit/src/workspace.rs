@@ -157,6 +157,22 @@ impl WorkspaceCard {
             width: width.validate()?,
         })
     }
+
+    /// The card for a pane as it was saved or reported, which must open
+    /// whatever it says: a title with nothing to read becomes "Pane", and a
+    /// width that isn't one becomes half the window's.
+    pub fn from_saved(id: CardId, title: &str, width_fraction: f32) -> Self {
+        let width = if width_fraction.is_finite() && width_fraction > 0.0 {
+            width_fraction.min(1.0)
+        } else {
+            0.5
+        };
+        Self {
+            id,
+            accessible_name: normalize_card_name(title).unwrap_or_else(|| "Pane".into()),
+            width: CardWidth::Fraction(width),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1756,12 +1772,16 @@ impl Workspace {
         let Some(current) = self.focused_index() else {
             return Ok(ViewportUpdate::unchanged());
         };
-        let id = self.cards[self.next_shown(current, direction)].id;
+        self.step_to(self.cards[self.next_shown(current, direction)].id)
+    }
+
+    /// Goes to `id`, which stepping from the focused pane led to. That is the
+    /// same pane past an end of the strip, or with no other to step to. It is
+    /// still brought back into view, as any navigation would, but the keyboard
+    /// stays where it is: asking for it again would pull it out of a find bar
+    /// and back to the pane's default control.
+    pub fn step_to(&mut self, id: CardId) -> Result<ViewportUpdate, WorkspaceError> {
         if self.focused == Some(id) {
-            // There is no neighbour past an end of the strip. The pane is
-            // still brought back into view, as any navigation would, but the
-            // keyboard stays where it is: asking for it again would pull it
-            // out of a find bar and back to the pane's default control.
             self.reveal_focused();
             return Ok(self.refresh_visibility(false));
         }

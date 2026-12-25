@@ -513,7 +513,8 @@ fn code(
     (done.expect_err("a refusal").code, asked)
 }
 
-/// Requests that only read: the model, and which CLIs are installed.
+/// Requests that only read: the model, which CLIs are installed, and what a
+/// key started before.
 fn only_reads(asked: &[ClientRequest]) -> bool {
     asked.iter().all(|request| {
         matches!(
@@ -521,6 +522,10 @@ fn only_reads(asked: &[ClientRequest]) -> bool {
             ClientRequest::ReadWorkspaceModel
                 | ClientRequest::DeviceOperation {
                     operation: device_service::Operation::AccountsRead
+                }
+                | ClientRequest::Agent {
+                    operation: Operation::Submitted(_),
+                    ..
                 }
         )
     })
@@ -993,6 +998,10 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
         idempotency_key: "2f1f0a1e-31a4-4b8e-9d2a-2b0c4f6a7e11".into(),
     };
     let [
+        ClientRequest::Agent {
+            operation: Operation::Submitted(_),
+            ..
+        },
         ClientRequest::ReadWorkspaceModel,
         ClientRequest::DeviceOperation { .. },
         ClientRequest::Agent {
@@ -1078,6 +1087,52 @@ fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
     // Another harness has no default to miss.
     let (done, _) = computer.ask("session.start", start_params(channel, "codex"));
     assert!(done.is_ok(), "{done:?}");
+}
+
+/// Refused, the person would start over and have two agents on the same work.
+#[test]
+fn a_start_whose_answer_was_lost_is_found_whatever_the_computer_offers_since() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let params = start_params(channel, "claude");
+    let (_, asked) = computer.ask("session.start", params.clone());
+    let Some(ClientRequest::Agent {
+        operation: Operation::Submit(request),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    let earlier = accepted(request.clone());
+    let id = earlier.agent.id.to_string();
+    computer.submitted = Some(Submitted {
+        request: request.clone(),
+        accepted: earlier,
+    });
+    computer
+        .settings
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
+    let (done, asked) = computer.ask("session.start", params.clone());
+    let Ok(Done::Started { agent, .. }) = done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(agent, id);
+    assert!(only_reads(&asked), "{asked:?}");
+
+    // The same key with anything else isn't that start.
+    for (name, value) in [
+        ("prompt", "Fix the signup page"),
+        ("permission_mode", "plan"),
+        ("surface", "terminal"),
+        ("account", "another"),
+    ] {
+        let mut other = params.clone();
+        other[name] = json!(value);
+        let (code_, asked) = code(computer.ask("session.start", other));
+        assert_eq!(code_, api::ErrorCode::OutcomeUnknown, "{name}");
+        assert!(only_reads(&asked), "{asked:?}");
+    }
 }
 
 /// The phone names a Codex mode as the desktop's draft does, and the agent
@@ -1175,7 +1230,7 @@ fn an_agent_starts_only_in_a_listed_channel_of_an_open_project() {
     for channel in [ChannelId::new(), internal, closed, unprojected] {
         let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
         assert_eq!(code_, api::ErrorCode::NotFound);
-        assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+        assert!(only_reads(&asked), "{asked:?}");
     }
     // A channel whose worktree was removed has nowhere to work.
     let (code_, asked) = code(computer.ask("session.start", start_params(removed, "claude")));
@@ -1241,12 +1296,7 @@ fn an_agent_start_needs_a_message_and_a_uuid_key() {
     for params in cases {
         let (code_, asked) = code(computer.ask("session.start", params.clone()));
         assert_eq!(code_, api::ErrorCode::BadRequest, "{params}");
-        assert!(
-            !asked
-                .iter()
-                .any(|request| matches!(request, ClientRequest::Agent { .. })),
-            "{params}"
-        );
+        assert!(only_reads(&asked), "{params}: {asked:?}");
     }
 }
 
@@ -1345,7 +1395,7 @@ fn a_start_carries_its_images_and_files_and_a_repeat_needs_neither() {
     assert_eq!(done.unwrap_err().code, api::ErrorCode::NotFound);
     assert_eq!(computer.attached.lock().unwrap().len(), 2);
 
-    // It had: the daemon compares the repeat with it and answers its agent.
+    // It had: the repeat answers with its agent.
     computer.start = Start::Accept;
     computer.submitted = Some(Submitted {
         request: lost.request.clone(),
@@ -1353,13 +1403,7 @@ fn a_start_carries_its_images_and_files_and_a_repeat_needs_neither() {
     });
     let (done, asked) = start(&computer, &staged);
     assert!(matches!(done, Ok(Done::Started { .. })), "{done:?}");
-    assert!(matches!(
-        asked.last(),
-        Some(ClientRequest::Agent {
-            operation: Operation::Submit(again),
-            ..
-        }) if *again == lost.request
-    ));
+    assert!(only_reads(&asked), "{asked:?}");
     assert_eq!(computer.attached.lock().unwrap().len(), 2);
 }
 
@@ -1523,7 +1567,7 @@ fn a_repository_without_a_main_checkout_offers_no_worktree_or_start_there() {
     let channel = computer.channel(&metadata, None, false);
     let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
     assert_eq!(code_, api::ErrorCode::NotFound);
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    assert!(only_reads(&asked), "{asked:?}");
 }
 
 #[test]
@@ -1855,7 +1899,7 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     let offered = claude(&computer);
     assert_eq!((offered.model, offered.reasoning), (None, None));
     let said = offered.model_replaced.unwrap();
-    assert!(said.contains("no longer offers opus"), "{said}");
+    assert!(said.contains("doesn't list opus"), "{said}");
 }
 
 /// The phone offers what the account it would start on lists, not whichever

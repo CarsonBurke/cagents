@@ -186,6 +186,88 @@ fn choosing_a_project_moves_the_chat_with_what_was_written_and_chosen() {
     assert_eq!(scope.project.as_deref(), Some("web-shop"));
 }
 
+/// The chat that opens in the project has the keyboard, with what was written:
+/// the key that chose it, pressed twice, doesn't start it there.
+#[test]
+fn a_key_that_chooses_a_project_twice_starts_no_chat() {
+    use crate::app::tests::{KeyPress, Keyboard};
+    use keyboard::key::Named;
+    for clicked in [false, true] {
+        let Fixture {
+            mut app,
+            shop,
+            card,
+            target,
+            ..
+        } = new_chat();
+        drop(app.workspace.resize_viewport(1600.0));
+        write(&mut app, card, "Fix the checkout");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&card_control_id(card, "chat-composer"));
+        } else {
+            window.press(Named::Shift);
+        }
+        window.update(Message::ChatUi(Action::ScopePicker(
+            target,
+            ScopeKind::Project,
+            true,
+        )));
+        window.update(Message::ChatUi(Action::ChooseProject(target, shop)));
+        let moved = drafts(window.app)[0];
+        let card = moved.target.card;
+        assert_ne!(card, target.card, "it moved");
+        assert_eq!(moved.composer_keys_rest(), !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.focus(&card_control_id(card, "chat-composer"));
+        window.press(Named::Enter);
+        let moved = chat_runtime(window.app, card);
+        assert!(moved.is_draft() && moved.queued.is_none());
+        assert_eq!(moved.composer.text().trim_end(), "Fix the checkout");
+
+        // What is typed there still arrives.
+        let mut typed = KeyPress::character("x").event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut typed {
+            *text = Some("x".into());
+        }
+        let (messages, _) = window.deliver_event(typed);
+        for message in messages {
+            window.update(message);
+        }
+        let written = chat_runtime(window.app, card).composer.text();
+        assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    }
+}
+
+/// A device's window can fail to open, or the chat be kept here after all.
+#[test]
+fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
+    for keeps in [false, true] {
+        let Fixture {
+            mut app,
+            card,
+            target,
+            ..
+        } = new_chat();
+        write(&mut app, card, "Fix the checkout");
+        if keeps {
+            chat_runtime_mut(&mut app, card).placing = Some(placing("build"));
+        }
+        crate::app::tests::Keyboard::new(&mut app).press(keyboard::key::Named::Shift);
+        let chosen = app.handle_chat_ui(if keeps {
+            Action::KeepChatHere(target)
+        } else {
+            Action::ChooseDevice(target, "local".into())
+        });
+        assert!(chat_runtime(&app, card).composer_keys_rest());
+        let composer = card_control_id(card, "chat-composer");
+        assert!(crate::app::tests::task_focuses(chosen, &composer).0);
+    }
+}
+
 /// Moves the only new chat to `project` and returns the account it is then on
 /// and what its launch says of it.
 fn account_after_moving(app: &mut Cagents, project: ProjectId) -> (AccountId, Option<Hold>) {
@@ -819,7 +901,7 @@ fn a_devices_window_takes_no_chat_until_it_has_read_the_checkouts() {
     project.worktrees = rows;
 
     let read = place(&app, api);
-    app.sidebar_model.projects[read].device_primary = Some(API.into());
+    app.sidebar_model.projects[read].primary = Some(API.into());
     assert_eq!(on_device(&app, 0), Reception::Wait);
     // One the device can't read has nothing more to wait for.
     let gone = place(&app, shop);

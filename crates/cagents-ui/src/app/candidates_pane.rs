@@ -169,7 +169,7 @@ impl Cagents {
         let row = self
             .workspace
             .focused()
-            .filter(|card| !had_row && self.card_holds_keyboard(*card))
+            .filter(|card| !had_row && self.card_holds_keyboard(*card) && !self.landed_on(*card))
             .and_then(|card| Some((card, self.candidates_row_for_keys(card)?)));
         row.map_or_else(Task::none, |(card, row)| {
             crate::workspace_widget::handoff_focus(self.card_header_widget_id(card), row)
@@ -691,19 +691,16 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Commits(candidate) => {
-                let branch = crate::work::branch_name(&candidate.branch)
-                    .to_string_lossy()
-                    .into_owned();
-                blocking(
-                    move || git::commits(&candidate),
-                    {
-                        let branch = branch.clone();
-                        move |result| page(PageAction::Commits(branch, result))
-                    },
-                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
-                )
-            }
+            PageEffect::Tips(candidate) => blocking(
+                move || git::tips(&candidate),
+                move |result| page(PageAction::Tips(result)),
+                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+            ),
+            PageEffect::Commits(candidate) => blocking(
+                move || git::commits(&candidate),
+                move |result| page(PageAction::Commits(result)),
+                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Describe { project, oids } => blocking(
                 move || git::describe(&project, &oids),
                 move |described| page(PageAction::Described(described)),
@@ -809,15 +806,7 @@ impl Cagents {
             PageEffect::OpenSession(session) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
             }
-            PageEffect::RevealTurn { session, item } => {
-                let opened = self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()));
-                // An open conversation goes to the turn; one that opens now
-                // starts at its latest, the turn's own messages above.
-                let reveal = item
-                    .and_then(|item| self.reveal_transcript_item(session, &item))
-                    .unwrap_or_else(Task::none);
-                Task::batch([opened, reveal])
-            }
+            PageEffect::RevealTurn { session, item } => self.open_filed_turn(session, item),
             PageEffect::CreatePullRequest(candidate) => self.candidate_pull_request(*candidate),
             PageEffect::OpenUrl(url) => match Url::parse(&url) {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
@@ -851,8 +840,11 @@ impl Cagents {
             && dialog.project_id == project_id
             && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
         {
-            dialog.title = candidate.title.clone();
-            dialog.body = candidate.description.clone().into();
+            // What the person wrote for this branch stays as they left it.
+            if !dialog.edited {
+                dialog.title = candidate.title.clone();
+                dialog.body = candidate.description.clone().into();
+            }
             if dialog.base.trim().is_empty() {
                 dialog.base = git::short_ref(&candidate.base_branch).to_owned();
             }

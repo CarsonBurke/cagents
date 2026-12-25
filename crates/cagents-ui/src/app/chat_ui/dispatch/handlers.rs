@@ -2,6 +2,12 @@ use super::*;
 
 impl Cagents {
     pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
+        self.switch_chat(card, false)
+    }
+
+    /// Switches `card` between its chat and its terminal. One whose turn that
+    /// would end asks first, unless `confirmed`.
+    pub(in crate::app) fn switch_chat(&mut self, card: CardId, confirmed: bool) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
                 if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
@@ -125,21 +131,19 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if !confirmed && let Some(asked) = self.ask_before_chat_switch(card) {
+                    return asked;
+                }
                 // Only a connected conversation with a confirmed
                 // identity can ask the daemon for its exact terminal;
                 // every other card still has a terminal to become.
-                let named = |runtime: &Runtime| {
-                    runtime
-                        .handle()
-                        .is_some_and(|handle| handle.snapshot().session_id.is_some())
-                };
                 let runtime = match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime)) if runtime.connected() && named(runtime) => {
-                        runtime
-                    }
-                    Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
+                    Some(CardRuntime::Chat(runtime)) if runtime.connected_and_named() => runtime,
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.local_return_blocker().is_some() =>
+                    {
                         self.status = runtime
-                            .transition_blocker()
+                            .local_return_blocker()
                             .map(|blocker| TransientNotice::error(Raised::Asked, blocker));
                         return Task::none();
                     }
@@ -284,12 +288,10 @@ impl Cagents {
                 }
             }
             if let Wake::Disconnected(error) = wake {
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
+                self.end_idle_resume(target);
             }
             if let Some((name, source)) = current
                 .filter(|_| needs_name)
@@ -336,6 +338,7 @@ impl Cagents {
                 let signed_out = !refused_before && runtime.auth_error().is_some();
                 let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
+                let accepted_changed = runtime.commands.take_accepted_changed();
                 drop(refresh_part);
                 let rest_part = crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
                 // An exit can be reported after what answered the
@@ -373,16 +376,9 @@ impl Cagents {
                 // queue outlives a provider that goes with the computer.
                 let restored_waiting = runtime.restore_exited_queue();
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
-                let deferred_idle_resume = if runtime.snapshot.exited || runtime.disconnected {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target);
-                    None
-                } else if runtime.snapshot.ready {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target)
-                        .map(|(_, pending)| pending)
+                let ended = runtime.snapshot.exited || runtime.disconnected;
+                let deferred_idle_resume = if !ended && runtime.snapshot.ready {
+                    runtime.take_idle_resume(target)
                 } else {
                     None
                 };
@@ -413,6 +409,9 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
                 let snapshot = handle.snapshot();
+                if ended {
+                    self.end_idle_resume(target);
+                }
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
@@ -439,6 +438,11 @@ impl Cagents {
                 {
                     self.persist();
                 }
+                let save_accepted = if accepted_changed {
+                    self.save_snapshot_soon()
+                } else {
+                    Task::none()
+                };
                 let refresh_limits = self.refresh_chat_limit_accounts();
                 let refresh_login = if signed_in {
                     self.reread_mended_account(target)
@@ -451,6 +455,7 @@ impl Cagents {
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
                     settled,
+                    save_accepted,
                     refresh_limits,
                     refresh_login,
                     if reported_limit || signed_out {
@@ -548,9 +553,6 @@ impl Cagents {
                 {
                     return self.revert_chat_draft(target, Some(error));
                 }
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 let pending_before_disconnect =
                     super::super::decision_inbox::pending_activity_before_disconnect(
                         runtime,
@@ -560,6 +562,7 @@ impl Cagents {
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
+                self.end_idle_resume(target);
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
@@ -578,6 +581,9 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_submit(&mut self, target: Target, mode: PromptMode) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime(target) {
+            runtime.find_navigation.reader_moved();
+        }
         // Sending while dictating waits for the last words.
         if let Some(task) = self.dictation_send(target, mode) {
             return task;

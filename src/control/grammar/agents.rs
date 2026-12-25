@@ -61,7 +61,7 @@ pub enum AgentCommand {
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs"
+            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs. For Claude or Codex, one the agent's account doesn't list still starts, with a warning that names those it does"
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
@@ -207,23 +207,6 @@ pub enum AgentCommand {
         #[arg(long)]
         interrupted: bool,
     },
-    /// Show or change how many agent runs may be active at once.
-    #[command(
-        after_help = "cagents chooses the limits from this computer's memory; one set here \
-        applies instead, until its file is deleted. A run holds a slot while it is accepted, \
-        running or waiting, and an interrupted run holds one until its owner acknowledges it or \
-        closes the agent. A caller is a chat or terminal and its successors, or one automation; what \
-        you start yourself counts only toward the total. The background service applies a change \
-        at its next submission."
-    )]
-    Limits {
-        /// Runs one caller may hold at once.
-        #[arg(long, value_name = "N")]
-        per_caller: Option<usize>,
-        /// Runs you and every caller may hold together.
-        #[arg(long, value_name = "N")]
-        total: Option<usize>,
-    },
 }
 
 // A prompt given as an argument, in a file, or on standard input.
@@ -345,6 +328,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "model",
     "account",
     "state",
+    "taken_over",
     "run",
     "stopped",
     "project",

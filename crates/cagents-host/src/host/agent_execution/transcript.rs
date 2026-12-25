@@ -39,6 +39,26 @@ const MIN_HANDLE: usize = 4;
 const MAX_PAGES: usize = 4_096;
 
 pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Result<Page, String> {
+    let refused = match read_current(host, authority, &query) {
+        Err(refused) if refused.starts_with(NO_SESSION) => refused,
+        read => return read,
+    };
+    let registry = super::registry(host)?;
+    for id in super::resume::successors(&registry, &query.session)? {
+        let query = Query {
+            session: id.to_string(),
+            ..query.clone()
+        };
+        match read_current(host, authority, &query) {
+            Err(refused) if refused.starts_with(NO_SESSION) => {}
+            read => return read,
+        }
+    }
+    Err(refused)
+}
+
+/// Reads a session listed now.
+fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Result<Page, String> {
     if query.limit == 0 || query.limit > MAX_LIMIT {
         return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
     }
@@ -87,7 +107,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
     };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
     let rollouts = host.rollouts();
-    let (modified, (entries, earlier)) = source.page(rollouts, &query, |item| {
+    let (modified, (entries, earlier)) = source.page(rollouts, query, |item| {
         crate::chat::internal_prompt(item)
             .map(|content| crate::chat::Item {
                 content,
@@ -496,6 +516,7 @@ fn add_saved_consoles(
             context: None,
             request: None,
             background: None,
+            standing: None,
         };
         consoles.push((member, session.launch.clone()));
     }
@@ -585,6 +606,7 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
             context: None,
             request: None,
             background: None,
+            standing: None,
         });
     }
     Ok(())
@@ -2151,6 +2173,7 @@ mod tests {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     }
 

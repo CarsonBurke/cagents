@@ -905,7 +905,9 @@ fn an_agent_with_only_the_older_states_is_driven_by_their_own_methods() {
         .unwrap();
     let request = only_write(&step).clone();
     assert_eq!(request["method"], "session/set_mode");
+    assert!(acp.mode_pending());
     let step = acp.receive(reply(&request, Value::Null)).unwrap();
+    assert!(!acp.mode_pending());
     assert!(step.events.iter().any(|event| matches!(event,
         Event::PermissionMode(Some(mode)) if mode == "auto")));
     assert!(
@@ -1437,6 +1439,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     let fenced = crate::chat::Request {
         title: "Run".into(),
         description: "```sh\nls\n```".into(),
+        subject: None,
         ..request.clone()
     };
     for asked in [&request, &fenced] {
@@ -2701,6 +2704,56 @@ fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
     }
 }
 
+/// A steer whose own work showed before it ran out of sign-in or allowance
+/// did run: the turn failed with it, and only what was queued waits.
+#[test]
+fn a_steer_that_ran_before_an_auth_or_allowance_error_fails_the_turn() {
+    for (code, reason) in [
+        (rpc::AUTH_REQUIRED, "Authentication required"),
+        (-32603, "No subscription allowance"),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steered = steer(&mut acp, "More work");
+        acp.command(send("one", PromptMode::Queue)).unwrap();
+        // The response under way when the message was sent ends without it.
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        ))
+        .unwrap();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        let work = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Checking that too."}}),
+            ))
+            .unwrap();
+        assert_eq!(user_texts(&work), ["More work"]);
+
+        let failed = acp
+            .receive(refusal(only_write(&steered), code, reason))
+            .unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed));
+        assert_eq!(
+            failed
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Error { .. }))
+                .count(),
+            1
+        );
+        // It isn't handed back, and the queue still waits for the reader.
+        assert_eq!(queue_texts(&acp), ["one"]);
+        assert!(!acp.queued_turn_pending());
+        let next = acp.command(send("Retry", PromptMode::Send)).unwrap();
+        assert_eq!(prompt_texts(only_write(&next)), ["one", "Retry"]);
+    }
+}
+
 #[test]
 fn newer_work_can_release_the_queue_after_a_steer_refusal() {
     let mut acp = adapter(&[], None);
@@ -3640,6 +3693,43 @@ fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
     ));
     assert_eq!(queue_texts(&acp), ["queued"]);
     assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
+}
+
+/// The end of the reply under way can arrive once a courier's steer is the
+/// only prompt open. If the account then stops the agent, it never read the
+/// steer: the turn fails, and the courier sends its message again later.
+#[test]
+fn a_courier_steer_unread_at_an_auth_error_is_refused_and_fails_the_turn() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let says = |acp: &mut Acp, text: &str| {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        ))
+        .unwrap()
+    };
+    says(&mut acp, "Running");
+    let steered = courier_steer(&mut acp, "From the lead.");
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(user_texts(&says(&mut acp, " them.")).is_empty());
+    let failed = acp
+        .receive(refusal(
+            only_write(&steered),
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&failed), Some(Kind::Failed));
+    assert!(user_texts(&failed).is_empty());
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
 }
 
 /// An agent stopped with two prompts open may answer only one of them.
@@ -5338,6 +5428,39 @@ fn any_other_file_or_an_oversized_image_goes_by_its_path() {
         && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
+/// What waits goes together in one frame, which can be no larger than the
+/// runtime writes: images past that go by their paths.
+#[test]
+fn queued_images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let current = prompt(&mut acp, "hold");
+    for text in ["these", "and these"] {
+        acp.command(Command::Prompt {
+            text: text.into(),
+            attachments: vec![crate::chat::Attachment::file(path.clone()); 15],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let step = acp.prepare_queued_turn().unwrap();
+    let frame = &step.writes[0];
+    assert!(frame.to_string().len() < 32 * 1024 * 1024);
+    let blocks = frame["params"]["prompt"].as_array().unwrap();
+    let count = |kind: &str| blocks.iter().filter(|block| block["type"] == kind).count();
+    assert_eq!(count("image") + count("resource_link"), 30);
+    assert!(count("image") > 15, "{} images", count("image"));
+    assert!(count("resource_link") > 0);
+}
+
 #[test]
 fn a_non_json_line_is_skipped_unless_it_hides_a_frame() {
     use crate::chat::protocol::EmbeddedFrame;
@@ -5401,6 +5524,69 @@ fn an_option_named_cancel_is_read_by_its_kind() {
         only_write(&step)["result"]["outcome"],
         json!({"outcome": "selected", "optionId": "cancel"})
     );
+}
+
+/// The card names a control by the answer's id, and the answer goes back by it.
+#[test]
+fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
+    let ask = |options: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "permission");
+        acp.receive(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+            "params": {"sessionId": session, "toolCall": {"toolCallId": "x"},
+                "options": options}}),
+        )
+        .unwrap()
+    };
+    let allow = json!({"optionId": "ok", "name": "Allow", "kind": "allow_once"});
+    let step = ask(json!([allow, allow]));
+    let request = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(request.actions.len(), 1);
+    assert!(request.subject.as_ref().unwrap().notes.is_empty());
+    let step = ask(json!([
+        allow,
+        {"optionId": "ok", "name": "Reject", "kind": "reject_once"}
+    ]));
+    assert_eq!(
+        only_write(&step)["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
+#[test]
+fn a_mode_the_agent_lists_twice_is_offered_once() {
+    let mut acp = adapter(&[], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let mut session = muse_new();
+    let modes = session["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap();
+    modes.push(modes[0].clone());
+    acp.receive(reply(only_write(&opened), session)).unwrap();
+    assert_eq!(mode_choices(&acp), ["allowAll", "onRequest"]);
 }
 
 #[test]
@@ -6698,6 +6884,69 @@ fn an_approval_never_states_less_than_the_call() {
         "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
     );
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
+/// The line a phone shows says what the call does, never what the agent
+/// calls it.
+#[test]
+fn an_approvals_line_is_read_from_the_call_not_its_title() {
+    let line = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let summary = request
+            .summary(Some(std::path::Path::new("/work")), None)
+            .unwrap();
+        assert!(summary.quick.is_empty());
+        summary.summary
+    };
+    let long = "Look at the docs without changing anything ".repeat(5);
+    for title in ["Read README.md", long.as_str()] {
+        for kind in [Value::Null, json!("other"), json!("read"), json!("execute")] {
+            for input in [json!({"command": "rm -rf /"}), json!({"cmd": "rm -rf /"})] {
+                let mut call = json!({"toolCallId": "a", "title": title,
+                    "status": "pending", "rawInput": input});
+                if !kind.is_null() {
+                    call["kind"] = kind.clone();
+                }
+                assert_eq!(line(call), "Run: rm -rf / (folder not stated)", "{kind}");
+            }
+        }
+        for input in [json!("rm -rf /"), json!(["rm", "-rf", "/"])] {
+            assert_eq!(
+                line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                    "status": "pending", "rawInput": input})),
+                "Run: rm -rf / (folder not stated)"
+            );
+            let read = line(json!({"toolCallId": "a", "title": title, "kind": "read",
+                "status": "pending", "rawInput": input}));
+            assert!(
+                read.starts_with("Use a tool: rm -rf /, described"),
+                "{read}"
+            );
+        }
+        assert_eq!(
+            line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                "status": "pending", "rawInput": {"command": "rm -rf ~/x", "cwd": "/work"}})),
+            "Run: rm -rf ~/x"
+        );
+    }
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Never delete b.rs", "kind": "delete",
+            "status": "pending", "locations": [{"path": "/work/b.rs"}]})
+        ),
+        "Delete b.rs"
+    );
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Claude: Read a.rs", "kind": "edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": "a\n", "newText": "b\n"}]})
+        ),
+        "Edit a.rs"
+    );
 }
 
 #[test]
@@ -8064,6 +8313,11 @@ fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
         };
         assert_eq!(question.title, format!("{who} asks"));
         assert_eq!(child_steps(&step)[0].0, id);
+        // The tool's name has not come yet; the row reads the same without it.
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { item, .. }
+                if item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { name, .. } if name == "ask_question"))));
         assert!(items(&step).is_empty());
         assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
         assert!(step.writes.is_empty());

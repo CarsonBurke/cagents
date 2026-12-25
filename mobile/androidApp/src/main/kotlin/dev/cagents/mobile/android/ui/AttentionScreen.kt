@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.MarkChatUnread
@@ -58,6 +59,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,6 +96,8 @@ fun AttentionScreen(
     snackbar: SnackbarHostState,
     selected: Selected?,
     onOpen: (MainViewModel, session: String) -> Unit,
+    /** Opens work agents finished to read, the rest of it a swipe away. */
+    onRead: (WorkPlace, listed: List<WorkPlace>) -> Unit,
     /** Shows what to know or change of a computer, such as why it can't be reached. */
     onComputer: (String) -> Unit,
 ) {
@@ -142,8 +146,10 @@ fun AttentionScreen(
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
     val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels) } }
     val scroll = rememberLazyListState()
+    val listedWork = listedWork(all)
+    val finished = remember(merged.finished, listedWork) { FinishedWork.of(merged.finished, listedWork) }
     DestinationScaffold("Attention", all, snackbar, onComputer) { padding ->
-        AttentionList(scroll, merged, away, all, listed, selected, now, acts, onComputer, padding)
+        AttentionList(scroll, merged, finished, away, all, listed, selected, now, acts, onRead, onComputer, padding)
     }
 }
 
@@ -151,6 +157,7 @@ fun AttentionScreen(
 private fun AttentionList(
     list: LazyListState,
     merged: MergedAttention,
+    finished: FinishedWork,
     /** The computers that can't be reached. */
     away: List<AskingComputer>,
     all: List<OnComputer>,
@@ -158,12 +165,13 @@ private fun AttentionList(
     selected: Selected?,
     now: Long,
     acts: CardActs,
+    onRead: (WorkPlace, List<WorkPlace>) -> Unit,
     onComputer: (String) -> Unit,
     padding: PaddingValues,
 ) {
     // Kept to read; it can be answered once the computer is back.
     val asked = away.filter { it.standing.needsYou > 0 }
-    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && asked.isEmpty() && (all.size == 1 || all.all { it.link.loaded && !it.standing.away })) {
+    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && finished.isEmpty && asked.isEmpty() && (all.size == 1 || all.all { it.link.loaded && !it.standing.away })) {
         EmptyState(
             Icons.Outlined.DoneAll,
             "Nothing needs you",
@@ -193,9 +201,46 @@ private fun AttentionList(
             cards(list, one.standing.attention.inbox.needsYou.map { PlacedEntry(one.vm.id, it) }, listed, selected, now, acts)
         }
         section(list, "Failed", merged.failed, listed, selected, now, acts, clears = true)
-        section(list, "Finished", merged.finished, listed, selected, now, acts, clears = true)
+        if (finished.toRead.isNotEmpty()) {
+            item(key = "to read", contentType = "to read") {
+                ToRead(finished.toRead, Modifier.animateItem()) { finished.toRead.map { it.place }.let { onRead(it.first(), it) } }
+            }
+        }
+        if (finished.unsorted) {
+            item(key = "unsorted", contentType = "unsorted") {
+                Text(
+                    "Reading what your agents finished…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().clearOfSides().padding(16.dp).animateItem(),
+                )
+            }
+        }
+        section(list, "Finished", finished.others, listed, selected, now, acts, clears = true)
         // Whether one has anything to say isn't known until it is reached.
         unreached(all.filter { on -> asked.none { it.vm.id == on.id } }, onComputer, several = all.size > 1)
+    }
+}
+
+/** The work agents finished since the person last read it: one tap reads it, one after another, as Work has it. */
+@Composable
+private fun ToRead(work: List<PlacedWork>, modifier: Modifier, onRead: () -> Unit) {
+    OutlinedCard(onClick = onRead, modifier = modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(askIcon(Ask.Finished), null, Modifier.size(22.dp), tint = LocalStatusColors.current.success)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (work.size == 1) "Finished work to read" else "Finished work to read · ${work.size}", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    work.joinToString(" · ") { it.item.title },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -402,9 +447,17 @@ private fun AttentionCard(
                     )
                 }
                 (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
-                    // Answered from here, all of what is asked shows.
-                    val lines = if (entry.answers.isEmpty()) 4 else Int.MAX_VALUE
-                    Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                    // What an approval would do is literal: a command, a path. The computer bounds it to a
+                    // line whose end says what else it asks for, so all of it shows, as does what is answered here.
+                    val act = limited == null && entry.ask == Ask.Approval && entry.request != null
+                    val lines = if (act || entry.answers.isNotEmpty()) Int.MAX_VALUE else 4
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace.takeIf { act },
+                        maxLines = lines,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 // Beneath the request, what else came while it waited.
                 entry.asides.forEach { aside ->

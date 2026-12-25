@@ -5168,3 +5168,63 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
         );
     }
 }
+
+#[test]
+fn entering_a_pane_gives_the_keyboard_to_its_first_control() {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{self, UserInterface, user_interface::Cache};
+
+    let [tab, pane, first, second]: [widget::Id; 4] = std::array::from_fn(|_| widget::Id::unique());
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    // What has the keyboard once the pane is entered, from where it was.
+    let mut enter = |from: &widget::Id, controls: &[&widget::Id]| {
+        let button = |id: &widget::Id| -> Element<'static, ()> {
+            cosmic::widget::button::custom(cosmic::widget::text("Control"))
+                .id(id.clone())
+                .on_press(())
+                .into()
+        };
+        let controls = controls.iter().map(|id| button(id)).collect::<Vec<_>>();
+        let mut interface = UserInterface::build(
+            cosmic::widget::column::with_children(vec![
+                button(&tab),
+                widget::container(cosmic::widget::column::with_children(controls))
+                    .id(pane.clone())
+                    .into(),
+            ]),
+            Size::new(300.0, 300.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        interface.operate(&renderer, &mut focusable::focus::<()>(from.clone()));
+        let entered = focus_first_within::<()>(pane.clone(), tab.clone());
+        let mut steps = runtime::task::into_stream(entered).unwrap();
+        while let Some(Some(step)) = steps.next().now_or_never() {
+            let runtime::Action::Widget(mut walk) = step else {
+                continue;
+            };
+            loop {
+                interface.operate(&renderer, walk.as_mut());
+                match walk.finish() {
+                    Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+        }
+        let mut focused = focusable::find_focused();
+        interface.operate(&renderer, &mut operation::black_box(&mut focused));
+        match focused.finish() {
+            Outcome::Some(id) => Some(id),
+            _ => None,
+        }
+    };
+
+    assert_eq!(enter(&tab, &[&first, &second]), Some(first.clone()));
+    assert_eq!(
+        enter(&second, &[&first, &second]),
+        Some(second.clone()),
+        "a control inside that has it keeps it"
+    );
+    assert_eq!(enter(&tab, &[]), Some(tab.clone()), "with nothing to enter");
+}

@@ -7,7 +7,8 @@
 use crate::digest::sha256_hex;
 use std::{
     io,
-    path::{Path, PathBuf},
+    iter::{FilterMap, Skip},
+    path::{Ancestors, Path, PathBuf},
 };
 
 pub struct Protection {
@@ -130,14 +131,24 @@ pub fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-pub fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
-    directory.ancestors().skip(1).filter_map(|ancestor| {
-        match crate::git_marker::present(&ancestor.join(".git")) {
-            Ok(true) => Some(Ok(ancestor)),
-            Ok(false) => None,
-            Err(error) => Some(Err(error)),
-        }
-    })
+/// The type is written out because of how rustc numbers the lifetimes that
+/// `impl Trait` return types capture. With several such functions in a crate
+/// the order varies between compiles, so the same source gives different
+/// metadata and every crate above is compiled again.
+pub fn worktree_ancestors(
+    directory: &Path,
+) -> FilterMap<Skip<Ancestors<'_>>, fn(&Path) -> Option<io::Result<&Path>>> {
+    let root: fn(&Path) -> Option<io::Result<&Path>> = worktree_root;
+    directory.ancestors().skip(1).filter_map(root)
+}
+
+/// `directory` when it holds a Git marker, or why that can't be told.
+fn worktree_root(directory: &Path) -> Option<io::Result<&Path>> {
+    match crate::git_marker::present(&directory.join(".git")) {
+        Ok(true) => Some(Ok(directory)),
+        Ok(false) => None,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 pub fn acquire_with_directory_pin(

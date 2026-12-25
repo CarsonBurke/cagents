@@ -88,12 +88,9 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(
-                project,
-                self.sidebar_state
-                    .worktree_display(project.id)
-                    .shows_checkouts(),
-            ),
+            Some(Current::Project(project)) => {
+                Activation::project_heading(project, self.sidebar_state.listed_under(project))
+            }
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -371,6 +368,9 @@ impl Cagents {
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
+                | SidebarAction::SelectChanges { key, .. }
+                | SidebarAction::ClearPickedChanges { key }
+                | SidebarAction::ChangePicked { key, .. }
                 if self.source_control_is_active(key)
         ) {
             self.device_source_activity(false);
@@ -408,11 +408,37 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        let action = if let SidebarAction::ChangeGroup { key, .. } = &action {
+        if let SidebarAction::SelectChanges {
+            key,
+            area,
+            path,
+            gesture,
+            open,
+        } = &action
+        {
+            if let Some(picked) = self.source_control_model(key).and_then(|source| {
+                self.sidebar_state
+                    .select_changes(source, *area, path, *gesture, open.as_ref())
+            }) {
+                self.sidebar_state.pick_changes(picked);
+            }
+            let within = self
+                .inspector_action_card
+                .map(super::pane_inspector::card_sections_id);
+            return ControlFlow::Break(
+                sidebar::focus_picked_row(within, key, *area, path, *gesture)
+                    .map(cosmic::Action::App),
+            );
+        }
+        let action = if let SidebarAction::ChangeGroup { key, .. }
+        | SidebarAction::ChangePicked { key, .. } = &action
+        {
             let Some(source) = self.source_control_model(key) else {
                 return ControlFlow::Break(Task::none());
             };
-            let Some(resolved) = sidebar::resolve_group_command(source, &action) else {
+            let Some(resolved) =
+                sidebar::resolve_group_command(&self.sidebar_state, source, &action)
+            else {
                 return ControlFlow::Break(Task::none());
             };
             resolved
@@ -535,9 +561,19 @@ impl Cagents {
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
                     if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
-                        if expanded == (key == Named::ArrowLeft) {
+                        // A search shows its matches whether folded or not.
+                        if expanded == (key == Named::ArrowLeft)
+                            && !self.sidebar_state.has_search_query()
+                        {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
+                    } else if key == Named::ArrowLeft
+                        && let Some(heading) = self.sidebar_row_heading(row)
+                    {
+                        // As in any tree, from where another Left folds it.
+                        return ControlFlow::Break(
+                            sidebar::focus_and_reveal(heading).map(cosmic::Action::App),
+                        );
                     }
                     return ControlFlow::Break(Task::none());
                 }
@@ -675,7 +711,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This project isn't connected to a GitHub repository you're signed in to.",
+                        self.github_missing(project_id),
                     ));
                     return ControlFlow::Break(Task::none());
                 };
@@ -701,12 +737,11 @@ impl Cagents {
                         )
                     })
                     .unwrap_or_default();
-                self.dialogs.pull_request_generation =
-                    self.dialogs.pull_request_generation.wrapping_add(1);
-                self.dialogs.pull_request = Some(PullRequestDialog {
+                self.open_pull_request_dialog(PullRequestDialog {
                     project_id,
                     repository,
                     worktree,
+                    branch: head.clone(),
                     base,
                     head,
                     title: String::new(),
@@ -714,9 +749,8 @@ impl Cagents {
                     draft: false,
                     retry_confirmation: None,
                     candidate: None,
-                });
-                iced::widget::operation::focus(pull_request_dialog_focus_id())
-                    .map(cosmic::Action::App)
+                    edited: false,
+                })
             }
             SidebarAction::NewChannel { project_id } => {
                 self.handle_channel_ui(channel_ui::Action::Create(project_id))
@@ -783,8 +817,9 @@ impl Cagents {
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
                     self.history_ui.cancel();
+                    let reading = self.reads_open_commit(&key);
                     if let Some(source) = self.source_control_model_mut(&key) {
-                        source.commit_changes = None;
+                        source.close_commit(reading);
                     }
                 }
                 Task::none()
@@ -822,6 +857,9 @@ impl Cagents {
             | SidebarAction::SetChangeListMode { .. }
             | SidebarAction::ChangePage { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ClearPickedChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::SetWorktreePanel { .. }
             | SidebarAction::ToggleDirectory { .. }
             | SidebarAction::ToggleChangeDirectory { .. }
@@ -1155,6 +1193,10 @@ impl Cagents {
                     Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
                     None => Task::none(),
                 }
+            }
+            SidebarAction::CopyCommand { command, .. } => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(command).map(cosmic::Action::App)
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

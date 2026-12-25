@@ -891,6 +891,21 @@ fn usage_preview_selection_does_not_hide_sign_in_or_unavailable_states() {
     );
 }
 
+/// Codex on an API key works, and has no usage to report.
+#[test]
+fn an_account_that_works_without_usage_is_not_called_unavailable() {
+    let mut state = state_with(Some(UsageSnapshot::state(
+        UsageStatus::Unavailable,
+        "",
+        NOW,
+    )));
+    state.usage_for_test().identity = Some(Identity::default());
+    assert_eq!(
+        preview_chips(&state, "Codex", NOW, None, AccountUsageDisplay::Left)[0].text,
+        "No usage reported"
+    );
+}
+
 #[test]
 fn usage_figures_round_toward_caution_and_match_their_gauges() {
     for (used, left_percent, used_percent) in [

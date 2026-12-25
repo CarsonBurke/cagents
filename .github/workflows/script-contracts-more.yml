@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [2, 3, 4]
+        job: [2, 3, 4, 5, 6]
     defaults:
       run:
         shell: bash
@@ -51,7 +51,9 @@ jobs:
         id: setup
         if: steps.plan.outputs.units != '[]'
 
+      # Its limit and `exec` are explained in script-contracts.yml.
       - name: Run this job's suites
+        timeout-minutes: 10
         if: steps.plan.outputs.units != '[]'
         env:
           UNITS: ${{ steps.plan.outputs.units }}

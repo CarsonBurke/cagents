@@ -2349,6 +2349,59 @@ fn a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere() {
     open_a_terminal_elsewhere(&mut app, "/device/repo", "/device/elsewhere");
 }
 
+/// A shell opened in another project's directory joins the view it was opened
+/// from, and closes with that view's project, so its tab says where it works.
+#[test]
+fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
+    let works_in = |elsewhere: &str| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        *app.sidebar_model.projects = [
+            ("repo", vec![("/repo", "main"), ("/repo-fix", "fix")]),
+            ("api", vec![("/api", "trunk")]),
+        ]
+        .into_iter()
+        .map(|(name, checkouts)| {
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                name.into(),
+                checkouts[0].0.into(),
+                checkouts
+                    .into_iter()
+                    .map(|(path, branch)| {
+                        SidebarWorktree::new(
+                            crate::model::WorktreeId::new(),
+                            path.into(),
+                            Some(branch.into()),
+                            false,
+                            false,
+                            None,
+                            None,
+                            None,
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            )
+        })
+        .collect();
+        let (first, shell) = open_a_terminal_elsewhere(&mut app, "/repo", elsewhere);
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&first].works_in, None);
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in("/api/src").as_deref(),
+        Some("Works in api · trunk")
+    );
+    assert_eq!(
+        works_in("/elsewhere").as_deref(),
+        Some("Works in /elsewhere")
+    );
+    assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
+}
+
 /// Workspace home keeps a new terminal no worktree claims beside the
 /// panes it holds, and opens the view of one a worktree claims, which
 /// home cannot hold.
@@ -2949,6 +3002,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
                 worktree_root: Some(root.clone()),
                 is_bare: false,
             }),
+            primary: None,
             worktrees,
             canonical_paths,
             github: GitHubAvailability::NotAssociated,

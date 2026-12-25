@@ -30,13 +30,17 @@ pub use cagents_repository::timestamp::parse_rfc3339;
 pub mod cache;
 pub mod capacity;
 pub mod claude;
+pub mod claude_settings;
 pub mod codex;
+pub mod codex_settings;
 pub mod forecasts;
 #[cfg(feature = "host")]
 pub mod handoff;
 pub mod history;
 pub mod home;
 pub mod info;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod install;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod login;
 pub mod login_activity;

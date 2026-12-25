@@ -105,6 +105,116 @@ fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
         assert!(draft.dirty(), "invalid input is still unsaved work");
     }
 }
+/// What the window saved comes back in the form it was written in, and goes
+/// when it is discarded.
+#[test]
+fn what_was_written_in_an_automation_comes_back_with_its_form() {
+    let reopened = |written: &State| {
+        let saved = serde_json::to_string(&written.unsent()).unwrap();
+        let mut state = State {
+            targets: written.targets.clone(),
+            accounts: written.accounts.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(serde_json::from_str(&saved).unwrap());
+        assert_eq!(
+            state.unsent(),
+            written.unsent(),
+            "kept until its form opens"
+        );
+        state
+    };
+    let write = |state: &mut State| {
+        state.update(Action::Field(Field::Name, "Morning review".into()));
+        state.update(Action::Schedule(3));
+        state.update(Action::Weekday(4));
+        state.update(Action::Reuse(true));
+    };
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.unsent().is_empty(), "nothing is written yet");
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.unsent().len(), 1);
+    state.update(Action::CancelEdit);
+    let asked = state.discard_generation;
+    state.update(Action::DiscardDraft(asked));
+    assert!(state.unsent().is_empty());
+
+    // An edit comes back to its own automation, against the revision it was
+    // written on: a later one is not replaced unasked.
+    let (mut state, _) = editing(None, None);
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let base = state.draft.as_ref().unwrap().base;
+    let mut selected = state.selected.clone().unwrap();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(!state.draft_dirty(), "a new one is another form");
+    state.update(Action::CancelEdit);
+    selected.revision += 1;
+    state.selected = Some(selected);
+    state.update(Action::Edit);
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.values() == written);
+    assert_eq!(draft.base, base);
+    assert_eq!(draft.saved, None);
+}
+/// A new automation's name is under "Show more settings", which opens so that
+/// it is seen to be back.
+#[test]
+fn the_name_written_for_a_new_automation_is_seen_when_it_comes_back() {
+    for name in ["Morning review", ""] {
+        let mut state = State::default();
+        state.update(Action::New);
+        state.update(Action::Field(Field::Name, name.into()));
+        state.update(Action::Schedule(3));
+        let left = state.unsent();
+        let mut state = State::default();
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, name);
+        assert_eq!(draft.advanced, !name.is_empty());
+    }
+}
+/// A project and an account that aren't offered any more are chosen again
+/// before the form can be saved: no other takes their place, however often the
+/// window goes.
+#[test]
+fn what_was_written_for_a_project_that_is_gone_goes_to_no_other() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let draft = state.draft.as_mut().unwrap();
+    draft.provider = provider_index(Provider::Codex).unwrap();
+    draft.account = DraftAccount::Listed(0);
+    let account = existing.definition.agent.account.clone();
+    let mut left = state.unsent();
+    assert_eq!(left[0].account, account);
+    assert_eq!(left[0].target, Some(existing.definition.agent.target));
+    let mut elsewhere = state.targets.clone();
+    elsewhere[0].target.directory = "/elsewhere".into();
+    for _ in 0..2 {
+        let mut state = State {
+            targets: elsewhere.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, "Morning review");
+        assert_eq!(draft.target, None);
+        assert!(draft.account == DraftAccount::Gone);
+        assert!(draft.definition(&state.models).is_err());
+        left = state.unsent();
+        assert_eq!(left[0].account, account);
+    }
+}
 #[test]
 fn automation_draft_navigation_requires_generation_fenced_discard() {
     let mut state = State::default();
@@ -345,7 +455,20 @@ fn run_activation_supersedes_startup_reads_and_ignores_their_late_replies() {
 #[test]
 fn run_activation_does_not_discard_edits_consent_or_mutations() {
     let run = crate::model::RunId::new();
-    for pending in [Pending::Save, Pending::Mutate, Pending::OpenRun] {
+    let folder = FolderPress {
+        automation: Uuid::new_v4(),
+        revision: 1,
+        doubt: StartProblem::FolderDifferent,
+        resumes: true,
+    };
+    for pending in [
+        Pending::Save,
+        Pending::Mutate,
+        Pending::CheckFolder(folder),
+        Pending::SaveFolder(folder),
+        Pending::ResumeFolder(folder),
+        Pending::OpenRun,
+    ] {
         let mut state = State {
             pending: Some((1, pending)),
             ..State::default()
@@ -453,6 +576,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         skipped_occurrences: None,
         account: None,
         said: None,
+        stopped_by: None,
     }
 }
 
@@ -555,6 +679,31 @@ fn a_time_skipped_for_a_run_does_not_hide_how_the_run_stands() {
     }
 }
 
+/// Which of several runs under way needs the person, only the list knows.
+#[test]
+fn a_newer_run_does_not_hide_that_another_of_the_steward_queue_needs_you() {
+    use crate::automations::{FiringState, PromptScope, When};
+    let mut automation = test_support::automation();
+    automation.definition.when = When::StewardQueue {
+        scope: PromptScope::Project,
+        at_once: 2,
+    };
+    automation.active_firing = Some(Uuid::new_v4());
+    let mut state = State {
+        rows: vec![automation.summary(Some(FiringState::Waiting))].into(),
+        ..Default::default()
+    };
+    let mut run = history_firing(100, FiringState::Running);
+    run.automation = automation.id;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Waiting));
+
+    state.rows[0].active_firing = None;
+    run.state = FiringState::Failed;
+    state.refresh_last_outcome(&run, true);
+    assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
+}
+
 #[test]
 fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
     use crate::automations::{
@@ -645,6 +794,7 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: owner.definition,
                 firing,
                 agent: None,
@@ -824,6 +974,7 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
     failed.run = Some(crate::model::RunId::new());
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation.definition.clone(),
         firing: shown.clone(),
         agent: None,
@@ -871,6 +1022,61 @@ fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
     }
 }
 
+/// The run may have ended while it was open, which the list behind it was not
+/// told of.
+#[test]
+fn a_run_history_is_read_again_after_a_run_opened_from_it_was_polled() {
+    let owner = automation();
+    let mut state = State {
+        run: Some(run_of(&owner)),
+        history_status: HistoryStatus::Loaded,
+        ..Default::default()
+    };
+    state.set_section(Section::RunHistory);
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        panic!("run read expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(run_of(&owner))))),
+    });
+    assert!(state.update(Action::CloseRun).is_none());
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Tick),
+        Some(Effect::Request {
+            request: Request::History {
+                id: None,
+                before: None,
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+/// A poll had already counted the change it was reading as read.
+#[test]
+fn a_poll_let_go_for_an_opened_automation_is_owed_again() {
+    let owner = automation();
+    let mut state = State {
+        selected: Some(owner.clone()),
+        ..Default::default()
+    };
+    state.changed = true;
+    assert!(state.update(Action::Tick).is_some());
+    assert!(!state.changed);
+    state.make_way();
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Select(owner.id)),
+        Some(Effect::Request {
+            request: Request::Show { .. },
+            ..
+        })
+    ));
+}
+
 #[test]
 fn authoritative_list_outcomes_retire_earlier_detail_fences() {
     use crate::automations::FiringState;
@@ -898,6 +1104,7 @@ fn authoritative_list_outcomes_retire_earlier_detail_fences() {
         sequence,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
             chat_detached: false,
+            prompt: None,
             definition: automation.definition,
             firing: old,
             agent: None,
@@ -949,6 +1156,7 @@ fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replie
 fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: history_firing(100, crate::automations::FiringState::Running),
         agent: None,
@@ -1045,6 +1253,11 @@ impl Outline {
             .find(|(text, _)| text == label)
             .unwrap_or_else(|| panic!("{label:?} is drawn"))
             .1
+    }
+
+    /// Whether any text has `part` in it.
+    pub(super) fn says(&self, part: &str) -> bool {
+        self.texts.iter().any(|(text, _)| text.contains(part))
     }
 
     /// The first text that has `part` in it.
@@ -1502,7 +1715,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             outline
                 .texts
                 .iter()
-                .any(|(text, _)| text.contains(" · Manual · ") && !text.contains("Daily review")),
+                .any(|(text, _)| text.contains(" · Started by hand · ")
+                    && !text.contains("Daily review")),
             "a run under its own automation does not repeat its name"
         );
     }
@@ -1633,6 +1847,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     state.history_status = HistoryStatus::Loaded;
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: automation().definition,
         firing: firing.clone(),
         agent: None,
@@ -1927,6 +2142,7 @@ pub(super) fn run_of(owner: &Automation) -> RunDetail {
     firing.automation = owner.id;
     RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: owner.definition.clone(),
         firing,
         agent: None,
@@ -2136,7 +2352,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         );
         for text in [
             "This result was shortened to keep history bounded.",
-            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+            "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
             "Open agent",
             "Run history",
         ] {
@@ -2172,8 +2388,8 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
             .iter()
             .any(|(text, _)| text.starts_with(start))
     };
-    let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
-    assert!(facts(" · Waiting since ") && !facts("Started "));
+    // "Started by hand" is what asked for it, not when it began.
+    assert!(says("Started by hand · Waiting since "));
     assert!(!says("The agent") && !says("The automation is paused"));
 }
 
@@ -2267,7 +2483,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
         "{:?}",
         buttons(&history, 900.0)
     );
-    let state = State {
+    let mut state = State {
         run: Some(detail),
         ..Default::default()
     };
@@ -2275,6 +2491,79 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
     outline.text(why);
     let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
     assert!(facts("Scheduled for ") && !facts("Started ") && !facts("Ended "));
+
+    // Skipped for a run that asked something, it says that instead.
+    let waited = crate::automations::WAITED_FOR_ANSWER;
+    state.run.as_mut().unwrap().firing.diagnostic = Some(waited.into());
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text(waited);
+    assert!(outline.texts.iter().all(|(text, _)| text != why));
+}
+
+/// A run cut off leaves its automation paused, which its own page says however
+/// it was opened.
+#[test]
+fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
+    let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
+    let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
+    let mut detail = diagnostic_run(None, None);
+    detail.firing.state = crate::automations::FiringState::Interrupted;
+    detail.firing.release_pending = true;
+    let says = |detail: &RunDetail, text: &str| {
+        let state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(shown, _)| shown == text)
+    };
+    assert!(says(&detail, paused) && !says(&detail, closing));
+    // The person's own chat now, it doesn't stop the automation.
+    detail.chat_detached = true;
+    assert!(!says(&detail, paused) && says(&detail, closing));
+}
+
+#[test]
+fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
+    use crate::automations::LifecycleCause;
+    let mut automation = automation();
+    automation.updated_ms = 300;
+    let fixed = LifecycleCause::ReleaseBlocked.why_paused(None);
+    automation.paused_because = fixed.map(str::to_owned);
+    assert_eq!(paused_reason(&automation, None), fixed);
+    let particular = "You took over this chat. End it, then enable the automation again.";
+    automation.blocked = Some(particular.into());
+    assert_eq!(paused_reason(&automation, None), Some(particular));
+    // Any other pause says the same everywhere.
+    let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
+    automation.paused_because = interrupted.map(str::to_owned);
+    assert_eq!(paused_reason(&automation, None), interrupted);
+
+    automation.paused_because = None;
+    automation.blocked = None;
+    let mut pause = SystemPause {
+        cause: LifecycleCause::ProjectClosed,
+        occurred_ms: 300,
+    };
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        LifecycleCause::ProjectClosed.why_paused(None)
+    );
+    pause.occurred_ms = 200;
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        None,
+        "changed since"
+    );
+    pause.occurred_ms = 300;
+    pause.cause = LifecycleCause::RunInterrupted;
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        None,
+        "no longer blocked"
+    );
 }
 
 /// One of the steward queue works in its item's worktree, which its page
@@ -4034,6 +4323,34 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     assert!(state.draft.as_ref().unwrap().accounts.is_empty());
 }
 
+#[test]
+fn restoring_a_built_in_keeps_the_archived_account_it_uses() {
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    existing.definition = builtin::default(
+        builtin::PERMISSION_REVIEWER,
+        existing.definition.agent.target.clone(),
+    )
+    .unwrap();
+    let archived = account("Archived login", existing.definition.agent.provider);
+    existing.definition.agent.account = Some(archived.id.clone());
+    state.selected = Some(existing);
+    state.set_archived_accounts(vec![archived.clone()]);
+    state.update(Action::RestoreDefault);
+    assert_eq!(selected_account(&state), "Archived login");
+    assert_eq!(
+        state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&state.models)
+            .unwrap()
+            .agent
+            .account,
+        Some(archived.id)
+    );
+}
+
 /// An automation saved before accounts were picked for it says where its runs
 /// may leave the one it names, and keeps it so until someone picks one.
 #[test]
@@ -4091,15 +4408,17 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     assert!(!chosen(&state));
 }
 
-/// Opening a paused automation acknowledges the notice that said why
-/// the system paused it, so its header says why instead (#7955): read
-/// by itself once nothing else is in flight, without holding up the
-/// controls, and only once per pause however the read turns out.
+/// Opening a paused automation acknowledges the notice that said why the
+/// system paused it, so its page says why too (#7955). The cause its buttons
+/// go by is read by itself once nothing else is in flight, without holding
+/// up the controls, and only once per pause however the read turns out.
 #[test]
 fn a_paused_automation_says_why_the_system_paused_it() {
     use crate::automations::{LifecycleCause, LifecycleEvent, LifecyclePage};
     let mut automation = automation();
     automation.updated_ms = 300;
+    let why = LifecycleCause::ProjectClosed.why_paused(None).unwrap();
+    automation.paused_because = Some(why.into());
     let id = automation.id;
     let event = |sequence, cause: LifecycleCause, enabled, occurred_ms| LifecycleEvent {
         sequence,
@@ -4111,14 +4430,6 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         enabled,
         blocked: false,
         firing: None,
-    };
-    let header = |state: &State| {
-        Outline::of(state, 900.0, 700.0)
-            .texts
-            .iter()
-            // The list's row says "Paused" too, before the open automation.
-            .rfind(|(text, _)| text.starts_with("Paused"))
-            .map(|(text, _)| text.clone())
     };
     let received = |state: &mut State, sequence, response: Result<Response, String>| {
         state.update(Action::Received {
@@ -4163,7 +4474,13 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         }
     );
     assert!(state.pending.unwrap().1.background_read());
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.system_pause(), None);
+    let said = Outline::of(&state, 900.0, 700.0)
+        .texts
+        .iter()
+        .filter(|(text, _)| text == why)
+        .count();
+    assert_eq!(said, 2, "its row and its page say why, before that read");
     // An edit since doesn't hide the pause before it.
     received(
         &mut state,
@@ -4179,7 +4496,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         })),
     );
     assert!(state.pending.is_none(), "read once");
-    assert_eq!(header(&state).as_deref(), Some("Paused · project closed"));
+    assert_eq!(
+        state.system_pause().map(|pause| pause.cause),
+        Some(LifecycleCause::ProjectClosed)
+    );
     assert!(
         state.lifecycle.is_none(),
         "the Lifecycle list stays as the user left it"
@@ -4191,7 +4511,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
 
     // Paused again since: the new pause is read.
     state.selected.as_mut().unwrap().updated_ms = 400;
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.system_pause(), None);
     let Some(Effect::Request { sequence, .. }) = state.read_pause_cause() else {
         panic!("the new pause is read");
     };
@@ -4207,7 +4527,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
             earlier_events_unavailable: false,
         })),
     );
-    assert_eq!(header(&state).as_deref(), Some("Paused · run interrupted"));
+    assert_eq!(
+        state.system_pause().map(|pause| pause.cause),
+        Some(LifecycleCause::RunInterrupted)
+    );
 
     // A pause the user made needs no reason given, and Lifecycle
     // receipts the user loaded that reach it are read from directly.
@@ -4220,10 +4543,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         next: None,
         earlier_events_unavailable: false,
     });
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.system_pause(), None);
     assert!(state.read_pause_cause().is_none(), "already loaded");
 
-    // A read that fails leaves the header as it was, and isn't repeated
+    // A read that fails names no cause, and isn't repeated
     // for the same pause.
     let mut state = State {
         rows: vec![automation.summary(None)].into(),
@@ -4239,7 +4562,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         state.error.is_none(),
         "a reason it couldn't give is no error"
     );
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.system_pause(), None);
     assert!(state.read_pause_cause().is_none());
 }
 
@@ -4266,6 +4589,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
             })
             .collect()
     };
+    let last_cause = |events: &[LifecycleEvent]| last_system_pause(events).map(|pause| pause.cause);
     for cause in [
         Cause::ProjectClosed,
         Cause::ProjectUnavailable,
@@ -4275,9 +4599,9 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         Cause::RunInterrupted,
         Cause::ReleaseBlocked,
     ] {
-        assert!(cause.pause_reason().is_some(), "{cause:?}");
+        assert!(cause.why_paused(None).is_some(), "{cause:?}");
         assert_eq!(
-            system_pause(&events(&[
+            last_cause(&events(&[
                 (Cause::ReleaseRecovered, false),
                 (Cause::Edited, false),
                 (cause, false),
@@ -4288,26 +4612,27 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
     }
     for user in [Cause::Disabled, Cause::Created] {
         assert_eq!(
-            system_pause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
+            last_cause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
             None,
             "{user:?}"
         );
         assert_eq!(
-            system_pause(&events(&[(Cause::Moved, false), (user, false)])),
+            last_cause(&events(&[(Cause::Moved, false), (user, false)])),
             None,
             "moving while off never implies a system pause after {user:?}"
         );
     }
     assert_eq!(
-        system_pause(&events(&[
+        last_cause(&events(&[
             (Cause::Moved, false),
             (Cause::ProjectClosed, false),
+            (Cause::Enabled, true),
         ])),
         Some(Cause::ProjectClosed),
         "moving while off preserves an earlier system pause cause"
     );
     assert_eq!(
-        system_pause(&events(&[
+        last_cause(&events(&[
             (Cause::Edited, false),
             (Cause::Enabled, true),
             (Cause::ProjectClosed, false),
@@ -4315,7 +4640,20 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         None,
         "enabled since"
     );
-    assert_eq!(system_pause(&[]), None);
+    assert_eq!(last_cause(&[]), None);
+    for owner in [Cause::Created, Cause::Disabled, Cause::Edited] {
+        for cause in [Cause::ProjectClosed, Cause::StartPaused] {
+            let mut stretch = events(&[(cause, false), (owner, false), (Cause::Enabled, true)]);
+            assert_eq!(
+                last_cause(&stretch),
+                None,
+                "{owner:?} had it off before {cause:?}"
+            );
+            // Blocked, it can't be enabled whoever turned it off.
+            stretch[0].blocked = true;
+            assert_eq!(last_cause(&stretch), Some(cause));
+        }
+    }
 }
 
 #[test]
@@ -6034,6 +6372,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[0].clone(),
                 agent: None,
@@ -6163,6 +6502,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         let response = if bad == "detail" {
             Response::Detail(Box::new(RunDetail {
                 chat_detached: false,
+                prompt: None,
                 definition: automation().definition,
                 firing: original[PAGE].clone(),
                 agent: None,
@@ -6446,29 +6786,21 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
     assert!(cleaning.unwrap().contains("Restarting the computer"));
 
-    let resumes = |blocked: bool, cause| {
-        let mut paused = automation();
-        paused.enabled = false;
-        paused.blocked = blocked.then(|| "Its session could not be closed".into());
-        let state = State {
-            pause_cause: Some(PauseCause {
-                id: paused.id,
-                updated_ms: paused.updated_ms,
-                cause: Some(cause),
-            }),
-            selected: Some(paused),
-            ..Default::default()
-        };
-        Outline::of(&state, 900.0, 700.0)
+    // What was said of the block is over once the daemon says so.
+    held.enabled = false;
+    held.paused_because = Some(crate::automations::NOTHING_HOLDS_IT.into());
+    let state = State {
+        selected: Some(held),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text(crate::automations::NOTHING_HOLDS_IT);
+    assert!(
+        !outline
             .texts
             .iter()
-            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
-    };
-    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
-    assert!(resumes(false, LifecycleCause::RunInterrupted));
-    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
-    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
-    assert!(!resumes(false, LifecycleCause::ProjectClosed));
+            .any(|(text, _)| text == "Its session could not be closed")
+    );
 }
 
 #[test]
@@ -6952,6 +7284,17 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
             crate::automations::FiringState::Running
         );
     }
+    // Once the run has ended, its own state says how.
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+        panic!("read the same run")
+    };
+    let mut ended = first.clone();
+    ended.firing.state = crate::automations::FiringState::Cancelled;
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Detail(Box::new(ended)))),
+    });
+    assert!(state.notice.is_none());
     for action in [
         Action::Run(other.firing.id),
         Action::InspectRun(other.run.as_ref().unwrap().id),
@@ -6984,163 +7327,9 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
         assert!(state.notice.is_none());
     }
 }
-fn notice_page(id: Uuid, sequence: u64) -> crate::automations::LifecyclePage {
-    crate::automations::LifecyclePage {
-        events: vec![crate::automations::LifecycleEvent {
-            automation: id,
-            sequence,
-            revision: 4,
-            occurred_ms: 600,
-            cause: crate::automations::LifecycleCause::PrecheckInterrupted,
-            actor: crate::automations::LifecycleActor::System,
-            enabled: false,
-            blocked: true,
-            firing: None,
-        }],
-        next: None,
-        earlier_events_unavailable: false,
-    }
-}
-
-#[test]
-fn exact_no_run_receipt_is_read_only_even_without_a_current_definition_and_at_narrow_width() {
-    let id = Uuid::new_v4();
-    let mut state = State {
-        pending: Some((7, Pending::RefreshList)),
-        ..State::default()
-    };
-    assert!(state.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-    assert_eq!(
-        state
-            .lifecycle_notice
-            .as_ref()
-            .unwrap()
-            .event
-            .as_ref()
-            .unwrap()
-            .sequence,
-        42
-    );
-    assert!(state.selected.is_none() && state.run.is_none() && state.rows.is_empty());
-    for action in [
-        Action::Tick,
-        Action::Refresh,
-        Action::Enable,
-        Action::RunNow,
-        Action::Remove,
-        Action::OpenSession,
-        Action::Run(Uuid::new_v4()),
-        Action::New,
-    ] {
-        assert!(state.update(action).is_none());
-    }
-    assert!(
-        state
-            .update(Action::Received {
-                sequence: 7,
-                result: std::sync::Arc::new(Ok(Response::Listed(vec![automation().summary(None)])))
-            })
-            .is_none()
-    );
-    assert!(state.rows.is_empty() && state.manual_requests.is_empty());
-    for width in [280.0, 900.0] {
-        let outline = Outline::of(&state, width, 600.0);
-        assert!(
-            outline
-                .texts
-                .iter()
-                .any(|(text, _)| text == "Precheck interrupted")
-        );
-        assert!(
-            outline
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains("past system event"))
-        );
-        assert!(
-            !outline
-                .texts
-                .iter()
-                .any(|(text, _)| text.contains("Run now")
-                    || text == "Enable"
-                    || text.contains("Inspect run"))
-        );
-        assert!(outline.field.is_none());
-    }
-    assert!(matches!(
-        state.update(Action::Browse),
-        Some(Effect::Request {
-            request: Request::List { after: None, .. },
-            ..
-        })
-    ));
-    assert!(state.lifecycle_notice.is_none());
-}
-
-#[test]
-fn a_notice_of_a_chat_that_could_not_be_closed_opens_its_receipt() {
-    let id = Uuid::new_v4();
-    let mut page = notice_page(id, 42);
-    page.events[0].cause = crate::automations::LifecycleCause::ReleaseBlocked;
-    let mut state = State::default();
-    assert!(state.show_lifecycle_receipt(id, 42, Ok(page)));
-    let texts = Outline::of(&state, 280.0, 600.0).texts;
-    assert!(
-        texts
-            .iter()
-            .any(|(text, _)| text == crate::automations::LifecycleCause::ReleaseBlocked.label())
-    );
-}
-
-#[test]
-fn expired_foreign_or_malformed_lifecycle_reply_never_substitutes_a_latest_row() {
-    let id = Uuid::new_v4();
-    let mut wrong_actor = notice_page(id, 42);
-    wrong_actor.events[0].actor = crate::automations::LifecycleActor::UserManagement;
-    let mut wrong_cause = notice_page(id, 42);
-    wrong_cause.events[0].cause = crate::automations::LifecycleCause::Enabled;
-    let mut long = notice_page(id, 42);
-    long.events.push(long.events[0].clone());
-    let mut cursor = notice_page(id, 42);
-    cursor.next = Some(41);
-    let mut invalid = notice_page(id, 42);
-    invalid.events[0].revision = 0;
-    for reply in [
-        Err(()),
-        Ok(crate::automations::LifecyclePage {
-            events: vec![],
-            next: None,
-            earlier_events_unavailable: true,
-        }),
-        Ok(notice_page(Uuid::new_v4(), 42)),
-        Ok(notice_page(id, 43)),
-        Ok(wrong_actor),
-        Ok(wrong_cause),
-        Ok(long),
-        Ok(cursor),
-        Ok(invalid),
-    ] {
-        let mut state = State {
-            selected: Some(automation()),
-            ..Default::default()
-        };
-        assert!(state.show_lifecycle_receipt(id, 42, reply));
-        let selected = state.lifecycle_notice.as_ref().unwrap();
-        assert_eq!((selected.id, selected.sequence), (id, 42));
-        assert!(selected.event.is_none());
-        assert!(state.selected.is_none() && state.run.is_none());
-        assert!(
-            Outline::of(&state, 280.0, 600.0)
-                .texts
-                .iter()
-                .any(|(text, _)| text == "This exact receipt is unavailable")
-        );
-    }
-}
 
 #[test]
 fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership() {
-    let id = Uuid::new_v4();
     let owner = automation();
     let mut draft = State {
         selected: Some(owner.clone()),
@@ -7148,14 +7337,13 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
     };
     draft.update(Action::Edit);
     draft.update(Action::Field(Field::Name, "Keep this draft".into()));
-    assert!(!draft.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
+    assert!(!draft.can_open_lifecycle());
     assert_eq!(draft.draft.as_ref().unwrap().name, "Keep this draft");
-    assert!(draft.lifecycle_notice.is_none());
     let mut selecting = State::default();
     let Some(Effect::Request { sequence, .. }) = selecting.update(Action::Select(owner.id)) else {
         panic!("foreground selection")
     };
-    assert!(!selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
+    assert!(!selecting.can_open_lifecycle());
     assert_eq!(selecting.pending.unwrap().0, sequence);
     let owner_id = owner.id;
     let Some(Effect::Request { sequence, request }) = selecting.update(Action::Received {
@@ -7167,12 +7355,12 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
     assert!(matches!(request, Request::History {
         id: Some(actual), before: None, limit: PAGE,
     } if actual == owner_id));
-    assert!(!selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
+    assert!(!selecting.can_open_lifecycle());
     assert!(
         matches!(selecting.pending, Some((actual, Pending::History { append: false })) if actual == sequence)
     );
     // The paused owner's cause is read in the background, which a
-    // lifecycle receipt may supersede.
+    // notice may supersede.
     assert!(matches!(
         selecting.update(Action::Received {
             sequence,
@@ -7190,13 +7378,9 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
         })
     ));
     assert!(selecting.pending.unwrap().1.background_read());
-    assert!(selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
-    // Existing AgentRun navigation still leaves the historical-only panel.
-    let run = crate::model::RunId::new();
-    assert!(
-        matches!(selecting.update(Action::InspectRun(run)),Some(Effect::Request{request:Request::ShowRun{run:actual},..}) if actual==run)
-    );
-    assert!(selecting.lifecycle_notice.is_none());
+    assert!(selecting.can_open_lifecycle());
+    selecting.make_way();
+    assert!(selecting.pending.is_none());
 }
 
 type Ui<'a> = cosmic::iced::runtime::UserInterface<'a, Action, cosmic::Theme, cosmic::Renderer>;
@@ -7397,7 +7581,7 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
     use cosmic::iced::{Event, Rectangle, Size, mouse};
     fn row_label(firing: &Firing) -> String {
         format!(
-            "{} · {} · Manual · {}",
+            "{} · {} · Started by hand · {}",
             firing.name,
             ago(&Calendar::now(), firing.created_ms),
             firing_state_label(firing, &Calendar::now()),
@@ -7735,9 +7919,12 @@ fn a_finished_run_says_what_came_of_it() {
     failed.diagnostic = Some("Claude Code exited\nwith status 1".into());
     let mut running = history_firing(100, FiringState::Running);
     running.diagnostic = Some("Waited for an agent slot before starting.".into());
+    let mut cut_short = finished.clone();
+    cut_short.id = Uuid::new_v4();
+    cut_short.diagnostic = Some(format!("{}npm test", crate::automations::STOPPED_WITH_IT));
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running].into(),
+        history: vec![finished, failed, running, cut_short].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7752,6 +7939,10 @@ fn a_finished_run_says_what_came_of_it() {
             Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
             Some("Claude Code exited with status 1".to_owned()),
             None,
+            Some(
+                "What its agent had left running in the background stopped with it: npm test"
+                    .to_owned()
+            ),
         ]
     );
     let named = buttons(&state, 900.0);
@@ -8038,4 +8229,325 @@ fn a_placeholder_goes_after_a_saved_prompt() {
         state.draft.as_ref().unwrap().prompt.text().trim_end(),
         format!("{} {{branch}}", before.trim_end())
     );
+}
+
+/// An open automation that the system paused because of `doubt` about its
+/// folder.
+fn paused_by_folder(doubt: StartProblem) -> State {
+    let mut automation = automation();
+    automation.paused_because = Some(doubt.why_paused().into());
+    State {
+        rows: vec![automation.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        selected: Some(automation),
+        ..Default::default()
+    }
+}
+
+/// An open automation whose owner paused it, and which was then refused for
+/// `doubt` when they tried to enable it.
+fn refused_for_folder(doubt: StartProblem) -> State {
+    let mut state = paused_by_folder(doubt);
+    state.selected.as_mut().unwrap().paused_because = None;
+    state.set_error(refusal(doubt.why_paused()).unwrap_err(), true);
+    state
+}
+
+/// A daemon's refusal as the application passes it on.
+fn refusal(why: &str) -> Result<Response, String> {
+    Err(format!("Couldn't change automations.\n{why}"))
+}
+
+/// Presses the folder's button as it is drawn now.
+fn use_folder(state: &mut State) -> Option<Request> {
+    let press = state.folder_press()?;
+    sent(state.update(Action::UseFolder(press)))
+}
+
+/// Answers the request in flight.
+fn answer(state: &mut State, result: Result<Response, String>) -> Option<Request> {
+    let sequence = state.sequence;
+    sent(state.update(Action::Received {
+        sequence,
+        result: Arc::new(result),
+    }))
+}
+
+fn sent(effect: Option<Effect>) -> Option<Request> {
+    match effect? {
+        Effect::Request { request, .. } => Some(request),
+        _ => panic!("only the daemon is asked"),
+    }
+}
+
+/// The open automation as the daemon returns it once saved.
+fn saved(state: &State, enabled: bool) -> Automation {
+    let mut saved = state.selected.clone().unwrap();
+    saved.revision += 1;
+    saved.execution_revision = saved.revision;
+    saved.updated_ms += 1;
+    saved.enabled = enabled;
+    saved.paused_because = None;
+    saved
+}
+
+fn said(state: &State, wanted: &str) -> usize {
+    Outline::of(state, 900.0, 700.0)
+        .texts
+        .iter()
+        .filter(|(text, _)| text.contains(wanted))
+        .count()
+}
+
+/// The request that turns `automation` on, or without the person's
+/// confirmation only looks at its folder.
+fn turn_on(automation: &Automation, confirmed: bool) -> Request {
+    Request::SetEnabled {
+        id: automation.id,
+        revision: automation.revision,
+        enabled: true,
+        confirmed,
+    }
+}
+
+fn save_unchanged(automation: &Automation) -> Request {
+    Request::Edit {
+        id: automation.id,
+        revision: automation.revision,
+        definition: automation.definition.clone(),
+    }
+}
+
+#[test]
+fn a_folder_in_doubt_has_one_remedy_beside_what_happened() {
+    let resume = "Use this folder and resume".to_owned();
+    for doubt in [
+        StartProblem::FolderUnconfirmed,
+        StartProblem::FolderDifferent,
+    ] {
+        let mut state = paused_by_folder(doubt);
+        assert!(buttons(&state, 900.0).contains(&(resume.clone(), true)));
+        assert_eq!(
+            said(&state, doubt.why_paused()),
+            2,
+            "its row and its page say why"
+        );
+        state.selected.as_mut().unwrap().active_firing = Some(Uuid::new_v4());
+        assert!(
+            buttons(&state, 900.0).contains(&(resume.clone(), false)),
+            "a run under way keeps the definition as it is"
+        );
+    }
+    // One that can't be used at all has nothing to confirm.
+    let mut state = paused_by_folder(StartProblem::Folder);
+    assert!(state.folder_press().is_none());
+    assert_eq!(said(&state, "save it again"), 2);
+    // Once another folder is there, saving under Edit isn't offered beside it.
+    state.set_error(
+        refusal(StartProblem::FolderDifferent.why_paused()).unwrap_err(),
+        true,
+    );
+    assert!(state.folder_press().is_some());
+    assert_eq!(said(&state, "save it again"), 1, "only its row, until read");
+    assert_eq!(said(&state, "A different folder"), 1);
+}
+
+#[test]
+fn confirming_the_folder_saves_the_unchanged_automation_and_resumes_it() {
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = paused_by_folder(doubt);
+    let paused = state.selected.clone().unwrap();
+    assert_eq!(
+        use_folder(&mut state),
+        Some(turn_on(&paused, true)),
+        "the folder is looked at again before it is saved"
+    );
+    assert_eq!(
+        answer(&mut state, refusal(doubt.why_paused())),
+        Some(save_unchanged(&paused))
+    );
+    let off = saved(&state, false);
+    assert_eq!(
+        answer(&mut state, Ok(Response::Automation(Box::new(off.clone())))),
+        Some(turn_on(&off, true))
+    );
+    let on = saved(&state, true);
+    answer(&mut state, Ok(Response::Automation(Box::new(on))));
+    assert!(state.selected.as_ref().unwrap().enabled);
+    assert!(state.folder_press().is_none());
+    assert!(state.error.is_none() && state.notice.is_none());
+}
+
+#[test]
+fn another_folder_put_there_since_needs_a_press_of_its_own() {
+    // Whether it goes on afterwards or stays paused.
+    for mut state in [
+        paused_by_folder(StartProblem::FolderUnconfirmed),
+        refused_for_folder(StartProblem::FolderUnconfirmed),
+    ] {
+        let shown = state.folder_press().unwrap();
+        let automation = state.selected.clone().unwrap();
+        assert_eq!(
+            use_folder(&mut state),
+            Some(turn_on(&automation, shown.resumes))
+        );
+        let different = StartProblem::FolderDifferent.why_paused();
+        assert_eq!(answer(&mut state, refusal(different)), None);
+        assert!(state.pending.is_none(), "nothing was saved");
+        let now = state.folder_press().unwrap();
+        assert_eq!(now.doubt, StartProblem::FolderDifferent);
+        assert_eq!(now.resumes, shown.resumes);
+        assert!(
+            state.update(Action::UseFolder(shown)).is_none(),
+            "the button drawn before says something else"
+        );
+        assert_eq!(said(&state, different), 1, "the refusal says it once");
+        assert_eq!(
+            use_folder(&mut state),
+            Some(turn_on(&automation, shown.resumes))
+        );
+        assert_eq!(
+            answer(&mut state, refusal(different)),
+            Some(save_unchanged(&automation))
+        );
+    }
+}
+
+#[test]
+fn an_automation_its_owner_paused_stays_paused_when_its_folder_is_confirmed() {
+    let doubt = StartProblem::FolderDifferent;
+    // The folder is still the other one, or the one it was saved with again.
+    for looked in [doubt.why_paused(), crate::automations::CONFIRM_ENABLING] {
+        let mut state = refused_for_folder(doubt);
+        let paused = state.selected.clone().unwrap();
+        assert!(buttons(&state, 900.0).contains(&("Use this folder".into(), true)));
+        assert_eq!(
+            use_folder(&mut state),
+            Some(turn_on(&paused, false)),
+            "which can never turn it on"
+        );
+        assert_eq!(
+            answer(&mut state, refusal(looked)),
+            Some(save_unchanged(&paused))
+        );
+        let off = saved(&state, false);
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(off))));
+        assert!(matches!(next, Some(Request::History { .. })));
+        assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+    }
+    // Anything else the look finds is told, and nothing is saved.
+    let mut state = refused_for_folder(doubt);
+    use_folder(&mut state).unwrap();
+    assert_eq!(answer(&mut state, refusal("Open its project first")), None);
+    assert!(state.pending.is_none() && state.folder_press().is_none());
+}
+
+/// Enabling one that something else paused can be refused for its folder.
+#[test]
+fn a_refused_command_offers_the_folder_without_resuming_past_another_pause() {
+    use crate::automations::LifecycleCause;
+    let closed = LifecycleCause::ProjectClosed.why_paused(None).unwrap();
+    let mut state = refused_for_folder(StartProblem::FolderDifferent);
+    state.selected.as_mut().unwrap().paused_because = Some(closed.into());
+    assert!(!state.folder_press().unwrap().resumes);
+    assert_eq!(said(&state, closed), 1, "that is still why it is paused");
+
+    state.selected.as_mut().unwrap().blocked = Some("Its last run may still be going".into());
+    assert!(state.folder_press().is_none(), "its run comes first");
+
+    // An earlier daemon can't only look, and says itself what to do.
+    let mut state = refused_for_folder(StartProblem::FolderDifferent);
+    let replaced =
+        "Automation target was replaced; review and save its target again before running";
+    state.set_error(refusal(replaced).unwrap_err(), true);
+    assert!(state.folder_press().is_none());
+}
+
+#[test]
+fn a_folder_confirmed_without_resuming_says_that_it_is_still_paused() {
+    let mut state = paused_by_folder(StartProblem::FolderUnconfirmed);
+    let confirm = |state: &mut State| {
+        use_folder(state).unwrap();
+        answer(state, refusal(StartProblem::FolderUnconfirmed.why_paused())).unwrap();
+        let off = saved(state, false);
+        answer(state, Ok(Response::Automation(Box::new(off)))).unwrap();
+    };
+    confirm(&mut state);
+    assert_eq!(answer(&mut state, refusal("Its account was removed")), None);
+    assert_eq!(
+        state.error.as_deref(),
+        Some(
+            "Folder confirmed, but it's still paused. Choose Enable… to turn it on.\nIts account was removed"
+        )
+    );
+    assert!(state.folder_press().is_none());
+    assert!(buttons(&state, 900.0).contains(&("Enable…".into(), true)));
+
+    // Should the folder be in doubt again, its button is what to press, and
+    // still turns the automation on.
+    let different = StartProblem::FolderDifferent.why_paused();
+    state.set_error(refusal(different).unwrap_err(), true);
+    assert!(state.folder_press().unwrap().resumes);
+    let mut state = paused_by_folder(StartProblem::FolderUnconfirmed);
+    confirm(&mut state);
+    answer(&mut state, refusal(different));
+    assert_eq!(said(&state, "Choose Enable…"), 0);
+    assert!(state.folder_press().unwrap().resumes);
+
+    // Turned on from elsewhere, it no longer says so.
+    let on = saved(&state, true);
+    state.request(Pending::RefreshAutomation, Request::Show { id: on.id });
+    answer(&mut state, Ok(Response::Automation(Box::new(on))));
+    assert!(state.error.is_none());
+}
+
+/// One that answers prompts stays on and fails each time, so saving it, which
+/// turns it off, must not leave it off.
+#[test]
+fn a_reviewer_that_was_on_is_on_again_once_its_folder_is_confirmed() {
+    use crate::automations::FiringState;
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut reviewer = automation();
+    reviewer.enabled = true;
+    reviewer.definition.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    let mut failed = history_firing(100, FiringState::Failed);
+    failed.automation = reviewer.id;
+    failed.revision = reviewer.execution_revision;
+    failed.diagnostic = Some(doubt.why_paused().into());
+    let mut state = State {
+        rows: vec![reviewer.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        history: vec![failed.clone()].into(),
+        selected: Some(reviewer.clone()),
+        ..Default::default()
+    };
+    assert!(buttons(&state, 900.0).contains(&("Use this folder".into(), true)));
+    assert_eq!(use_folder(&mut state), Some(turn_on(&reviewer, true)));
+    assert_eq!(
+        answer(&mut state, refusal(doubt.why_paused())),
+        Some(save_unchanged(&reviewer))
+    );
+    let off = saved(&state, false);
+    assert_eq!(
+        answer(&mut state, Ok(Response::Automation(Box::new(off.clone())))),
+        Some(turn_on(&off, true))
+    );
+    let on = saved(&state, true);
+    answer(&mut state, Ok(Response::Automation(Box::new(on))));
+    assert!(state.folder_press().is_none());
+
+    // A later run that got further leaves nothing to confirm.
+    state.pending = None;
+    state.selected = Some(reviewer.clone());
+    let mut later = failed.clone();
+    later.id = Uuid::new_v4();
+    later.created_ms += 1;
+    later.state = FiringState::Succeeded;
+    later.diagnostic = None;
+    state.history = vec![later, failed].into();
+    assert!(state.folder_press().is_none());
 }

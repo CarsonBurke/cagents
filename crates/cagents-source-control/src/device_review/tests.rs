@@ -210,7 +210,7 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             panic!("a lost change may have been made: {outcome:?}");
         };
         assert!(failure.started);
-        assert!(failure.message.contains("stopped answering"), "{failure}");
+        assert_eq!(failure.to_string(), "studio: The device stopped answering");
     }
     for outcome in changes(&older) {
         let Err(GitHubError::Process(failure)) = outcome else {
@@ -323,6 +323,73 @@ fn a_device_review_is_answered_by_the_devices_services() {
         sent.iter()
             .all(|text| !text.contains("\"git\"") && !text.contains("\"gh\""))
     );
+}
+
+/// A picture a description shows comes from the device's repository, exactly
+/// as it was committed. One the device doesn't have, one too large to send and
+/// a device too old to be asked each leave it out.
+#[test]
+fn a_descriptions_picture_is_read_from_the_devices_repository() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = std::fs::canonicalize(directory.path()).unwrap();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let shown = [0, 255, b'"', b'\n'];
+    git(&["init", "-q", "--template="]);
+    std::fs::write(checkout.join("a.png"), shown).unwrap();
+    std::fs::write(
+        checkout.join("large.png"),
+        vec![0_u8; cagents::repository::editor_file::FILE_PART_BYTES + 1],
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "pictures"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    std::fs::write(checkout.join("a.png"), b"edited since").unwrap();
+
+    let named = |path: &str| {
+        cagents::chat_pictures::committed(&format!(
+            "https://github.com/octo-org/demo/blob/{commit}/{path}?raw=true"
+        ))
+        .unwrap()
+    };
+    let review = DeviceReview::with_transport(
+        checkout,
+        None,
+        Arc::new(|request| {
+            let text = serde_json::to_string(&request).unwrap();
+            let reply = super::super::run(
+                serde_json::from_str(&text).unwrap(),
+                &RepositoryService::system("git"),
+                None,
+                &CancellationToken::new(),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap())
+        }),
+    );
+    assert_eq!(review.picture(&named("a.png")), Ok(shown.to_vec()));
+    assert_eq!(review.picture(&named("b.png")), Err(Unread::Absent));
+    assert_eq!(review.picture(&named("large.png")), Err(Unread::TooLarge));
+
+    let older = device(Arc::new(|_| {
+        Err(format!(
+            "{}: unknown variant `Picture`",
+            super::super::UNREADABLE_REQUEST
+        ))
+    }));
+    assert_eq!(older.picture(&named("a.png")), Err(Unread::Absent));
 }
 
 /// A rate limit the device's gh meets pauses that device's reviews in this

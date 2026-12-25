@@ -100,12 +100,44 @@ internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
     if (text.lineSequence().any { '*' in it && it.onlyMarks() }) return null
     val blocks = markdownBlocks(text, finished = true)
     if (!blocks.all { it.drawsAll() }) return null
+    // A mark alone on its line shows as itself only in code.
+    if (text.loneMarks() != blocks.sumOf { it.loneMarks() }) return null
     val drawn = buildString { blocks.forEach { said(it) } }
     return blocks.takeIf { said(drawn) == said(text) }
 }
 
 /** A line of nothing but marks that open a quote, a list item or a rule. */
 private fun String.onlyMarks(): Boolean = replace(itemNumber, "").all { it.isWhitespace() || it in ">*+-" }
+
+/**
+ * How many lines hold one mark and nothing else, quoted or not. Markdown
+ * takes it for an empty bullet, the line under a heading, a line break or a
+ * quote of nothing, any of which leaves it out.
+ */
+private fun String.loneMarks(): Int {
+    fun marksQuote(c: Char) = c == '>' || c.isWhitespace()
+    // How deep the last line that says something is quoted: a line quoted no deeper only parts it from the next.
+    var quoted = 0
+    return lineSequence().count { line ->
+        val depth = line.takeWhile(::marksQuote).count { it == '>' }
+        val said = line.trimStart(::marksQuote).trimEnd()
+        if (said.isEmpty()) {
+            if (depth == 0) quoted = 0
+            depth > quoted
+        } else {
+            quoted = depth
+            said in LONE_MARKS || (said.endsWith('\\') && said.dropLast(1).onlyMarks())
+        }
+    }
+}
+
+private val LONE_MARKS = setOf("+", "-", "--", "=", "==")
+
+private fun MarkdownBlock.loneMarks(): Int = when (this) {
+    is MarkdownBlock.Code -> text.loneMarks()
+    is MarkdownBlock.Quote -> blocks.sumOf { it.loneMarks() }
+    else -> 0
+}
 
 private val itemNumber = Regex("""\d{1,9}[.)](?=\s)""")
 
@@ -721,8 +753,7 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, star
             groups[3].isNotEmpty() -> starred(groups[3], "*", set.copy(emphasis = true))
             groups.size > 4 && groups[4].isNotEmpty() -> inlineRuns(groups[4], set.copy(link = groups[5].removeSurrounding("<", ">")), stars)
             else -> {
-                // A sentence's full stop after an address isn't part of it.
-                val address = match.value.trimEnd('.', ',', ';', ':', '!', '?')
+                val address = match.value.withoutStop()
                 add(set.copy(text = address, link = address))
                 last = match.range.first + address.length
             }
@@ -731,9 +762,18 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, star
     plain(last, text.length)
 }
 
+/** A web address without the end of the sentence it closes, which isn't part of it. */
+private fun String.withoutStop(): String = trimEnd('.', ',', ';', ':', '!', '?')
+
+/** Where [text] holds a web address, whatever Markdown makes of the rest. */
+internal fun webAddresses(text: String): List<IntRange> = webAddress.findAll(text)
+    .map { it.range.first until it.range.first + it.value.withoutStop().length }
+    .toList()
+
 private const val CODE_OR_EMPHASIS = """`([^`]+)`|\*\*(?=\S)(.+?)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"""
 // A picture that isn't drawn is its name, leading where the picture is; its mark goes.
 private const val LINK = """(?:(?<![\w!])!)?\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
 private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*]*)*"""
 private val inlinePattern = Regex("$CODE_OR_EMPHASIS|$LINK|$WEB_ADDRESS")
 private val inlineWithoutLinks = Regex(CODE_OR_EMPHASIS)
+private val webAddress = Regex(WEB_ADDRESS)

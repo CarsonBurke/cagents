@@ -1219,6 +1219,10 @@ fn a_refused_retry_says_why_on_the_pane_and_a_raw_error_does_not() {
         ("secret failed start", false),
     ] {
         let (mut app, card, _) = app_and_session();
+        // The window's own start, as after an update, says the same.
+        app.fail_runtime(card, error.into());
+        let copied = app.terminal_details(card).unwrap().copy_text();
+        assert_eq!(copied.contains(error), shown, "{copied}");
         drop(app.retry_card(card));
         let attempt = app.terminal_failure.attempts[&card].clone();
         let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
@@ -1815,6 +1819,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
                 unfinished: false,
                 at_ms: None,
                 detail: Some(reason.into()),
+                restarted_at_ms: None,
                 pull_request: None,
             },
         };

@@ -13,7 +13,9 @@
 //! that a widget captured, and the release of any key but a modifier.
 //! Everything else still arrives: chords with Ctrl, Alt or Super, Escape,
 //! Enter, Tab, the function keys, modifier changes and every press no widget
-//! took. A plain key still arrives while something in the window answers
+//! took. So does a captured Space that pressed the focused control, after
+//! which the keyboard may need a new place: see [`Cagents::keep_keyboard`].
+//! A plain key still arrives while something in the window answers
 //! such keys whoever captured them, which [`Cagents::key_interest`] states
 //! and the end of every `update` publishes for the subscription to read: a
 //! dialog, a popup, the palette or a rename, the workspace switcher, a
@@ -87,7 +89,10 @@ pub(super) fn admit(event: &keyboard::Event, captured: bool) -> bool {
     let checking = projection_oracle::enabled();
     #[cfg(not(any(test, feature = "development")))]
     let checking = false;
+    // Asked first, so that an answer never waits for a later Space.
+    let pressed = captured && is_space_press(event) && crate::interaction::take_space_press();
     let admitted = checking
+        || pressed
         || IN_FLIGHT.load(Ordering::Acquire) > 0
         || forwards(
             event,
@@ -148,7 +153,8 @@ fn typing_key(key: &keyboard::Key) -> bool {
     }
 }
 
-fn modifier_key(key: &keyboard::Key) -> bool {
+/// A key that changes what others do and types nothing itself.
+pub(super) fn modifier_key(key: &keyboard::Key) -> bool {
     use keyboard::key::Named;
     matches!(
         key,

@@ -628,6 +628,18 @@ work waits for that, and `idle` once it finished otherwise. A conversation's
 `state` has the same field. Computers from before it leave it out, and so does
 an agent with nothing running or scheduled; some leave it out of a scheduled one.
 
+`standing` says what the agent is doing where `activity` has no word for it, and
+goes in its place: `starting`, `stopping` (on a turn it was asked to stop),
+`background` (its work waits for what it runs), `left_running` or `scheduled`
+(it finished, and `background` says the rest), `limited` (a usage limit stops
+it, though a subagent may still work), `failed`, `crashed`, `cut_off` (the
+computer or cagents went down while it worked) or `not_connected` (the computer
+lost touch with it, so nobody can say). It is left out when `activity` says it
+all, when the agent waits for the person, once it has exited, and by computers
+from before it; go by `activity` then, and for a value you don't know. A
+conversation's `state` has it only for `starting`, `stopping`, `background`,
+`left_running` and `scheduled`; the session's own says the others.
+
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
 it works in, by branch, or by directory name when no branch is checked out
@@ -641,7 +653,17 @@ its `kind` (`approval`, `question` or `consent`, as for a pending request)
 and `summary`: plain text without line breaks, at most 160 characters, cut
 with an ellipsis. It is the question asked, with `(+N more)` when there are
 others, the tool and what it acts on (`Bash: cargo test`,
-`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+`Edit src/invoice.rs`), or a plan's first line. An approval's starts with
+what the call does, read from its input and never from the agent's account
+of it; a script shows its first line that does something, then an ellipsis.
+What it asks beyond that follows in brackets
+(`Run: rm -rf build (in /srv/other)`,
+`Write anywhere in / (changes 1 file now)`): `folder may differ` where only
+the folder a command runs in is unknown, `asks for more` where it takes
+more words. Where the call doesn't tell what it does, the agent's own words
+may follow, quoted (`Run a command, described as “npm test” (asks for
+more)`). Give an approval's `summary` the lines it needs, since its end says
+what else is asked. Show it where the person
 decides what to open first; the conversation's `requests` carry the whole
 request. A terminal agent has none.
 
@@ -678,10 +700,12 @@ down:
   one that also stops the agent's turn. An approval without both offers
   neither. Only an approval the daemon reads from the call itself can show
   whole: a command Codex asks to run as written in the session's own
-  directory, a command Claude Code asks to run as written in its shell,
-  whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it,
-  such as its reason, never makes a summary whole.
+  directory, a command Claude Code asks to run as written in its shell, or
+  a Claude Code tool call whose single argument is text. A subagent's
+  command, or one asked after a call that may have changed the shell's
+  directory, shows whole only when it starts by going to a directory it
+  names in full. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
@@ -1472,10 +1496,10 @@ its list, the `model` `work.options` offered, and `reasoning` an effort that
 model (or, without `model`, the provider's default model) is known to take
 or, with no list or model to check it against, the `reasoning`
 `work.options` offered; otherwise each is `bad_request`. These are checked
-against what the computer offers now, so a retry after a lost answer can be
-refused even though the earlier request started its agent: after such a
-refusal, look for the agent in `sessions` before starting again with a new
-key.
+against what the computer offers now. A retry after a lost answer is not
+checked again if the earlier request started its agent, but an older cagents
+can still refuse it: after such a refusal, look for the agent in `sessions`
+before starting again with a new key.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other

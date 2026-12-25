@@ -4,7 +4,7 @@ only signs and publishes what is already built and smoke-tested.
 
 Run with no command, as the cagents-prebuild user service that main's
 sentinel starts after each check, it bundles the newest main commit that
-compiled. If its tests failed, it looks back for a passing commit of the same
+compiled. If its tests or GitHub's Rust run failed, it looks back for a passing commit of the same
 version. It skips existing bundles and versions already released. Each
 bundle is what `scripts/build-release-linux` makes of the commit with its own
 scripts, smoke checks included, kept by commit under the store with the
@@ -459,7 +459,7 @@ def sentinel_target(repository, store, sentinel):
     """The newest compiled main commit, or a tested fallback for its version."""
     state = read_json(sentinel / "state.json") or {}
     sha = state.get("compiled")
-    if not sha or not verdict_failed(sentinel, sha):
+    if not sha or not failing(sentinel, sha):
         return sha
     version = declared_version(repository, sha)
     if version is None:
@@ -536,6 +536,14 @@ def verdict_failed(sentinel, sha):
     return verdict.get("passed") is False and not verdict.get("outside_code")
 
 
+def failing(sentinel, sha):
+    """Whether SHA failed its tests, or GitHub's Rust run of it, which leaves no
+    verdict, failed as last read. A second attempt of that run can still pass, so
+    this only says what not to build unasked."""
+    runs = (read_json(sentinel / "github-runs.json") or {}).get("rust") or {}
+    return verdict_failed(sentinel, sha) or (runs.get(sha) or {}).get("result") == "failure"
+
+
 def report_failed_tests(sentinel, sha):
     print(f"{PROGRAM}: {sha} failed its tests; see its test logs under {sentinel / 'logs'}", file=sys.stderr)
     return 1
@@ -597,7 +605,7 @@ def owed_since(repository, sentinel, bundle, tip):
     # in place of a failing tip.
     since = [verdict["finished"] for sha in owed
              if (verdict := sentinel_verdict(sentinel, sha)).get("passed") is True and verdict.get("finished")]
-    failed = next((index for index in reversed(range(len(owed))) if verdict_failed(sentinel, owed[index])), -1)
+    failed = next((index for index in reversed(range(len(owed))) if failing(sentinel, owed[index])), -1)
     if owed[failed + 1:]:
         since.append(commit_time(repository, owed[failed + 1]))
     return min(filter(None, since), default=None)
@@ -661,9 +669,8 @@ def prepare_checkout(repository, sha):
     if checkout.exists():
         git(checkout, "checkout", "--quiet", "--force", "--detach", sha)
     else:
-        # A registration left by a checkout removed by hand would refuse it.
-        git(repository, "worktree", "prune")
-        git(repository, "worktree", "add", "--quiet", "--detach", str(checkout), sha)
+        # Forced, since a registration left by a checkout removed by hand would refuse it.
+        git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(checkout), sha)
     return checkout
 
 
@@ -1259,8 +1266,8 @@ def newest_runner(repository):
             if git_marker.is_symlink():
                 raise OSError(f"refusing symlinked runner git marker: {git_marker}")
             if not git_marker.exists():
-                git(repository, "worktree", "prune")
-                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+                # Forced, in case it was deleted without telling Git.
+                git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(runner), tip)
             elif not git_marker.is_file():
                 raise OSError(f"expected linked worktree marker file: {git_marker}")
             elif git(runner, "rev-parse", "HEAD") != tip:

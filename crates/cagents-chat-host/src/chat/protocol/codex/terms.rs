@@ -24,6 +24,8 @@ pub(super) enum Asked {
     Other,
     /// To fill in a form, or to answer questions.
     Form,
+    /// To finish something on a web page.
+    Page,
 }
 
 /// Answers that approve an MCP tool's call and its later ones, by what Codex
@@ -33,11 +35,106 @@ const LASTING_TOOL_APPROVALS: [(&str, &str); 2] = [
     (chat::ALLOW_TOOL_ALWAYS, "always"),
 ];
 
+/// Whether a form's `_meta` says that it asks to approve an MCP tool's call.
+/// Codex says so of its own forms, and a server can of one it sends itself.
+pub(super) fn asks_for_tool(meta: &Value) -> bool {
+    meta["codex_approval_kind"] == "mcp_tool_call"
+}
+
+/// Codex runs the person's connectors as one MCP server of its own.
+const CONNECTORS: &str = "codex_apps";
+
+/// A name or a sentence Codex passes on, on one line, so no part of it can
+/// pass for a line of cagents' own. `None` when it says nothing.
+fn passed_on(value: &Value) -> Option<String> {
+    let words: Vec<_> = value.as_str()?.split_whitespace().collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// What lists and notices call a form that asks to approve an MCP tool's call.
+pub(super) fn tool_title(params: &Value) -> String {
+    passed_on(&params["_meta"]["tool_name"]).map_or_else(
+        || "MCP tool approval".into(),
+        |tool| format!("MCP tool {tool}"),
+    )
+}
+
+/// What a form by which `agent` asks to approve an MCP tool's call asks, as
+/// `subject`'s parts and, returned, in one text: its own words, whose tool it
+/// is and what the tool would be given. Codex names the server, so that says
+/// whose request this is whatever the server's own words say.
+pub(super) fn tool_call(params: &Value, agent: &str, subject: &mut chat::Subject) -> String {
+    let meta = &params["_meta"];
+    subject.heading = format!("{agent} wants to use an MCP tool");
+    subject.reason = params["message"].as_str().unwrap_or_default().trim().into();
+    let mut description = passed_on(&params["message"]).unwrap_or_default();
+    let mut missing = Vec::new();
+    match passed_on(&meta["tool_name"]) {
+        Some(tool) => {
+            description.push_str(&format!("\nTool: {tool}"));
+            subject.detail("Tool", tool);
+        }
+        None => missing.push("which tool this is"),
+    }
+    if params["serverName"] == CONNECTORS {
+        match passed_on(&meta["connector_name"]) {
+            Some(connector) => {
+                description.push_str(&format!("\nConnector: {connector}"));
+                subject.detail("Connector", connector);
+            }
+            None => missing.push("which connector this is for"),
+        }
+    } else {
+        match passed_on(&params["serverName"]) {
+            Some(server) => {
+                description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                subject.detail("MCP server", server);
+            }
+            None => missing.push("which MCP server this is for"),
+        }
+    }
+    let input = &meta["tool_params"];
+    // It leaves the input out of a call without any, and so may a version
+    // that doesn't send it.
+    if input.is_null() {
+        missing.push("what the tool would be given");
+    }
+    if !missing.is_empty() {
+        subject.unshown = missing
+            .iter()
+            .map(|what| format!("Codex didn\u{2019}t say {what}."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        description.push_str(&format!("\n{}", subject.unshown));
+    }
+    // A surface sets the text up to the first fence as prose and the rest as
+    // it is, so none of these words may open the input's early.
+    let mut description = description.replace("```", "'''");
+    if input.is_null() {
+        return description;
+    }
+    let json = input.to_string();
+    if crate::chat::readable::is_empty(&json) {
+        subject.notes.push("The tool is given no input.".into());
+        return description;
+    }
+    subject.literal = crate::chat::readable::value(input);
+    // A lone command reads as the command, which can be blank.
+    if subject.literal.trim().is_empty() {
+        subject.literal = json;
+    }
+    description.push_str(&format!(
+        "\n\n```text\n{}\n```",
+        subject.literal.trim_end_matches('\n')
+    ));
+    description
+}
+
 /// The lasting answers Codex offers to a form, given its `_meta`: none unless
 /// it asks to approve an MCP tool's call.
 pub(super) fn lasting_tool_approvals(meta: &Value) -> impl Iterator<Item = (String, Value)> {
     let offers = |persist: &str| {
-        meta["codex_approval_kind"] == "mcp_tool_call"
+        asks_for_tool(meta)
             && match &meta["persist"] {
                 Value::Array(offered) => offered.iter().any(|one| one == persist),
                 offered => offered == persist,
@@ -107,6 +204,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         _ => id,
     };
     match name {
+        "accept" if asked == Asked::Page => "Submit",
         "accept" => "Allow once",
         chat::ALLOW_TOOL_IN_CHAT => "Allow in this chat",
         chat::ALLOW_TOOL_ALWAYS => chat::ALLOW_AND_REMEMBER,
@@ -117,7 +215,9 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
                 _ => "Allow in this chat".into(),
             };
         }
+        "decline" if asked == Asked::Page => "Decline",
         "decline" | "deny" => "Deny",
+        "cancel" if asked == Asked::Page => "Cancel",
         "cancel" if asked == Asked::Form => "Deny and cancel",
         "cancel" => "Deny and stop the turn",
         "grant-turn" => "Allow for this turn",
@@ -188,9 +288,11 @@ fn offered(id: &str) -> bool {
 }
 
 /// Where Codex keeps a rule it saves for good, which is also where it can be
-/// taken back: Codex appends it to this file in the account's own folder and
-/// reads that file as each chat starts.
-const TAKE_BACK: &str = "in this chat and every new one on this Codex account. \
+/// taken back: Codex appends it to this file in the account's folder and reads
+/// that file as each chat starts. The `rules` folder may be shared with other
+/// accounts through a link, or be this account's alone.
+const TAKE_BACK: &str = "in this chat and every new one on this Codex account, and on any other account \
+     that shares its rules. \
      To take it back, remove it from rules/default.rules in the account's Codex folder.";
 
 /// What a decision does beyond answering this request, how long that lasts
@@ -233,7 +335,7 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
                     "Allows any further change to these files, and may allow any change in that \
                      folder, until this chat closes."
                 }
-                Asked::Other | Asked::Form => {
+                Asked::Other | Asked::Form | Asked::Page => {
                     "Allows the same request again until this chat closes."
                 }
             }
@@ -321,13 +423,15 @@ pub(super) fn subject_details(
     for (key, value) in details {
         match key.as_str() {
             "networkApprovalContext" => match network_access(&value) {
-                Some(access) => subject.detail("Network", access),
-                None => subject.detail("Network", crate::chat::readable::value(&value)),
+                Some(access) => subject.detail(chat::subject::NETWORK, access),
+                None => {
+                    subject.detail(chat::subject::NETWORK, crate::chat::readable::value(&value))
+                }
             },
             "additionalPermissions" => {
                 subject.detail("Extra access", permissions_in_words(&value));
             }
-            "cwd" => subject.detail("Folder", crate::chat::readable::value(&value)),
+            "cwd" => subject.detail(chat::subject::FOLDER, crate::chat::readable::value(&value)),
             "environmentId" => subject.detail("Environment", crate::chat::readable::value(&value)),
             "kind" if value == "writeStdin" => subject
                 .notes
@@ -442,7 +546,7 @@ fn command_rule(value: &Value) -> Option<String> {
     (!command.is_empty() && command.iter().all(|word| one_line(word))).then(|| {
         command
             .iter()
-            .map(|word| crate::pull_request_signals::shell_quote(word))
+            .map(|word| crate::process::shell_quote(word))
             .collect::<Vec<_>>()
             .join(" ")
     })

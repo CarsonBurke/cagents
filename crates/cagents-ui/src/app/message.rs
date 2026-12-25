@@ -170,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
@@ -215,6 +215,11 @@ pub enum Message {
     DeviceGitHubRead {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
+    },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
@@ -335,6 +340,7 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
     NewWindow,
@@ -562,7 +568,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
@@ -572,6 +578,13 @@ pub enum Message {
         label: String,
         reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
+    },
+    /// A page an agent showed was checked against its card before it opens:
+    /// its copy's path, or why it can't be opened.
+    PageChecked {
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
@@ -689,23 +702,33 @@ pub enum Message {
     /// Ask Linear again about the issue it had no answer about.
     RetryWorktreeIssue,
     WorktreeRefsLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::repository::WorktreeRefs>, String>,
     },
     WorktreeBaseCompared {
         copy: Box<crate::repository::LocalCopy>,
         counts: Option<(u64, u64)>,
     },
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
@@ -757,8 +780,11 @@ pub enum Message {
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
+    /// Opens the page of a pull request that was just created, once no dialog
+    /// is in the way.
+    OpenCreatedPullRequest(Url),
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
@@ -840,11 +866,30 @@ pub enum Message {
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
     },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),

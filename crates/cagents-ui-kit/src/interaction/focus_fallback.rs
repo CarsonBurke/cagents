@@ -42,6 +42,30 @@ pub fn region_focus_fallback<'a, Message: 'a>(
         content: content.into(),
         pairs: Vec::new(),
         region: Some((watch, fallback)),
+        aside: None,
+        on_handover: None,
+    })
+}
+
+/// [`region_focus_fallback`] for all of `content` but the container `aside`,
+/// such as a long list that keeps its own focus. It isn't searched for the
+/// control with focus.
+///
+/// `on_handover` is called as `fallback` is given focus, before it can take a
+/// key, and once more for what it then has to tell the application.
+pub fn region_focus_fallback_beside<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    watch: Watch,
+    fallback: Id,
+    aside: Id,
+    on_handover: impl Fn() -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(FocusFallback {
+        content: content.into(),
+        pairs: Vec::new(),
+        region: Some((watch, fallback)),
+        aside: Some(aside),
+        on_handover: Some(Box::new(on_handover)),
     })
 }
 
@@ -61,6 +85,8 @@ pub fn focus_fallbacks<'a, Message: 'a>(
         content: content.into(),
         pairs,
         region: None,
+        aside: None,
+        on_handover: None,
     })
 }
 
@@ -69,6 +95,10 @@ struct FocusFallback<'a, Message> {
     pairs: Vec<(Option<Id>, Id)>,
     /// How any control inside is watched, and its fallback.
     region: Option<(Watch, Id)>,
+    /// The container inside that isn't watched.
+    aside: Option<Id>,
+    /// Called when the region's fallback is given focus.
+    on_handover: Option<Box<dyn Fn() -> Option<Message> + 'a>>,
 }
 
 struct Watched {
@@ -100,6 +130,8 @@ struct FocusFallbackState {
     held: Option<Held>,
     /// Set by a diff while a control was in `held`.
     pending_region: Option<Handover>,
+    /// Whether the fallback was given focus and the application isn't told.
+    handed_over: bool,
 }
 
 impl FocusFallbackState {
@@ -121,10 +153,13 @@ struct ProbeSources<'a> {
     offset: Vector,
     clip: Option<Rectangle>,
     entering: Option<(Vector, Rectangle)>,
+    /// The container to pass over, and whether the next one entered is it.
+    aside: Option<&'a Id>,
+    passing: bool,
 }
 
 impl<'a> ProbeSources<'a> {
-    fn new(watched: &'a mut [Watched]) -> Self {
+    fn new(watched: &'a mut [Watched], aside: Option<&'a Id>) -> Self {
         Self {
             watched,
             held: None,
@@ -132,6 +167,8 @@ impl<'a> ProbeSources<'a> {
             offset: Vector::ZERO,
             clip: None,
             entering: None,
+            aside,
+            passing: false,
         }
     }
 
@@ -145,6 +182,10 @@ impl<'a> ProbeSources<'a> {
 }
 
 impl Operation<()> for ProbeSources<'_> {
+    fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+        self.passing = id.is_some() && id == self.aside;
+    }
+
     fn scrollable(
         &mut self,
         _id: Option<&Id>,
@@ -185,6 +226,9 @@ impl Operation<()> for ProbeSources<'_> {
     }
 
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        if std::mem::take(&mut self.passing) {
+            return;
+        }
         let outer = (self.offset, self.clip);
         if let Some((translation, bounds)) = self.entering.take() {
             let clip = bounds + self.offset;
@@ -214,7 +258,7 @@ impl<Message> FocusFallback<'_, Message> {
             entry.focused = false;
             entry.bounds = None;
         }
-        let mut probe = ProbeSources::new(&mut state.watched);
+        let mut probe = ProbeSources::new(&mut state.watched, self.aside.as_ref());
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
@@ -225,19 +269,19 @@ impl<Message> FocusFallback<'_, Message> {
     }
 
     /// Where a pending region's focus goes, unless a control inside still
-    /// has it.
+    /// has it, and whether that is on to the fallback from another control.
     fn region_target(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &Renderer,
-    ) -> Option<Id> {
+    ) -> Option<(Id, bool)> {
         let Handover { same, fallback } = tree
             .state
             .downcast_mut::<FocusFallbackState>()
             .pending_region
             .take()?;
-        let mut probe = ProbeSources::new(&mut []);
+        let mut probe = ProbeSources::new(&mut [], self.aside.as_ref());
         probe.sought = same.map(|id| (id, false));
         self.content
             .as_widget_mut()
@@ -246,8 +290,11 @@ impl<Message> FocusFallback<'_, Message> {
             return None;
         }
         match probe.sought {
-            Some((same, true)) => Some(same),
-            _ => fallback,
+            Some((same, true)) => Some((same, false)),
+            sought => fallback.map(|fallback| {
+                let hands_over = sought.is_none_or(|(gone, _)| gone != fallback);
+                (fallback, hands_over)
+            }),
         }
     }
 
@@ -258,15 +305,21 @@ impl<Message> FocusFallback<'_, Message> {
         renderer: &Renderer,
     ) -> bool {
         let region = self.region_target(tree, layout, renderer);
-        let Some(target) = tree
-            .state
-            .downcast_mut::<FocusFallbackState>()
+        let state = tree.state.downcast_mut::<FocusFallbackState>();
+        let Some((target, hands_over)) = state
             .pending_fallback
             .take()
+            .map(|target| (target, false))
             .or(region)
         else {
             return false;
         };
+        if hands_over && let Some(on_handover) = &self.on_handover {
+            // An operation has no way to publish what it answers, so the
+            // next event asks again.
+            on_handover();
+            state.handed_over = true;
+        }
         let mut focus = operation::focusable::focus::<()>(target);
         self.content
             .as_widget_mut()
@@ -498,6 +551,12 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                 );
             }
         }
+        let state = tree.state.downcast_mut::<FocusFallbackState>();
+        if std::mem::take(&mut state.handed_over)
+            && let Some(message) = self.on_handover.as_ref().and_then(|told| told())
+        {
+            shell.publish(message);
+        }
     }
 
     fn mouse_interaction(
@@ -595,6 +654,7 @@ mod tests {
         Title,
         Grip,
         Chevron,
+        HandedOver,
     }
 
     fn header(show_grip: bool, grip_id: Id, chevron_id: Id, other_id: Id) -> Element<'static, Msg> {
@@ -809,6 +869,76 @@ mod tests {
             Some(chevron),
             "clicking an earlier sibling must prevent stale grip focus handoff"
         );
+    }
+
+    /// The owner hears that the fallback was given focus before a key can
+    /// reach it, and is asked for its message once an event can carry one.
+    #[test]
+    fn a_region_tells_its_owner_when_the_fallback_is_given_focus() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(300.0, 40.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let [grip, chevron, other] = ["grip", "chevron", "other"].map(Id::new);
+        let button = |id: &Id, press: Msg| -> Element<'static, Msg> {
+            widget::button::text("Press")
+                .id(id.clone())
+                .width(80)
+                .height(30)
+                .on_press(press)
+                .into()
+        };
+        let given = &std::cell::Cell::new(false);
+        for (held, goes) in [(&grip, true), (&other, false)] {
+            let region = |show_grip: bool| {
+                let mut row = vec![button(&other, Msg::Title), button(&chevron, Msg::Chevron)];
+                row.extend(show_grip.then(|| button(&grip, Msg::Grip)));
+                region_focus_fallback_beside(
+                    widget::row::with_children(row),
+                    Watch::Leaving,
+                    chevron.clone(),
+                    Id::new("aside"),
+                    move || {
+                        given.set(true);
+                        Some(Msg::HandedOver)
+                    },
+                )
+            };
+            given.set(false);
+            let mut before = region(true);
+            let mut tree = Tree::new(before.as_widget());
+            let node = before.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut focus = focusable::focus::<()>(held.clone());
+            before
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+
+            let mut after = region(false);
+            tree.diff(after.as_widget_mut());
+            let node = after.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut count = focusable::count();
+            after.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut count),
+            );
+            assert_eq!(given.get(), goes, "with the operation that moved it");
+            let mut messages = Vec::new();
+            for _ in 0..2 {
+                after.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert_eq!(messages.contains(&Msg::HandedOver), goes);
+            assert!(messages.len() <= 1, "told once: {messages:?}");
+        }
     }
 
     #[test]

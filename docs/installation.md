@@ -89,7 +89,8 @@ again.
 ## Debian packages
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
-doesn't update inside the app: run the same command for each new release. If APT says
+doesn't update inside the app, and `apt upgrade` doesn't find new releases. **Settings →
+About** says when there is one: run the same command again to install it. If APT says
 the upgrade is deferred, finish your chats and terminals, run
 `cagents daemon stop --require-empty`, and try again.
 
@@ -120,6 +121,22 @@ your own additions in `/etc/apparmor.d/local/cagents-browser`.
 [Daemon and upgrades](daemon.md#debian-packages) says what an upgrade does to
 running agents. If you have the retired `cagents-browserless` package, install
 `cagents`, then remove the old one once its background service has stopped.
+
+### Switch to the Debian package
+
+If you installed cagents with the AppImage or from a terminal, remove that copy
+first. Otherwise your application menu keeps opening it. Finish or close every chat
+and terminal and quit cagents, then run this in your system's own terminal:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install/current/bin/cagents-uninstall"
+```
+
+Then install the Debian package with the command above. Your chats, settings and
+accounts stay. Don't add `--purge`, which deletes them.
+
+The Debian package doesn't update in the app: install the next one the same way. If
+you start cagents at boot, run `cagents daemon boot enable` again afterwards.
 
 ## Install with the verified installer
 
@@ -218,6 +235,9 @@ when you log in.
 Opening the app from a newer disk image asks before it updates the cagents you have.
 Opening an older one opens the version you have.
 
+If the first launch can't install cagents, an alert says so, with the reason when
+there is one. Fix that, then open Cagents again.
+
 **Install from Terminal.** This checks the files against the release's checksums
 before it runs them:
 
@@ -307,8 +327,8 @@ stop them and resume them afterwards. Windows save and reopen. Unsaved files, un
 messages or work in progress on a repository hold the update until you deal with them.
 
 If an update fails, the notice says why and offers **Try again**, and About offers
-**Open update log**. A build that can't update itself, such as a Debian package, says
-so in About.
+**Open update log**. A copy that can't update itself says so in About. For the Debian
+package, About also says when a new release is out and where to get it.
 
 ### From the command line
 
@@ -322,9 +342,12 @@ Agents that are working stop and carry on after the update; `--wait-for-idle` le
 finish first. `--yes` skips the question. Without `--version`, it finishes an update
 that is already downloaded.
 
-On Linux, running the installer again also updates. Your background service and
-terminals keep running. If the new version needs a new service, the installer says so
-and leaves the running one until you use `cagents daemon upgrade` or the update notice.
+On Linux, running the installer again also updates. If cagents is
+running, your chats and terminals keep running and the background service stays on the
+earlier version. Run
+`cagents daemon upgrade` to update it too; it shows what that affects and asks first.
+If the new version needs a new service, the installer says so, and the update notice
+offers the same.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:
@@ -368,7 +391,9 @@ It never uses `sudo` and refuses to run as root. It puts each version in its own
 folder under `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install/` (or
 `--prefix PATH`), points `current` at it, adds the application menu entries, and
 links `cagents` and `ceditor` into `~/.local/bin`. If something else is already at
-those links, it refuses rather than replace it. `sh install.sh --help` lists every
+those links, it refuses rather than replace it. It runs a program from the release
+before it installs anything, so if programs can't run from `/tmp` on your computer, set
+`TMPDIR` to a folder where they can, such as `export TMPDIR="$HOME"`. `sh install.sh --help` lists every
 option.
 
 It starts `cagentsd`, the background service, and starts it again at each graphical

@@ -7,7 +7,7 @@ struct PinnedDirectories {
 }
 
 impl PinnedDirectories {
-    fn open(plan: &ExistingPrCheckoutPlan) -> Result<Self, String> {
+    fn open(plan: &CheckoutEvidence) -> Result<Self, String> {
         let identities = [&plan.worktree, &plan.git_dir, &plan.common_dir];
         let mut roots = Vec::new();
         let mut files = Vec::new();
@@ -79,7 +79,7 @@ impl PinnedDirectories {
         }
     }
 
-    fn check(&self, plan: &ExistingPrCheckoutPlan) -> Result<(), String> {
+    fn check(&self, plan: &CheckoutEvidence) -> Result<(), String> {
         for (index, identity) in [&plan.worktree, &plan.git_dir, &plan.common_dir]
             .into_iter()
             .enumerate()
@@ -226,7 +226,7 @@ fn unchanged_source(
 
 fn repair_tracking<E: ProcessExecutor>(
     service: &RepositoryService<E>,
-    plan: &ExistingPrCheckoutPlan,
+    plan: &CheckoutEvidence,
     pinned: &PinnedDirectories,
     private: &Path,
     cancellation: &CancellationToken,
@@ -241,7 +241,7 @@ fn repair_tracking<E: ProcessExecutor>(
     let mut config = lock_at(&pinned.roots[2], Path::new("config"))?;
     pinned.check(plan)?;
     if service
-        .recheck_existing_pr_checkout(plan, cancellation)
+        .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
         .map_err(|error| error.to_string())?
         != *plan
     {
@@ -345,7 +345,7 @@ fn repair_tracking<E: ProcessExecutor>(
     pinned.check(plan)?;
     unchanged_source(&source, &original, &pinned.roots[2])?;
     if service
-        .recheck_existing_pr_checkout(plan, cancellation)
+        .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
         .map_err(|error| error.to_string())?
         != *plan
     {
@@ -364,7 +364,7 @@ fn repair_tracking<E: ProcessExecutor>(
 
 fn transaction<E: ProcessExecutor>(
     service: &RepositoryService<E>,
-    plan: &ExistingPrCheckoutPlan,
+    plan: &CheckoutEvidence,
     pinned: &PinnedDirectories,
     private: &Path,
     lease: &Arc<fs::File>,
@@ -407,6 +407,11 @@ fn transaction<E: ProcessExecutor>(
         fs::write(
             private.join("check-new-paths"),
             include_bytes!("check_new_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
     }
@@ -557,7 +562,7 @@ fn settle_lease(observer: &fs::File) -> bool {
 
 fn fetch_captured_head<E: ProcessExecutor>(
     service: &RepositoryService<E>,
-    plan: &ExistingPrCheckoutPlan,
+    plan: &CheckoutEvidence,
     pinned: &PinnedDirectories,
     private: &Path,
     private_ref: &str,
@@ -596,6 +601,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
@@ -645,12 +652,16 @@ fn fetch_captured_head<E: ProcessExecutor>(
 
 pub(super) fn reconcile<E: ProcessExecutor>(
     service: &RepositoryService<E>,
-    plan: &ExistingPrCheckoutPlan,
+    confirmed: &ExistingPrCheckoutPlan,
     cancellation: &CancellationToken,
 ) -> Result<VerifiedPrCheckout, PrCheckoutFailure> {
-    let refuse = |detail: String| PrCheckoutFailure::refused(plan.path(), detail);
-    let fresh = service.recheck_existing_pr_checkout(plan, cancellation)?;
-    if fresh != *plan {
+    let refuse = |detail: String| PrCheckoutFailure::refused(confirmed.path(), detail);
+    let plan = &service.recheck_existing_pr_checkout(
+        confirmed.request(),
+        confirmed.disposition(),
+        cancellation,
+    )?;
+    if plan.plan().map_err(refuse)? != *confirmed {
         return Err(refuse(
             "The checkout changed after confirmation; refresh and review its new state".into(),
         ));
@@ -739,7 +750,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
                 &mut changed,
             )?;
             let current = service
-                .recheck_existing_pr_checkout(plan, cancellation)
+                .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
                 .map_err(|error| error.to_string())?;
             if current.disposition != PrCheckoutDisposition::OpenPreservingLocal
                 || current.worktree != plan.worktree
@@ -792,7 +803,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         }
         pinned.check(plan)?;
         if service
-            .recheck_existing_pr_checkout(plan, cancellation)
+            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
             .map_err(|error| error.to_string())?
             != *plan
         {
@@ -829,7 +840,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             )?;
         }
         let settled = service
-            .recheck_existing_pr_checkout(plan, cancellation)
+            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
             .map_err(|error| error.to_string())?;
         // Repair intentionally changes only tracking configuration. Every
         // physical identity and the exact original commit must still match.
@@ -873,7 +884,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             })?;
         drop(cleanup);
         let current = service
-            .recheck_existing_pr_checkout(plan, cancellation)
+            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
             .map_err(|error| error.to_string())?;
         pinned.check(plan)?;
         if current.disposition != PrCheckoutDisposition::AlreadyCurrent
@@ -911,7 +922,11 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         Ok(())
     };
     let state = || -> String {
-        match service.recheck_existing_pr_checkout(plan, &CancellationToken::default()) {
+        match service.recheck_existing_pr_checkout(
+            &plan.request,
+            plan.disposition,
+            &CancellationToken::default(),
+        ) {
             Ok(current) => format!(
                 "Current branch {} at {}; upstream state {:?}",
                 current.request.branch.as_str(),
@@ -945,7 +960,11 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     // The prior native proof may precede the last owned policy child's
     // effects. Re-read only after all inherited leases have truly retired,
     // including children that exited before the first observer flock.
-    let final_state = service.recheck_existing_pr_checkout(plan, &CancellationToken::default());
+    let final_state = service.recheck_existing_pr_checkout(
+        &plan.request,
+        plan.disposition,
+        &CancellationToken::default(),
+    );
     if !matches!(&final_state, Ok(current) if current == &expected_final) {
         let detail = match final_state {
             Ok(_) => "The checkout changed after its last policy hook; refresh it before opening"

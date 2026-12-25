@@ -5,8 +5,10 @@ CI checks out a single main commit, and every job runs this script from that rev
 the files it tests therefore always come from the same commit; there is no
 older-head applicability case to tolerate.
 
-  verify            refuse missing, symlinked or unlisted suites and bad shell
-                    syntax; every problem is reported at once
+  verify            refuse missing, symlinked or unlisted suites, bad shell
+                    syntax, and suites whose source shows them loading a
+                    script that they don't declare; every problem is reported
+                    at once
   plan [--base REV] [--job N]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
@@ -64,6 +66,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = str(ROOT / "scripts")
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import script_imports
 
 
 @dataclass(frozen=True)
@@ -109,7 +115,8 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/github_runs.py",
             "scripts/lane_manifest.py", "scripts/script_loader.py")
-LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
+LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/rust_items.py", "scripts/script_reads.py",
+           "scripts/check-older-clients",
            "scripts/check-docs-links", "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
            "crates/cagents-repository/src/github/merging/ai_credit.txt", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
@@ -135,7 +142,8 @@ JOBS = (
                        "tests/fixtures/lib/fixture-home.js", "scripts/native-evidence",
                        "scripts/native-evidence-remote", "scripts/native-evidence-seed.py",
                        "scripts/native-evidence-shots.py", "scripts/pr-screenshots", "scripts/git-ancestry.sh",
-                       "scripts/cargo-lane", "scripts/cargo_warnings.py", "tests/fixtures/lib/fixture-link.py",
+                       "scripts/cargo-lane", "scripts/cargo_tests.py", "scripts/cargo_warnings.py",
+                       "tests/fixtures/lib/fixture-link.py",
                        "tests/fixtures/chat-composer-claude.sh", "tests/fixtures/claude-terminal.js",
                        "tests/fixtures/codex-child-errors.py",
                        "tests/fixtures/codex-permission-review.py", "tests/fixtures/codex-terminal.js",
@@ -150,7 +158,8 @@ JOBS = (
         Suite("native evidence runner", "tests/native_evidence_runner.py",
               sources=(*CARGO_GATE, "tests/native_evidence.py", "scripts/native-evidence", "scripts/git-ancestry.sh",
                        "scripts/run-development", "scripts/refuse-compile", "scripts/cef-dist", "scripts/cargo-lane",
-                       "scripts/cargo_warnings.py", "scripts/lane_manifest.py", "scripts/script_loader.py",
+                       "scripts/cargo_tests.py", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
+                       "scripts/script_loader.py",
                        "tests/fixtures/lib/fixture-home.sh", "tests/fixtures/lib/fixture-home.js",
                        "tests/fixtures/lib/fixture-link.py"),
               reads=MANIFESTS),
@@ -243,9 +252,10 @@ JOBS = (
                        "crates/ghostty-vt-sys/upstream/SHA256SUMS", "crates/ghostty-vt-sys/upstream/SHA256SUMS.minisig",
                        "crates/ghostty-vt-sys/Cargo.toml", "crates/ghostty-vt/Cargo.toml",
                        "crates/ghostty-vt-sys/upstream/LICENSE")),
-        Suite("lane warnings", "tests/cargo_lane.py", sources=("scripts/cargo-lane", "scripts/cargo_warnings.py")),
+        Suite("lane warnings", "tests/cargo_lane.py",
+              sources=("scripts/cargo-lane", "scripts/cargo_tests.py", "scripts/cargo_warnings.py")),
         Suite("mise tasks", "tests/mise_tasks.py",
-              sources=(*SENTINEL, "rust-toolchain.toml", "scripts/cargo-lane",
+              sources=(*SENTINEL, "rust-toolchain.toml", "scripts/cargo-lane", "scripts/cargo_tests.py",
                        "scripts/check-bundled-assets", "scripts/check-format", "scripts/check-lane-isolation",
                        "scripts/check-macos", "scripts/check-older-clients", "scripts/check-protocol-contract",
                        "scripts/check-update-sources", "scripts/doctor", "scripts/run-development",
@@ -257,7 +267,7 @@ JOBS = (
         Suite("doctor", "tests/doctor.py", sources=("scripts/doctor",)),
         Suite("Zig discovery", "tests/run-development-zig.py",
               sources=("scripts/run-development", "scripts/cargo_build_layout.py", "scripts/cargo-lane",
-                       "scripts/cargo_warnings.py", "scripts/refuse-compile", "scripts/build-host",
+                       "scripts/cargo_tests.py", "scripts/cargo_warnings.py", "scripts/refuse-compile", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "tests/cargo_fixture.py"), isolated=False),
         Suite("Linux installer platform", "tests/installer_platform.py", sources=("install.sh",),
               syntax=(("sh", "install.sh"),)),
@@ -414,6 +424,7 @@ JOBS = (
               reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
                      "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
+        Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
                        ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
@@ -430,6 +441,10 @@ JOBS = (
         Suite("Android builds on the build host", "tests/gradle_remote.py",
               sources=("scripts/gradle-remote", "mobile/gradlew"),
               syntax=(("bash", "scripts/gradle-remote"), ("sh", "mobile/gradlew"))),
+        Suite("phone emulator slot", "tests/mobile_emulator.py", sources=("scripts/mobile-emulator",),
+              syntax=(("bash", "scripts/mobile-emulator"),)),
+        Suite("phone pairing fixture", "tests/mobile_pair_fixture.py", sources=("scripts/mobile-pair-fixture",),
+              syntax=(("bash", "scripts/mobile-pair-fixture"),)),
         Suite("Android release packaging", "tests/package_android.py",
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # What every crate reads outside itself, by the repository's Rust.
@@ -440,7 +455,8 @@ JOBS = (
               # Where script_reads finds the scripts that Rust uses:
               scans=("**.rs", "tests/fixtures/**.py", "scripts/**")),
         Suite("scripts Rust uses", "tests/script_reads.py",
-              sources=("scripts/script_reads.py", "scripts/cargo-lane", "scripts/cargo_warnings.py",
+              sources=("scripts/script_reads.py", "scripts/cargo-lane", "scripts/cargo_tests.py",
+                       "scripts/cargo_warnings.py",
                        "scripts/lane_manifest.py", "scripts/cargo-host-test-helper.py"),
               scans=("src/**.rs", "crates/**.rs", "tests/**.rs", "vendor/**.rs", "tests/fixtures/**.py", "scripts/**")),
         # Reads the whole checkout's source text; compiles nothing.
@@ -653,7 +669,7 @@ WORKERS = 5
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
 # UNRECORDED_SECONDS until a run records one.
-MAX_JOBS = 4
+MAX_JOBS = 6
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
@@ -724,6 +740,18 @@ def unittest_files(root):
     return found
 
 
+def undeclared_imports(root, suites):
+    """What running each suite would refuse for reading undeclared, as far as
+    the source of the suite and of what it loads shows.
+
+    A source that the suite declares and doesn't load isn't followed. The suite
+    may only read, copy or list it, and running the suite wouldn't refuse it."""
+    imports = script_imports.Imports(root)
+    return [f"{suite.name}: {loader} loads {path}, which the suite doesn't declare; add it to the suite's `sources`"
+            for suite in suites for path, loader in sorted(imports.reached(suite.fixture).items())
+            if not may_read(suite, path)]
+
+
 def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     """Problems with the suites' files and shell syntax; nothing is executed."""
     paths = sorted({path for suite in suites
@@ -758,6 +786,7 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXT
     suites = [suite for job in jobs for suite in job.suites]
     problems += [f"{suite.name}: reads {glob}, which matches no file" for suite in suites
                  for glob in (*suite.reads, *suite.scans, *suite.unaffected_by) if not any(glob_matches(root, glob))]
+    problems += undeclared_imports(root, suites)
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
 
 
@@ -824,7 +853,7 @@ UNREAD = ("src/**", "crates/**", "vendor/**", "examples/**", "tests/**.rs", "tes
 # and a suite whose own process comes to read one fails until it says so.
 UNTESTED = tuple(f"scripts/{name}" for name in (
     "benchmark-terminal", "darwin-ar", "generate-bundled-sqlite", "hot-development", "measure-cagents-memory",
-    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups", "mobile-emulator", "mobile-pair-fixture",
+    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups",
     "package-appimage", "package-ceditor-linux.sh", "package-portable-linux", "package-release-linux",
     "probe-editable-accessibility", "probe-terminal-accessibility", "qualify-macos-authorization.swift"))
 # The names above that only say what each suite is, or what the checks that
@@ -854,6 +883,11 @@ def declares(suite, path):
 
 def affects(suite, path):
     return declares(suite, path) or matches(path, suite.scans)
+
+
+def may_read(suite, path):
+    """Whether the suite's entry says that it reads PATH."""
+    return affects(suite, path) or matches(path, suite.unaffected_by)
 
 
 def merge_base(root, base, head="HEAD"):
@@ -1083,7 +1117,7 @@ class RunningUnit:
         opened = {os.path.relpath(path, self.root) for path in json.loads(recorded or "[]")
                   if path.startswith(f"{self.root}/")}
         return sorted(path for path in opened & self.tracked
-                      if not affects(self.suite, path) and not matches(path, self.suite.unaffected_by))
+                      if not may_read(self.suite, path))
 
     def finished(self, returncode, seconds):
         """Report the unit, which exited with RETURNCODE after SECONDS, and

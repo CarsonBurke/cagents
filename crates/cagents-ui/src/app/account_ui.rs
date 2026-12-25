@@ -30,28 +30,6 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
-/// Where a provider says how to install its CLI.
-pub(super) fn install_url(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "https://code.claude.com/docs/en/setup",
-        Provider::Codex => "https://developers.openai.com/codex/cli/",
-        Provider::Omp => "https://github.com/can1357/oh-my-pi",
-        Provider::Antigravity => "https://antigravity.google/docs/cli/install",
-        Provider::Muse => "https://dev.meta.ai/docs/muse-code",
-    }
-}
-
-/// The command each provider publishes for installing its CLI on Linux and
-/// macOS, for the person to run themselves.
-pub(super) fn install_command(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
-        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-        Provider::Omp => "curl -fsSL https://omp.sh/install | sh",
-        Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
-    }
-}
 #[cfg(test)]
 use cagents_ui_accounts::probe::Request;
 use cagents_ui_accounts::probe::{
@@ -77,6 +55,8 @@ use crate::settings::AccountUsageDisplay;
 mod actions;
 mod address_display;
 mod forecast;
+mod installs;
+pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
@@ -154,15 +134,6 @@ pub(super) fn account_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(POPOVER_WIDTH)
 }
 
-/// Whom a read of the accounts and their CLIs answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Discovery {
-    Asked,
-    /// The start page looks for an agent being installed again and again. A
-    /// look that fails is followed by another, so it says nothing.
-    Watching,
-}
-
 pub(super) struct State {
     address_display: AddressDisplay,
     accounts: Vec<AccountState>,
@@ -172,8 +143,12 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
-    /// The read `discovery_generation` counts, until it answers.
-    discovery_running: Option<Discovery>,
+    /// Whether the read `discovery_generation` counts has yet to answer.
+    discovery_running: bool,
+    /// Whether that read's last answer was that it couldn't be done.
+    discovery_failed: bool,
+    /// The installs whose tab is open in this window.
+    installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -325,6 +300,31 @@ impl State {
                 state.probe.initialize_presence(installed);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn looking_for_test(&self) -> bool {
+        self.discovery_running
+    }
+
+    /// Answers the look under way: whether `provider` is installed.
+    #[cfg(test)]
+    pub(in crate::app) fn found_for_test(&mut self, provider: Provider, found: bool) {
+        self.set_cli_for_test(provider, found);
+        self.discovery_running = false;
+    }
+
+    /// Answers the look under way: it couldn't be done.
+    #[cfg(test)]
+    pub(in crate::app) fn look_failed_for_test(&mut self) {
+        self.discovery_running = false;
+        self.discovery_failed = true;
+    }
+
+    /// Leaves the open installs to be found, as after a restart.
+    #[cfg(test)]
+    pub(in crate::app) fn forget_installs_for_test(&mut self) {
+        self.installs.clear();
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -491,7 +491,9 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
-            discovery_running: None,
+            discovery_running: false,
+            discovery_failed: false,
+            installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -2209,7 +2211,10 @@ pub enum Action {
     /// The conversation a sign-in led back to shows what sends its message
     /// again, or `None` where something else holds the keyboard.
     SendAgainShown(Option<CardId>),
+    /// Installs a provider's CLI, in a terminal that shows it.
     Install(Provider),
+    /// The CLI that `CardId`'s terminal installed was found.
+    Installed(CardId),
     Tick,
     /// Moves the clock while an agent on the start page is being checked, so
     /// a check that takes too long stops reading as one.
@@ -2317,7 +2322,15 @@ pub enum Action {
         provider: Provider,
         device: bool,
         recovery: Option<BlockedCodeRecovery>,
+        /// The settings its copy was made without, by name.
+        left_out: Vec<String>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
+    },
+    /// The settings, by name, that the account of a sign-in taken up from an
+    /// earlier run was made without.
+    LoginLeftOut {
+        key: uuid::Uuid,
+        left_out: Vec<String>,
     },
     LoginTick,
     LoginCallbackBlocked(uuid::Uuid),
@@ -3070,7 +3083,11 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: "Unavailable".into(),
+            text: if account.usage().identity.is_some() {
+                "No usage reported".into()
+            } else {
+                "Unavailable".into()
+            },
             when: None,
             usage_fraction: None,
             tone: ChipTone::Stale,
@@ -4097,6 +4114,35 @@ pub(super) struct ChatAccounts<'a> {
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {
     format!("{} isn’t installed on {device}", probe::cli_name(provider))
+}
+
+/// The settings, by name, that the new account at `home` was made without.
+/// Reads its files, so never on the interface thread.
+fn left_out_names(provider: Provider, system: Option<&Path>, home: &Path) -> Vec<String> {
+    account::home::left_out(provider, system, home)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What to do about settings that kept an account from being added. Trying
+/// again wouldn't help.
+fn settings_to_correct_first(error: &str) -> Option<String> {
+    let file = account::home::settings_to_correct(error)?;
+    Some(format!("Correct your {file}, then add the account again."))
+}
+
+/// Asks for [`left_out_names`] of a sign-in an earlier run left open.
+fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let left_out = tokio::task::spawn_blocking(move || {
+            let system = Account::system(provider).resolved_home();
+            left_out_names(provider, system.as_deref(), &home)
+        })
+        .await
+        .unwrap_or_default();
+        Message::AccountUi(Action::LoginLeftOut { key, left_out })
+    })
 }
 
 fn browser_login_available() -> Result<(), String> {

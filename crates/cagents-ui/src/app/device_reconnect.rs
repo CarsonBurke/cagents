@@ -265,6 +265,8 @@ impl cosmic::Application for Reconnect {
     const APP_ID: &'static str = "dev.cagents.Cagents.DeviceReconnect";
 
     fn init(core: Core, request: Request) -> (Self, Task<ReconnectMessage>) {
+        // The spinner is all that moves here; let it turn at full rate.
+        crate::ui_controls::animate_activity(true);
         let reason = request.reason.clone();
         let reachability = request.reachability;
         let mut screen = Self {
@@ -436,8 +438,7 @@ impl cosmic::Application for Reconnect {
     fn view(&self) -> Element<'_, ReconnectMessage> {
         let device = self.request.device.as_str();
         let committed = self.committed();
-        // Only a device that answered is known to keep its work running;
-        // nothing runs on one without cagents.
+        // Nothing runs on a device without cagents.
         let mut hosts_work = false;
         let waiting = |title: String| -> Element<'_, ReconnectMessage> {
             widget::row::with_children(vec![
@@ -521,9 +522,13 @@ impl cosmic::Application for Reconnect {
             }
         }
         if hosts_work {
+            // Linux ends them soon after the last sign-out, unless told to let
+            // the account's programs run on.
             rows.push(
-                design::caption(format!("Its terminals and chats keep running on {device}."))
-                    .into(),
+                design::caption(format!(
+                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+                ))
+                .into(),
             );
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
@@ -643,6 +648,14 @@ mod tests {
             retries: 0,
             last_retry: None,
         }
+    }
+
+    #[test]
+    fn its_spinner_turns_at_full_rate() {
+        assert!(!crate::ui_controls::activity_animates());
+        let request = screen(Phase::Checking).request;
+        let _ = <Reconnect as cosmic::Application>::init(Core::default(), request);
+        assert!(crate::ui_controls::activity_animates());
     }
 
     #[test]

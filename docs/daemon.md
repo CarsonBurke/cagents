@@ -449,12 +449,12 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically. From the command line, close the application windows and run the
-verified installer with `--restart-daemon` (see
-[Updating](installation.md#updating)).
+automatically, and `cagents daemon upgrade` does the same from the command line
+(see [Updating](installation.md#updating)). The verified installer's
+`--restart-daemon` replaces the daemon at once, without that review.
 
-Before switching any executable, the installer checks that the old installed
-CLI advertises `daemon prepare-upgrade`, calls it with
+Given that option, the installer first checks, before switching any executable,
+that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
 authority, freezes mutations, durably checkpoints supported sessions, and only
@@ -467,8 +467,8 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer the installer's
-`--restart-daemon` flow when replacing an installed release.
+must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
 processes running and waits for the next daemon to adopt it. Carried terminals
@@ -644,6 +644,21 @@ install it. If the schema cannot be read, the installation is not changed; if th
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
+Before returning to 0.2.19 from a later release, send or copy any unsent text
+you want to keep. 0.2.19 opens the same windows, but erases text it has no
+place for:
+
+- Unsent text of closed chats, except the 32 most recent in each window.
+- Unsent text in the box beneath a pull request's description, once you open
+  that pull request again.
+- Unsent text in an extra window of another computer that has been closed for
+  an hour, the next time a window opens.
+
+Updating again doesn't bring it back. A Claude, OMP or Antigravity chat that
+was recently sent a message in the middle of a turn may also refuse to reopen
+in the older release, with an error naming `Steer`. The conversation is still
+saved: it opens after a restart of the computer, or after updating again.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and
@@ -661,10 +676,15 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. Failures that concern the checkpoint itself still stop
 startup and keep it replayable.
 
-An interrupted checkpoint is never blindly replayed. After confirming that every
-previous provider writer has stopped, `cagents daemon abandon-upgrade --yes`
-archives the retained checkpoint without resuming any process. It requires a
-stopped daemon and refuses to overwrite an earlier archive. A provider may have
+An interrupted checkpoint is never blindly replayed. Opening cagents then says
+that an update was interrupted, and its **Open cagents** button starts without
+the checkpoint. The button first looks for agent programs the stopped daemon
+left running, and names any it finds instead of starting.
+
+After confirming that every previous provider writer has stopped,
+`cagents daemon abandon-upgrade --yes` archives the retained checkpoint without
+resuming any process. It requires a stopped daemon and leaves every earlier
+archive in place. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane
@@ -784,6 +804,21 @@ descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
 
+### Switching between terminal and chat
+
+The handoff keeps the source process's provider account, environment, and trust
+store paths. If credentials or provider settings cannot be transferred safely,
+the switch refuses before stopping the terminal; it never substitutes the
+daemon's account. GUI-only credentials and authenticated proxy settings travel
+through an execution-only channel, not the saved session descriptor, and stay
+in daemon memory when you switch to the terminal and back. A full daemon upgrade
+refuses before shutdown if its recovery path cannot reproduce the same
+execution environment; it never serializes credentials into the upgrade
+checkpoint or silently chooses another account. A completed stop-and-resume
+handoff keeps a lightweight replay receipt until the terminal replacement is
+durably saved, including across restarts; unresolved handoffs block a full
+upgrade.
+
 ## Recovering after a daemon change
 
 When the daemon incarnation changes, cagents authenticates the replacement and
@@ -879,3 +914,12 @@ reviewed handoff before starting the replacement. Unlocked stale lease records
 do not block startup. Public staged-owner routing and explicit reviewed update
 handoffs keep their existing ownership checks; admission does not stop windows
 or hosted terminals automatically.
+
+## Explicit daemon endpoints
+
+Resolve the device at the start of an operation and pass its
+`DeviceEndpoint` into the worker. The status-bar stats subscription gets its
+endpoint from `device::registry().primary()`. Every reconnect uses that same
+endpoint's `existing_socket_path()` so the watch can wait for the daemon
+without starting it. As channels gain device assignments, resolve the channel's
+device at the same boundary and carry that endpoint through each request.

@@ -13,19 +13,14 @@
 use super::*;
 use crate::ui_controls::{accessible_bounds::place, listbox::option_id};
 use iced_accessibility::{
-    A11yId, A11yNode, A11yTree,
-    accesskit::{HasPopup, Node, Rect, Role},
+    A11yId, A11yNode, A11yTree, IdEq,
+    accesskit::{Action, HasPopup, Node, Rect, Role},
 };
 
 pub(super) fn surface<'a, Message: Clone + 'static>(
     menu: Vec<widget::menu::Tree<Message>>,
 ) -> Element<'a, Message> {
-    let items = menu.len();
-    let width = menu
-        .iter()
-        .map(widget::menu::Tree::preferred_width)
-        .max()
-        .unwrap_or(240);
+    let shape = MenuShape::of(&menu);
     Element::new(MenuSurface {
         native: widget::context_menu(
             cosmic::iced::widget::Space::new()
@@ -33,8 +28,7 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
                 .height(Length::Fill),
             Some(menu),
         ),
-        items,
-        width,
+        shape,
         builder: None,
         footprint: layout::Node::new(Size::ZERO),
     })
@@ -43,28 +37,61 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
 pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(MenuSurface {
+    Element::new(built_on_opening(builder))
+}
+
+pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
+    builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
+) -> MenuSurface<'a, Message> {
+    MenuSurface {
         native: widget::context_menu(
             cosmic::iced::widget::Space::new()
                 .width(Length::Fill)
                 .height(Length::Fill),
             Some(Vec::new()),
         ),
-        items: 0,
-        width: 240,
+        shape: MenuShape::of::<Message>(&[]),
         builder: Some(Box::new(builder)),
         footprint: layout::Node::new(Size::ZERO),
-    })
+    }
 }
 
-/// The shape used when the native widget last measured this flat menu.
+/// What the geometry of a menu depends on.
 ///
-/// Native `MenuState` stores positions and sizes for the open list. A changed
-/// item count or preferred label width invalidates that retained geometry.
+/// Native `MenuState` stores positions and sizes for each open list. A changed
+/// item count, in the menu or in one inside it, or a changed preferred label
+/// width invalidates that retained geometry.
+#[derive(Clone, PartialEq)]
+struct MenuShape {
+    items: usize,
+    width: u16,
+    /// How many items each item's own menu holds, depth first.
+    submenus: Vec<usize>,
+}
+
+impl MenuShape {
+    fn of<Message: Clone + 'static>(menu: &[widget::menu::Tree<Message>]) -> Self {
+        let mut submenus = Vec::new();
+        for item in menu {
+            item.child_counts(&mut submenus);
+        }
+        Self {
+            items: menu.len(),
+            width: menu
+                .iter()
+                .map(widget::menu::Tree::preferred_width)
+                .max()
+                .unwrap_or(240),
+            submenus,
+        }
+    }
+}
+
+/// The shape used when the native widget last measured this menu.
+///
 /// Keep the click in window space as well, to size the popup's anchor.
 struct MenuItems {
-    count: usize,
-    width: u16,
+    shape: MenuShape,
     anchor: Point,
     open: bool,
     /// What the runtime last moved this surface's overlay by: minus every
@@ -72,10 +99,9 @@ struct MenuItems {
     translation: Vector,
 }
 
-struct MenuSurface<'a, Message> {
+pub(super) struct MenuSurface<'a, Message> {
     native: widget::ContextMenu<'a, Message>,
-    items: usize,
-    width: u16,
+    shape: MenuShape,
     builder: Option<Box<dyn Fn() -> Vec<widget::menu::Tree<Message>> + 'a>>,
     footprint: layout::Node,
 }
@@ -84,12 +110,7 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
     fn build_menu(&mut self) {
         if let Some(builder) = &self.builder {
             let menu = builder();
-            self.items = menu.len();
-            self.width = menu
-                .iter()
-                .map(widget::menu::Tree::preferred_width)
-                .max()
-                .unwrap_or(240);
+            self.shape = MenuShape::of(&menu);
             self.native = widget::context_menu(
                 cosmic::iced::widget::Space::new()
                     .width(Length::Fill)
@@ -98,12 +119,23 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             );
         }
     }
+    /// Whether the menu would have anything in it now.
+    pub(super) fn offers(&self) -> bool {
+        self.builder
+            .as_ref()
+            .is_none_or(|builder| !builder().is_empty())
+    }
     /// Whether the native menu is open, from the native state itself.
     ///
     /// `LocalState` is private to libcosmic, but its `overlay` returns a menu
     /// exactly when that state is open, and building one has no side effects.
-    fn menu_open(&mut self, tree: &mut Tree, renderer: &Renderer, viewport: &Rectangle) -> bool {
-        if self.builder.is_some() && self.items == 0 {
+    pub(super) fn menu_open(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+    ) -> bool {
+        if self.builder.is_some() && self.shape.items == 0 {
             return false;
         }
         let footprint = layout::Node::new(Size::ZERO);
@@ -141,8 +173,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
 
     fn state(&self) -> tree::State {
         tree::State::new(MenuItems {
-            count: self.items,
-            width: self.width,
+            shape: self.shape.clone(),
             anchor: Point::ORIGIN,
             open: false,
             translation: Vector::ZERO,
@@ -175,9 +206,10 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         // an open menu that silently restructures under the pointer is a
         // mis-click waiting to happen either way.
         let measured = tree.state.downcast_mut::<MenuItems>();
-        let remeasured = measured.count != self.items || measured.width != self.width;
-        measured.count = self.items;
-        measured.width = self.width;
+        let remeasured = measured.shape != self.shape;
+        if remeasured {
+            measured.shape = self.shape.clone();
+        }
         if remeasured || tree.children.is_empty() {
             measured.open = false;
             tree.children = vec![self.native_tree()];
@@ -249,6 +281,39 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         {
             tree.state.downcast_mut::<MenuItems>().open = false;
         }
+        // An assistive technology chose an item, which has no place in the
+        // widget tree of its own to be told. A folder is the overlay's to open.
+        if let Event::A11y(id, request) = event
+            && request.action == Action::Click
+            && tree.state.downcast_ref::<MenuItems>().open
+        {
+            let chosen = self
+                .native
+                .open_menus(&tree.children[0])
+                .iter()
+                .enumerate()
+                .find_map(|(depth, menu)| {
+                    menu.items
+                        .iter()
+                        .find(|item| {
+                            item.enabled
+                                && !item.folder
+                                && IdEq::eq(id, &item_id(depth, item.index))
+                        })
+                        .map(|item| (depth, item.index))
+                });
+            if let Some((depth, index)) = chosen
+                && let Some(message) = self.native.activation(&tree.children[0], depth, index)
+            {
+                tree.state.downcast_mut::<MenuItems>().open = false;
+                tree.children = vec![self.native_tree()];
+                shell.publish(message);
+                shell.capture_event();
+                shell.invalidate_layout();
+                shell.request_redraw();
+                return;
+            }
+        }
         // A freshly mounted row may be right-clicked before a view diff. The
         // native widget initializes its *real* menu item tree only in diff(),
         // not in state()/children(); opening first otherwise leaves an empty
@@ -265,8 +330,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             // Built for what the press before this may have selected.
             if self.builder.is_some() {
                 self.build_menu();
-                tree.state.downcast_mut::<MenuItems>().count = self.items;
-                tree.state.downcast_mut::<MenuItems>().width = self.width;
+                tree.state.downcast_mut::<MenuItems>().shape = self.shape.clone();
                 tree.children = vec![self.native_tree()];
             }
             self.native.diff(&mut tree.children[0]);
@@ -388,7 +452,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
         tree.state.downcast_mut::<MenuItems>().translation = translation;
-        if self.builder.is_some() && self.items == 0 {
+        if self.builder.is_some() && self.shape.items == 0 {
             return None;
         }
         // The anchor is already a window-space point, which is the space the
@@ -404,7 +468,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         // keep the popup inside the window, including clicks near its center
         // where neither side of a point anchor has enough room.
         let anchor = tree.state.downcast_ref::<MenuItems>().anchor;
-        let menu_width = f32::from(self.width).min(viewport.width);
+        let menu_width = f32::from(self.shape.width).min(viewport.width);
         // A scrollable may supply only its clipped viewport. Its right edge
         // is in window space just like the anchor; its width alone is not.
         let right = viewport.x + viewport.width;
@@ -416,6 +480,18 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             (left + menu_width - anchor.x).max(f32::EPSILON),
             0.5,
         ));
+        let folders = self
+            .native
+            .open_menus(&tree.children[0])
+            .iter()
+            .enumerate()
+            .flat_map(|(depth, menu)| {
+                menu.items
+                    .iter()
+                    .filter(|item| item.folder && item.enabled)
+                    .map(move |item| (item_id(depth, item.index), item.bounds.center()))
+            })
+            .collect();
         let native = self.native.overlay(
             &mut tree.children[0],
             Layout::new(&self.footprint),
@@ -427,18 +503,27 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             let measured = tree.state.downcast_mut::<MenuItems>();
             measured.open = false;
             if self.builder.is_some() {
-                measured.count = 0;
-                self.items = 0;
+                measured.shape.items = 0;
+                self.shape.items = 0;
             }
         }
-        native.map(|inner| overlay::Element::new(Box::new(PointerAwareMenu { inner, anchor })))
+        native.map(|inner| {
+            overlay::Element::new(Box::new(PointerAwareMenu {
+                inner,
+                anchor,
+                folders,
+            }))
+        })
     }
+}
+
+/// One such menu is open at a time, so a row's place names it.
+fn item_id(depth: usize, index: usize) -> Id {
+    option_id(format!("context-menu.{depth}.{index}"))
 }
 
 /// `menus`, each a submenu of the highlighted item in the one before it.
 fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
-    // One such menu is open at a time, so a row's place names it.
-    let item_id = |depth: usize, index: usize| option_id(format!("context-menu.{depth}.{index}"));
     let bounds = |bounds: Rectangle| {
         Rect::new(
             f64::from(bounds.x),
@@ -462,7 +547,9 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
             if let Some(checked) = item.checked {
                 node.set_toggled(checked.into());
             }
-            if !item.enabled {
+            if item.enabled {
+                node.add_action(Action::Click);
+            } else {
                 node.set_disabled();
             }
             node.set_bounds(bounds(item.bounds));
@@ -495,6 +582,8 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
 struct PointerAwareMenu<'a, Message> {
     inner: overlay::Element<'a, Message, Theme, Renderer>,
     anchor: Point,
+    /// The folders shown, and where each is.
+    folders: Vec<(Id, Point)>,
 }
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
@@ -509,6 +598,14 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // The menu takes its presses before the window can note them.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        ) {
+            super::note_pointer_press();
+        }
         // Touch coordinates belong to the finger, independently of the last
         // mouse position. Native menu buttons use this cursor for hit tests.
         let cursor = match event {
@@ -528,6 +625,12 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             Event::Touch(cosmic::iced::touch::Event::FingerPressed { position, .. }) => {
                 Some(*position)
             }
+            // A folder an assistive technology chose opens as under a pointer.
+            Event::A11y(id, request) if request.action == Action::Click => self
+                .folders
+                .iter()
+                .find(|(folder, _)| IdEq::eq(folder, id))
+                .map(|(_, at)| *at),
             _ => None,
         };
         let mut messages = Vec::new();
@@ -2255,5 +2358,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A reader chooses an item by its node, and a disabled one offers nothing.
+    #[test]
+    fn a_reader_chooses_an_item_of_an_open_menu() {
+        use iced_accessibility::accesskit::{Action as A11yAction, ActionRequest, NodeId, TreeId};
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let mut element = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![
+                Item::Button("Rename…", None, RowAction(7)),
+                Item::ButtonDisabled("Copy path", None, RowAction(1)),
+                Item::Folder("Worktrees", vec![Item::Button("New…", None, RowAction(2))]),
+            ],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let overlaid = |element: &mut Element<'_, usize>, tree: &mut Tree, event: &Event| {
+            let mut popup = element
+                .as_widget_mut()
+                .overlay(tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open");
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            popup.as_overlay_mut().update(
+                event,
+                Layout::new(&measured),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+            );
+        };
+        overlaid(
+            &mut element,
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+        );
+        let read = |element: &Element<'_, usize>, tree: &Tree| -> Vec<(NodeId, Node)> {
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable)
+                .into()
+        };
+        let find = |nodes: &[(NodeId, Node)], name: &str| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .cloned()
+        };
+        let click = |target: NodeId| {
+            Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: A11yAction::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            )
+        };
+        let choose = |element: &mut Element<'_, usize>, tree: &mut Tree, event: &Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        let nodes = read(&element, &tree);
+        let (folder, _) = find(&nodes, "Worktrees").unwrap();
+        overlaid(&mut element, &mut tree, &click(folder));
+        let nodes = read(&element, &tree);
+        assert!(find(&nodes, "New…").is_some(), "the folder opened");
+
+        let (disabled, item) = find(&nodes, "Copy path").unwrap();
+        assert!(!item.supports_action(A11yAction::Click));
+        assert!(choose(&mut element, &mut tree, &click(disabled)).is_empty());
+
+        let (rename, _) = find(&nodes, "Rename…").unwrap();
+        assert_eq!(choose(&mut element, &mut tree, &click(rename)), [7]);
+        assert!(read(&element, &tree).is_empty(), "the menu closed");
     }
 }

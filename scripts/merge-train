@@ -152,12 +152,11 @@ def only_train(directory):
         yield
 
 
-def repair(root, worktree):
+def repair(worktree):
     """Makes the worktree whole after a train ended while it was changing it."""
     if not ((worktree / ".git").is_file()
             and git(worktree, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).returncode == 0):
         shutil.rmtree(worktree, ignore_errors=True)
-        git(root, "worktree", "prune")
         return
     for name in ("index.lock", "HEAD.lock"):
         lock = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", name).stdout.strip())
@@ -176,7 +175,7 @@ def check_out(root, directory, union):
     changing = directory / "changing-worktree"
     interrupted = changing.exists()
     if interrupted:
-        repair(root, worktree)
+        repair(worktree)
     fresh = not worktree.exists()
     if not fresh:
         if not (worktree / ".git").is_file():

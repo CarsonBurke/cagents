@@ -92,6 +92,7 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+pub(in crate::host) use views::may_hold_agent;
 pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
@@ -354,7 +355,7 @@ pub(crate) struct Registry {
     path: PathBuf,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
-    /// The agent concurrency limits, shared by every connection opened from
+    /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
     /// Signalled whenever a message is left, by any connection opened from
@@ -495,7 +496,7 @@ impl Registry {
             stopping: false,
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-                Default::default(),
+                crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
@@ -539,7 +540,7 @@ impl Registry {
         &self.path
     }
 
-    /// Applies `setting`'s agent concurrency limits here and in every
+    /// Applies `setting`'s agent concurrency limit here and in every
     /// connection opened from this one afterwards.
     pub(crate) fn use_concurrency(
         &mut self,
@@ -548,8 +549,8 @@ impl Registry {
         self.concurrency = std::sync::Arc::new(setting);
     }
 
-    /// The agent concurrency limits in effect now.
-    pub(crate) fn concurrency(&self) -> crate::agent_execution::concurrency::Limits {
+    /// How many agent runs may be active at once now.
+    pub(crate) fn concurrency(&self) -> usize {
         self.concurrency.current()
     }
 

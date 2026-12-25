@@ -9,6 +9,7 @@
 //! that message, which nothing brings back, so those questions are always
 //! asked and open on their dismissal: one whose message is still on its way,
 //! and one whose message couldn't start and is kept unsent in the composer.
+//! Switching a chat to its terminal stops it too, so that asks here as well.
 
 use super::*;
 
@@ -108,13 +109,26 @@ impl Cagents {
         if let Some(session) = self.blocked_draft_discard(card) {
             return Some((dialog_ui::Question::DiscardUnsentMessage, session));
         }
-        let (session, _) = self.chat_working_session(card)?;
+        let Some((session, _)) = self.chat_working_session(card) else {
+            return self.attachments_to_discard(card);
+        };
         if self.chat_first_message_on_its_way(card).is_some() {
             Some((dialog_ui::Question::StopSendingFirstMessage, session))
         } else {
             self.asks(QUESTION)
                 .then_some((dialog_ui::Question::StopWorkingChat, session))
+                .or_else(|| self.attachments_to_discard(card))
         }
+    }
+
+    /// The question about attachments the chat's computer didn't receive, for
+    /// a close nothing else asks about. Any other question mentions them.
+    fn attachments_to_discard(&self, card: CardId) -> Option<(dialog_ui::Question, TerminalId)> {
+        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
+            return None;
+        };
+        (!self.chat_close_owned(card) && self.close_loses_attachments(card))
+            .then_some((dialog_ui::Question::DiscardUnsentAttachments, session.id))
     }
 
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
@@ -131,6 +145,49 @@ impl Cagents {
             keeps_unsent,
             restore_card: self.workspace.focused(),
             restore_keyboard_nav,
+        });
+        self.core.set_keyboard_nav(false);
+        Some(self.open_question(question, widget::Id::new(CANCEL), widget::Id::new(CONFIRM)))
+    }
+
+    /// The chat whose turn, or whatever it left running, switching `card` to
+    /// its terminal ends, or may end where this window lost touch with it. A
+    /// chat that is only coming up has nothing to end yet. A Codex thread the
+    /// daemon hands to its own terminal goes on there; without the daemon it
+    /// ends like any other.
+    fn chat_switch_would_end(&self, card: CardId) -> Option<TerminalId> {
+        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
+            return None;
+        };
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => None,
+        };
+        if chat_ui::retains_source_pty(session)
+            && runtime.is_some_and(|runtime| runtime.connected_and_named())
+        {
+            return None;
+        }
+        let connected = runtime.is_some_and(|runtime| runtime.connected());
+        self.chat_working_session(card)
+            .and_then(|(session, certain)| (certain || !connected).then_some(session))
+    }
+
+    /// The task holding this switch behind the question, if it must wait for
+    /// an answer.
+    pub(super) fn ask_before_chat_switch(&mut self, card: CardId) -> Option<Task<Message>> {
+        let session = self.chat_switch_would_end(card)?;
+        if self.dialogs.chat_close_confirm.is_some() {
+            return Some(Task::none());
+        }
+        let question = dialog_ui::Question::SwitchWorkingChat;
+        self.dialogs.chat_close_confirm = Some(ChatCloseConfirm {
+            card,
+            session,
+            question,
+            keeps_unsent: false,
+            restore_card: self.workspace.focused(),
+            restore_keyboard_nav: self.core.keyboard_nav(),
         });
         self.core.set_keyboard_nav(false);
         Some(self.open_question(question, widget::Id::new(CANCEL), widget::Id::new(CONFIRM)))
@@ -196,6 +253,11 @@ impl Cagents {
         };
         self.dismiss_confirmation(QUESTION);
         self.shared_views.removals.remove(&intent.card);
+        self.leave_chat_close_question(&intent)
+    }
+
+    /// Returns the keyboard to the pane it was in when `intent` was asked.
+    fn leave_chat_close_question(&mut self, intent: &ChatCloseConfirm) -> Task<Message> {
         let card = intent
             .restore_card
             .filter(|card| self.workspace.order().any(|id| id == *card))
@@ -209,7 +271,11 @@ impl Cagents {
         let Some(intent) = self.finish_chat_close_question() else {
             return Task::none();
         };
-        if current {
+        if current && intent.question == dialog_ui::Question::SwitchWorkingChat {
+            let back = self.leave_chat_close_question(&intent);
+            let switched = self.switch_chat(intent.card, true);
+            Task::batch([back, switched, self.next_queued_card_close()])
+        } else if current {
             // Only a close that goes ahead keeps a tick in "Don't ask again";
             // one whose conversation changed meanwhile answered nothing.
             // A question about losing a message has no "Don't ask again".
@@ -231,6 +297,11 @@ impl Cagents {
 
     pub(super) fn chat_close_dialog(&self) -> Element<'_, Message> {
         let intent = self.dialogs.chat_close_confirm.as_ref();
+        if let Some(intent) =
+            intent.filter(|intent| intent.question == dialog_ui::Question::SwitchWorkingChat)
+        {
+            return self.chat_switch_dialog(intent);
+        }
         // Several closes can ask in turn, so each says which conversation it means.
         // A conversation still sending its first message has no name of its
         // own yet; that message is what the reader knows it by.
@@ -254,6 +325,10 @@ impl Cagents {
             intent.question
         });
         let discard_draft = question == dialog_ui::Question::DiscardUnsentMessage;
+        let discard_attachments = question == dialog_ui::Question::DiscardUnsentAttachments;
+        let loses_attachments = !discard_attachments
+            && !discard_draft
+            && intent.is_some_and(|intent| self.close_loses_attachments(intent.card));
         // Read as the dialog is drawn, since the turn may end, or stop on a
         // question, while the person decides.
         let working = intent.and_then(|intent| self.chat_working_session(intent.card));
@@ -267,6 +342,11 @@ impl Cagents {
         let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
+        } else if discard_attachments {
+            name.map_or_else(
+                || "Discard attachments?".to_owned(),
+                |name| format!("Discard attachments for \u{201c}{name}\u{201d}?"),
+            )
         } else {
             name.map_or_else(
                 || format!("{verb} this chat?"),
@@ -275,6 +355,8 @@ impl Cagents {
         };
         let body: Cow<'static, str> = if discard_draft {
             "Closing this tab discards your unsent message.".into()
+        } else if discard_attachments {
+            "Closing this chat discards the attachments its computer hasn't received.".into()
         } else if first_message.is_some() {
             "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
         } else if let Some((sentence, _)) = background {
@@ -299,7 +381,8 @@ impl Cagents {
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
             .and(match question {
-                dialog_ui::Question::StopWorkingChat => {
+                dialog_ui::Question::StopWorkingChat
+                | dialog_ui::Question::DiscardUnsentAttachments => {
                     Some("Unsent and queued messages come back when you reopen this chat in this window.")
                 }
                 dialog_ui::Question::StopSendingFirstMessage => Some(
@@ -314,6 +397,12 @@ impl Cagents {
                     [
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
+                        loses_attachments.then(|| {
+                            crate::design::body(
+                                "Attachments its computer hasn't received are discarded.",
+                            )
+                            .into()
+                        }),
                         kept.map(|kept| crate::design::body(kept).into()),
                     ]
                     .into_iter()
@@ -327,7 +416,7 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
-                    } else if finished {
+                    } else if finished || discard_attachments {
                         "Keep open"
                     } else {
                         "Keep working"
@@ -336,10 +425,64 @@ impl Cagents {
                     .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if discard_draft {
                         "Discard"
+                    } else if discard_attachments {
+                        "Discard and close"
                     } else if settled {
                         "Close"
                     } else {
                         "Stop and close"
+                    })
+                    .id(widget::Id::new(CONFIRM))
+                    .on_press(Message::ConfirmChatClose),
+                ),
+                560.0,
+            ),
+            Some(Message::CancelChatClose),
+            1.0,
+        )
+    }
+    fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {
+        let agent = match self.card_state(intent.card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => session.launch.provider.label(),
+            _ => "The agent",
+        };
+        // Read as the dialog is drawn, as for a close.
+        let working = self.chat_working_session(intent.card);
+        let background = self.chat_background_sentence(intent.card);
+        let finished = background.as_ref().is_some_and(|(_, finished)| *finished);
+        let body = if self.chat_waits_on_person(intent.card) {
+            format!("{agent} is waiting for your answer. Switching ends this turn.")
+        } else if let Some((sentence, _)) = background {
+            format!("{sentence}. Switching stops that.")
+        } else {
+            match working {
+                Some((_, true)) => format!("{agent} is still working. Switching ends this turn."),
+                Some((_, false)) => {
+                    format!("{agent} may still be working. Switching ends its turn if it is.")
+                }
+                None => format!("{agent} has finished, so switching ends nothing."),
+            }
+        };
+        dialog_ui::overlay(
+            dialog_ui::confirmation_surface(
+                intent.question,
+                widget::column::with_children([
+                    crate::design::title("Switch to the terminal?").into(),
+                    crate::design::body(body).into(),
+                    crate::design::body("The chat carries on in the terminal.").into(),
+                ])
+                .spacing(space::M),
+                dialog_ui::confirmation_actions_beside(
+                    None,
+                    crate::ui_controls::button::secondary("Stay in chat")
+                        .id(widget::Id::new(CANCEL))
+                        .on_press(Message::CancelChatClose),
+                    crate::ui_controls::button::destructive(if working.is_none() {
+                        "Switch"
+                    } else if finished {
+                        "Stop it and switch"
+                    } else {
+                        "End turn and switch"
                     })
                     .id(widget::Id::new(CONFIRM))
                     .on_press(Message::ConfirmChatClose),

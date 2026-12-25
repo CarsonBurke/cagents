@@ -135,7 +135,7 @@ impl Runtime {
     pub(in crate::app) fn named_in_draft(&mut self) {
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         // The caret moved with the name, onto or off an image's reference.
         self.follow_caret_reference();
     }
@@ -186,7 +186,7 @@ impl Runtime {
                 self.revision = self.revision.wrapping_add(1);
                 let previous_typing = self.completion_typing.take();
                 let typed = matches!(edit, text_editor::Edit::Insert(_));
-                self.end_history_walk();
+                self.adopt_recalled_prompt();
                 // An edit takes an image's reference whole or not at all.
                 // Undo returns to the cursor as the edit found it once whole,
                 // not to the reference a Backspace beside it selects.
@@ -550,7 +550,7 @@ impl Runtime {
         self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.settle_restored_notice();
         self.aim_empty_draft();
         self.follow_caret_reference();
@@ -625,7 +625,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         true
     }
 
@@ -663,7 +663,7 @@ impl Runtime {
             std::time::Instant::now(),
         );
         // Like any edit, it makes the message shown the draft.
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         self.dismiss_suggestion();
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         self.completion.restart(true);
@@ -696,7 +696,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
             // Like any edit, it makes the message shown the draft.
-            self.end_history_walk();
+            self.adopt_recalled_prompt();
             self.forget_unused_reference_counts();
         }
         self.mutate_attachment_draft(draft_input::Mutation::Attachments);
@@ -748,7 +748,7 @@ impl Runtime {
         if self
             .opening_attachment
             .as_ref()
-            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+            .is_some_and(|opening| !self.attachments.contains(&opening.attachment))
         {
             self.opening_attachment = None;
         }
@@ -835,15 +835,7 @@ impl Runtime {
         };
         let mut composer = text_editor::Content::with_text(&combined);
         // The caret lands where revising the message continues from.
-        let last = text.lines().next_back().unwrap_or_default();
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: text.lines().count().saturating_sub(1),
-                // A column counts bytes of its line.
-                column: last.len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, text.len());
         if keep_selection && !draft_empty {
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
@@ -1034,15 +1026,8 @@ impl Runtime {
                     draft.insert(end, '\n');
                 }
             }
-            let before_caret = &draft[..end];
             let mut composer = text_editor::Content::with_text(&draft);
-            composer.move_to(text_editor::Cursor {
-                position: text_editor::Position {
-                    line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                    column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-                },
-                selection: None,
-            });
+            pending_admission::move_caret_to(&mut composer, end);
             let unsent = self.unsent_composer();
             let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
@@ -1092,6 +1077,7 @@ impl Runtime {
     /// An update stops turns of its own accord, and what waits for it goes
     /// once it is done.
     pub(super) fn observe_stopped_followups(&mut self, snapshot: &Snapshot) {
+        let waited = self.followups_stopped;
         if self.followups.is_empty() {
             self.followups_stopped = false;
         } else if !snapshot.busy
@@ -1102,6 +1088,10 @@ impl Runtime {
             && !self.update_holds
         {
             self.followups_stopped = true;
+        }
+        if self.followups_stopped != waited {
+            // The daemon waits only for what goes by itself.
+            let _ = self.present();
         }
     }
 
@@ -1140,6 +1130,7 @@ impl Runtime {
             }
         }
         self.release_followups(self.snapshot.turn_generation);
+        let _ = self.present();
     }
 
     /// What this window holds that goes without the reader sending it: all
@@ -1268,28 +1259,105 @@ impl Runtime {
             && !self.is_recalling(&message.id)
     }
 
+    /// The messages asked back or removed whose answer is still to come.
+    pub(super) fn awaited_recalls(&self) -> impl Iterator<Item = &Recall> {
+        self.recalling.iter().filter(|recall| !recall.doubtful)
+    }
+
+    pub(super) fn awaits_recall(&self) -> bool {
+        self.awaited_recalls().next().is_some()
+    }
+
+    /// Whether the text of a message asked back may still be about to return,
+    /// which only this window can take.
+    pub(super) fn text_returning(&self) -> bool {
+        self.recalling
+            .iter()
+            .any(|recall| recall.returns && recall.asked.elapsed() < RECALL_WAIT)
+    }
+
     pub(in crate::app) fn is_recalling(&self, id: &str) -> bool {
-        self.recalling.iter().any(|recall| recall.message.id == id)
+        self.awaited_recalls().any(|recall| recall.message.id == id)
+    }
+
+    /// Answers a request to let go of the queued message `id` that failed
+    /// with `error`. What the provider has said of the message by now goes
+    /// first, as this answer can overtake it. A refusal leaves the message
+    /// waiting. A lost answer or connection says nothing of it, nor does a
+    /// refusal after one: the provider may have let go of it all the same,
+    /// and its text exists nowhere else then.
+    pub(super) fn recall_failed(&mut self, id: &str, error: &str) {
+        self.settle_recalls(&self.latest_snapshot());
+        let Some(index) = self
+            .recalling
+            .iter()
+            .position(|recall| recall.message.id == id)
+        else {
+            return;
+        };
+        let label = self.session.launch.provider.label();
+        let connected = self.handle().is_some_and(|handle| handle.is_connected());
+        let recall = &mut self.recalling[index];
+        let note = if !connected || recall.again || chat::failure::unacknowledged(error) {
+            recall.doubtful = true;
+            recall.unanswered(label)
+        } else {
+            // One no longer listed was settled above.
+            self.recalling
+                .remove(index)
+                .refused(label, true, Some(error))
+        };
+        self.note_waiting_message(note);
+        self.end_answered_batch();
+        let _ = self.present();
+    }
+
+    /// The connection that was to answer for these is gone. One to the same
+    /// daemon can still say what became of them.
+    pub(super) fn doubt_recalls(&mut self) {
+        for recall in &mut self.recalling {
+            recall.doubtful = true;
+        }
+    }
+
+    /// Nothing more will be said of these: the queue they wait in ended, and
+    /// `last` is all its provider said of them.
+    pub(super) fn end_recalls(&mut self, last: &Snapshot) {
+        self.settle_recalls(last);
+        if !self.recalling.is_empty() {
+            self.recalling.clear();
+            self.recall_batch = None;
+            self.drop_waiting_message_note();
+        }
     }
 
     /// Settles each message asked back or removed against what the provider
     /// now says. One the provider keeps is said at the composer, where it
     /// was asked for: the conversation itself did nothing wrong.
     pub(in crate::app) fn settle_recalls(&mut self, snapshot: &Snapshot) {
+        if self.recalling.is_empty() {
+            return;
+        }
         let label = self.session.launch.provider.label();
         let mut kept = None;
         for recall in std::mem::take(&mut self.recalling) {
             let id = &recall.message.id;
+            // Asked for again after a lost answer, a message can be answered
+            // twice: let go of, and then no longer there to let go of.
             let answer = snapshot
                 .queue_removals
                 .iter()
                 .filter(|removal| &removal.id == id)
                 .skip(recall.answered)
-                .last();
+                .max_by_key(|removal| removal.removed);
             let listed = snapshot
                 .queued_messages
                 .iter()
                 .any(|queued| &queued.id == id);
+            // What was said of not knowing gives way to knowing.
+            if recall.doubtful && (answer.is_some() || !listed) {
+                self.drop_waiting_message_note();
+            }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
                 Some(removal) if removal.removed => {
@@ -1327,8 +1395,16 @@ impl Runtime {
         if let Some(kept) = kept {
             self.note_waiting_message(kept);
         }
-        // Once every message of a batch has been answered, where the rest
-        // would go no longer matters.
+        self.end_answered_batch();
+        // Out of sight, the chat was followed for these.
+        if !self.awaits_recall() {
+            let _ = self.present();
+        }
+    }
+
+    /// Once every message of a batch has been answered, where the rest would
+    /// go no longer matters.
+    fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -1352,7 +1428,7 @@ impl Runtime {
     /// Whether Ctrl+Up is the queue's: anything waits or is coming back, so
     /// a press either takes them back or says why it can't.
     pub(in crate::app) fn take_back_all_answers(&self) -> bool {
-        !self.recalling.is_empty()
+        self.awaits_recall()
             || !self.followups.is_empty()
             || self
                 .snapshot
@@ -1370,9 +1446,9 @@ impl Runtime {
             .iter()
             .filter(|message| !self.queue_taken_back(&message.id))
             .collect();
-        if self.recalling.iter().any(|recall| recall.returns) {
+        if self.awaited_recalls().any(|recall| recall.returns) {
             "Those messages are already on their way back to the composer.".into()
-        } else if !self.recalling.is_empty() {
+        } else if self.awaits_recall() {
             "Those messages are being removed from the queue, so they can't be taken back.".into()
         } else if !waiting.is_empty() && self.provider_stopped() {
             format!("{label} isn't running, so the queued messages can't be taken back now.")
@@ -1575,15 +1651,8 @@ impl Runtime {
             .unwrap_or_default();
         batch.prefix = draft[..caret].to_owned();
         batch.prefix_files = files[..last_file].to_vec();
-        let before_caret = &draft[..caret];
         let mut composer = text_editor::Content::with_text(&draft);
-        composer.move_to(text_editor::Cursor {
-            position: text_editor::Position {
-                line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
-                column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
-            },
-            selection: None,
-        });
+        pending_admission::move_caret_to(&mut composer, caret);
         self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
         self.end_history_walk();
         self.replace_attachments(files);
@@ -1791,8 +1860,8 @@ impl Runtime {
     }
 
     /// The composer's text and attachments, after `queued`, the messages on
-    /// their way the provider has not taken yet, and the held follow-ups,
-    /// each part on its own line, every attachment once.
+    /// their way the provider has not taken yet, the held follow-ups and the
+    /// drafts set aside, each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
         self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
@@ -1828,6 +1897,12 @@ impl Runtime {
                 followups
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
+            )
+            .chain(
+                self.history
+                    .set_aside()
+                    .iter()
+                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
             );
         let draft = self.unsent_text();
         let mut text = String::new();
@@ -1899,6 +1974,7 @@ impl Runtime {
             self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
+            self.own_message = None;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2013,6 +2089,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            has_keyboard: Default::default(),
             cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
@@ -2081,6 +2158,7 @@ impl Runtime {
             presentation_revision: 0,
             presentation_evicted: false,
             last_presented_tail: None,
+            last_presented_start: None,
             preview_request: None,
             preview_gallery: Vec::new(),
             syntax_theme,
@@ -2148,6 +2226,8 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            saved_answers: Vec::new(),
+            doubtful_answers: HashSet::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
@@ -2196,6 +2276,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            own_message: None,
             window_held: false,
             deferred_hold: false,
             awaits_answer: None,
@@ -2232,6 +2313,7 @@ impl Runtime {
         self.kept_children.clear();
         self.presentation_evicted = false;
         self.last_presented_tail = None;
+        self.last_presented_start = None;
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
@@ -2245,6 +2327,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
@@ -2315,7 +2398,7 @@ impl Runtime {
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
-                plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
+                plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )
@@ -3488,7 +3571,11 @@ impl Runtime {
     pub(in crate::app) fn defer_history_hold(&mut self) {
         // When the live window already holds Latest, a wheel away from its
         // end replaces the deferred snap to the bottom.
-        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+        if matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+        ) && !self.needs_latest_history()
+        {
             self.deferred_page = None;
         }
         self.deferred_hold = true;
@@ -3977,6 +4064,7 @@ impl Runtime {
     /// in place of the one shown: what choosing a subagent's row changes in
     /// the chat itself, apart from resuming history navigation.
     pub(in crate::app) fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();
@@ -3993,12 +4081,16 @@ impl Runtime {
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
         // Paging toward a reader waiting in the main transcript's
-        // history waits while they read a subagent, and resumes
-        // once they are back there; paging at an edge they
-        // scrolled to does not.
+        // history, or left behind there, waits while they read a
+        // subagent, and resumes once they are back there; paging at an
+        // edge they scrolled to does not.
         if !matches!(
             self.deferred_page,
-            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+            Some(
+                HistoryNavigation::Seek
+                    | HistoryNavigation::ContinueSeek
+                    | HistoryNavigation::CatchUp
+            )
         ) {
             self.deferred_page = None;
         }

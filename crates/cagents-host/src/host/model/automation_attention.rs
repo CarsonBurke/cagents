@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{ExecutionError, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::{Firing, Trigger},
+    automations::{Firing, LifecycleCause, Trigger},
     model::RunId,
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -377,7 +377,13 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
         // stored here. An alert without a name still opens its run.
         event.content = firing
             .and_then(|firing| decode::<Firing>(&firing).ok())
-            .and_then(|firing| name_run(&firing));
+            .and_then(|firing| {
+                let mut content = name_run(&firing)?;
+                if let Some(paused) = pause_of(db, &firing, event.evidence.kind) {
+                    content.preview = presentation::plain_preview(&paused);
+                }
+                Some(content)
+            });
         Ok(PendingAutomationAttention {
             receipt: AutomationAttentionReceipt { run, revision },
             event,
@@ -399,6 +405,22 @@ fn name_run(firing: &Firing) -> Option<Content> {
         conversation,
         ..Content::default()
     })
+}
+
+/// That a run which ended as `kind` paused its automation, and what to do: the
+/// automation sends no notice of its own for a run that has one. Told from what
+/// pauses it rather than from its state, which is written after the run's.
+fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
+    let what_to_do = match kind {
+        Kind::Interrupted => {
+            super::automations::interruption_pauses(db, firing)
+                .is_ok_and(|pauses| pauses)
+                .then_some("Open the run to see what it did and end its agent, then enable the automation again.")?
+        }
+        Kind::Failed => LifecycleCause::StartPaused.why_paused(Some(firing.stopped_by?))?,
+        _ => return None,
+    };
+    Some(format!("Its automation is paused. {what_to_do}"))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, String> {
@@ -1245,8 +1267,8 @@ mod tests {
                         assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
                     }
                 }
-                // Schema 69 adds whether a run was asked to stop, and the mode
-                // an agent had.
+                // Schema 69 adds whether a run was asked to stop, which one under
+                // way may have been, and the mode an agent had.
                 if table == "agent_policies" {
                     for policy in &mut after {
                         assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
@@ -1254,7 +1276,15 @@ mod tests {
                 }
                 if table == "agent_runs" {
                     for run in &mut after {
-                        assert_eq!(run.pop(), Some(rusqlite::types::Value::Integer(0)));
+                        let stop_asked = run.pop();
+                        let under_way = ["running", "waiting"]
+                            .map(|state| rusqlite::types::Value::Text(state.into()))
+                            .iter()
+                            .any(|state| run.contains(state));
+                        assert_eq!(
+                            stop_asked,
+                            Some(rusqlite::types::Value::Integer(under_way.into()))
+                        );
                     }
                 }
                 // Schema 60 adds the built-in an automation is, which none of

@@ -248,6 +248,7 @@ impl Handle {
         source: chat::Session,
         prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
+        opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         RemoteActor::spawn(
@@ -255,6 +256,7 @@ impl Handle {
             source,
             prepared_identity,
             recovery_environment,
+            opening,
             notify,
         )
         .map(|remote| Self(Owner::Remote(remote)))
@@ -1472,6 +1474,19 @@ impl Handle {
     /// saying how the provider ended.
     pub fn lost_helper(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.state().helper_lost)
+    }
+    /// Whether the daemon lost touch with the provider, which may work on.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.state().attachment_lost)
+    }
+    /// The scripted helper can be told what cagents itself sends. Only before
+    /// this handle is cloned.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_opens_frames(&mut self) {
+        match &mut self.0 {
+            Owner::Remote(remote) => remote.fixture_opens_frames(),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
+        }
     }
     /// Model the death of the helper process, which a fixture shares with
     /// the test.

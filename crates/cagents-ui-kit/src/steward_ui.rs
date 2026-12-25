@@ -275,6 +275,10 @@ pub fn line(queue: &Queue, entry: &Entry, merged: Option<bool>) -> String {
 pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
     let automation = entry.automation.as_ref().map(|it| it.name.as_str());
     let taken = match (entry.state, automation) {
+        // The note says what else it waits for.
+        (State::Queued, Some(name)) if entry.note.is_some() => {
+            Some(format!("“{name}” takes it once it can"))
+        }
         (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
         (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
         (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
@@ -553,6 +557,10 @@ mod tests {
         assert_eq!(
             tip(&limited, None).plain(),
             "Steward\n“Nightly” has taken it and can’t go on yet\nWaits for its account’s usage limit"
+        );
+        assert_eq!(
+            tip(&queue.entries[0], None).plain(),
+            "Steward\n“Nightly” takes it once it can\nIts project is closed"
         );
         queue.entries[0].automation = None;
         assert_eq!(

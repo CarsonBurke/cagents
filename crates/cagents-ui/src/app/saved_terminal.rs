@@ -390,6 +390,13 @@ impl Cagents {
                 .is_some_and(|entry| matches!(entry.disposition, Disposition::Unavailable))
     }
 
+    /// Whether `card` is a saved terminal that was looked for and isn't
+    /// connected, as its process is gone or couldn't be asked about.
+    pub(super) fn saved_terminal_disconnected(&self, card: CardId) -> bool {
+        self.saved_terminal_current(card)
+            .is_some_and(|entry| !matches!(entry.disposition, Disposition::Pending))
+    }
+
     /// Diagnostics must not reopen a User control connection for an inherited
     /// scoped caller, a pending inspection or a later selected endpoint.
     pub(super) fn saved_terminal_diagnostics_allowed(&self, card: CardId) -> bool {
@@ -1046,7 +1053,9 @@ impl Cagents {
         if entry.show_relaunch {
             let plan = relaunch_plan;
             let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
+            let install = crate::account::install::installs(&entry.source.launch).is_some();
             let label = match plan {
+                _ if install => super::terminal_end_ui::TerminalRelaunch::InstallAgain.label(),
                 _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
                 Ok(super::Relaunch::Resume) => "Resume chat",
                 Ok(super::Relaunch::Picker(_)) => "Choose chat",
@@ -1054,7 +1063,7 @@ impl Cagents {
             };
             let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
-                .name(if sign_in {
+                .name(if sign_in || install {
                     label
                 } else {
                     "Explicitly relaunch the saved terminal"

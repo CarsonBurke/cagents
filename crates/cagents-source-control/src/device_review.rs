@@ -3,6 +3,7 @@
 //! answers with its own gh and Git in the checkout.
 
 use super::{answer_repository, predates_request};
+use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, GitHubService, ListPullRequestsRequest,
     PendingReview, PullRequest, PullRequestComment, PullRequestConversation, PullRequestFilePage,
@@ -19,6 +20,15 @@ use cagents::repository::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+macro_rules! answer {
+    ($variant:ident) => {
+        |answer| match answer {
+            ReviewAnswer::$variant(value) => Some(value),
+            _ => None,
+        }
+    };
+}
 
 /// How a window reaches its device: one request, one answer.
 pub type Transport =
@@ -46,6 +56,21 @@ pub fn window_review(worktree: &Path) -> (Arc<dyn GitHubReviewApi>, Arc<dyn Pull
             Arc::new(GitHubService::system("gh")),
             Arc::new(RepositoryService::system("git")),
         )
+    }
+}
+
+/// The file of a picture a pull request's text shows, from the repository
+/// `worktree` is in: this computer's, at most `limit` bytes of it, or in a
+/// device window, the device's, which sends no more than one answer holds.
+pub fn window_picture(
+    worktree: &Path,
+    picture: &CommittedPicture,
+    limit: usize,
+) -> Result<Vec<u8>, Unread> {
+    if cagents::device::is_remote() {
+        DeviceReview::new(worktree.to_path_buf()).picture(picture)
+    } else {
+        picture.read(worktree, limit)
     }
 }
 
@@ -153,6 +178,19 @@ impl DeviceReview {
         }
     }
 
+    /// The file of `picture`, from the device's repository. A device that
+    /// can't be asked, or is too old to answer, has none to show.
+    pub fn picture(&self, picture: &CommittedPicture) -> Result<Vec<u8>, Unread> {
+        self.git(
+            &self.worktree,
+            ReviewOperation::Picture(picture.clone()),
+            &CancellationToken::new(),
+            answer!(Picture),
+        )
+        .unwrap_or(Err(Unread::Absent))
+        .map(|bytes| bytes.0)
+    }
+
     /// GitHub's part of the review.
     fn forge<T>(
         &self,
@@ -178,7 +216,8 @@ impl DeviceReview {
     ) -> Result<ReviewMutationOutcome<T>, GitHubError> {
         let unknown = |message: &str| ReviewMutationOutcome::OutcomeUnknown {
             failure: cagents::process::process_failure(
-                &cagents::process::CommandSpec::new("gh"),
+                // Its answer was lost on the way here, whatever gh did there.
+                &cagents::process::CommandSpec::new(self.device.as_deref().unwrap_or("The device")),
                 cagents::process::ProcessFailureKind::Io,
                 message,
                 true,
@@ -240,15 +279,6 @@ fn rate_limit(answer: &Result<ReviewAnswer, ReviewFailure>) -> Option<RateLimit>
         }),
         _ => None,
     }
-}
-
-macro_rules! answer {
-    ($variant:ident) => {
-        |answer| match answer {
-            ReviewAnswer::$variant(value) => Some(value),
-            _ => None,
-        }
-    };
 }
 
 impl GitHubReviewApi for DeviceReview {

@@ -196,7 +196,8 @@ impl State {
             return ActionTask::none();
         }
         if !self.existing_checkout_plan_is_current(&target, &plan) {
-            self.notice = Some(
+            self.keep_notice(
+                Pressed::Checkout,
                 "The PR branch, source or head changed. Check it out again once the review updates."
                     .into(),
             );
@@ -289,9 +290,10 @@ impl State {
                 return ActionTask::perform(
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            RepositoryService::system("git")
-                                .reconcile_existing_pr_checkout(&plan, &cancellation)
-                                .map_err(|error| error.to_string())
+                            crate::worktree_creation::reconcile_confirmed_pull_request(
+                                &plan,
+                                &cancellation,
+                            )
                         })
                         .await
                         .map_err(|error| error.to_string())
@@ -450,6 +452,7 @@ impl State {
                     .into(),
             ])
             .spacing(space::S)
+            .wrap()
             .into(),
         );
         let rows = widget::column::with_children(rows).spacing(space::S);

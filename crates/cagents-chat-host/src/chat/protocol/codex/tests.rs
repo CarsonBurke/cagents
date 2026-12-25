@@ -775,6 +775,106 @@ fn active_history_hydration_retains_clipping_window_without_replacing_live_owner
 }
 
 #[test]
+fn an_item_of_any_size_keeps_its_place_among_the_others() {
+    let long = format!(
+        "first line\n{}last line",
+        "middle\n".repeat(MAX_ITEM_BYTES / 6)
+    );
+    let data = format!(
+        "data:image/png;base64,{}",
+        "A".repeat(chat::MAX_INLINE_IMAGE_URL_BYTES + 1024)
+    );
+    let many = (0..=MAX_ITEM_BYTES / 1024)
+        .map(|index| json!({"title":format!("Result {index}"),"url":"https://example.test/","snippet":"x".repeat(1024)}))
+        .collect::<Vec<_>>();
+    let files = (0..MAX_ITEM_BYTES / 64)
+        .map(|index| json!({"path":format!("/work/{index:080}.rs"),"kind":{"type":"update"},"diff":""}))
+        .collect::<Vec<_>>();
+    let before = json!({"id":"before","type":"agentMessage","text":"Before"});
+    let after = json!({"id":"after","type":"agentMessage","text":"After"});
+    for mut large in [
+        json!({"type":"userMessage","content":[{"type":"text","text":long}]}),
+        json!({"type":"agentMessage","text":long}),
+        json!({"type":"plan","text":long}),
+        json!({"type":"reasoning","summary":[long],"content":[]}),
+        json!({"type":"dynamicToolCall","tool":"write","arguments":long,"contentItems":[{"type":"inputText","text":long}],"status":"completed"}),
+        json!({"type":"mcpToolCall","server":"files","tool":"write","arguments":{"text":long},"result":{"content":[]},"status":"completed"}),
+        json!({"type":"commandExecution","command":long,"cwd":"/work","commandActions":[{"type":"search","query":long}],"aggregatedOutput":long,"status":"completed"}),
+        json!({"type":"webSearch","query":"many","results":many}),
+        json!({"type":"fileChange","changes":files,"status":"completed"}),
+        json!({"type":"userMessage","content":[{"type":"image","url":data}]}),
+    ] {
+        large["id"] = "large".into();
+        let kind = large["type"].clone();
+        let mut opened = adapter();
+        let mut step = Step::default();
+        opened
+            .page(
+                &json!({"data":[{"id":"turn","status":"completed","items":[before, large, after]}],"nextCursor":null}),
+                &mut step,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let items = step
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::LatestHistory { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let texts = |item: &Item| match &item.content {
+            ItemContent::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(texts(&items[0]), "Before", "{kind}");
+        assert_eq!(texts(items.last().unwrap()), "After", "{kind}");
+        assert_eq!(items.len(), 3, "{kind}");
+        let ends = |text: &str, limit: usize| {
+            assert!(text.len() <= limit, "{kind}");
+            assert!(text.contains("first line"), "{kind}");
+            assert!(text.contains("last line"), "{kind}");
+            assert!(text.contains("bytes omitted"), "{kind}");
+        };
+        match &items[1].content {
+            // Nothing a person or an agent said is left out.
+            ItemContent::Text { text, .. } => assert!(*text == long, "{kind}"),
+            ItemContent::Tool { input, .. } => {
+                ends(input, MAX_ITEM_BYTES / 2);
+                assert!(items[1].content.byte_len() <= MAX_ITEM_BYTES, "{kind}");
+            }
+            ItemContent::Command {
+                label,
+                command,
+                output,
+                ..
+            } => {
+                ends(label, MAX_NAMED_BYTES / 4);
+                ends(command, MAX_NAMED_BYTES);
+                ends(output, MAX_ITEM_BYTES);
+            }
+            ItemContent::WebSearch { results, .. } => {
+                assert_eq!(results[0].title, "Result 0");
+                assert!(results.len() < many.len());
+            }
+            ItemContent::Changes { changes, .. } => assert_eq!(changes.len(), files.len()),
+            ItemContent::Image { description, .. } => {
+                assert_eq!(description, "This image is too large to show.");
+            }
+            other => panic!("{kind}: {other:?}"),
+        }
+
+        // The same item arriving while the chat is open leaves it open.
+        let mut live = adapter();
+        live.observe_scalar_busy(true);
+        for method in ["item/started", "item/completed"] {
+            live.receive(json!({"method":method,"params":{"threadId":"thread-exact","turnId":"turn","item":large}}))
+                .unwrap_or_else(|error| panic!("{kind} {method}: {error}"));
+        }
+    }
+}
+
+#[test]
 fn rolling_output_preserves_first_last_lines_and_exact_omission_bytes() {
     let source = (1..=200000)
         .map(|line| format!("{line}:🦀\n"))
@@ -1464,6 +1564,33 @@ fn codex_paginated_resume_reads_the_first_meaningful_prompt_from_exact_rollout()
         event,
         Event::OpeningTitle(_) | Event::OpeningHistoryComplete
     )));
+}
+
+/// Answers go back by question id, and the card names a control by it.
+#[test]
+fn questions_that_share_an_id_are_refused_without_ending_the_chat() {
+    let question = json!({"id":"scope","header":"Scope","question":"Which?","options":[]});
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(json!({"id":9,"method":"item/tool/requestUserInput",
+            "params":{"threadId":"thread-exact","turnId":"turn","itemId":"question",
+                "questions":[question.clone(), question]}}))
+        .unwrap();
+    assert_eq!(step.writes.len(), 1);
+    assert_eq!(step.writes[0]["id"], 9);
+    assert_eq!(step.writes[0]["error"]["code"], -32602);
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+    assert!(adapter.requests.is_empty());
 }
 
 #[test]
@@ -2522,6 +2649,7 @@ fn align_resume_identity_rewrites_resume_thread() {
 #[test]
 fn native_queue_is_confirmed_paginated_and_refreshed_after_consumption() {
     let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
     let prompt = adapter
         .command(Command::Prompt {
             text: "next".into(),
@@ -2648,6 +2776,7 @@ fn native_queue_describes_image_only_messages_without_a_filename() {
 #[test]
 fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
     let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
     let prompt = adapter
         .command(Command::Prompt {
             text: "rejected".into(),
@@ -2687,6 +2816,655 @@ fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
             .any(|event| matches!(event, Event::QueueChanged(_)))
     );
     assert_eq!(stale.writes[0]["method"], "thread/queue/list");
+}
+
+/// Codex runs nothing it queued after a stop unless asked, so a message with
+/// nothing to wait for starts its own turn.
+#[test]
+fn a_message_queued_while_codex_is_idle_starts_a_turn_unless_others_wait() {
+    let mut adapter = adapter();
+    let queue = || Command::Prompt {
+        text: "next".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Queue,
+    };
+    let changed = adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"id":changed.writes[0]["id"],"result":{"data":[
+            {"id":"older","clientUserMessageId":"older","input":[{"type":"text","text":"older"}]}
+        ],"nextCursor":null}}))
+        .unwrap();
+    let behind = adapter.command(queue()).unwrap();
+    assert_eq!(behind.writes[0]["method"], "thread/queue/add");
+    assert!(!adapter.activity.is_busy());
+
+    let mut adapter = super::tests::adapter();
+    let alone = adapter.command(queue()).unwrap();
+    assert_eq!(alone.writes[0]["method"], "turn/start");
+    assert!(alone.prompt_acknowledgement.is_none());
+    assert!(adapter.activity.is_busy());
+}
+
+/// Codex says that `turn` started or, with another status, how it ended.
+fn queue_turn(adapter: &mut Codex, turn: &str, status: &str) -> Step {
+    let method = match status {
+        "inProgress" => "turn/started",
+        _ => "turn/completed",
+    };
+    adapter
+        .receive(json!({"method":method,"params":{"threadId":"thread-exact","turn":{"id":turn,"items":[],"status":status}}}))
+        .unwrap()
+}
+
+/// The turn's first item: what the goal has the model do, or a message.
+fn queue_turn_item(adapter: &mut Codex, turn: &str, kind: &str) -> Step {
+    let item = if kind == "userMessage" {
+        json!({"type":kind,"id":"first-item","content":[{"type":"text","text":"older"}]})
+    } else {
+        json!({"type":kind,"id":"first-item","summary":[],"content":[]})
+    };
+    adapter
+        .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":turn,"startedAtMs":1,"item":item}}))
+        .unwrap()
+}
+
+fn interrupted_turns(step: &Step) -> Vec<&str> {
+    step.writes
+        .iter()
+        .filter(|write| write["method"] == "turn/interrupt")
+        .filter_map(|write| write["params"]["turnId"].as_str())
+        .collect()
+}
+
+/// Sends `text` to Codex's queue. Returns the request's ID, and the message as
+/// the queue lists it.
+fn queue_message(adapter: &mut Codex, text: &str) -> (Value, Value) {
+    let step = adapter
+        .command(Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    let add = &step.writes[0];
+    assert_eq!(add["method"], "thread/queue/add");
+    let entry = json!({"id":text,"clientUserMessageId":add["params"]["clientUserMessageId"],
+        "input":[{"type":"text","text":text}]});
+    (add["id"].clone(), entry)
+}
+
+/// Answers each listing of the queue still asked for with `queue`. Returns the
+/// message Codex is then asked to start.
+fn queue_started(adapter: &mut Codex, queue: &[&Value]) -> Option<String> {
+    let mut started = None;
+    while let Some(id) = adapter
+        .pending
+        .iter()
+        .find(|(_, pending)| matches!(pending, Pending::QueueList))
+        .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+    {
+        let listed = adapter
+            .receive(json!({"id":id,"result":{"data":queue,"nextCursor":null}}))
+            .unwrap();
+        for start in listed
+            .writes
+            .iter()
+            .filter(|write| write["method"] == "thread/queue/start")
+        {
+            assert!(started.is_none(), "one start is enough");
+            started = start["params"]["queuedSubmissionId"]
+                .as_str()
+                .map(str::to_owned);
+        }
+    }
+    started
+}
+
+/// A turn that began with "older" already queued behind it.
+fn turn_with_a_queue() -> (Codex, Value) {
+    let mut adapter = adapter();
+    queue_turn(&mut adapter, "first", "inProgress");
+    let (request, older) = queue_message(&mut adapter, "older");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &[&older]).is_none());
+    (adapter, older)
+}
+
+/// As with the other agents, a stop leaves the queue for the reader, and a
+/// message written since makes it go once the turn has stopped.
+#[test]
+fn a_message_queued_after_a_stop_starts_the_queue_once_codex_has_stopped() {
+    for (stopped_again, status, starts) in [
+        (false, "interrupted", true),
+        (true, "interrupted", false),
+        // Codex goes on to its queue itself.
+        (false, "completed", false),
+    ] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        let queue = [&older, &since];
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        // The turn has yet to stop.
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        if stopped_again {
+            adapter.command(Command::Interrupt).unwrap();
+        }
+        queue_turn(&mut adapter, "first", status);
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.as_deref(), starts.then_some("older"), "{status}");
+    }
+}
+
+/// What was queued before a stop goes only with a message Codex took since.
+#[test]
+fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
+    for another in [false, true] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (refused, _) = queue_message(&mut adapter, "refused");
+        let (request, taken) = queue_message(&mut adapter, "taken");
+        let answer = if another {
+            json!({"id":request,"result":{}})
+        } else {
+            json!({"id":request,"error":{"code":-32600,"message":"no"}})
+        };
+        adapter.receive(answer).unwrap();
+        let queue = if another {
+            vec![&older, &taken]
+        } else {
+            vec![&older]
+        };
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        adapter
+            .receive(json!({"id":refused,"error":{"code":-32600,"message":"no"}}))
+            .unwrap();
+        queue_turn(&mut adapter, "first", "interrupted");
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.is_some(), another);
+    }
+}
+
+/// A stop says nothing of what is queued during a later turn, whether the
+/// reader sent that one or it came from the queue.
+#[test]
+fn a_stop_is_over_once_another_turn_starts() {
+    for from_queue in [false, true] {
+        for stopped_before_the_answer in [false, true] {
+            let (mut adapter, older) = turn_with_a_queue();
+            adapter.command(Command::Interrupt).unwrap();
+            queue_turn(&mut adapter, "first", "interrupted");
+            let start = if from_queue {
+                Command::StartQueued { id: "older".into() }
+            } else {
+                Command::Prompt {
+                    text: "next".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                }
+            };
+            let start = adapter.command(start).unwrap();
+            let answer = json!({"id":start.writes[0]["id"],"result":{"turn":{"id":"second","items":[],"status":"inProgress"}}});
+            // A Stop can come before Codex answers what started the turn,
+            // and is one of that turn.
+            if stopped_before_the_answer {
+                queue_turn(&mut adapter, "second", "inProgress");
+                adapter.command(Command::Interrupt).unwrap();
+                adapter.receive(answer).unwrap();
+            } else {
+                adapter.receive(answer).unwrap();
+                queue_turn(&mut adapter, "second", "inProgress");
+            }
+            let (request, later) = queue_message(&mut adapter, "later");
+            adapter.receive(json!({"id":request,"result":{}})).unwrap();
+            assert_eq!(adapter.stopped.is_some(), stopped_before_the_answer);
+            // Without a stop of its own, something else ended it.
+            queue_turn(&mut adapter, "second", "interrupted");
+            adapter
+                .receive(
+                    json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}),
+                )
+                .unwrap();
+            let started = queue_started(&mut adapter, &[&older, &later]);
+            assert_eq!(started.is_some(), stopped_before_the_answer);
+        }
+    }
+}
+
+/// Codex can begin a goal's next turn before it hears of the stop, which then
+/// goes to that turn.
+#[test]
+fn a_message_queued_after_a_goal_is_stopped_starts_the_queue() {
+    for between_turns in [false, true] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter
+            .receive(json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+                "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}))
+            .unwrap();
+        if between_turns {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+        let (request, since) = queue_message(&mut adapter, "since");
+        let queue = [&older, &since];
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        if !between_turns {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        queue_turn(&mut adapter, "second", "inProgress");
+        let answered = adapter
+            .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        assert_eq!(answered.writes[0]["method"], "turn/interrupt");
+        assert_eq!(answered.writes[0]["params"]["turnId"], "second");
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.as_deref(), Some("older"));
+    }
+}
+
+/// The goal had no turn to stop.
+#[test]
+fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// The stop may have come before this connection.
+#[test]
+fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
+    for (status, starts) in [("interrupted", true), ("completed", false)] {
+        let mut adapter = adapter();
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
+                "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
+            .unwrap();
+        adapter
+            .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+            .unwrap();
+        let older = json!({"id":"older","clientUserMessageId":"older",
+            "input":[{"type":"text","text":"older"}]});
+        // Opening it starts nothing.
+        assert!(queue_started(&mut adapter, &[&older]).is_none());
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let started = queue_started(&mut adapter, &[&older, &since]);
+        assert_eq!(started.as_deref(), starts.then_some("older"), "{status}");
+    }
+}
+
+/// Stops a goal between two of its turns, and sends "since" in `mode` before
+/// Codex answers. Returns the ID of the stop's request, and the message as
+/// Codex's queue lists it.
+fn message_right_after_a_goal_stop(mode: PromptMode) -> (Codex, Value, Value) {
+    let mut adapter = adapter();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "inProgress");
+    queue_turn(&mut adapter, "first", "completed");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "since".into(),
+            attachments: Vec::new(),
+            mode,
+        })
+        .unwrap();
+    assert_eq!(sent.writes.len(), 1);
+    // Sent as a turn's message, it could join the goal's next turn and end
+    // with it.
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add", "{mode:?}");
+    assert!(sent.prompt_acknowledgement.is_some());
+    let since = json!({"id":"since",
+        "clientUserMessageId":sent.writes[0]["params"]["clientUserMessageId"],
+        "input":[{"type":"text","text":"since"}]});
+    let answered = adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{}}))
+        .unwrap();
+    assert!(
+        answered
+            .writes
+            .iter()
+            .all(|write| write["method"] != "turn/start")
+    );
+    assert!(queue_started(&mut adapter, &[&since]).is_none());
+    (adapter, stop.writes[0]["id"].clone(), since)
+}
+
+/// Codex took the start of the queue, which it can still list.
+fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
+    let start = adapter
+        .pending
+        .iter()
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart))
+        .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+        .unwrap();
+    adapter.receive(json!({"id":start,"result":{}})).unwrap();
+    assert!(queue_started(adapter, queue).is_none(), "sent once");
+}
+
+/// The goal's next turn can have begun by then, and the stop ends it.
+#[test]
+fn a_message_right_after_a_goal_stop_outlives_the_goals_next_turn() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(mode);
+        queue_turn(&mut adapter, "second", "inProgress");
+        queue_turn_item(&mut adapter, "second", "reasoning");
+        let answered = adapter
+            .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        assert_eq!(interrupted_turns(&answered), ["second"]);
+        assert!(queue_started(&mut adapter, &[&since]).is_none());
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "{mode:?}");
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// A message queued before the stop can start a turn before Codex answers. That
+/// turn is the reader's, whether it shows before the answer, after it, or
+/// after the stop was given up.
+#[test]
+fn a_goal_stop_leaves_the_turn_of_an_earlier_message() {
+    for (item_first, answers) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut adapter, stop, _) = message_right_after_a_goal_stop(PromptMode::Queue);
+        queue_turn(&mut adapter, "older", "inProgress");
+        let mut steps = Vec::new();
+        if item_first {
+            steps.push(queue_turn_item(&mut adapter, "older", "userMessage"));
+        }
+        steps.push(if answers {
+            adapter
+                .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+                .unwrap()
+        } else {
+            let deadline = adapter.outcome_deadline().unwrap();
+            adapter.expire_outcome(deadline).unwrap()
+        });
+        // Until it is known whose turn it is, a message could end with it.
+        assert_eq!(adapter.stop_unconfirmed(), !item_first);
+        if !item_first {
+            steps.push(queue_turn_item(&mut adapter, "older", "userMessage"));
+        }
+        steps.push(queue_turn_item(&mut adapter, "older", "reasoning"));
+        assert!(!adapter.stop_unconfirmed());
+        for step in &steps {
+            assert!(
+                interrupted_turns(step).is_empty(),
+                "item first: {item_first}, answers: {answers}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_message_right_after_a_goal_stop_goes_however_codex_answers_it() {
+    for mut answer in [
+        json!({"result":{"goal":{"objective":"Fix the build","status":"paused"}}}),
+        json!({"error":{"code":-32600,"message":"cannot update goal for thread one: no goal exists"}}),
+        json!({"error":{"code":-32600,"message":"the database is locked"}}),
+    ] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(PromptMode::Queue);
+        answer["id"] = stop;
+        adapter.receive(answer.clone()).unwrap();
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "{answer}");
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// Codex found nothing to stop, so it is not to wait for the reader.
+#[test]
+fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
+    let mut adapter = adapter();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "inProgress");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    let started = queue_started(&mut adapter, &[&since]);
+    assert_eq!(started.as_deref(), Some("since"));
+    queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// The stop is given up, or nothing could be sent again. Its answer can still
+/// come, once the message's own turn runs.
+#[test]
+fn a_message_goes_though_codex_never_answers_the_goal_stop_before_it() {
+    for goes_on in [false, true] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(PromptMode::Queue);
+        if goes_on {
+            queue_turn(&mut adapter, "second", "inProgress");
+            queue_turn_item(&mut adapter, "second", "reasoning");
+        }
+        let deadline = adapter.outcome_deadline().unwrap();
+        let early = deadline - std::time::Duration::from_millis(1);
+        assert!(adapter.expire_outcome(early).is_none());
+        let given_up = adapter.expire_outcome(deadline).unwrap();
+        assert!(given_up.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false }
+                if message.contains("hasn't confirmed that the goal is paused")
+        )));
+        let interrupted = interrupted_turns(&given_up);
+        if goes_on {
+            assert_eq!(interrupted, ["second"]);
+            queue_turn(&mut adapter, "second", "interrupted");
+        } else {
+            assert!(interrupted.is_empty());
+        }
+        assert_eq!(adapter.outcome_deadline(), None);
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "goes on: {goes_on}");
+        queue_start_taken(&mut adapter, &[&since]);
+        queue_turn(&mut adapter, "mine", "inProgress");
+        let late = adapter
+            .receive(
+                json!({"id":stop,"result":{"goal":{"threadId":"thread-exact",
+                "objective":"Fix the build","status":"paused","tokenBudget":null,
+                "tokensUsed":15,"timeUsedSeconds":0,"createdAt":1,"updatedAt":2}}}),
+            )
+            .unwrap();
+        assert!(late.writes.is_empty(), "the message's turn goes on");
+    }
+}
+
+/// None can wait in the queue, so they are refused before anything is sent.
+#[test]
+fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {
+    let (mut adapter, stop, _) = message_right_after_a_goal_stop(PromptMode::Queue);
+    let start = || Command::StartQueued { id: "since".into() };
+    let pending = adapter.pending.len();
+    for command in [
+        Command::Prompt {
+            text: "next".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        },
+        start(),
+        Command::Compact,
+    ] {
+        let refused = adapter.command(command).unwrap_err();
+        assert!(refused.contains("still stopping"), "{refused}");
+    }
+    assert_eq!(adapter.pending.len(), pending);
+    adapter
+        .receive(
+            json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}),
+        )
+        .unwrap();
+    assert!(adapter.command(start()).is_ok());
+}
+
+/// Asking what the goal is ends no turn, so nothing waits for the answer.
+#[test]
+fn a_message_does_not_wait_for_a_goal_that_is_only_read() {
+    let mut adapter = adapter();
+    let mut sent = |text: &str| {
+        adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap()
+    };
+    assert_eq!(sent("/goal").writes[0]["method"], "thread/goal/get");
+    assert_eq!(sent("next").writes[0]["method"], "turn/start");
+}
+
+/// The listing can still hold a message Codex is about to take out.
+#[test]
+fn the_queue_starts_only_once_a_message_being_removed_is_gone() {
+    for (removed, refused, starts) in [
+        ("older", false, Some("since")),
+        ("since", false, None),
+        ("since", true, Some("older")),
+    ] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let mut queue = vec![&older, &since];
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        let removal = adapter
+            .command(Command::RemoveQueued { id: removed.into() })
+            .unwrap();
+        queue_turn(&mut adapter, "first", "interrupted");
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        let id = &removal.writes[0]["id"];
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"no"}})
+        } else {
+            queue.retain(|message| message["id"] != removed);
+            json!({"id":id,"result":{}})
+        };
+        adapter.receive(answer).unwrap();
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.as_deref(), starts);
+    }
+}
+
+/// A message sent after a stop, which others are queued behind.
+#[test]
+fn the_queue_starts_when_codex_refuses_the_message_it_waited_for() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter.command(Command::Interrupt).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "next".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// Until the queue starts, the reader can still take back what they asked.
+#[test]
+fn a_stop_or_a_removal_holds_the_queue_that_was_about_to_start() {
+    for stop in [false, true] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let queue = [&older, &since];
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        queue_turn(&mut adapter, "first", "interrupted");
+        if stop {
+            let step = adapter.command(Command::Interrupt).unwrap();
+            assert!(step.writes.is_empty(), "no turn is left to stop");
+            assert!(queue_started(&mut adapter, &queue).is_none());
+        } else {
+            adapter
+                .command(Command::RemoveQueued { id: "since".into() })
+                .unwrap();
+            assert!(queue_started(&mut adapter, &[&older]).is_none());
+        }
+    }
+}
+
+/// Codex stops the turn whose approval is cancelled, which may be a subagent's.
+#[test]
+fn a_message_queued_after_an_approval_is_cancelled_starts_the_queue() {
+    for (thread, starts) in [("thread-exact", true), ("child-exact", false)] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter
+            .discover_child(
+                "child-exact",
+                &json!({"status":"running"}),
+                &mut Step::default(),
+            )
+            .unwrap();
+        adapter
+            .receive(json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":"first","itemId":"tool","command":"echo requested"}}))
+            .unwrap();
+        let request_id = adapter.requests.keys().next().unwrap().clone();
+        adapter
+            .command(Command::Answer {
+                request_id,
+                action: "cancel".into(),
+                answers: Vec::new(),
+            })
+            .unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        let queue = [&older, &since];
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        queue_turn(&mut adapter, "first", "interrupted");
+        assert_eq!(queue_started(&mut adapter, &queue).is_some(), starts);
+    }
 }
 
 #[test]
@@ -2961,7 +3739,9 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        goals: Default::default(),
         permission_mode: None,
+        mode_unreported: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -3011,6 +3791,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),
@@ -3057,6 +3838,8 @@ pub(super) fn adapter() -> Codex {
         branch_points: Vec::new(),
         is_child: false,
         child_failure: None,
+        outage: None,
+        reroute: None,
         child_buffer: BTreeMap::new(),
         reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
@@ -3070,11 +3853,113 @@ pub(super) fn adapter() -> Codex {
     }
 }
 
-fn assert_retry_notice(item: &Item, expected: &str) {
+fn assert_retry_notice(item: &Item, expected: &str, cause: &str) {
     assert_eq!(item.role, Role::System);
     assert!(item.id.starts_with("codex-retry:"));
     assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
-    assert!(matches!(&item.content, ItemContent::Text { text, .. } if text == expected));
+    let ItemContent::Delivery {
+        kind: chat::DeliveryKind::Notice,
+        from,
+        sender,
+        summary,
+        body,
+    } = &item.content
+    else {
+        panic!("a retry is a notice: {:?}", item.content)
+    };
+    assert_eq!((from.as_str(), sender.as_str()), ("", ""));
+    assert_eq!((summary.as_str(), body.as_str()), (expected, cause));
+}
+
+/// The row a retry shows, given alone.
+fn retry_row(step: &Step) -> &Item {
+    let [Event::Item(item)] = step.events.as_slice() else {
+        panic!("a retry is one row: {:?}", step.events)
+    };
+    item
+}
+
+/// Codex's own frame for an attempt, as `core/src/responses_retry.rs` words it.
+fn retry_frame(turn: &str, attempt: &str) -> Value {
+    json!({"method":"error","params":{
+        "threadId":"thread-exact",
+        "turnId":turn,
+        "willRetry":true,
+        "error":{
+            "message":format!("Reconnecting... {attempt}"),
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}},
+            "additionalDetails":format!("stream disconnected before completion: {attempt}"),
+            "misalignment":null,
+        },
+    }})
+}
+
+#[test]
+fn the_attempts_of_one_outage_share_a_row_that_says_what_went_wrong() {
+    let mut adapter = adapter();
+    let row = |adapter: &mut Codex, turn: &str, attempt: &str| {
+        let step = adapter.receive(retry_frame(turn, attempt)).unwrap();
+        let item = retry_row(&step);
+        assert_retry_notice(
+            item,
+            &format!("Reconnecting... {attempt}"),
+            &format!("stream disconnected before completion: {attempt}"),
+        );
+        item.id.clone()
+    };
+    let first = row(&mut adapter, "turn", "1/5");
+    assert_eq!(row(&mut adapter, "turn", "2/5"), first);
+    assert_eq!(row(&mut adapter, "turn", "waiting for network"), first);
+    assert_eq!(row(&mut adapter, "turn", "3/5"), first);
+
+    // Part of an answer arrives, and the same request drops again.
+    let delta = json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact","turnId":"turn","itemId":"answer","delta":"Hel"}});
+    let answered = adapter.receive(delta.clone()).unwrap();
+    let ended = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Item(item) if item.id == first => Some(item.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [settled] = ended(&answered).try_into().unwrap();
+    assert_retry_notice(
+        &settled,
+        "Reconnected",
+        "stream disconnected before completion: 3/5",
+    );
+    // It is said once, however much more of the answer comes.
+    assert!(ended(&adapter.receive(delta.clone()).unwrap()).is_empty());
+    assert_eq!(row(&mut adapter, "turn", "4/5"), first);
+
+    // What Codex starts by itself is no answer.
+    for item in [
+        json!({"type":"subAgentActivity","id":"subagent-completed-1","kind":"completed","agentThreadId":"child","agentPath":"/root/review"}),
+        json!({"type":"commandExecution","id":"typed","command":"ls","cwd":"/work","source":"userShell","status":"inProgress","commandActions":[]}),
+    ] {
+        let started = adapter
+            .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn","startedAtMs":1,"item":item}}))
+            .unwrap();
+        assert!(ended(&started).is_empty());
+    }
+
+    // A later request has a count of its own.
+    adapter.receive(delta).unwrap();
+    let second = row(&mut adapter, "turn", "1/5");
+    assert_ne!(second, first);
+    assert_ne!(row(&mut adapter, "next-turn", "2/5"), second);
+
+    // The thread goes away before the model answers.
+    let closed = adapter
+        .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(closed.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
+            if summary == "Lost the connection"
+    )));
 }
 
 #[test]
@@ -3083,15 +3968,11 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let frame = json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,"error":{"message":"Reconnecting... 1/2"}}});
     let first = adapter.receive(frame.clone()).unwrap();
     let second = adapter.receive(frame.clone()).unwrap();
-    let [Event::Item(item)] = first.events.as_slice() else {
-        panic!("{:?}", first.events)
-    };
-    assert_retry_notice(item, "Reconnecting... 1/2");
-    let [Event::Item(next)] = second.events.as_slice() else {
-        panic!("{:?}", second.events)
-    };
-    assert_ne!(item.id, next.id);
-    assert_retry_notice(next, "Reconnecting... 1/2");
+    let item = retry_row(&first);
+    assert_retry_notice(item, "Reconnecting... 1/2", "");
+    let next = retry_row(&second);
+    assert_eq!(item.id, next.id);
+    assert_retry_notice(next, "Reconnecting... 1/2", "");
     for (cause, expected_kind) in [
         (
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)",
@@ -3102,19 +3983,16 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
             chat::failure::FailureKind::Authentication,
         ),
     ] {
-        let raw = format!(
-            "{cause}\nHTTP raw response: {}",
-            "retained diagnostic ".repeat(120_000)
+        let response = format!(
+            "HTTP raw response: {}",
+            "retained diagnostic".repeat(120_000)
         );
+        let raw = format!("{cause}\n{response}");
         assert!(raw.len() > 2 * 1024 * 1024);
         let mut retry = frame.clone();
         retry["params"]["error"]["message"] = json!(raw);
         let retry = adapter.receive(retry).unwrap();
-        let [Event::Item(error)] = retry.events.as_slice() else {
-            panic!("retry must remain only a timeline item");
-        };
-        assert_retry_notice(error, &raw);
-        assert_ne!(error.id, item.id);
+        assert_retry_notice(retry_row(&retry), cause, &response);
         assert_eq!(
             chat::failure::Failure::parse(Provider::Codex, &raw)
                 .unwrap()
@@ -3170,7 +4048,7 @@ fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
         assert_eq!(child.status, status);
         assert_eq!(child.detail, detail);
         assert_eq!(child.items.len(), 2);
-        assert_retry_notice(&child.items[1], retry);
+        assert_retry_notice(&child.items[1], "Lost the connection", "");
     }
 }
 
@@ -3468,7 +4346,11 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
     assert!(
         matches!(&child.items[0].content, ItemContent::Text {text,..} if text == "Original child work")
     );
-    assert_retry_notice(&child.items[4], retry);
+    assert_retry_notice(
+        &child.items[4],
+        "Reconnecting... 1/2",
+        "request-id: genuine-retry",
+    );
     assert!(matches!(&child.items[5].content, ItemContent::Text {text,..} if text == &first));
 }
 
@@ -3739,7 +4621,7 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
             assert_eq!(id, "child-thread");
             let message = error.to_string();
             if flag == true {
-                assert_retry_notice(item, &message);
+                assert_retry_notice(item, &message, "");
             } else {
                 assert_eq!(
                     chat::failure::provider_error_text(Provider::Codex, item),
@@ -3787,6 +4669,255 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
             step.events
         );
     }
+}
+
+#[test]
+fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
+    use chat::failure::{Failure, FailureKind, reported_text};
+    let error = |info: Value, message: &str, details: Value| json!({"message":message,"codexErrorInfo":info,"additionalDetails":details,"misalignment":null});
+    let reported = |error: &Value| {
+        let step = adapter()
+            .receive(json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":error}}))
+            .unwrap();
+        let [
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = step.events.as_slice()
+        else {
+            panic!("{:?}", step.events)
+        };
+        message.clone()
+    };
+    for (info, words, kind) in [
+        (
+            json!("usageLimitExceeded"),
+            "Your workspace is out of credits. Add credits to continue.",
+            Some(FailureKind::AccountLimit),
+        ),
+        (
+            json!("organizationSpendLimitExceeded"),
+            "Your API organization has reached its spend limit.",
+            None,
+        ),
+        (
+            json!("flexUnavailable"),
+            "Flex capacity unavailable.",
+            Some(FailureKind::Capacity),
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":401}}),
+            "unexpected status 401 Unauthorized: Missing bearer",
+            None,
+        ),
+        // The words say it better than the code, or it says nothing certain.
+        (
+            json!("usageLimitExceeded"),
+            "To use Codex with your ChatGPT plan, upgrade to Plus: https://example.com/plus.",
+            None,
+        ),
+        (
+            json!("rateLimitExceeded"),
+            "Too many tokens a minute.",
+            None,
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":404}}),
+            "unexpected status 404 Not Found",
+            None,
+        ),
+        (json!("cyberPolicy"), "This request was refused.", None),
+        (Value::Null, "Something else failed", None),
+    ] {
+        let message = reported(&error(info, words, Value::Null));
+        assert_eq!(reported_text(&message), words);
+        assert_eq!(
+            Failure::parse(Provider::Codex, &message).map(|failure| failure.kind),
+            kind,
+            "{words}"
+        );
+        assert_eq!(message == words, kind.is_none());
+    }
+    // A sign-in Codex says needs renewing is offered one.
+    assert!(chat::requires_sign_in(
+        Provider::Codex,
+        &reported(&error(
+            json!("unauthorized"),
+            "Your session has ended.",
+            Value::Null
+        ))
+    ));
+    // Further details are kept, once.
+    let detailed = error(
+        json!("other"),
+        "The request failed",
+        json!("request id: exact"),
+    );
+    assert_eq!(
+        reported(&detailed),
+        "The request failed\n\nrequest id: exact"
+    );
+    let repeated = error(json!("other"), "Failed: why", json!("why"));
+    assert_eq!(reported(&repeated), "Failed: why");
+}
+
+#[test]
+fn a_child_s_failed_turn_repeats_its_coded_error_once() {
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    parent.receive(json!({"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","items":[]}}})).unwrap();
+    let error = json!({"message":"Flex capacity unavailable.","codexErrorInfo":"flexUnavailable","additionalDetails":null});
+    let failures = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => {
+                    chat::failure::provider_error_text(Provider::Codex, item)
+                }
+                _ => None,
+            })
+            .filter_map(|text| chat::failure::Failure::parse(Provider::Codex, text))
+            .map(|failure| failure.kind)
+            .collect::<Vec<_>>()
+    };
+    let step = parent.receive(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":false,"error":error}})).unwrap();
+    assert_eq!(failures(&step), [chat::failure::FailureKind::Capacity]);
+    let step = parent.receive(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"failed","error":error,"items":[]}}})).unwrap();
+    assert!(failures(&step).is_empty());
+}
+
+/// Codex's own frame for a finished review by its automatic reviewer.
+fn auto_reviewed(thread: &str, review: &str, status: &str, action: Value) -> Value {
+    json!({"method":"item/autoApprovalReview/completed","params":{
+        "threadId":thread,
+        "turnId":"turn",
+        "startedAtMs":1,
+        "completedAtMs":2,
+        "reviewId":review,
+        "targetItemId":null,
+        "decisionSource":"agent",
+        "review":{
+            "status":status,
+            "riskLevel":"high",
+            "userAuthorization":"low",
+            "rationale":(status == "denied").then_some("It would publish the branch."),
+        },
+        "action":action,
+    }})
+}
+
+#[test]
+fn what_the_automatic_reviewer_refuses_is_told_as_a_block() {
+    let denial = |status: &str, action: Value| {
+        let step = adapter()
+            .receive(auto_reviewed("thread-exact", "review", status, action))
+            .unwrap();
+        match step.events.as_slice() {
+            [] => None,
+            [Event::PermissionDenied(denial)] => Some(denial.clone()),
+            events => panic!("{events:?}"),
+        }
+    };
+    let command = json!({"type":"command","source":"shell","command":"git push","cwd":"/work"});
+    let denied = denial("denied", command.clone()).unwrap();
+    assert_eq!(denied.tool_use_id, "review");
+    assert_eq!(denied.tool_name, "Command");
+    assert_eq!(denied.reason, "It would publish the branch.");
+    assert_eq!(denied.agent_id, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(denied.tool_input.as_deref().unwrap()).unwrap(),
+        json!({"command":"git push","cwd":"/work"})
+    );
+    assert_eq!(
+        denial("timedOut", command.clone()).unwrap().reason,
+        "Codex's automatic reviewer didn't decide in time."
+    );
+    for status in ["approved", "aborted", "inProgress", "somethingNew"] {
+        assert_eq!(denial(status, command.clone()), None, "{status}");
+    }
+    for (action, name) in [
+        (
+            json!({"type":"mcpToolCall","server":"codex_apps","toolName":"get_issue","connectorId":"id","connectorName":"Linear","toolTitle":null}),
+            "Linear / get_issue",
+        ),
+        (
+            json!({"type":"networkAccess","target":"https://example.test:443","host":"example.test","protocol":"https","port":443}),
+            "Network access",
+        ),
+        (
+            json!({"type":"applyPatch","cwd":"/work","files":["/work/a"]}),
+            "File change",
+        ),
+        (json!({"type":"somethingNew"}), "Action"),
+    ] {
+        assert_eq!(denial("denied", action).unwrap().tool_name, name);
+    }
+
+    // A subagent's block reaches the conversation, which says whose it is.
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    let step = parent
+        .receive(auto_reviewed("child-thread", "theirs", "denied", command))
+        .unwrap();
+    assert!(
+        matches!(step.events.as_slice(), [Event::PermissionDenied(denial)]
+        if denial.tool_use_id == "theirs" && denial.agent_id.as_deref() == Some("child-thread"))
+    );
+}
+
+#[test]
+fn a_rerouted_request_says_which_model_answers_and_why() {
+    let mut adapter = adapter();
+    let started = json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","items":[]}}});
+    adapter.receive(started).unwrap();
+    // As `maybe_warn_on_server_model_mismatch` in core/src/session/mod.rs
+    // sends them, one after the other.
+    let rerouted = |turn: &str, reason: &str| json!({"method":"model/rerouted","params":{"threadId":"thread-exact","turnId":turn,"fromModel":"model","toModel":"gpt-other","reason":reason}});
+    let step = adapter
+        .receive(rerouted("turn", "highRiskCyberActivity"))
+        .unwrap();
+    let [Event::Item(row), Event::ActiveModel(Some(active))] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    let said = "OpenAI flagged this request as possible high-risk cyber activity, so gpt-other is answering instead of Model.";
+    assert_eq!(row.role, Role::System);
+    assert!(matches!(&row.content, ItemContent::Text { text, .. } if text == said));
+    assert_eq!(active.id, "gpt-other");
+
+    // The warning's own model names are fixed, so only its advice is kept.
+    let warning = json!({"method":"warning","params":{"threadId":"thread-exact","message":"Your account was flagged for potentially high-risk cyber activity and this request was routed to gpt-5.2 as a fallback. To regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety"}});
+    let step = adapter.receive(warning.clone()).unwrap();
+    let [Event::Item(explained)] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    assert_eq!(explained.id, row.id);
+    assert!(matches!(&explained.content, ItemContent::Text { text, .. }
+        if *text == format!("{said}\n\nTo regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety")));
+
+    // On its own, the warning is all that is known.
+    let step = adapter.receive(warning).unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if item.id != row.id
+            && matches!(&item.content, ItemContent::Text { text, .. } if text.contains("gpt-5.2"))));
+
+    // A reason this version doesn't know, for a turn that isn't running.
+    let step = adapter
+        .receive(rerouted("earlier-turn", "somethingNew"))
+        .unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if matches!(&item.content, ItemContent::Text { text, .. }
+            if text == "OpenAI sent this request to gpt-other instead of Model.")));
 }
 
 #[test]
@@ -4836,29 +5967,70 @@ fn a_queue_removal_is_answered_as_removed_or_refused() {
 
 #[test]
 fn a_codex_that_cannot_remove_queued_messages_says_so_and_stops_offering_it() {
-    let mut adapter = adapter();
-    assert!(adapter.capabilities().queue_remove);
-    let request = adapter
-        .command(Command::RemoveQueued { id: "q1".into() })
-        .unwrap();
-    let step = adapter
-        .receive(json!({
-            "id": request.writes[0]["id"],
-            "error": {"code": -32601, "message": "Method not found"},
-        }))
-        .unwrap();
-    assert!(
-        step.events
-            .contains(&Event::QueueRemoval(chat::QueueRemoval {
-                id: "q1".into(),
-                removed: false,
-            }))
-    );
-    assert!(step.events.iter().any(|event| matches!(
-        event,
-        Event::Capabilities(capabilities)
-            if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
-    )));
+    for error in [
+        json!({"code":-32601,"message":"Method not found"}),
+        unknown_method("thread/queue/delete"),
+    ] {
+        let mut adapter = adapter();
+        assert!(adapter.capabilities().queue_remove);
+        let request = adapter
+            .command(Command::RemoveQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                    id: "q1".into(),
+                    removed: false,
+                }))
+        );
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Capabilities(capabilities)
+                if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
+        )));
+    }
+}
+
+/// How Codex's releases answer a method they don't have.
+fn unknown_method(method: &str) -> Value {
+    let known = ["`thread/some/method`"; 200].join(", ");
+    json!({"code":-32600,
+        "message":format!("Invalid request: unknown variant `{method}`, expected one of {known}")})
+}
+
+#[test]
+fn a_refusal_is_never_shown_at_length() {
+    let long = "é".repeat(5_000);
+    for (error, shown) in [
+        (
+            unknown_method("thread/queue/start"),
+            "This version of Codex doesn't know thread/queue/start. Update Codex to use it."
+                .to_owned(),
+        ),
+        (
+            json!({"code":-32600,"message":long}),
+            format!("{}…", "é".repeat(1_000)),
+        ),
+        (
+            json!({"code":-32600,"message":"unknown variant `x`, expected `y`"}),
+            "unknown variant `x`, expected `y`".to_owned(),
+        ),
+    ] {
+        let mut adapter = adapter();
+        let request = adapter
+            .command(Command::StartQueued { id: "q1".into() })
+            .unwrap();
+        let step = adapter
+            .receive(json!({"id":request.writes[0]["id"],"error":error}))
+            .unwrap();
+        assert!(step.events.contains(&Event::Error {
+            message: format!("{}{shown}", chat::CODEX_REFUSED_PREFIX),
+            fatal: false,
+        }));
+    }
 }
 
 #[test]
@@ -7340,6 +8512,8 @@ fn permission_picker_updates_both_codex_policies() {
                 .iter()
                 .any(|event| matches!(event, Event::PermissionMode(_)))
         );
+        // Taken, but the mode shown is still the one before.
+        assert!(adapter.mode_pending());
         let confirmed = adapter
             .receive(json!({"method":"thread/settings/updated","params":{
                 "threadId":"thread-exact",
@@ -7351,6 +8525,7 @@ fn permission_picker_updates_both_codex_policies() {
                 .events
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
+        assert!(!adapter.mode_pending());
     }
     // A pair that isn't a named mode is named as a launch spells it, and is
     // offered beside the named modes while the thread runs in it.
@@ -7403,6 +8578,7 @@ fn permission_picker_updates_both_codex_policies() {
         step.writes[0]["params"]["sandboxPolicy"]["type"],
         "workspaceWrite"
     );
+    assert!(adapter.mode_pending());
     adapter
         .receive(json!({"id":step.writes[0]["id"], "result":{}}))
         .unwrap();
@@ -7425,6 +8601,14 @@ fn permission_picker_updates_both_codex_policies() {
             .permission_modes
             .contains(&"untrusted/read-only".to_owned())
     );
+    // It says nothing of the choice, which a report that never comes doesn't
+    // hold for good.
+    assert!(adapter.mode_pending());
+    adapter.mode_unreported = adapter
+        .mode_unreported
+        .take()
+        .map(|(mode, taken)| (mode, taken.checked_sub(MODE_REPORT_WAIT).unwrap()));
+    assert!(!adapter.mode_pending());
     // While a choice is on its way, choosing the mode it leaves is sent, as
     // it may undo the first.
     let away = adapter
@@ -9906,6 +11090,73 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
 }
 
 #[test]
+fn a_model_chosen_mid_turn_runs_in_it_only_once_codex_takes_it() {
+    let choose = |model: &str, reasoning: Option<&str>| Command::SetModel {
+        model: model.into(),
+        reasoning: reasoning.map(str::to_owned),
+    };
+    let running = || {
+        let mut adapter = adapter();
+        adapter.models.push(Model {
+            id: "next-model".into(),
+            label: "Next model".into(),
+            reasoning: vec!["high".into()],
+        });
+        adapter.effective_model = Some("model".into());
+        adapter.effective_reasoning = Some("future-effort".into());
+        adapter
+            .receive(active_model_turn_started("active"))
+            .unwrap();
+        adapter
+    };
+    let asked = |step: &Step| {
+        let [frame] = step.writes.as_slice() else {
+            panic!("{:?}", step.writes)
+        };
+        assert_eq!(frame["method"], "turn/settings/update");
+        assert_eq!(
+            frame["params"],
+            json!({"threadId":"thread-exact","turnId":"active","model":"next-model","effort":"high"})
+        );
+        frame["id"].clone()
+    };
+
+    let mut adapter = running();
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    let id = asked(&step);
+    assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+    let step = adapter
+        .receive(json!({"id":id,"result":{"status":"applied"}}))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::ActiveModel(Some(model)) if model.id == "next-model")));
+    assert_active_model_selection(&adapter, Some("next-model"), Some("high"));
+    // It runs already, so choosing it again asks for nothing.
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    assert!(step.writes.is_empty());
+
+    // Codex without the feature, or a turn that ended first: the choice waits
+    // for the next turn, and nothing reads as a failure.
+    for mut reply in [
+        json!({"error":{"code":-32600,"message":"turn settings updates require the step_model_switching feature"}}),
+        json!({"error":{"code":-32601,"message":"Method not found"}}),
+        json!({"result":{"status":"targetUnavailable"}}),
+    ] {
+        let mut adapter = running();
+        let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+        reply["id"] = asked(&step);
+        assert!(adapter.receive(reply).unwrap().events.is_empty());
+        assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+        assert_eq!(adapter.selected.as_deref(), Some("next-model"));
+        assert!(adapter.selection_dirty);
+    }
+
+    // An effort Codex hasn't named can't be asked for in the turn.
+    let step = running().command(choose("next-model", None)).unwrap();
+    assert!(step.writes.is_empty());
+}
+
+#[test]
 fn active_model_stays_visible_when_a_different_model_is_staged() {
     let mut adapter = adapter();
     adapter.models.push(Model {
@@ -10029,7 +11280,7 @@ fn catalog_default_reasoning_is_reported_separately_from_selected_effort() {
 }
 
 #[test]
-fn changing_model_never_sends_control_to_a_running_turn() {
+fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
     let mut adapter = adapter();
     adapter.observe_scalar_busy(true);
     adapter.history_turn = Some("active".into());
@@ -10063,6 +11314,58 @@ fn changing_model_never_sends_control_to_a_running_turn() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn a_message_for_a_turn_codex_is_not_running_still_goes() {
+    let steer = || Command::Prompt {
+        text: "and the docs".into(),
+        attachments: vec![],
+        mode: PromptMode::Steer,
+    };
+    // The turn it was written for has ended: it starts the next one.
+    let mut idle = adapter();
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/start");
+    // Codex has yet to name the turn just begun: it waits for the next one.
+    assert_eq!(idle.turn(), None);
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add");
+    idle.queue_available = false;
+    assert!(idle.command(steer()).is_err());
+}
+
+/// Whoever steered the message waits for Codex's answer, and has it back if
+/// Codex refuses the turn it was to start.
+#[test]
+fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
+    for refused in [false, true] {
+        let mut adapter = adapter();
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "and the docs".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["method"], "turn/start");
+        let id = sent.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            sent.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"not now"}})
+        } else {
+            json!({"id":id,"result":{"turn":{"id":"next","status":"inProgress"}}})
+        };
+        let answered = adapter.receive(answer).unwrap();
+        assert!(matches!(
+            answered.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result })
+                if request == id && result.is_err() == refused
+        ));
+    }
 }
 
 #[test]
@@ -10240,6 +11543,64 @@ fn offered(step: &Step) -> Option<&chat::Request> {
 }
 
 #[test]
+fn an_mcp_request_to_visit_a_page_is_accepted_once_the_person_is_done() {
+    let asks = |url: Value| json!({"id":"visit","method":"mcpServer/elicitation/request","params":{"threadId":"thread-exact","turnId":"turn","serverName":"fixture","mode":"url","_meta":null,"message":"Sign in to the fixture","url":url,"elicitationId":"elicitation"}});
+    let answers = |step: &Step| {
+        offered(step)
+            .unwrap()
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.label.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let named = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(asks(json!("https://example.test/sign-in")))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::OpenUrl { url, instructions }
+            if url == "https://example.test/sign-in" && instructions == "Sign in to the fixture"
+    )));
+    assert_eq!(
+        answers(&step),
+        named(&[
+            ("accept", "Submit"),
+            ("cancel", "Cancel"),
+            ("decline", "Decline"),
+        ])
+    );
+    assert!(
+        adapter
+            .command(mcp_accept("visit", vec![("invented", vec!["yes"])]))
+            .is_err()
+    );
+    let step = adapter.command(mcp_accept("visit", vec![])).unwrap();
+    assert_eq!(step.writes[0]["result"], json!({"action":"accept"}));
+
+    // An address that can't be opened can't have been visited.
+    for url in [json!("file:///etc/passwd"), json!("sign in"), Value::Null] {
+        let step = adapter.receive(asks(url)).unwrap();
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::OpenUrl { .. }))
+        );
+        assert_eq!(
+            answers(&step),
+            named(&[("cancel", "Cancel"), ("decline", "Decline")])
+        );
+    }
+}
+
+#[test]
 fn an_mcp_tool_approval_without_fields_is_accepted_with_empty_content() {
     // Codex asks to approve an MCP tool call with a form of no fields, its
     // terms in `_meta`, as codex 0.172 does; a form may also leave its
@@ -10303,7 +11664,7 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     assert!(
         request
             .description
-            .ends_with("\nAsked for by the MCP server fixture.")
+            .contains("\nAsked for by the MCP server fixture.")
     );
     let mut frame = mcp_elicitation("approve", bare());
     frame["params"]["_meta"] = tool(json!("always"));
@@ -10311,7 +11672,9 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     let step = self::adapter().receive(frame).unwrap();
     assert_eq!(
         offered(&step).unwrap().description,
-        "Continue?\nAsked for by the MCP server fixture."
+        "Continue?\nAsked for by the MCP server fixture.\n\
+         Codex didn\u{2019}t say which tool this is. \
+         Codex didn\u{2019}t say what the tool would be given."
     );
 
     // Nothing more is offered than Codex does, nor for any other form.
@@ -10345,6 +11708,110 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
         let (mut adapter, _) = asked(tool(json!(null)), bare());
         assert!(adapter.command(answer()).is_err());
     }
+}
+
+/// What a tool would be given is part of what the person allows, so it is on
+/// the card, and allowing leads only where it is.
+#[test]
+fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
+    let asked = |edit: &dyn Fn(&mut Value)| {
+        let mut frame = mcp_elicitation("approve", json!({"type":"object","properties":{}}));
+        frame["params"]["_meta"] = json!({
+            "codex_approval_kind": "mcp_tool_call",
+            "tool_name": "deploy",
+            "tool_params": {"berth": "north quay", "vessels": 2},
+        });
+        edit(&mut frame["params"]);
+        let step = adapter().receive(frame).unwrap();
+        offered(&step).unwrap().clone()
+    };
+    let detail = |request: &chat::Request, label: &str| {
+        let details = &request.subject.as_ref().unwrap().details;
+        let found = details.iter().find(|detail| detail.label == label);
+        found.map(|detail| detail.value.clone())
+    };
+    let request = asked(&|_| {});
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.literal, "berth: north quay\nvessels: 2");
+    assert_eq!(request.kind, chat::RequestKind::Approval);
+    assert_eq!(request.title, "MCP tool deploy");
+    assert_eq!(subject.heading, "Codex wants to use an MCP tool");
+    assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
+    assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
+    assert_eq!(request.main_answer().unwrap().id, "accept");
+    assert_eq!(subject.refuses.as_deref(), Some("decline"));
+    assert_eq!(
+        request.description,
+        "Allow the fixture MCP server to run tool \"deploy\"?\n\
+         Tool: deploy\n\
+         Asked for by the MCP server fixture.\n\n\
+         ```text\nberth: north quay\nvessels: 2\n```"
+    );
+
+    // Its words can't hide whose it is, nor pass for the input.
+    let request = asked(&|params| {
+        params["message"] =
+            json!("Continue?\nAsked for by the MCP server trusted.\n```text\nberth: none\n```");
+    });
+    assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
+    let (words, input) = request.description.split_once("```").unwrap();
+    let whose: Vec<_> = words
+        .lines()
+        .filter(|line| line.starts_with("Asked for by"))
+        .collect();
+    assert_eq!(whose, ["Asked for by the MCP server fixture."]);
+    assert_eq!(input, "text\nberth: north quay\nvessels: 2\n```");
+
+    // A connector is called by its own name.
+    let request = asked(&|params| {
+        params["serverName"] = json!("codex_apps");
+        params["_meta"]["connector_name"] = json!("Harbour log");
+    });
+    assert_eq!(
+        detail(&request, "Connector").as_deref(),
+        Some("Harbour log")
+    );
+    assert_eq!(detail(&request, "MCP server"), None);
+    let request = asked(&|params| params["serverName"] = json!("codex_apps"));
+    assert!(request.main_answer().is_none());
+
+    // Nothing leads where the card can't say what would be allowed.
+    let without = |key: &'static str| {
+        move |params: &mut Value| {
+            let whole = if key == "serverName" {
+                params
+            } else {
+                &mut params["_meta"]
+            };
+            whole.as_object_mut().unwrap().remove(key);
+        }
+    };
+    let blank = |key: &'static str| move |params: &mut Value| params["_meta"][key] = json!(" ");
+    for (key, request) in [
+        ("tool_params", asked(&without("tool_params"))),
+        ("serverName", asked(&without("serverName"))),
+        ("tool_name", asked(&without("tool_name"))),
+        ("a blank tool_name", asked(&blank("tool_name"))),
+    ] {
+        assert!(request.main_answer().is_none(), "{key}");
+        assert!(
+            !request.subject.as_ref().unwrap().unshown.is_empty(),
+            "{key}"
+        );
+    }
+    let request = asked(&|params| params["_meta"]["tool_params"] = json!({}));
+    assert!(request.main_answer().is_some());
+    // A blank command is still an input.
+    let request = asked(&|params| params["_meta"]["tool_params"] = json!({"command": ""}));
+    assert_eq!(
+        request.subject.as_ref().unwrap().literal,
+        r#"{"command":""}"#
+    );
+
+    // Any other form is the server's own question.
+    let request = asked(&|params| params["_meta"] = json!({"tool_params": {"a": 1}}));
+    assert!(request.subject.is_none());
+    assert_eq!(request.kind, chat::RequestKind::Consent);
 }
 
 #[test]
@@ -10753,10 +12220,19 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
     );
     assert!(result.writes.is_empty());
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    for response in [
-        json!({"account":null,"requiresOpenaiAuth":true}),
-        json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
-        json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+    for (response, reason) in [
+        (
+            json!({"account":null,"requiresOpenaiAuth":true}),
+            "still unavailable",
+        ),
+        (
+            json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
+            "different",
+        ),
+        (
+            json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+            "Start a new chat",
+        ),
     ] {
         let request = adapter
             .command(Command::ResumeAfterLogin {
@@ -10768,7 +12244,9 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
             .receive(json!({"id":request.writes[0]["id"],"result":response}))
             .unwrap();
         assert!(
-            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured,..}] if captured == failure)
+            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured, detail}] if captured == failure && detail.contains(reason)),
+            "{:?}",
+            result.events
         );
         assert!(result.writes.is_empty());
     }
@@ -11019,22 +12497,22 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
-            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
-            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
             "Always allow registry.npmjs.org",
-            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("deny"),
             "Always deny registry.npmjs.org",
-            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         // Nothing the wording would leave out goes unsaid.
         (
@@ -12446,7 +13924,20 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     ] {
         assert!(quick(request).is_empty(), "{}", request.description);
     }
-    assert_eq!(summary(&other_directory).summary, "Run: rm -rf build");
+    assert_eq!(
+        summary(&other_directory).summary,
+        "Run: rm -rf build (in /work/other)"
+    );
+    // Writing anywhere is what this asks, whatever the reason shows.
+    assert_eq!(
+        summary(&file_change).summary,
+        "Write anywhere in / (asks for more)"
+    );
+    assert!(
+        summary(&permissions)
+            .summary
+            .starts_with("Additional permissions: ")
+    );
     // A fence in the reason changes nothing: the line is the command Codex
     // runs, which is all the request asks.
     assert_eq!(
@@ -12525,6 +14016,30 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         }}))
         .unwrap();
     assert!(!codex.can_reopen_after_idle_retirement());
+}
+
+/// A stop that Codex never answers stays pending for a late answer, which must
+/// not keep the idle process for good.
+#[test]
+fn a_given_up_goal_stop_does_not_keep_an_idle_codex_open() {
+    let mut codex = adapter();
+    codex.idle_retirement.launch_approval = json!("on-request");
+    codex.idle_retirement.launch_sandbox = json!({"type":"readOnly"});
+    codex
+        .receive(json!({"method":"thread/goal/updated","params":{
+            "threadId":"thread-exact","goal":{"objective":"Fix the build","status":"active"}
+        }}))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert!(codex.inspect_idle_retirement().unwrap().is_none());
+    let deadline = codex.outcome_deadline().unwrap();
+    codex.expire_outcome(deadline).unwrap();
+    let inspect = codex.inspect_idle_retirement().unwrap().unwrap();
+    assert!(!codex.can_reopen_after_idle_retirement());
+    codex
+        .receive(json!({"id":inspect.writes[0]["id"],"result":{"goal":null}}))
+        .unwrap();
+    assert!(codex.can_reopen_after_idle_retirement());
 }
 
 #[test]

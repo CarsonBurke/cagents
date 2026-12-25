@@ -715,6 +715,19 @@ fn catalog_and_usage_compare_their_own_times_to_the_codex_login_change() {
     }
 }
 
+/// Codex on an API key names no one and has no usage to report, and works.
+#[test]
+fn a_login_without_usage_to_report_keeps_its_place() {
+    for (identity, present) in [(Some(Identity::default()), true), (None, false)] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+        owner.discover(true, Some(true), false);
+        let due = request(&mut owner, Trigger::Manual, NOW);
+        let no_usage = UsageSnapshot::state(UsageStatus::Unavailable, "", NOW + 1);
+        applied(&mut owner, answer(due, no_usage, identity), NOW + 1);
+        assert_eq!(owner.present(), present);
+    }
+}
+
 #[test]
 fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Antigravity));

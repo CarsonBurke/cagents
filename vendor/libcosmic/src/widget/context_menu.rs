@@ -140,6 +140,29 @@ impl<Message: Clone + 'static> ContextMenu<'_, Message> {
         })
     }
 
+    /// The message choosing row `index` of the `depth`th open menu sends,
+    /// for assistive technologies, which ask by item rather than by position.
+    /// `None` for one that sends nothing, such as a disabled item or a folder.
+    pub fn activation(&self, tree: &Tree, depth: usize, index: usize) -> Option<Message> {
+        let state = tree.state.downcast_ref::<LocalState>();
+        state.menu_bar_state.inner.with_data(|state| {
+            if !state.open || depth >= state.menu_states.len() {
+                return None;
+            }
+            let (root, opened) = state.active_root.get(..=depth)?.split_first()?;
+            let rows = opened.iter().try_fold(
+                &self.context_menu.as_ref()?.get(*root)?.children,
+                |rows, index| Some(&rows.get(*index)?.children),
+            )?;
+            Some(
+                rows.get(index)?
+                    .keyboard_action
+                    .as_ref()?
+                    .with_data(Clone::clone),
+            )
+        })
+    }
+
     #[cfg(wayland_platform)]
     #[allow(clippy::too_many_lines)]
     fn create_popup(

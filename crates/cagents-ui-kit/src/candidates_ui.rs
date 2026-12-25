@@ -347,6 +347,8 @@ pub enum Action {
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
+    /// As [`Self::ToggleCurrent`], for the row Tab took the keyboard to.
+    ToggleRow(CardRef),
     /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
     Click(CardRef),
     /// A row's own mark was pressed: adds the row to the selection or takes
@@ -707,10 +709,6 @@ impl State {
                     })
                     .any(is)
             })
-    }
-
-    pub fn pull_request_filter(&self) -> PullRequestFilter {
-        self.filter.pull_requests
     }
 
     /// Whether Git reads run on this computer, where the candidates are.
@@ -1248,11 +1246,6 @@ impl State {
         self.page.as_ref().and_then(Page::due_at)
     }
 
-    /// Whether a read of what was filed is in flight.
-    pub fn reading(&self) -> bool {
-        self.list.reading()
-    }
-
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.note_scroll();
@@ -1402,6 +1395,10 @@ impl State {
                 Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
+            Action::ToggleRow(card) => {
+                self.cursor = Some(Cursor::Card(card));
+                self.update(Action::ToggleCurrent)
+            }
             Action::Click(card) => {
                 if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
                     self.check(card)
@@ -1693,7 +1690,7 @@ impl State {
     ) -> Option<Effect> {
         let trouble = match &result {
             Err(error) => Some((
-                "Your feedback couldn’t be sent. Open the candidate to try again.",
+                "Your feedback may not have arrived. Open the candidate to see whether it did.",
                 design::failure_cause(error).to_owned(),
             )),
             Ok(receipt) => match &receipt.delivery {
@@ -2294,7 +2291,13 @@ impl State {
     /// feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
-        let Event::KeyPressed { key, modifiers, .. } = event else {
+        let Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = event
+        else {
             return None;
         };
         if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
@@ -2341,7 +2344,8 @@ impl State {
             });
         }
         match key {
-            Key::Character(" ") => Some(Action::ToggleCurrent),
+            // Held, it selects once rather than flicker.
+            Key::Character(" ") if !repeat => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             Key::Character(c) if c.eq_ignore_ascii_case(CHAT_KEY) => match self.current() {
                 Some((_, Line::Row(row))) => {
@@ -2493,6 +2497,15 @@ pub(crate) fn files(count: u64) -> String {
 impl State {
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
+    }
+
+    pub fn pull_request_filter(&self) -> PullRequestFilter {
+        self.filter.pull_requests
+    }
+
+    /// Whether a read of what was filed is in flight.
+    pub fn reading(&self) -> bool {
+        self.list.reading()
     }
 
     /// The ticket the list read in flight will answer with.

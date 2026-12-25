@@ -17,19 +17,21 @@ forward history.
 A window a page opens gets a pane of its own, beside the page's, and the two
 stay connected as in any browser: a sign-in's popup reaches the page that opened
 it through `window.opener`, and closing itself closes its pane and gives the
-keyboard back to the page. A page that opens one after the person has gone on to
-another pane or channel leaves them there; the window waits beside its page.
-While a page and a popup window it opened are both open, neither hibernates,
-which would part them, and the page stays another 30 seconds once the window
-closes, to finish what the window told it. Pages opened as tabs hibernate as
-usual. A restart, or a switch to drawing in software after a GPU failure,
-reopens each page on its own. An agent's page opens its windows through the
-daemon, as separate pages of the agent's. Only text reaches the
-clipboard: a page that copies an image is refused, and a page that reads
-the clipboard with `navigator.clipboard.read` or `readText` reads its text
-only, and only once the person allows it each time. A paste is plain
-text, and it reaches the page as an event the page's scripts could have
-made, so a page that ignores those sees nothing pasted.
+keyboard back to the page. A page opens one only by a press or key in it, which
+counts for a few seconds; one it tries to open by itself is refused, and the
+page told so, as by any browser's popup blocker. A page that opens one after the
+person has gone on to another pane or channel leaves them there; the window
+waits beside its page. While a page and a popup window it opened are both open,
+neither hibernates, which would part them, and the page stays another 30 seconds
+once the window closes, to finish what the window told it. Pages opened as tabs
+hibernate as usual. A restart, or a switch to drawing in software after a GPU
+failure, reopens each page on its own. An agent's page opens its windows through
+the daemon, as separate pages of the agent's. Only text reaches the clipboard: a
+page that copies an image is refused, and a page that reads the clipboard with
+`navigator.clipboard.read` or `readText` reads its text only, and only once the
+person allows it each time. A paste is plain text, and it reaches the page as an
+event the page's scripts could have made, so a page that ignores those sees
+nothing pasted.
 
 ## How it works
 
@@ -110,7 +112,10 @@ Chromium's subprocesses.
   `user.max_user_namespaces` at 0, in a container or Flatpak, or as root,
   the host runs its pages unsandboxed rather than refuse them, and says why
   in its greeting. The UI then shows a warning, once per reason and again
-  if the sandbox ran in between, saying how to turn it on; the profile's
+  if the sandbox ran in between, saying how to turn it on. Where only the
+  .deb's profile is missing, a copy the AppImage or `install.sh` installed
+  has to be removed first, because its menu entry hides the package's, so
+  the warning gives that copy's uninstall command. The profile's
   `cagents-profile.json` remembers it. Setting
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
