@@ -10,10 +10,32 @@ use swash::scale::{image::Content, ScaleContext};
 use swash::scale::{Render, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
-use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
+use crate::{fontdb, CacheKey, CacheKeyFlags, Color, FontSystem, HashMap, HashSet};
 
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
+
+/// cagents: a glyph whose outline or bitmap the rasterizer panics on is left
+/// out. The draw that asked would otherwise fail, and every one after it.
+fn contained<R>(
+    font_system: &mut FontSystem,
+    context: &mut ScaleContext,
+    unusable: &mut HashSet<(fontdb::ID, u16)>,
+    cache_key: CacheKey,
+    rasterize: fn(&mut FontSystem, &mut ScaleContext, CacheKey) -> Option<R>,
+) -> Option<R> {
+    let glyph = (cache_key.font_id, cache_key.glyph_id);
+    if unusable.contains(&glyph) {
+        return None;
+    }
+    let rasterized =
+        font_system.contain(|font_system| rasterize(font_system, context, cache_key));
+    if rasterized.is_none() {
+        *context = ScaleContext::new();
+        unusable.insert(glyph);
+    }
+    rasterized.flatten()
+}
 
 fn swash_image(
     font_system: &mut FontSystem,
@@ -131,6 +153,8 @@ fn swash_outline_commands(
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
+    /// Glyphs the rasterizer panicked on
+    unusable: HashSet<(fontdb::ID, u16)>,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
 }
@@ -146,6 +170,7 @@ impl SwashCache {
     pub fn new() -> Self {
         Self {
             context: ScaleContext::new(),
+            unusable: HashSet::default(),
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
         }
@@ -157,7 +182,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, cache_key)
+        contained(font_system, &mut self.context, &mut self.unusable, cache_key, swash_image)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -168,7 +193,7 @@ impl SwashCache {
     ) -> &Option<SwashImage> {
         self.image_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| contained(font_system, &mut self.context, &mut self.unusable, cache_key, swash_image))
     }
 
     /// Creates outline commands
@@ -179,7 +204,7 @@ impl SwashCache {
     ) -> Option<&[swash::zeno::Command]> {
         self.outline_command_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_outline_commands(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| contained(font_system, &mut self.context, &mut self.unusable, cache_key, swash_outline_commands))
             .as_deref()
     }
 
@@ -189,7 +214,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<Box<[swash::zeno::Command]>> {
-        swash_outline_commands(font_system, &mut self.context, cache_key)
+        contained(font_system, &mut self.context, &mut self.unusable, cache_key, swash_outline_commands)
     }
 
     /// Enumerate pixels in an Image, use `with_image` for better performance

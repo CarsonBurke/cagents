@@ -121,6 +121,29 @@ impl FontCachedCodepointSupportInfo {
     }
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    static CONTAINING: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// cagents: whether a panic on this thread now would be contained by
+/// [`FontSystem`], for a panic hook that tells a crash from a glyph left out.
+#[cfg(feature = "std")]
+pub fn is_containing_panics() -> bool {
+    CONTAINING.with(|depth| depth.get() > 0)
+}
+
+/// cagents: how much of the shaper a text may be given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trust {
+    /// The shaping its line asks for.
+    Full,
+    /// One glyph per character, as the full shaping panicked on it.
+    Plain,
+    /// None, as that panicked too.
+    None,
+}
+
 /// Access to the system fonts.
 pub struct FontSystem {
     /// The locale of the system.
@@ -167,6 +190,10 @@ pub struct FontSystem {
 
     /// List of fallbacks
     pub(crate) fallbacks: Fallbacks,
+
+    /// Texts that made shaping or layout panic, by hash, so that drawing one
+    /// again does not panic again.
+    distrusted: HashMap<u64, Trust>,
 }
 
 impl fmt::Debug for FontSystem {
@@ -180,6 +207,7 @@ impl fmt::Debug for FontSystem {
 
 impl FontSystem {
     const FONT_MATCHES_CACHE_SIZE_LIMIT: usize = 256;
+    const DISTRUSTED_LIMIT: usize = 1024;
     /// Create a new [`FontSystem`], that allows access to any installed system fonts
     ///
     /// # Timing
@@ -270,7 +298,63 @@ impl FontSystem {
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
+            distrusted: HashMap::default(),
         }
+    }
+
+    /// cagents: runs a step over text or fonts nobody has checked. If it
+    /// panics, this returns `None`, with the scratch state the step may have
+    /// left half-used renewed.
+    #[cfg(feature = "std")]
+    pub(crate) fn contain<R>(&mut self, step: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        CONTAINING.with(|depth| depth.set(depth.get() + 1));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&mut *self)));
+        CONTAINING.with(|depth| depth.set(depth.get() - 1));
+        match result {
+            Ok(result) => Some(result),
+            Err(_) => {
+                log::error!("text shaping or rasterizing panicked");
+                self.shape_buffer = ShapeBuffer::default();
+                self.monospace_fallbacks_buffer.clear();
+                // Iterating over fallbacks takes these for each step.
+                self.fallbacks = Fallbacks::new(self.dyn_fallback.as_ref(), &[], &self.locale);
+                None
+            }
+        }
+    }
+
+    /// Without the standard library a panic cannot be caught.
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn contain<R>(&mut self, step: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        Some(step(self))
+    }
+
+    pub(crate) fn trust_in(&self, text: &str) -> Trust {
+        if self.distrusted.is_empty() {
+            return Trust::Full;
+        }
+        self.distrusted
+            .get(&Self::text_hash(text))
+            .copied()
+            .unwrap_or(Trust::Full)
+    }
+
+    /// Lowers the trust in a text that made a step panic, and returns it.
+    pub(crate) fn distrust(&mut self, text: &str) -> Trust {
+        let trust = match self.trust_in(text) {
+            Trust::Full if cfg!(feature = "swash") => Trust::Plain,
+            _ => Trust::None,
+        };
+        if self.distrusted.len() >= Self::DISTRUSTED_LIMIT {
+            self.distrusted.clear();
+        }
+        self.distrusted.insert(Self::text_hash(text), trust);
+        trust
+    }
+
+    fn text_hash(text: &str) -> u64 {
+        use core::hash::BuildHasher as _;
+        crate::BuildHasher::default().hash_one(text)
     }
 
     /// Create a new [`FontSystem`] with a pre-specified locale and font database.
