@@ -312,7 +312,8 @@ impl Prepared {
 /// 2024 source characters therefore contain its first 2000 output characters.
 ///
 /// Values that end a saved command's or an automation's instructions, such as
-/// a pull request's description, are always more to show.
+/// a pull request's description, are always more to show. Only a body that ends
+/// in them is searched whole.
 pub(super) fn preview(body: &str) -> (String, bool) {
     let told = crate::prompt_data::instructions(body);
     let carries_data = told.is_some();
