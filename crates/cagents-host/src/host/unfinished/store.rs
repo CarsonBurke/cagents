@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use super::{Entry, Left, State, Who};
+use super::{Entry, Left, Pick, State, Who};
 use crate::{chat::latest::Latest, model::TerminalId};
 
 const SCHEMA_VERSION: i32 = 2;
@@ -114,6 +114,16 @@ impl Store {
             tx.execute_batch("ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;")
                 .map_err(failed)?;
         }
+        // Nor does this table. What those versions leave in it permits a chat a
+        // mode, and never gives it one.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS picked_modes (
+                 conversation TEXT PRIMARY KEY NOT NULL,
+                 had TEXT,
+                 asked TEXT
+             ) WITHOUT ROWID;",
+        )
+        .map_err(failed)?;
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(failed)?;
@@ -219,6 +229,27 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The permission modes somebody picked, without any this version cannot
+    /// read. Such a chat counts as one nobody picked a mode for, and the other
+    /// chats keep theirs.
+    pub(super) fn load_picks(&mut self) -> Result<BTreeMap<String, Pick>, String> {
+        let mut statement = self
+            .0
+            .prepare("SELECT conversation, had, asked FROM picked_modes")
+            .map_err(failed)?;
+        let mut rows = statement.query([]).map_err(failed)?;
+        let mut picks = BTreeMap::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            let conversation: String = row.get(0).map_err(failed)?;
+            let pick = row.get(1).and_then(|had| Ok(Pick::saved(had, row.get(2)?)));
+            crate::host::try_out::saw("picked_modes", &conversation, pick.is_ok());
+            if let Ok(pick) = pick {
+                picks.insert(conversation, pick);
+            }
+        }
+        Ok(picks)
+    }
+
     /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
         self.0
@@ -261,12 +292,13 @@ impl Store {
     }
 
     /// Remembers each chat as given, or forgets it, and who stopped each of
-    /// `halts`, if anyone did.
+    /// `halts`, if anyone did, and what was picked for each of `picks`.
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
         halts: &[(TerminalId, Option<Who>)],
         latest: &[(TerminalId, Option<Latest>)],
+        picks: &[(String, Option<Pick>)],
         now: u64,
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
@@ -278,6 +310,20 @@ impl Store {
                     params![session, *who == Who::Owner],
                 ),
                 None => tx.execute("DELETE FROM halted WHERE session = ?1", [session]),
+            }
+            .map_err(failed)?;
+        }
+        for (conversation, pick) in picks {
+            match pick.as_ref().map(Pick::to_save) {
+                Some((had, asked)) => tx.execute(
+                    "INSERT OR REPLACE INTO picked_modes (conversation, had, asked)
+                     VALUES (?1, ?2, ?3)",
+                    params![conversation, had, asked],
+                ),
+                None => tx.execute(
+                    "DELETE FROM picked_modes WHERE conversation = ?1",
+                    [conversation],
+                ),
             }
             .map_err(failed)?;
         }

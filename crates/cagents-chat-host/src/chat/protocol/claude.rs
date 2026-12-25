@@ -8,7 +8,9 @@ use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
 use crate::agent::background::{Task, Tasks};
-use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
+use crate::agent::claude::attribution::{
+    launch_attribution_argument, managed_attribution, write_attribution_file,
+};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
@@ -271,6 +273,10 @@ pub struct PreparedIdentity {
     resumed: bool,
     #[serde(default)]
     settings: ResumeSettings,
+    /// What the original adapter was [restricted](super::Adapter::restrict) to.
+    /// The helper builds its own adapter, which knows of it from here only.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    limits: serde_json::Map<String, Value>,
 }
 impl PreparedIdentity {
     fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
@@ -282,6 +288,7 @@ impl PreparedIdentity {
             session_id,
             resumed: true,
             settings,
+            limits: serde_json::Map::new(),
         })
     }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
@@ -312,6 +319,16 @@ pub struct ResumeSettings {
 impl ResumeSettings {
     pub(crate) fn is_empty(&self) -> bool {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
+    }
+
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub fn in_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// These with `limits` added to the lists they replace, which would
@@ -414,10 +431,14 @@ pub fn create_with_resume_settings(
 
 pub(crate) fn create_prepared(
     launch: &Launch,
-    identity: PreparedIdentity,
+    mut identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
+    let limits = std::mem::take(&mut identity.limits);
+    let (spec, mut adapter) = create_inner(launch, Some(identity), false, Reading::Whole)
+        .map_err(|error| error.to_string())?;
+    adapter.restrict(&limits);
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -465,6 +486,7 @@ fn create_inner(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         resumed: launch.session_id.is_some(),
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     let session_id = identity.session_id.clone();
     let transcripts = match &transcript {
@@ -725,29 +747,9 @@ fn apply_spawn_attribution_with(
     directory: impl FnOnce() -> std::io::Result<PathBuf>,
     attribution: impl FnOnce(&crate::model::LaunchRecipe, &str) -> Option<Value>,
 ) {
-    use crate::chat::fresh::{ArgumentArity, claude_arity};
-
-    let mut settings = None;
-    let mut sources = "user,project,local";
-    let mut args = arguments.iter().enumerate().peekable();
-    while let Some((_, flag)) = args.next() {
-        match claude_arity(flag) {
-            Some(ArgumentArity::Value) => {
-                let Some((index, value)) = args.next() else {
-                    break;
-                };
-                match flag.as_str() {
-                    "--settings" => settings = Some(index),
-                    "--setting-sources" => sources = value,
-                    _ => {}
-                }
-            }
-            Some(ArgumentArity::Values) => {
-                while args.next_if(|(_, value)| !value.starts_with('-')).is_some() {}
-            }
-            _ => {}
-        }
-    }
+    let (settings, sources) = settings_options(arguments);
+    // Claude Code goes by the last.
+    let settings = settings.last().copied();
     if let Some(value) = launch_attribution_argument(
         settings.map(|index| arguments[index].as_str()),
         || attribution(recipe, sources),
@@ -759,6 +761,57 @@ fn apply_spawn_attribution_with(
             arguments.extend(["--settings".into(), value]);
         }
     }
+}
+
+/// Hands the settings over in a private file in the conversation's own
+/// `directory`. Other programs can read a process's options, and one of them
+/// can't be as long as settings may get.
+pub(crate) fn hide_settings(
+    spec: &mut ProcessSpec,
+    directory: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let mut settings = settings_options(&spec.arguments).0;
+    settings.retain(|index| spec.arguments[*index].trim_start().starts_with('{'));
+    if settings.is_empty() {
+        return Ok(());
+    }
+    let directory = directory()?;
+    for index in settings {
+        spec.arguments[index] = write_attribution_file(&directory, &spec.arguments[index])
+            .map_err(|error| {
+                format!("Cannot keep the chat's settings in a private file: {error}")
+            })?;
+    }
+    Ok(())
+}
+
+/// Where in `arguments` settings are handed over, and which files of settings
+/// Claude Code reads.
+fn settings_options(arguments: &[String]) -> (Vec<usize>, &str) {
+    use crate::chat::fresh::{ArgumentArity, claude_arity};
+
+    let mut settings = Vec::new();
+    let mut sources = "user,project,local";
+    let mut args = arguments.iter().enumerate().peekable();
+    while let Some((_, flag)) = args.next() {
+        match claude_arity(flag) {
+            Some(ArgumentArity::Value) => {
+                let Some((index, value)) = args.next() else {
+                    break;
+                };
+                match flag.as_str() {
+                    "--settings" => settings.push(index),
+                    "--setting-sources" => sources = value,
+                    _ => {}
+                }
+            }
+            Some(ArgumentArity::Values) => {
+                while args.next_if(|(_, value)| !value.starts_with('-')).is_some() {}
+            }
+            _ => {}
+        }
+    }
+    (settings, sources)
 }
 
 fn arguments(launch: &Launch) -> Result<Vec<String>, String> {

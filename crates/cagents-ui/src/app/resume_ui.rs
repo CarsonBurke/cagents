@@ -457,7 +457,9 @@ impl Row {
 }
 
 /// How far beyond where it was opened the picker lists conversations.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Reach {
     Worktree,
     #[default]
@@ -1140,6 +1142,22 @@ fn index(
     reading.finish();
 }
 
+/// What a conversation in the history of `account` resumes from. Nothing there
+/// says who chose the account. Where cagents chooses the provider's, nobody is
+/// taken to have, so the conversation can go on under another while that one is
+/// out.
+fn seed(
+    account: &Account,
+    directory: PathBuf,
+    chosen_by_cagents: bool,
+) -> Result<chat::Session, String> {
+    let mut seed = chat::fresh_session(account.provider, TerminalId::new(), directory, account)?;
+    if chosen_by_cagents {
+        crate::account::routing::Hold::Preferred.record(&mut seed.launch.recipe);
+    }
+    Ok(seed)
+}
+
 /// The conversation `source` resumed without the service's preparation,
 /// which runs under an identity of its own.
 fn unprepared_resume(mut source: chat::Session) -> chat::Session {
@@ -1617,6 +1635,11 @@ impl Cagents {
             .map(|(entry, _)| entry.session.clone())
             .collect();
         let accounts = self.resume_catalog_accounts();
+        let automatic: HashSet<_> = accounts
+            .iter()
+            .map(|account| account.provider)
+            .filter(|provider| self.account_ui.chooses_automatically(*provider))
+            .collect();
         // A device window reads the device's histories, which its daemon
         // reads; its seeds start in the device's home, never this computer's.
         let remote = crate::device::is_remote();
@@ -1717,13 +1740,8 @@ impl Cagents {
                 let seeds = accounts
                     .into_iter()
                     .filter_map(|account| {
-                        let seed = chat::fresh_session(
-                            account.provider,
-                            TerminalId::new(),
-                            directory.clone(),
-                            &account,
-                        )
-                        .ok()?;
+                        let chosen_by_cagents = automatic.contains(&account.provider);
+                        let seed = seed(&account, directory.clone(), chosen_by_cagents).ok()?;
                         Some((seed, account))
                     })
                     .collect();
@@ -3460,11 +3478,16 @@ impl Cagents {
         card: CardId,
         fallback: SavedConversation,
     ) -> Option<Task<Message>> {
-        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
-            || !self.card_state(card).is_some_and(|state| {
-                state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
-            })
-            || self.workspace.pending_close().is_some()
+        // The page of its saved conversation, shown while the attach was under
+        // way, isn't a connection to it.
+        let shows_page = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.never_attached() => true,
+            Some(CardRuntime::Chat(_)) => return None,
+            _ => false,
+        };
+        if !self.card_state(card).is_some_and(|state| {
+            state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+        }) || self.workspace.pending_close().is_some()
             || self.pane_transfer_pending(card)
             || self.shared_views.quarantined.contains(&card)
         {
@@ -3476,6 +3499,13 @@ impl Cagents {
         }
         if !self.try_prepare_shared_removal_quietly(card) {
             return None;
+        }
+        if shows_page {
+            // What was written on it, and what waits there, goes along. The
+            // conversation stays the same, so a draft that may have been sent
+            // still says so.
+            self.stash_unsent_chat(card);
+            self.cards.remove(&card);
         }
         let on_strip = self.workspace.order().any(|id| id == card);
         let user_title = self.chrome_ui.user_titles.get(&card).cloned();

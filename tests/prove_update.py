@@ -180,6 +180,22 @@ class Ending(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.version_of(pid, "a")
 
+    def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
+        run = object.__new__(proof.InstalledProof)
+        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
+        me = proof.os.getpid()
+        run.root, run.version = Path("/var/tmp/tr12345678"), "new"
+        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
+                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
+                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for name in ("old", "new"):
+                Path(folder, name).mkdir()
+                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
+            run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            with patch.object(proof.torture, "discover_root_processes", return_value=running):
+                self.assertEqual(run.window_versions(), ["old"])
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
@@ -300,7 +316,7 @@ class FakeProof:
             return 1, None, 0, "no\n"
         token = proof.counting.ASKED.search(arguments[-1])[2]
         self.note(100.0, token, "prompt_start", "prompt_done")
-        return 0, {"ok": True}, 0, ""
+        return 0, {"ok": True, "data": {"run": {"id": f"run of {token}"}}}, 0, ""
 
 
 class Others(unittest.TestCase):
@@ -316,6 +332,12 @@ class Others(unittest.TestCase):
             rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
             self.assertEqual(proof.outcome(rows, "t"), became)
 
+    def test_a_turn_that_finished_has_lost_its_result_when_its_run_says_otherwise(self):
+        events = [{"event": "prompt_done", "token": token} for token in "abc"] + [{"event": "prompt_cut", "token": "d"}]
+        runs = {token: f"run-{token}" for token in "abcd"}
+        states = {"run-a": "succeeded", "run-b": "interrupted", "run-d": "interrupted"}
+        self.assertEqual(proof.results_lost(events, runs, states), {"b": "interrupted", "c": None})
+
     def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
         run = FakeProof(refuses=("omp-1",))
         others = proof.OtherChats(run, ["codex", "omp"], 1)
@@ -327,6 +349,7 @@ class Others(unittest.TestCase):
         self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+        self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
@@ -341,6 +364,23 @@ class Others(unittest.TestCase):
         others.seed()
         self.assertEqual(list(others.chats), ["agy-1"])
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
+
+
+class Modes(unittest.TestCase):
+    def test_only_an_accepted_prompt_can_be_stuck(self):
+        failures = []
+        run = SimpleNamespace(
+            modes={"chat-1": "plan", "chat-2": "plan", "chat-3": "plan"}, idle={"chat-2"},
+            options=SimpleNamespace(hold=4.0),
+            send_all=lambda kind, work, kill_index: {"chat-1": "t1", "chat-2": "t2"},
+            started_in=lambda tokens, seconds: {"chat-1": "plan"},
+            record_failure=lambda kind, category, message, kill_index=None: failures.append((kind, message)),
+        )
+        self.assertEqual(proof.Proof.verify_modes(run, 1), 1)
+        self.assertEqual(failures, [("prompt_stuck", "chat-2, idle during the switch and changed to plan: "
+                                     "its next prompt wasn't done after 64.0 s"),
+                                    ("mode_unchecked", "chat-3, at work during the switch: "
+                                     "its next prompt wasn't accepted")])
 
 
 class Strikes(unittest.TestCase):
@@ -370,6 +410,38 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
+
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
@@ -379,6 +451,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 
@@ -418,6 +494,23 @@ class Families(unittest.TestCase):
             self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
 
 
+    def test_the_programs_own_helpers_are_no_services(self):
+        self.assertTrue(proof.is_service([b"/x/bin/cagentsd", b""]))
+        self.assertTrue(proof.is_service([b"cagentsd", b"--supervised", b"--beside-another", b""]))
+        self.assertFalse(proof.is_service([b"/x/bin/cagentsd", b"--prepare-update", b""]))
+        self.assertFalse(proof.is_service([b"/usr/bin/sleep", b"30", b""]))
+
+    def test_the_one_that_follows_is_found_whoever_started_it(self):
+        """The supervisor may have ended just before, and another have taken over."""
+        family = proof.Family(1 << 30)
+        family.members = {10: ["service of old", 1, 1.0, 5.0], 11: ["supervisor of old", 10, 2.0, None],
+                          12: ["service of new", 11, 3.0, None], 13: ["service of older", 1, 0.5, None],
+                          14: ["service of new", 12, 4.0, None], 15: ["service of old", 10, 2.5, None]}  # not yet a program
+        with patch.object(proof, "is_running", lambda pid: family.members[pid][3] is None):
+            self.assertEqual(family.successor(10), 12)
+            family.members[12][3] = 6.0
+            self.assertIsNone(family.successor(10))
+
     def test_a_process_is_no_service_once_it_runs_another_program(self):
         """It is seen first as a copy of its parent, which is what a process is until it runs its own."""
         with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
@@ -434,7 +527,7 @@ class Families(unittest.TestCase):
                     time.sleep(0.1)
                     self.assertEqual(list(family.running()), [service.pid])
             finally:
-                for child in proof.children_of_all(service.pid):
+                for child in proof.children_of(service.pid):
                     os.kill(child, signal.SIGKILL)
                 service.kill()
                 service.wait()

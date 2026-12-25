@@ -196,6 +196,95 @@ fn a_stopped_lead_counts_by_the_stricter_of_its_two_modes() {
     assert!(!admits("plan", "default"));
 }
 
+/// A lead can end before its process took the narrower mode chosen for it. Its
+/// next one is given that, so it counts already. A wider one allows nothing
+/// more, and one the process had says nothing once that has another.
+#[test]
+fn a_stopped_lead_counts_by_the_narrower_mode_it_is_still_owed() {
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope},
+    };
+
+    if !alone("a_stopped_lead_counts_by_the_narrower_mode_it_is_still_owed") {
+        return;
+    }
+    let waiting = Waiting::start();
+    let host = &waiting.host;
+    let registry = registry(host).unwrap();
+    let (lead, _) = status(host, &Authority::default(), waiting.lead).unwrap();
+    let Some(HostedSession::Chat(session)) = lead.session else {
+        unreachable!()
+    };
+    let Origin::Child { parent } = waiting.child.agent.origin else {
+        unreachable!()
+    };
+    let admits = |mode: &str| {
+        ended_ceiling(host, &registry, parent)
+            .unwrap()
+            .unwrap()
+            .child(Provider::Claude, Some(mode))
+            .is_ok()
+    };
+    crate::host::finish_chat_shutdown(host).unwrap();
+    // The agent keeps what it was launched with, and the chat what its provider
+    // has named since.
+    let named = host.lock().unwrap().chats[&session.id].current_session();
+    let conversation = named.launch.session_id.clone().unwrap();
+    assert_eq!(session.launch.session_id, None);
+    let modes = host.services().owed_modes();
+    let owe = |mode| owed_modes::owe(host, &conversation, mode).unwrap();
+
+    owe(None);
+    assert!(admits(LOOSE), "it had full access");
+    owe(Some("plan"));
+    assert!(admits("plan"));
+    assert!(!admits("default"));
+    // Its process had that, and then the wider one it still shows.
+    let instance = host.lock().unwrap().chats[&session.id].execution_instance();
+    let held = modes.hold(&conversation, Duration::ZERO).unwrap();
+    held.has("plan", instance, true, None);
+    drop(held);
+    assert!(admits(LOOSE));
+
+    registry
+        .lock()
+        .unwrap()
+        .choose_agent_mode(waiting.lead, Some("default"))
+        .unwrap();
+    owe(Some(LOOSE));
+    assert!(admits("default"));
+    assert!(!admits("acceptEdits"));
+
+    // Once the daemon has restarted, no chat shows any mode, and only the pane
+    // says which conversation it is.
+    host.lock().unwrap().chats.remove(&session.id);
+    let project = waiting.root.join("project");
+    let shows = ModelEdit::SeedView {
+        scope: Scope::Worktree {
+            repository: project.clone(),
+            path: project,
+        },
+        closed: Vec::new(),
+        panes: vec![Pane {
+            id: crate::model::CardId::new(),
+            title: "Lead".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: crate::model::CardKind::Chat(named),
+            scope: None,
+        }],
+    };
+    registry.lock().unwrap().apply(&shows).unwrap();
+    owe(Some("plan"));
+    assert!(admits("plan"));
+    assert!(!admits("default"));
+    owe(Some(LOOSE));
+    assert!(!admits("acceptEdits"));
+}
+
 /// A terminal that has ended, or shows no mode, has that of the agent that
 /// started it, while that one runs and after it has ended.
 #[test]

@@ -39,6 +39,9 @@ fn source_label(source: &str) -> &str {
     }
 }
 
+/// Ends the turn that a mode chosen meanwhile waits for.
+pub(super) const STOP_TURN_CONTROL: &str = "chat-permission-stop";
+
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
     Some(chat::quotation::retry(&denial.tool_name, input))
@@ -113,15 +116,17 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !self.permission_change_waits_for_turn() {
-                controls.extend(
-                    self.snapshot
-                        .capabilities
-                        .permission_modes
-                        .iter()
-                        .map(|mode| mode_control_id(card, mode)),
-                );
+            if self.permission_mode_from_next_turn().is_some() && !self.commands.stopping() {
+                controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
+            controls.extend(
+                self.snapshot
+                    .capabilities
+                    .permission_modes
+                    .iter()
+                    .filter(|mode| self.permission_mode_refusal(mode).is_none())
+                    .map(|mode| mode_control_id(card, mode)),
+            );
         }
         controls
     }
@@ -404,34 +409,63 @@ impl Runtime {
                         .into(),
                 );
             }
-            let waits_for_turn = self.permission_change_waits_for_turn();
-            if waits_for_turn {
+            let provider = self.session.launch.provider;
+            let next = self.permission_mode_from_next_turn();
+            if let Some(next) = next {
+                // A draft puts Send in the place of the composer's Stop.
+                let stop = crate::ui_controls::button::quiet("Stop this turn")
+                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                    .on_press_maybe(
+                        (enabled && !self.commands.stopping())
+                            .then(|| action(Action::Interrupt(target))),
+                    );
                 content.push(
                     widget::container(
-                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                        widget::row::with_children(vec![
+                            design::caption(chat::permission_mode::from_the_next_turn(
+                                provider,
+                                snapshot.permission_mode.as_deref(),
+                                next,
+                            ))
+                            .width(Length::Fill)
+                            .into(),
+                            stop.into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
                     )
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
                 );
             }
+            let limits = self
+                .turn_under_way()
+                .then(|| chat::permission_mode::turn_limits(provider, snapshot))
+                .flatten();
+            if let Some(limits) = limits {
+                content.push(
+                    widget::container(design::caption(limits).width(Length::Fill))
+                        .padding([0.0, design::POPOVER_ROW_INSET_X])
+                        .into(),
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                crate::ui_controls::option_row(chat::permission_mode::label(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .description(chat::permission_mode::description(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .id(mode_control_id(target.card, mode))
-                .selected(current)
-                .on_press_maybe(
-                    (enabled && !waits_for_turn)
-                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                )
-                .into()
+                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
+                crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
+                    .description(if ends {
+                        chat::permission_mode::UNTIL_TURN_ENDS
+                    } else {
+                        chat::permission_mode::description(provider, mode)
+                    })
+                    .id(mode_control_id(target.card, mode))
+                    .selected(current)
+                    .on_press_maybe(
+                        (enabled && self.permission_mode_refusal(mode).is_none())
+                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                    )
+                    .into()
             });
             content.push(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(modes.collect::<Vec<_>>())

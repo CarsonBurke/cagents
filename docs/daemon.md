@@ -309,7 +309,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents update`. The
+with the button in the app or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -502,12 +502,17 @@ encoding, not meaning, and not JSON carried as text inside a message.
 
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
-terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents update` does the same from the command line
-(see [Updating](installation.md#updating)). The verified installer's
-`--restart-daemon` replaces the daemon at once, without that review.
+terminals a chat owns, are resumed in new processes. `cagents daemon upgrade` works this
+way, and saves and closes the windows first. The verified installer's `--restart-daemon`
+does it at once, without a review.
 
-Given that option, the installer first checks, before switching any executable,
+The app's button and `cagents update` normally go another way: they start the new version
+beside the daemon that runs, and terminals and chats go on in the processes they have (see
+[Updating](installation.md#updating)). `cagents update` still replaces the daemon as
+described here from a version the installer put beside the running one, or if the daemon
+can't be replaced while it runs.
+
+Given `--restart-daemon`, the installer first checks, before switching any executable,
 that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery

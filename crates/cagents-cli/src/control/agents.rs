@@ -777,9 +777,10 @@ trait WaitAgents {
 impl WaitAgents for ControlClient {
     /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
-    /// caller also ends the wait, and is read: a session waiting here is busy,
-    /// so no message would otherwise reach it until its runs finish. The wait
-    /// goes on with the daemon that takes over when this one is replaced.
+    /// caller also ends the wait, and is read: a session waiting here is in the
+    /// middle of a step, so no message would otherwise reach it until the wait
+    /// is over. The wait goes on with the daemon that takes over when this one
+    /// is replaced.
     fn wait_agents(
         &mut self,
         authority: Authority,
@@ -3909,9 +3910,21 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 line.push_str("  ");
                 line.push_str(&detail);
             }
-            if !field.choices.is_empty() {
+            let detailed_choices = field
+                .choices
+                .iter()
+                .any(|choice| !choice_said(choice).is_empty());
+            if detailed_choices {
+                match (!field.choices_only, field.multiple) {
+                    (true, true) => line.push_str(" (or an answer of your own; repeatable)"),
+                    (true, false) => line.push_str(" (or an answer of your own)"),
+                    (false, true) => line.push_str(" (repeatable)"),
+                    (false, false) => {}
+                }
+            } else if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
-                line.push_str(&format!(" (one of {}", choices.join(", ")));
+                line.push_str(" (one of ");
+                line.push_str(&choices.join(", "));
                 if !field.choices_only {
                     line.push_str(", or an answer of your own");
                 }
@@ -3921,11 +3934,7 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 line.push_str(" (secret, and this command shows what you type)");
             }
             lines.push(line);
-            if field
-                .choices
-                .iter()
-                .any(|choice| !choice_said(choice).is_empty())
-            {
+            if detailed_choices {
                 for choice in &field.choices {
                     lines.push(choice_line(choice));
                 }

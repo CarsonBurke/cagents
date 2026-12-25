@@ -1319,6 +1319,35 @@ fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
     assert_eq!(mirror.update("s", &learned, false), None);
 }
 
+/// The phone ticks the mode chosen, so the one the turn keeps can be tapped to
+/// take that back, and says that it still has it.
+#[test]
+fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
+    let provider = cagents::agent::Provider::Codex;
+    let mut mirror = Mirror::new(provider, place(), true);
+    let mut held = snapshot(Vec::new());
+    held.busy = true;
+    held.capabilities.permission_modes = vec!["yolo".into(), "readOnly".into()];
+    held.permission_mode = Some("yolo".into());
+    let first = mirror.update("s", &held, true).unwrap();
+    assert_eq!(first.state.permission_mode.as_deref(), Some("yolo"));
+    let usual = first.catalog.unwrap().permission_modes;
+
+    held.next_permission_mode = Some("readOnly".into());
+    let chosen = mirror.update("s", &held, false).unwrap();
+    assert_eq!(chosen.state.permission_mode.as_deref(), Some("readOnly"));
+    let modes = chosen.catalog.unwrap().permission_modes;
+    assert_eq!(modes[0].description, "In force until this turn ends");
+    assert_eq!(modes[1], usual[1]);
+    assert_eq!(mirror.update("s", &held, false), None);
+
+    held.busy = false;
+    held.permission_mode = held.next_permission_mode.take();
+    let ended = mirror.update("s", &held, false).unwrap();
+    assert_eq!(ended.state.permission_mode.as_deref(), Some("readOnly"));
+    assert_eq!(ended.catalog.unwrap().permission_modes, usual);
+}
+
 #[test]
 fn the_state_says_what_the_composer_can_do() {
     let mut snapshot = snapshot(Vec::new());

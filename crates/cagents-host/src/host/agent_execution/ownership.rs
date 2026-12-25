@@ -879,6 +879,7 @@ fn stop_run(
             run,
             State::Cancelled,
             "Cancelled while it waited".into(),
+            None,
         ) {
             return Err("The requested active run changed before cancellation".into());
         }

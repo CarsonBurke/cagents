@@ -4469,6 +4469,8 @@ const CAPACITY_GUIDANCE: &str =
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
     Submit { revision: u64, mode: PromptMode },
+    /// Retry the unanswered `/btw` side question on the open card.
+    RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
     /// Send a provider command once the resumed provider is live and ready.
@@ -4934,9 +4936,8 @@ pub(super) struct Runtime {
     saved_shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     /// How the reader's press to connect it went, until it connects.
     connect: saved_view::Connect,
-    /// The start this page last waited for, and whether it has for long
-    /// enough to say so.
-    page_wait: Option<(Target, bool)>,
+    /// The start this page last waited for, and how far that wait came.
+    page_wait: Option<(Target, saved_view::PageWait)>,
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,

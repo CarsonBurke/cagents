@@ -32,7 +32,10 @@ use std::{
 
 mod antigravity;
 mod json_lines;
+mod last_mode;
 mod muse;
+
+pub(super) use last_mode::last_mode;
 
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
@@ -171,12 +174,12 @@ pub(super) fn turn(
 
 /// Whether `chat`'s conversation certainly has the prompt of the turn that the
 /// run key `key` names, as its provider saved it. An error where that can't be
-/// read, and false where nothing there tells.
+/// read, and `None` where this provider's never tells.
 pub(super) fn has_prompt(
     host: &SharedHost,
     chat: &chat::Session,
     key: &str,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     source(host, chat.id, false, Some(&chat.launch))?.has_prompt(key)
 }
 
@@ -1070,6 +1073,32 @@ fn unidentified(provider: Provider) -> String {
     )
 }
 
+/// The file the provider of `launch` saves its conversation in.
+fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    let root = launch
+        .provider
+        .session_root(&launch.recipe)
+        .ok_or("Cannot locate the provider's history")?;
+    match launch.provider {
+        Provider::Claude => {
+            let cwd = launch
+                .recipe
+                .working_directory
+                .canonicalize()
+                .unwrap_or_else(|_| launch.recipe.working_directory.clone());
+            crate::agent::claude_transcript(&root, &cwd, id)
+        }
+        // An archived thread keeps its rollout outside the dated tree.
+        Provider::Codex => crate::agent::codex_rollout(&root, id)
+            .or_else(|error| crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)),
+        Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
+        Provider::Antigravity | Provider::Muse => {
+            Err("This provider's history is read from its event log".into())
+        }
+    }
+}
+
 impl Source {
     /// Heads the conversation as that of the agent just seen running it. The
     /// listing goes by the agent last observed, and one may have started since.
@@ -1081,31 +1110,7 @@ impl Source {
     }
 
     fn path(&self) -> Result<PathBuf, String> {
-        let id = self.launch.session_id.as_deref().unwrap_or_default();
-        let root = self
-            .launch
-            .provider
-            .session_root(&self.launch.recipe)
-            .ok_or("Cannot locate the provider's history")?;
-        match self.launch.provider {
-            Provider::Claude => {
-                let cwd = self
-                    .launch
-                    .recipe
-                    .working_directory
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.launch.recipe.working_directory.clone());
-                crate::agent::claude_transcript(&root, &cwd, id)
-            }
-            // An archived thread keeps its rollout outside the dated tree.
-            Provider::Codex => crate::agent::codex_rollout(&root, id).or_else(|error| {
-                crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)
-            }),
-            Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
-            Provider::Antigravity | Provider::Muse => {
-                Err("This provider's history is read from its event log".into())
-            }
-        }
+        saved_path(&self.launch)
     }
 
     /// See [`turn`].
@@ -1143,18 +1148,18 @@ impl Source {
     }
 
     /// See [`has_prompt`].
-    fn has_prompt(&self, key: &str) -> Result<bool, String> {
+    fn has_prompt(&self, key: &str) -> Result<Option<bool>, String> {
         if let Some(prompt) = key.strip_prefix("claude:") {
-            Ok(ResumePoint::of_turn(&self.launch, prompt)
-                .and_then(|point| point.is_saved(&self.launch))
-                .unwrap_or(false))
+            let saved = ResumePoint::of_turn(&self.launch, prompt)
+                .and_then(|point| point.is_saved(&self.launch));
+            Ok(Some(saved.unwrap_or(false)))
         } else if let Some(message) = key.strip_prefix("codex:") {
             Rollout::open(&self.path()?)?
                 .after_message(message)
-                .map(|after| after.is_some())
+                .map(|after| Some(after.is_some()))
                 .map_err(|error| error.to_string())
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -1872,8 +1877,9 @@ mod tests {
         let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.did.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
-        assert_eq!(source.has_prompt("codex:second"), Ok(true));
-        assert_eq!(source.has_prompt("codex:never-saved"), Ok(false));
+        assert_eq!(source.has_prompt("codex:second"), Ok(Some(true)));
+        assert_eq!(source.has_prompt("codex:never-saved"), Ok(Some(false)));
+        assert_eq!(source.has_prompt("codex-request:cagents-3"), Ok(None));
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
     }

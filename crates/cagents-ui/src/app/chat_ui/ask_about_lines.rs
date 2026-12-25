@@ -383,7 +383,9 @@ impl Cagents {
             return false;
         };
         if self.chat_awaiting_admission(card)
-            || (self.chat_start_pending(card) && !self.chat_opens_to_page(card))
+            || (self.chat_start_pending(card)
+                && !self.chat_opens_to_page(card)
+                && !(self.chat_rejoins_quietly(card) && !self.chat_composer_read_only(card)))
         {
             return false;
         }

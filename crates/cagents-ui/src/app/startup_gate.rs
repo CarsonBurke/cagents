@@ -1641,6 +1641,8 @@ impl Cagents {
                 (Ok(Some(notes.message)), notice)
             }
             StartupReport::Incomplete(reason) => {
+                let failed = self.startup_scan().failures;
+                self.resolve_startup_covered_pane_notices(&failed);
                 let notice = incomplete_notice(&reason);
                 (Err(reason), notice)
             }
@@ -1687,8 +1689,29 @@ impl Cagents {
         }
     }
 
+    /// Clears any per-pane startup failure notice that a startup recovery
+    /// report now covers, so one failed pane does not leave two notices.
+    fn resolve_startup_covered_pane_notices(&mut self, cards: &[CardId]) {
+        for &card in cards {
+            self.resolve_notice(NoticeKey::TerminalStart(card));
+            self.resolve_notice(NoticeKey::Terminal(card, TerminalTopic::Runtime));
+            self.resolve_notice(NoticeKey::PaneFailure(card));
+        }
+    }
+
+    pub(super) fn startup_pane_notice_covers(&self, card: CardId) -> bool {
+        self.notice_stands(NoticeKey::StartupPaneRecovery)
+            && self
+                .startup_gate
+                .pane_notice
+                .iter()
+                .any(|pane| pane.card == card)
+    }
+
     fn startup_pane_notice(&mut self, notes: &PaneNotes) -> TransientNotice {
         self.startup_gate.pane_notice.clone_from(&notes.panes);
+        let cards: Vec<_> = notes.panes.iter().map(|pane| pane.card).collect();
+        self.resolve_startup_covered_pane_notices(&cards);
         incomplete_notice(&notes.message).with_key(NoticeKey::StartupPaneRecovery)
     }
 
