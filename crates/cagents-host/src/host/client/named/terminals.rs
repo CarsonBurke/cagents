@@ -164,6 +164,7 @@ pub(super) fn typing(
         )?
         .typing(writer),
     };
-    let answer = reached.map_err(crate::host::state::send_error)?;
+    let answer =
+        reached.map_err(|error| super::super::dispatch::terminals::refusal(host, error))?;
     reply::<Typing>(frame, proof, answer, Vec::new())
 }

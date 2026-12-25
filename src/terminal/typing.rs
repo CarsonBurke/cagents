@@ -32,6 +32,17 @@ pub enum TypedInput {
     HeldButton(MouseInput),
 }
 
+impl TypedInput {
+    /// Whether it interrupts the program, for which it overtakes what waits.
+    pub fn is_interrupt(&self) -> bool {
+        match self {
+            Self::Bytes(bytes) => *bytes == [3],
+            Self::Key(key) => key.is_interrupt(),
+            _ => false,
+        }
+    }
+}
+
 /// What a daemon knows of a writer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
@@ -85,12 +96,41 @@ impl Operation for Typing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey};
+    use crate::{
+        digest::hex,
+        model::HostSessionProof,
+        terminal::{
+            KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey,
+            ipc::{named::NamedEnvelope, write_frame},
+        },
+    };
+
+    /// `payload` in the frame that carries it.
+    fn framed<T>(payload: &T) -> String
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let frame = NamedEnvelope::new(331, 46, proof, Typing::CAPABILITY, payload).unwrap();
+        assert_eq!(&frame.decode_payload::<T>().unwrap(), payload);
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &frame.wire()).unwrap();
+        hex(&bytes)
+    }
 
     /// A daemon and a client of different versions both speak the operation
     /// under this name, so a change to any of these bytes needs a new name.
     #[test]
-    fn typing_keeps_its_bytes() {
+    fn typing_frames_match_the_recording() {
+        let recording: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/wire-formats/capabilities/terminal.typing.v1.json"
+        ))
+        .unwrap();
+        assert_eq!(recording["feature"], Typing::CAPABILITY.name());
         let modifiers = KeyModifiers {
             control: true,
             ..KeyModifiers::default()
@@ -115,8 +155,7 @@ mod tests {
             any_button_pressed: false,
         };
         let execution = Uuid::from_u128(2);
-        let mut bytes = Vec::new();
-        for input in [
+        let requests: Vec<_> = [
             None,
             Some(TypedInput::Bytes(vec![3])),
             Some(TypedInput::Paste {
@@ -127,8 +166,10 @@ mod tests {
             Some(TypedInput::Mouse(mouse)),
             Some(TypedInput::HeldKey(key)),
             Some(TypedInput::HeldButton(mouse)),
-        ] {
-            let typing = Typing {
+        ]
+        .into_iter()
+        .map(|input| {
+            framed(&Typing {
                 terminal: TerminalId::from_uuid(Uuid::from_u128(1)),
                 writer: Uuid::from_u128(3),
                 first: 299,
@@ -138,11 +179,10 @@ mod tests {
                     execution: Some(execution),
                     input,
                 }),
-            };
-            let encoded = postcard::to_stdvec(&typing).unwrap();
-            assert_eq!(postcard::from_bytes::<Typing>(&encoded).unwrap(), typing);
-            bytes.extend(encoded);
-        }
+            })
+        })
+        .collect();
+        assert_eq!(recording["requests"], serde_json::json!(requests));
         let reply = TypingReply {
             execution,
             known: Known {
@@ -151,7 +191,6 @@ mod tests {
                 uncertain: 7,
             },
         };
-        bytes.extend(postcard::to_stdvec(&reply).unwrap());
-        assert_eq!(crate::digest::sha256_hex(&bytes), "");
+        assert_eq!(recording["response"], framed(&reply));
     }
 }

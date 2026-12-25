@@ -131,6 +131,24 @@ impl Outbox {
         self.waiting.retain(|waiting| !replaced(waiting));
     }
 
+    /// Drops what waits for the program that the terminal ran, and returns how
+    /// many things typed were among it.
+    pub(super) fn forget_input(&mut self) -> usize {
+        let typed = self.waiting.iter().filter(|waiting| waiting.is_typed());
+        let typed = typed.count();
+        self.forget(ClientCommand::is_input);
+        self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
+        typed
+    }
+
+    /// Has `commands` go out before everything that waits.
+    pub(super) fn precede(&mut self, commands: Vec<ClientCommand>) {
+        for command in commands.into_iter().rev() {
+            self.bytes += command.weight();
+            self.waiting.push_front(command);
+        }
+    }
+
     /// Has `command` go out after everything that waits. Of movements that
     /// follow each other only where they led counts.
     pub(super) fn queue(&mut self, command: ClientCommand) {

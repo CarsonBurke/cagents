@@ -47,8 +47,9 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct KeyIdentity(TerminalKey, Option<char>);
+/// What makes a press and a release those of one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyIdentity(TerminalKey, Option<char>);
 
 impl From<&KeyInput> for KeyIdentity {
     fn from(input: &KeyInput) -> Self {

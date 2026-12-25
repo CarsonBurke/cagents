@@ -6,7 +6,7 @@ use cagents::terminal::{
 
 use super::{input_rejection_tests::MockHost, *};
 
-fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
+pub(super) fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
     KeyInput {
         action: KeyAction::Press,
         key,
@@ -16,7 +16,7 @@ fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
     }
 }
 
-fn mouse(action: MouseAction, button: Option<MouseButton>, x: f32) -> MouseInput {
+pub(super) fn mouse(action: MouseAction, button: Option<MouseButton>, x: f32) -> MouseInput {
     MouseInput {
         action,
         button,

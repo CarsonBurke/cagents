@@ -1716,15 +1716,6 @@ impl std::fmt::Debug for TerminalHandle {
     }
 }
 
-fn is_interrupt_key(key: &KeyInput) -> bool {
-    key.modifiers.control
-        && !key.modifiers.alt
-        && !key.modifiers.super_key
-        && matches!(key.key, TerminalKey::Character('c' | 'C'))
-        // Compound text is ordinary input, not the fixed-size priority key.
-        && key.text.as_ref().is_none_or(|text| text.chars().nth(1).is_none())
-}
-
 fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
     match command {
         Command::Admitted { command, .. } | Command::InputClaim { command, .. } => {

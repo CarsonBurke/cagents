@@ -2,6 +2,7 @@ mod device_identity_tests;
 mod explicit_authority_tests;
 mod input_rejection_tests;
 mod leaving_tests;
+mod typing_tests;
 
 mod reconnect_publication {
     use super::*;

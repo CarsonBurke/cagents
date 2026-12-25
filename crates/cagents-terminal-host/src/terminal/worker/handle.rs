@@ -1129,21 +1129,18 @@ impl TerminalHandle {
     }
 
     fn typed_command(&self, input: TypedInput) -> Command {
+        let interrupts = input.is_interrupt();
         match input {
-            TypedInput::Bytes(bytes) if bytes == [3] => Command::Interrupt(None),
+            TypedInput::Bytes(_) if interrupts => Command::Interrupt(None),
             TypedInput::Bytes(bytes) => Command::Input(bytes),
             TypedInput::Paste { text, origin } => Command::Paste(text, origin),
+            TypedInput::Key(key) if interrupts => Command::Interrupt(Some(key)),
             TypedInput::Key(mut key) => {
                 // Associated text belongs to a down/repeat, never to physical
                 // cleanup. Normalize before reserving or publishing the
                 // release admission.
                 if key.action == KeyAction::Release {
                     key.text = None;
-                }
-                if matches!(key.action, KeyAction::Press | KeyAction::Repeat)
-                    && is_interrupt_key(&key)
-                {
-                    return Command::Interrupt(Some(key));
                 }
                 Command::Key(key)
             }

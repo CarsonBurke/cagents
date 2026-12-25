@@ -1,5 +1,6 @@
 mod input;
 
+pub(crate) use input::KeyIdentity;
 pub use input::PendingInput;
 
 use std::sync::{

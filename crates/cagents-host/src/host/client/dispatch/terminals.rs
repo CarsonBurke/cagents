@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::host::agent_execution::console_operator::{Ends, typing};
-use crate::terminal::{InputClaim, InputNumber, TerminalHandle, typing::TypedInput};
+use crate::terminal::{
+    InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
+};
 
 pub(super) fn agent_activity(
     host: &SharedHost,
@@ -138,7 +140,9 @@ pub(in crate::host::client) fn type_in(
     ensure_typeable(&input)?;
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
     let claim = match number {
-        Some(number) => handle.claim_input(number).map_err(send_error)?,
+        Some(number) => handle
+            .claim_input(number)
+            .map_err(|error| refusal(host, error))?,
         None => Some(InputClaim::default()),
     };
     let Some(claim) = claim else {
@@ -156,12 +160,23 @@ pub(in crate::host::client) fn type_in(
         Some(ends) => typing(host, client_id, terminal_id, ends, send),
         None => send(),
     }
-    .map_err(send_error)?;
+    .map_err(|error| refusal(host, error))?;
     if pasted {
         // The worker moves only its own view, which a scrolled client left.
         host.presentation().return_to_bottom(client_id, terminal_id);
     }
     Ok(handle)
+}
+
+/// Why nothing came of typing into a terminal. A daemon that is ending lets go
+/// of its terminals first, which says nothing about those.
+pub(in crate::host::client) fn refusal(
+    host: &SharedHost,
+    error: TerminalSendError,
+) -> ProtocolError {
+    ensure_open(host, None)
+        .err()
+        .unwrap_or_else(|| send_error(error))
 }
 
 fn ensure_typeable(input: &TypedInput) -> Result<(), ProtocolError> {
@@ -263,7 +278,7 @@ pub(super) fn clear_scrollback(
     let handle = host.presentation().history_handle(client_id, terminal_id)?;
     #[cfg(feature = "development")]
     if reply_fixture::refuse_clear_scrollback() {
-        return Err(send_error(crate::terminal::TerminalSendError::Full));
+        return Err(send_error(TerminalSendError::Full));
     }
     handle.clear_scrollback().map_err(send_error)?;
     Ok((ServerResponse::Accepted, Vec::new(), false))

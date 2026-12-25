@@ -249,7 +249,8 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
             (daemon as u64 + 1) * (ANSWERED + UNANSWERED) - UNANSWERED + 1
         };
         // Sends again what isn't settled, and types on.
-        for typed in first..=answered {
+        let unsettled = first;
+        for typed in unsettled..=answered {
             number.number = typed;
             number.first = first;
             host.send(Some(&input(typed)), number);
