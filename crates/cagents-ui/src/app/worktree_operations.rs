@@ -233,7 +233,10 @@ impl Cagents {
     /// to be listed, so that nobody is offered to do that twice.
     pub(super) fn recreating_worktree(&self, path: &Path) -> bool {
         self.worktree_operations.values().any(|operation| {
-            (!operation.finished || operation.unlisted_since.is_some())
+            // A project removed since is never listed under this ID again.
+            let unlisted = operation.unlisted_since.is_some()
+                && self.sidebar_model.project(operation.project).is_some();
+            (!operation.finished || unlisted)
                 && operation.request.as_ref().is_some_and(|request| {
                     self.known_worktree_roots.names(path, &request.destination)
                 })

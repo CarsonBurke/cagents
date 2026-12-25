@@ -3093,6 +3093,12 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     let underway = latest(&app);
     load(&mut app, underway, vec![row(&main, "main")]);
     assert_eq!(controls(&app), waiting, "that read was asked for before");
+    // A project removed meanwhile has a new ID once it is opened again, so
+    // no read of it would end the wait.
+    let projects = std::mem::take(&mut app.sidebar_model.projects);
+    assert!(!app.recreating_worktree(&linked));
+    app.sidebar_model.projects = projects;
+    assert!(app.recreating_worktree(&linked));
     let since = app.repository_load.next_generation(project_id);
     load(
         &mut app,
