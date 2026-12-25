@@ -26,7 +26,10 @@ impl Cagents {
             if let Ok(handle) = &result
                 && moved_chat::ran_already(handle, &session)
             {
-                return self.let_go_of_moved_chat(target.card, handle.session());
+                // It ran before this pane asked for it. The pane may be open
+                // again and attaching it, or an agent may work in it, so it
+                // runs on, and resuming the conversation finds it again.
+                return Task::none();
             }
             return self.retire_chat(target.card, result.ok(), Some(session));
         }

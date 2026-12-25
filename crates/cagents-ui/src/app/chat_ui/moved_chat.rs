@@ -19,19 +19,6 @@ impl Cagents {
         if source.launch.session_id.is_none() || source.terminal.is_some() {
             return None;
         }
-        Some(MovedChat {
-            source: source.clone(),
-            shown: self
-                .shown_chats()
-                .filter(|(other, _)| *other != card)
-                .map(|(_, chat)| chat)
-                .collect(),
-        })
-    }
-
-    /// The open panes that show a chat, of this window and of those that
-    /// share its panes, each with that chat.
-    fn shown_chats(&self) -> impl Iterator<Item = (CardId, TerminalId)> + '_ {
         let saved = self
             .durable
             .cards
@@ -44,29 +31,17 @@ impl Cagents {
             .iter()
             .flat_map(|view| &view.panes)
             .map(|pane| (pane.id, &pane.kind));
-        saved.chain(shared).filter_map(|(card, kind)| match kind {
-            CardKind::Chat(session) => Some((card, session.id)),
-            _ => None,
+        Some(MovedChat {
+            source: source.clone(),
+            shown: saved
+                .chain(shared)
+                .filter(|(other, _)| *other != card)
+                .filter_map(|(_, kind)| match kind {
+                    CardKind::Chat(session) => Some(session.id),
+                    _ => None,
+                })
+                .collect(),
         })
-    }
-
-    /// Lets go of `found`, a chat that ran before `card`, now closed, asked
-    /// for it. Another pane may have come to show it since, or an agent run
-    /// it with none. With neither it would run on with no way back to it, so
-    /// it ends.
-    pub(super) fn let_go_of_moved_chat(
-        &mut self,
-        card: CardId,
-        found: chat::Session,
-    ) -> Task<Message> {
-        // `give_up_failed_start` keeps an agent open, but would still end the
-        // process it works in.
-        if self.shown_chats().any(|(_, chat)| chat == found.id)
-            || self.chat_runs_as_open_agent(card, &found)
-        {
-            return Task::none();
-        }
-        self.end_chat(card, None, Some(found), give_up_failed_start)
     }
 
     /// The account of the chat that `ready` attached, where it ran before the
@@ -430,17 +405,12 @@ mod tests {
     }
 
     /// Closing the pane while it attaches a chat that ran before leaves that
-    /// chat to another pane that shows it by then, or to its agent. With
-    /// neither, nothing leads back to it, so it ends, as one this pane started
-    /// itself does.
+    /// chat running: the pane may already be open again and attaching it, or
+    /// an agent this window hasn't heard of may work in it. One the pane
+    /// started itself ends with it.
     #[test]
-    fn closing_a_pane_as_it_attaches_ends_only_a_chat_nothing_leads_to() {
-        for (found, shown, agents) in [
-            (true, true, false),
-            (true, false, true),
-            (true, false, false),
-            (false, false, false),
-        ] {
+    fn closing_a_pane_as_it_attaches_ends_only_a_chat_it_started() {
+        for found in [true, false] {
             let directory = tempfile::tempdir().unwrap();
             let (mut app, card, source) = resuming(directory.path());
             let target = chat_runtime_attempt(&app, card);
@@ -451,58 +421,40 @@ mod tests {
             } else {
                 source
             };
-            if shown {
-                let other = live_chat(&mut app, Some("another-conversation"));
-                app.card_state_mut(other).unwrap().kind = CardKind::Chat(started.clone());
-            }
-            if agents {
-                app.workspace_model.agents =
-                    vec![crate::app::channel_ui::close_tests::agent(&started)];
-            }
             drop(app.update(Message::ChatUi(Action::Ready(
                 target,
                 Ready(Arc::new(Mutex::new(Some(Ok(attached(&started)))))),
             ))));
             assert!(app.chat_ui.abandoned.is_empty());
-            assert_eq!(
-                app.chat_ui.retiring.is_empty(),
-                shown || agents,
-                "found: {found}, shown: {shown}, an agent's: {agents}"
-            );
+            assert_eq!(app.chat_ui.retiring.is_empty(), found);
         }
     }
 
     /// Closing the pane while it is saved with the chat it found can be why
-    /// that fails. It then lets go of that chat as before the save, and the
-    /// original, which never ran again, has nothing to close.
+    /// that fails. It then leaves that chat running as before the save, and
+    /// the original, which never ran again, has nothing to close.
     #[test]
-    fn closing_a_pane_as_it_is_saved_leaves_a_chat_another_pane_shows() {
-        for shown in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let (mut app, card, source) = resuming(directory.path());
-            let moved = running_elsewhere(&source, "/other-account");
-            let target = chat_runtime_attempt(&app, card);
-            let reply = account_commit_reply(app.update(Message::ChatUi(Action::Ready(
-                target,
-                Ready(Arc::new(Mutex::new(Some(Ok(attached(&moved)))))),
-            ))));
-            let Message::ChatUi(Action::AccountCommitted(_, ready, _)) = reply else {
-                panic!("the pane wasn't being saved");
-            };
-            app.chat_abandon_start(card);
-            assert!(app.chat_ui.abandoned.contains_key(&target));
-            if shown {
-                let other = live_chat(&mut app, Some("another-conversation"));
-                app.card_state_mut(other).unwrap().kind = CardKind::Chat(moved);
-            }
-            drop(app.update(Message::ChatUi(Action::AccountCommitted(
-                target,
-                ready,
-                Err("The pane is closed".into()),
-            ))));
-            assert!(app.chat_ui.abandoned.is_empty());
-            assert_eq!(app.chat_ui.retiring.is_empty(), shown);
-        }
+    fn closing_a_pane_as_it_is_saved_leaves_the_chat_running() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, card, source) = resuming(directory.path());
+        let moved = running_elsewhere(&source, "/other-account");
+        let target = chat_runtime_attempt(&app, card);
+        let reply = account_commit_reply(app.update(Message::ChatUi(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(Ok(attached(&moved)))))),
+        ))));
+        let Message::ChatUi(Action::AccountCommitted(_, ready, _)) = reply else {
+            panic!("the pane wasn't being saved");
+        };
+        app.chat_abandon_start(card);
+        assert!(app.chat_ui.abandoned.contains_key(&target));
+        drop(app.update(Message::ChatUi(Action::AccountCommitted(
+            target,
+            ready,
+            Err("The pane is closed".into()),
+        ))));
+        assert!(app.chat_ui.abandoned.is_empty());
+        assert!(app.chat_ui.retiring.is_empty());
     }
 
     /// The chat ran before the pane asked for it. A pane that can't take it
