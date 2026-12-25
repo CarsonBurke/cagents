@@ -3816,7 +3816,7 @@ impl Cagents {
                 return self.session_window_backend(slot, session, wayland);
             }
             Action::SessionLinkToken(slot, session, token) => {
-                return session_links::handoff_session_window(slot, session, token);
+                return self.session_window_token(slot, session, token);
             }
             Action::SessionLinkOpened(result) => {
                 if let Err(error) = result {

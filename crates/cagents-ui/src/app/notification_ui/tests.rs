@@ -2629,11 +2629,16 @@ fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
 }
 
 #[test]
-fn an_automation_notice_waits_for_what_is_open_in_front() {
-    for open in ["modal", "draft", "update", "close"] {
+fn an_automation_or_run_notice_waits_for_what_is_open_in_front() {
+    for open in ["modal", "rename", "draft", "update", "close"] {
         let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
         match open {
             "modal" => app.settings_ui.reset_confirm = true,
+            "rename" => {
+                let card = app.workspace.focused().unwrap();
+                drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+                assert!(app.chrome_ui.is_renaming());
+            }
             "draft" => {
                 drop(app.update_automation_ui(crate::automation_ui::Action::New));
             }
@@ -2648,10 +2653,16 @@ fn an_automation_notice_waits_for_what_is_open_in_front() {
         }
         let cards = app.durable.cards.clone();
         let focused = app.workspace.focused();
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        assert_eq!(app.durable.cards, cards, "{open} keeps Automations shut");
-        assert_eq!(app.workspace.focused(), focused);
-        assert!(app.status.is_some(), "{open} is said to be in the way");
+        for target in [
+            Target::Automation { id, sequence },
+            Target::AgentRun(RunId::new()),
+        ] {
+            app.status = None;
+            drop(app.open_clicked_notice(target));
+            assert_eq!(app.durable.cards, cards, "{open} keeps Automations shut");
+            assert_eq!(app.workspace.focused(), focused);
+            assert!(app.status.is_some(), "{open} is said to be in the way");
+        }
         assert!(!app.notification_ui.acknowledged_for_test(notice));
         if open == "draft" {
             assert!(app.automation_ui.has_draft());

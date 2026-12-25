@@ -358,6 +358,12 @@ impl State {
         self.acknowledged.contains(&id)
     }
 
+    /// Whether a chat still waits to be brought forward.
+    #[cfg(test)]
+    pub(super) fn awaits_session(&self) -> bool {
+        self.session_activation.is_some()
+    }
+
     pub(super) fn acknowledge(&mut self, id: uuid::Uuid) {
         if self.acknowledged.insert(id) {
             // Explicit local reads must retire their excerpt immediately,
@@ -793,17 +799,26 @@ impl Cagents {
             || self.window_exit.update_prepared
             || self.focused_repository_is_saving();
         if held {
-            // The others say at once that they don't open.
-            let waits = matches!(target, Target::Session(_) | Target::MergedWorktree(_));
-            let opened = self.update_notifications(Action::Activated(target));
-            let reason = if self.window_exit.update_prepared {
-                Some("An update is being prepared. This opens if the update doesn't go ahead.")
-            } else if covered {
-                Some("Finish what is open in this window, and what you clicked opens.")
-            } else {
-                None
+            let updating = self.window_exit.update_prepared;
+            let reason = match &target {
+                Target::Session(_) if updating => {
+                    Some("An update is being prepared. This opens if the update doesn't go ahead.")
+                }
+                Target::Session(_) if covered => {
+                    Some("Finish what is open in this window, and what you clicked opens.")
+                }
+                // It waits only a moment: see `MergedWorktreeActivationExpired`.
+                Target::MergedWorktree(_) if updating => Some(
+                    "An update is being prepared. If it doesn't go ahead, find this merged worktree in Projects.",
+                ),
+                Target::MergedWorktree(_) if covered => Some(
+                    "Finish what is open in this window, then find this merged worktree in Projects.",
+                ),
+                // The others answer for themselves.
+                _ => None,
             };
-            if let Some(reason) = reason.filter(|_| waits) {
+            let opened = self.update_notifications(Action::Activated(target));
+            if let Some(reason) = reason {
                 self.status = Some(TransientNotice::warning(Raised::Asked, reason));
             }
             return opened;
@@ -1274,7 +1289,7 @@ impl Cagents {
         self.sync_notification_presence();
     }
 
-    fn can_open_lifecycle_notice(&self) -> bool {
+    fn can_open_in_automations(&self) -> bool {
         !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
             && self.window_exit.exit.is_none()
@@ -1311,7 +1326,7 @@ impl Cagents {
                 Task::none()
             }
             Action::Activated(Target::Automation { id, .. }) => {
-                if !self.can_open_lifecycle_notice() {
+                if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Close any open dialog and finish any open edit, then find this automation in Automations.",
@@ -1604,10 +1619,10 @@ impl Cagents {
                 Task::none()
             }
             Action::Activated(Target::AgentRun(run)) => {
-                if self.modal_is_open() || !self.automation_ui.can_open_run() {
+                if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Finish the open automation edit or request, then open this run from its history in Automations.",
+                        "Close any open dialog and finish any open edit, then open this run from its history in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }

@@ -1,5 +1,6 @@
 //! Desktop activations of retained notices. Tasks that could contact a daemon
-//! are left unpolled; a typed read completion stands in for the daemon's.
+//! are left unpolled; [`show_automation`] answers for the one that reads an
+//! automation.
 use super::*;
 
 fn automation(index: u128) -> uuid::Uuid {
