@@ -2,6 +2,7 @@
 
 // Its readers in the daemon and the window name it here.
 pub use super::cadence::cadence;
+
 use croner::{
     Cron,
     parser::{CronParser, Seconds},
@@ -13,21 +14,7 @@ use jiff::{
 
 #[cfg(feature = "host")]
 use crate::automations::MISFIRE_GRACE_MS;
-use crate::automations::{
-    Occurrence, Schedule,
-    cadence::{expanded, words},
-};
-
-/// How often `expression` runs, as [`words`] says it; `None` for one the
-/// scheduler would refuse.
-pub fn cadence(expression: &str) -> Option<String> {
-    CronParser::builder()
-        .seconds(Seconds::Disallowed)
-        .build()
-        .parse(expanded(expression))
-        .ok()?;
-    words(expression)
-}
+use crate::automations::{Occurrence, Schedule};
 
 pub struct Compiled {
     cron: Cron,

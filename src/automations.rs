@@ -629,6 +629,7 @@ impl SchedulePattern {
             ),
         }
     }
+
     pub fn expression(&self) -> Result<String, String> {
         let (hour, minute) = match self {
             Self::Hourly { minute } => (0, *minute),
