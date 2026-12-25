@@ -37,13 +37,18 @@ env:
   RUSTUP_TOOLCHAIN: 1.93.0
   CARGO_BUILD_JOBS: "3"
   CARGO_INCREMENTAL: "0"
+  # Skip LLVM optimization passes while keeping debug-assertions=false
+  # (production identity) so three full macOS packages fit comfortably on
+  # GitHub's 3-vCPU Apple Silicon runners.
+  CARGO_PROFILE_LOCAL_OPT_LEVEL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
 
 jobs:
   update-proof:
     name: Update proof on Apple Silicon
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 210
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -85,7 +90,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build and package starting release
-        timeout-minutes: 45
+        timeout-minutes: 60
         env:
           FROM_TAG: ${{ inputs.from_tag }}
           CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
@@ -101,7 +106,7 @@ jobs:
           rm -rf "$old_src"
 
       - name: Build, package, and sign tested revision feed
-        timeout-minutes: 45
+        timeout-minutes: 60
         env:
           CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
         run: |
