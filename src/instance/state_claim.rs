@@ -736,6 +736,20 @@ fn guard_held(path: &Path) -> bool {
     private_lock_is_held(path).unwrap_or(true)
 }
 
+/// The runtime directory of the last window to hold `claim`, or `None` when
+/// the claim doesn't say. A window that waits to open holds no claim, only a
+/// lock there. Fails for a window of another computer that shares this data,
+/// whose locks can't be seen from here.
+pub(crate) fn last_runtime(claim: &File) -> io::Result<Option<PathBuf>> {
+    let Ok(record) = read(claim) else {
+        return Ok(None);
+    };
+    if record.hostname.is_some() && record.hostname != crate::mobile::host_name() {
+        return Err(io::Error::other("another computer had this window open"));
+    }
+    Ok(Some(record.runtime))
+}
+
 fn read(file: &File) -> io::Result<Record> {
     decode_record(&read_record_bytes(file)?)
 }

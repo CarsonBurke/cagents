@@ -301,6 +301,43 @@ pub struct UnsentRun {
     pub unconfirmed: Option<RunRequest>,
 }
 
+/// What a person wrote in the form of a saved command and has not saved, as
+/// their window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentCommand {
+    /// The command it changes and the revision that was read; none for a new
+    /// one.
+    pub base: Option<(Uuid, u64)>,
+    pub name: String,
+    pub description: String,
+    pub accepts: Accepts,
+    /// Whether it asks for input, and what the input is called.
+    pub asks: bool,
+    pub input_label: String,
+    pub prompt: String,
+    pub agents: Vec<UnsentAgent>,
+    /// Whether each run finds its account itself, rather than among `pinned`.
+    pub automatic: bool,
+    pub pinned: Vec<AccountId>,
+    pub background: bool,
+    /// The request that sends `attempted`, whose reply may have been lost:
+    /// sent again unchanged, it is saved once.
+    pub request: Uuid,
+    #[serde(default)]
+    pub attempted: Option<Definition>,
+}
+
+/// An agent chosen in a form, whether or not it could be started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAgent {
+    pub provider: Provider,
+    pub model: String,
+    /// Whether the model is typed rather than chosen.
+    pub custom_model: bool,
+    pub effort: Option<String>,
+    pub permission: String,
+}
+
 mod versioned {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

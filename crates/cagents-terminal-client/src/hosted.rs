@@ -284,6 +284,9 @@ struct HostedPublishedState {
     typing_unanswered: AtomicUsize,
     /// Whether something typed may not have arrived, for the UI to read once.
     typing_lost: AtomicBool,
+    /// Whether a paste was held back after lost typing, for the UI to read
+    /// once.
+    paste_held: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
@@ -332,6 +335,7 @@ impl HostedPublishedState {
             input_resumed: AtomicBool::new(false),
             typing_unanswered: AtomicUsize::new(0),
             typing_lost: AtomicBool::new(false),
+            paste_held: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -660,6 +664,12 @@ impl HostedPublishedState {
     /// when its inbox is full.
     fn lose_typing(&self) {
         self.typing_lost.store(true, Ordering::Release);
+        self.request_semantic_wake();
+    }
+
+    /// A paste wasn't sent, as it followed lost typing too closely.
+    fn hold_paste(&self) {
+        self.paste_held.store(true, Ordering::Release);
         self.request_semantic_wake();
     }
 
@@ -1416,6 +1426,16 @@ impl HostedTerminalHandle {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Whether a paste wasn't sent because it followed lost typing without a
+    /// pause. Someone who types on is told once, by
+    /// [`Self::take_typing_lost`]; a paste is a whole that they expect to see.
+    pub fn take_paste_held(&self) -> bool {
+        self.inner
+            .published
+            .paste_held
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Acknowledge the scope even if this terminal never became onscreen.
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         let mut observation = self
@@ -1594,8 +1614,35 @@ impl HostedTerminalHandle {
     #[doc(hidden)]
     pub fn blocked_commands_for_test(terminal_id: TerminalId) -> (Self, impl FnOnce()) {
         let (commands, guard) = crossbeam_channel::bounded(0);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || drop(guard),
+        )
+    }
+
+    /// Queues commands without a worker to take them. The closure returns the
+    /// request and query of the next search queued.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn queued_searches_for_test(
+        terminal_id: TerminalId,
+    ) -> (Self, impl Fn() -> Option<(u64, String)>) {
+        let (commands, queued) = crossbeam_channel::bounded(16);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || {
+                queued.try_iter().find_map(|command| match command {
+                    ClientCommand::Search { request, query, .. } => Some((request, query)),
+                    _ => None,
+                })
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn without_worker_for_test(terminal_id: TerminalId, commands: Sender<ClientCommand>) -> Self {
         let (_, events) = crossbeam_channel::bounded(0);
-        let handle = Self {
+        Self {
             inner: Arc::new(HostedHandleInner {
                 terminal_id,
                 commands,
@@ -1604,8 +1651,7 @@ impl HostedTerminalHandle {
                 stop: Arc::new(WorkerStop::default()),
                 worker: Mutex::new(None),
             }),
-        };
-        (handle, move || drop(guard))
+        }
     }
 
     /// A stopped surface with an authenticated receipt for reducer fixtures.
@@ -2908,6 +2954,9 @@ fn serve_connection(
                 if !attached || last.elapsed() < TYPING_PAUSE {
                     *last = Instant::now();
                     published.typing_settled(1);
+                    if matches!(command, ClientCommand::Paste(..)) {
+                        published.hold_paste();
+                    }
                     continue;
                 }
                 *typing_held = None;

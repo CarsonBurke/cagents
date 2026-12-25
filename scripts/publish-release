@@ -841,12 +841,6 @@ BUNDLE_MARKER="<!-- source_commit=$SOURCE_COMMIT release-metadata.json=$BUNDLE_H
 NOTES=$WORK_DIR/release-notes.txt
 PLATFORMS='Windows and macOS builds are not provided.'
 if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; fi
-# The release users update from. The first release after v0.2.4 carries its
-# upgrade guidance, whatever its number: v0.2.5 was tagged but never published.
-NEWEST_EARLIER=
-if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
-LINUX_RESTART=' --restart-daemon'
-if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
 # The signed notes lead with the summary the tagged source had. The body
 # leads with SUMMARY instead, so it takes only their changes after it.
 if [[ -n $SUMMARY ]]; then
@@ -875,27 +869,6 @@ Git 2.36 or newer. $PLATFORMS
 Installed builds verify the release signature before offering an update.
 
 EOF
-    if [[ $NEWEST_EARLIER == v0.2.4 ]]; then
-        cat <<'EOF'
-If you installed the full Linux v0.2.4 build with `install.sh`, you can
-update in the app or use the stopped terminal procedure below.
-EOF
-        if "$MACOS"; then
-            cat <<'EOF'
-If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal
-update below.
-EOF
-        fi
-        cat <<'EOF'
-
-Before a stopped update, save your work, finish or close every hosted
-session, and quit all cagents windows. Run
-`cagents --no-start daemon stop --require-empty` in a system terminal and
-confirm that `cagents --no-start daemon status` reports stopped before
-installing. If you used a custom `--prefix`, pass the same path when updating.
-
-EOF
-    fi
     if "$APPIMAGE"; then
         cat <<EOF
 Download [${APPIMAGE_PAYLOADS[0]}](https://github.com/$REPOSITORY/releases/download/$TAG/${APPIMAGE_PAYLOADS[0]}).
@@ -912,8 +885,12 @@ mkdir "cagents-$VERSION" &&
 cd "cagents-$VERSION" &&
 curl --disable --fail --fail-early --location --remote-name-all "\$base/$FULL_ARCHIVE" "\$base/SHA256SUMS" "\$base/install.sh" &&
 sha256sum --check --strict --ignore-missing SHA256SUMS &&
-CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION$LINUX_RESTART
+CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION
 \`\`\`
+
+If you are updating while cagents runs, your chats and terminals keep running
+and the background service stays on the earlier version. Run
+\`cagents daemon upgrade\` to update it too; it shows what that affects and asks first.
 
 EOF
     if ((BUNDLED_EDITOR)); then
@@ -921,9 +898,18 @@ EOF
     fi
     cat <<EOF
 The Debian package doesn't update in the app or through an APT repository:
-download each newer .deb and install it with apt. The standalone editor archive
-unpacks into \`~/.local\`:
-\`tar -xzf $EDITOR_ARCHIVE --strip-components=1 -C ~/.local\`.
+download each newer .deb and install it with apt.
+
+To use the editor without cagents, download \`$EDITOR_ARCHIVE\`,
+then unpack it and run it in place:
+
+\`\`\`sh
+tar -xzf $EDITOR_ARCHIVE
+./ceditor-$VERSION/bin/ceditor
+\`\`\`
+
+Keep its \`bin\` and \`lib\` directories together. This doesn't update a copy you
+unpacked into \`~/.local\` before.
 
 EOF
     if "$MACOS"; then

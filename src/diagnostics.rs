@@ -22,6 +22,8 @@ use uuid::Uuid;
 mod daemon_trace;
 #[cfg(feature = "host")]
 pub use daemon_trace::install as install_daemon_tracing;
+#[cfg(feature = "host")]
+pub(crate) use daemon_trace::record_left_running;
 mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]
@@ -310,6 +312,12 @@ pub enum Event {
         at: SourceText,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<SourceText>,
+    },
+    /// Stopping a chat or closing a terminal left `pid` running because it
+    /// may be the daemon or hold another session.
+    LeftRunning {
+        pid: i32,
+        reason: SourceText,
     },
     PersistenceStarted,
     PersistenceFailed {
@@ -1223,6 +1231,9 @@ fn event_label(value: &Event) -> String {
                 Some(name) => format!("{level} at {} ({})", at.as_str(), name.as_str()),
                 None => format!("{level} at {}", at.as_str()),
             }
+        }
+        Event::LeftRunning { pid, ref reason } => {
+            format!("left process {pid} running: {}", reason.as_str())
         }
         Event::PersistenceStarted => "persistence started".into(),
         Event::PersistenceFailed {

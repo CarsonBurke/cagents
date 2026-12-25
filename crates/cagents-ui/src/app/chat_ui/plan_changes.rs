@@ -439,6 +439,20 @@ mod tests {
         chat.does(Action::HistoryNewer(chat.target));
         assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
     }
+
+    /// A plan that came while a file waited for its device is what the empty
+    /// message box is about once the file is discarded.
+    #[test]
+    fn what_is_written_after_discarding_a_file_asks_for_changes() {
+        let mut chat = Chat::new();
+        chat.app.leave_attachment_unsent(chat.card);
+        chat.asks(vec![plan("plan", "# One")]);
+        assert_eq!(chat.draft(), (String::new(), false, true));
+        chat.does(Action::DiscardUnsentAttachments(chat.target));
+        chat.types("Smaller steps");
+        assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
+    }
+
     /// A question from a pull request's page joins what is written without
     /// making it something else.
     #[test]
