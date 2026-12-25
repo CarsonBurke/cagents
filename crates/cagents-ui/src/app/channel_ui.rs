@@ -1803,12 +1803,25 @@ impl Cagents {
                 }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
-                // to the sidebar. Callers going to a pane of their own focus
-                // it themselves, so only this plain open does this.
+                // to the sidebar, and reveals it if it was scrolled out of
+                // view so it can mount and take the keyboard. Callers going
+                // to a pane of their own focus it themselves, so only this
+                // plain open does this.
+                let pane_visible = |workspace: &Workspace, card| {
+                    if workspace.viewport_width() > 0.0 {
+                        workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    } else {
+                        workspace
+                            .visibility(card)
+                            .is_some_and(VisibilityClass::is_mounted)
+                    }
+                };
                 let back = match self.remembered_focus() {
                     Some(card)
-                        if self.durable.active_channel == Some(id)
-                            && self.workspace.focused() != Some(card) =>
+                        if shown
+                            && (self.workspace.focused() != Some(card)
+                                || (!self.workspace_inputs_blocked()
+                                    && !pane_visible(&self.workspace, card))) =>
                     {
                         self.focus_workspace_card(card)
                     }
