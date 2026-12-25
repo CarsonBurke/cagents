@@ -42,7 +42,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut directory = OsString::from("--git-dir=");
         directory.push(admin);
         let read = |arguments: &[&str]| {
-            self.git_read(admin, [directory.clone()])
+            let mut command = self.git_read(admin, [directory.clone()]);
+            for name in git_read::INHERITED_OVERRIDES {
+                command = command.env_remove(name);
+            }
+            command
                 .args(arguments.iter().copied())
                 // Replace refs could fake HEAD's tree.
                 .env("GIT_NO_REPLACE_OBJECTS", "1")

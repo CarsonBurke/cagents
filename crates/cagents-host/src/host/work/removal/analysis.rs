@@ -73,26 +73,6 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const SCRATCH_PREFIX: &str = "cagents-content-";
 /// A crashed inspection's scratch directory is removed by a later one.
 const SCRATCH_RETENTION: Duration = Duration::from_secs(60 * 60);
-/// Inherited variables that would change what Git reads, ignores, merges or
-/// fetches. The daemon's environment is not the user's repository config.
-const SCRUBBED: [&str; 16] = [
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_ATTR_SOURCE",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_QUARANTINE_PATH",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_TEST_SPLIT_INDEX",
-    "GIT_LFS_SKIP_SMUDGE",
-];
 const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "cagents"),
     ("GIT_AUTHOR_EMAIL", "cagents@localhost"),
@@ -207,7 +187,7 @@ impl Git<'_> {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             // A partial clone must not fetch while it is judged.
             .env("GIT_NO_LAZY_FETCH", "1");
-        for name in SCRUBBED {
+        for name in git_read::INHERITED_OVERRIDES {
             command = command.env_remove(name);
         }
         if let Some(index) = self.index {
