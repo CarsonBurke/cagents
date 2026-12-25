@@ -346,7 +346,10 @@ pub fn line(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> String {
 /// What the state doesn't say by itself: how far it is to be taken, by which
 /// automation, and why it is in that state.
 pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
-    let automation = entry.automation.as_ref().map(|it| it.name.as_str());
+    let automation = entry
+        .automation
+        .as_ref()
+        .map(|it| crate::hidden_text::shown_line(&it.name));
     let taken = match (entry.state, automation) {
         // The note says what else it waits for.
         (State::Queued, Some(name)) if entry.note.is_some() => {

@@ -1355,7 +1355,8 @@ impl Registry {
                 let firing: Firing = readable("automation_firings", id, decode(record))?;
                 Some(format!(
                     "Automation ‘{}’ ({}) has a precheck or cleanup still pending",
-                    firing.name, firing.id
+                    crate::hidden_text::shown_line(&firing.name),
+                    firing.id
                 ))
             })
             .collect();
