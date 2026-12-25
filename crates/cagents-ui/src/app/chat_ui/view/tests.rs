@@ -16884,15 +16884,35 @@ fn composer_plus_and_completion_menus_omit_redundant_command_and_file_badges() {
         None,
     );
     let renderer = crate::app::tests::headless_renderer();
-    let (_tree, node) = super::super::test_support::laid_out(
+    let (mut tree, node) = laid_out(&mut skill_row, &renderer, iced::Size::new(240.0, 40.0));
+    let placed = operated(
         &mut skill_row,
+        &mut tree,
+        &node,
         &renderer,
-        iced::Size::new(240.0, 40.0),
-    );
+        PlacedTexts::default(),
+    )
+    .0;
+    let skill_bounds = placed
+        .iter()
+        .find_map(|(text, bounds)| (text == "Skill").then_some(*bounds))
+        .expect("leading / skill row must keep its Skill badge");
     assert!(
-        node.size().height <= COMPLETION_ROW + 0.5,
-        "long skill row must stay one line tall without wrapping Skill: {:?}",
-        node.size()
+        skill_bounds.width > 12.0
+            && skill_bounds.height <= design::LINE_CAPTION + 0.5
+            && skill_bounds.x + skill_bounds.width <= 240.0,
+        "Skill badge must stay single-line and unclipped inside 240px: {skill_bounds:?}"
+    );
+    let name_bounds = placed
+        .iter()
+        .find_map(|(text, bounds)| {
+            text.contains("mcp__github__create_or_update")
+                .then_some(*bounds)
+        })
+        .expect("long skill name must render");
+    assert!(
+        name_bounds.x + name_bounds.width <= skill_bounds.x,
+        "faded skill name ({name_bounds:?}) must not overlap Skill badge ({skill_bounds:?})"
     );
 }
 

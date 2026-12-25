@@ -986,19 +986,19 @@ impl Runtime {
                                 if wait {
                                     (
                                         Icon::Jump,
-                                        "Send while it works".into(),
-                                        "Now waits until the turn ends".into(),
+                                        "Read at next step".into(),
+                                        "Now waits until turn ends".into(),
                                         Some(
-                                            "Send while it works. Now waits until the turn ends; press to read messages at its next step",
+                                            "Read at next step. Now waits until the turn ends; press to read messages at its next step",
                                         ),
                                     )
                                 } else {
                                     (
                                         Icon::Jump,
-                                        "Wait until the turn ends".into(),
-                                        "Now reads at its next step".into(),
+                                        "Wait until turn ends".into(),
+                                        "Now reads at next step".into(),
                                         Some(
-                                            "Wait until the turn ends. Now reads messages at its next step; press to wait until it finishes",
+                                            "Wait until turn ends. Now reads messages at its next step; press to wait until it finishes",
                                         ),
                                     )
                                 }

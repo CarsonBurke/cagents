@@ -3492,6 +3492,7 @@ impl Runtime {
         let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
             self.completion()
         {
+            let show_skill_badge = token.sigil == completion::COMMAND_SIGIL && token.leading;
             let source = (!transitioning).then(|| {
                 Arc::new(completion::Source {
                     revision: self.revision,
@@ -3519,9 +3520,6 @@ impl Runtime {
             // names the highlighted row to a screen reader.
             let ids = completion_row_ids(target.card, &rows);
             suggestions = source.is_some().then(|| ids[highlighted].clone());
-            let show_skill_badge = source.as_ref().is_some_and(|source| {
-                source.token.sigil == completion::COMMAND_SIGIL && source.token.leading
-            });
             let rows = rows
                 .into_iter()
                 .zip(ids)

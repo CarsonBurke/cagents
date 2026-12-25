@@ -2723,19 +2723,22 @@ fn completion_row<'a>(
     // through the suggestions hears each one's kind and name, then what it
     // does.
     let name = format!("{kind}: {full_label}");
-    let (label, description, description_edge): (
+    let (label, label_edge, description, description_edge): (
         Cow<'a, str>,
+        crate::ui_controls::FadeEdge,
         Cow<'a, str>,
         crate::ui_controls::FadeEdge,
     ) = if row.kind == completion::Kind::File {
         match full_label.rsplit_once('/') {
             Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (
                 Cow::Owned(file.to_owned()),
+                crate::ui_controls::FadeEdge::Middle,
                 Cow::Owned(dir.to_owned()),
                 crate::ui_controls::FadeEdge::Start,
             ),
             _ => (
                 full_label,
+                crate::ui_controls::FadeEdge::Middle,
                 Cow::Borrowed(row.description),
                 crate::ui_controls::FadeEdge::End,
             ),
@@ -2743,15 +2746,17 @@ fn completion_row<'a>(
     } else {
         (
             full_label,
+            crate::ui_controls::FadeEdge::End,
             Cow::Borrowed(row.description),
             crate::ui_controls::FadeEdge::End,
         )
     };
     let badge = (row.kind == completion::Kind::Skill && show_skill_badge).then_some(kind);
     let accessible_description = row.description;
-    let mut button = menu_row(
+    let mut button = menu_row_with_edges(
         None,
         label,
+        label_edge,
         description,
         description_edge,
         badge,
@@ -2954,7 +2959,7 @@ fn activity_row<'a>(
 
 /// Height of the hairline divider inserted between Actions and Commands/Skills
 /// in the `+` menu (`space::XS` above and below + `1px` line).
-pub(super) const COMPOSER_DIVIDER_HEIGHT: f32 = 2.0 * space::XS + design::BORDER_WIDTH;
+const COMPOSER_DIVIDER_HEIGHT: f32 = 2.0 * space::XS + design::BORDER_WIDTH;
 
 /// How a [`menu_row`] shows that it is the current row.
 #[derive(Clone, Copy)]
@@ -2981,19 +2986,42 @@ fn menu_row<'a>(
     kind: Option<&'a str>,
     current: RowCurrent,
 ) -> widget::button::Button<'a, Message> {
+    menu_row_with_edges(
+        icon,
+        label,
+        crate::ui_controls::FadeEdge::End,
+        description,
+        description_edge,
+        kind,
+        current,
+    )
+}
+
+fn menu_row_with_edges<'a>(
+    icon: Option<Icon>,
+    label: impl Into<Cow<'a, str>> + 'a,
+    label_edge: crate::ui_controls::FadeEdge,
+    description: impl Into<Cow<'a, str>> + 'a,
+    description_edge: crate::ui_controls::FadeEdge,
+    kind: Option<&'a str>,
+    current: RowCurrent,
+) -> widget::button::Button<'a, Message> {
+    let description = description.into();
     let mut lead_cells: Vec<Element<'a, Message>> = Vec::with_capacity(3);
     if let Some(icon) = icon {
         lead_cells.push(crate::ui_controls::icon_slot(
             widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
         ));
     }
-    lead_cells.push(crate::ui_controls::fade_text(label).into());
-    lead_cells.push(
-        crate::ui_controls::FadeText::caption(description)
-            .edge(description_edge)
-            .width(Length::Fill)
-            .into(),
-    );
+    lead_cells.push(crate::ui_controls::fade_text(label).edge(label_edge).into());
+    if !description.is_empty() {
+        lead_cells.push(
+            crate::ui_controls::FadeText::caption(description)
+                .edge(description_edge)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
     let lead = widget::row::with_children(lead_cells)
         .spacing(step::GAP_S)
         .align_y(Alignment::Center)
