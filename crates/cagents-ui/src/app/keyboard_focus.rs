@@ -822,6 +822,7 @@ impl Cagents {
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         let focus = if *offscreen_keyboard == Some(card) {
             *offscreen_keyboard = None;
@@ -864,6 +865,7 @@ impl Cagents {
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let placeholder = match handed_to {
             crate::workspace::FocusTarget::Card(next) => self.card_header_widget_id(next),
             crate::workspace::FocusTarget::WorkspaceToolbar
@@ -962,6 +964,7 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.rest_after_answer_key(card);
         let focus = workspace_widget::focus_card_if_outside(
             self.card_container_id(card),
             self.card_keyboard_focus(card),
@@ -1065,7 +1068,11 @@ impl Cagents {
         let fallback = match self.workspace.focused() {
             Some(card) if self.card_holds_keyboard(card) => {
                 self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                self.rest_composer_of(card);
+                // One that was ignored closed nothing, and tapped on and on
+                // would never count.
+                if !crate::interaction::answer_key_spent() {
+                    self.rest_pane_keys(card);
+                }
                 self.card_keyboard_focus(card)
             }
             Some(card) => self.card_header_widget_id(card),
@@ -1110,11 +1117,17 @@ impl Cagents {
             // A page of controls was left at its tab, not at the first of them.
             if control != fallback || pane.is_some_and(|card| self.pane_opens_on_its_controls(card))
             {
+                if let Some(card) = pane {
+                    self.rest_pane_keys(card);
+                }
                 return workspace_widget::focus_or(control, fallback).map(cosmic::Action::App);
             }
         }
         match pane {
-            Some(card) => self.focus_pane_keyboard(card),
+            Some(card) => {
+                self.rest_pane_keys(card);
+                self.focus_pane_keyboard(card)
+            }
             None => crate::interaction::leave_keyboard_on(widget::Id::new(TOOLBAR_FOCUS_ID))
                 .map(cosmic::Action::App),
         }
@@ -1136,12 +1149,26 @@ impl Cagents {
         .map(cosmic::Action::App)
     }
 
-    /// Has the message box of `card`, if it is a chat, ignore a second press of
-    /// the key that closed a menu or dialog over it: the keyboard may be there
-    /// by now, and an Enter meant for the menu must not send a draft.
-    pub(super) fn rest_composer_of(&self, card: CardId) {
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
-            runtime.rest_composer_keys();
+    /// Has pane `card` ignore a second press of the key that closed a menu or
+    /// dialog over it: the keyboard may be there by now, and an Enter meant for
+    /// the menu must not send a draft, give a permission or answer the program
+    /// in a terminal. Where it closed by itself, that goes for Enter and Escape
+    /// both. After the pointer the next key is one of its own.
+    pub(super) fn rest_pane_keys(&self, card: CardId) {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.rest_returned_keys(),
+            Some(CardRuntime::Terminal(_)) => {
+                crate::interaction::rest_answer_key(chat_ui::SECOND_PRESS);
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::rest_pane_keys`] where the keyboard may as well have come by a
+    /// step between panes or a shortcut, whose next key is one of its own.
+    pub(super) fn rest_after_answer_key(&self, card: CardId) {
+        if crate::interaction::answer_key_pressed_last().is_some() {
+            self.rest_pane_keys(card);
         }
     }
 
@@ -1162,6 +1189,7 @@ impl Cagents {
             return Task::none();
         }
         self.input_focus.keyboard_owed = None;
+        self.rest_after_answer_key(card);
         workspace_widget::focus_after_loading(
             self.card_header_widget_id(card),
             self.card_keyboard_focus(card),
@@ -1601,7 +1629,7 @@ impl Cagents {
         {
             return (
                 self.composing_card().map_or_else(Task::none, |card| {
-                    self.rest_composer_of(card);
+                    self.rest_pane_keys(card);
                     iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                         .map(cosmic::Action::App)
                 }),
@@ -1640,7 +1668,14 @@ impl Cagents {
                     Projection::Full,
                 );
             }
-            if self.sidebar_state.controls_expanded() {
+            // The sidebar answers an Escape pressed in it. One pressed in a
+            // pane is the pane's, and leaves the search over there alone.
+            if self.sidebar_state.controls_expanded()
+                && !self
+                    .workspace
+                    .focused()
+                    .is_some_and(|card| self.card_holds_keyboard(card))
+            {
                 return (
                     self.dispatch(Message::Sidebar(SidebarAction::ToggleControls)),
                     Projection::Full,
