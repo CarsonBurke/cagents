@@ -174,7 +174,19 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<ModelRequest>>) {
             text.contains("SCENARIO").then_some(text)
         })
         .collect::<Vec<_>>();
-    let last = input.last().cloned().unwrap_or(Value::Null);
+    // Codex can add messages of its own after a tool's output, so this is the
+    // last item that is either an output or the scenario's prompt.
+    let last = input
+        .iter()
+        .rev()
+        .find(|item| {
+            item["type"]
+                .as_str()
+                .is_some_and(|kind| kind.ends_with("_output"))
+                || item["role"] == "user" && item.to_string().contains("SCENARIO")
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
     let output = last["type"]
         .as_str()
         .is_some_and(|kind| kind.ends_with("_output"))
@@ -438,7 +450,8 @@ impl Fixture {
 
         host.init_project("main", false);
         let root = host.root.path();
-        fs::create_dir(root.join("home/.codex")).unwrap();
+        // Codex 0.177 makes it when asked its version.
+        fs::create_dir_all(root.join("home/.codex")).unwrap();
         symlink(&codex, root.join("bin/codex")).unwrap();
         let model = Model::start();
         // No sandbox, so a command's fate depends only on the approval policy

@@ -14,6 +14,46 @@ pub(super) enum PushEvidence {
     Unclear,
 }
 
+/// The configuration that decides where a repository's branches publish.
+#[derive(Default)]
+struct PublishingConfig {
+    remotes: Vec<RemoteRecord>,
+    values: BTreeMap<String, String>,
+}
+
+impl PublishingConfig {
+    fn remote(&self, branch: &ValidatedBranchName) -> Option<&RemoteRecord> {
+        let branch = branch.as_str();
+        let selected = self
+            .values
+            .get(&format!("branch.{branch}.pushremote"))
+            .or_else(|| self.values.get("remote.pushdefault"))
+            .or_else(|| self.values.get(&format!("branch.{branch}.remote")));
+        let named = |name: &str| self.remotes.iter().find(|remote| remote.name == name);
+        match selected {
+            Some(name) => named(name),
+            None => named("origin").or(match self.remotes.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            }),
+        }
+    }
+
+    /// Whether an `includeIf` can give another checkout other values. Git
+    /// lists one whether or not its condition holds here.
+    fn is_conditional(&self) -> bool {
+        self.values.keys().any(|key| key.starts_with("includeif."))
+    }
+}
+
+/// The common Git directory `worktree` takes its configuration from, or `None`
+/// when it may have some of its own in a `config.worktree`.
+fn shared_configuration(worktree: &Path) -> Option<PathBuf> {
+    let directories = crate::project_location::git_directories(worktree)?;
+    let own = directories.private.join("config.worktree");
+    matches!(fs::exists(own), Ok(false)).then_some(directories.common)
+}
+
 impl RepositoryService<SystemProcessExecutor> {
     /// Git on this machine. Status reads go through this process's private
     /// index copies once [`PrivateIndexes::enable`] has been called.
@@ -823,6 +863,33 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 process: Box::new(output),
             }),
         }
+    }
+
+    /// [`Self::list_worktrees`] by the folders a person works in: a
+    /// submodule's main checkout, which Git lists as the directory holding
+    /// its data, takes the path of its own folder. So does one made with
+    /// `--separate-git-dir`, if `repository` is that folder.
+    pub(crate) fn list_checkouts(
+        &self,
+        repository: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<WorktreeRecord>, RepositoryError> {
+        let mut worktrees = self.list_worktrees(repository, cancellation)?;
+        // Git lists the main checkout first.
+        let key = worktrees
+            .first()
+            .map(|main| main.path.clone())
+            .filter(|path| path.join("HEAD").is_file());
+        if let Some(key) = key {
+            crate::project_location::resolve_primary_row(
+                &mut worktrees,
+                repository,
+                None,
+                &key,
+                cancellation,
+            );
+        }
+        Ok(worktrees)
     }
 
     pub fn status(
@@ -2328,7 +2395,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         conflict,
                     });
                 }
-                let staged = self.entry_side(worktree, stage(0), cancellation)?;
+                let mut staged = self.entry_side(worktree, stage(0), cancellation)?;
+                if let (DiffSide::Text { text: stored, .. }, DiffSide::Text { text: disk, .. }) =
+                    (&mut staged, &worktree_side)
+                    && let Some(converted) =
+                        self.stored_with_crlf(worktree, &request.path, stored, disk, cancellation)?
+                {
+                    *stored = converted;
+                }
                 if let (
                     DiffSide::Text {
                         executable: recorded,
@@ -2406,6 +2480,46 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             ),
         }
+    }
+
+    /// `stored`, which the index has with LF, with the CRLF that `disk` has,
+    /// if Git leaves that difference out as `core.autocrlf` or an `eol`
+    /// attribute has it do. Every line would read as changed otherwise.
+    fn stored_with_crlf(
+        &self,
+        worktree: &Path,
+        path: &RepoPath,
+        stored: &str,
+        disk: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let endings = disk.matches("\r\n").count();
+        // The few lines that end otherwise in a file with both do read as changed.
+        if endings * 2 <= disk.matches('\n').count()
+            || stored.contains('\r')
+            || stored.len() + stored.matches('\n').count() > MAX_DIFF_SIDE_BYTES as usize
+        {
+            return Ok(None);
+        }
+        let hash = |filter: OsString, text: &str| {
+            let arguments = [OsString::from("hash-object"), filter, "--stdin".into()];
+            let command = self
+                .git_literal_read(worktree, arguments)
+                .stdin(text.as_bytes());
+            match self.run(&command, cancellation) {
+                Ok(output) => Ok(output.success.then_some(output.stdout)),
+                Err(failure) if failure.kind == ProcessFailureKind::Cancelled => Err(failure),
+                // A clean filter that doesn't end keeps nobody from the diff.
+                Err(_) => Ok(None),
+            }
+        };
+        let mut filtered = OsString::from("--path=");
+        filtered.push(path.as_os_str());
+        let Some(recorded) = hash(filtered, disk)? else {
+            return Ok(None);
+        };
+        let unconverted = hash("--no-filters".into(), &disk.replace("\r\n", "\n"))?;
+        Ok((unconverted == Some(recorded)).then(|| stored.replace('\n', "\r\n")))
     }
 
     /// Whether Git takes a file's own mode for whether it can be run. Where
@@ -2994,36 +3108,68 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         branch: &ValidatedBranchName,
         cancellation: &CancellationToken,
     ) -> Result<Option<RemoteRecord>, RepositoryError> {
+        let config = self.publishing_config(worktree, cancellation)?;
+        Ok(config.remote(branch).cloned())
+    }
+
+    /// What [`Self::branch_remote`] answers for each checkout and its branch,
+    /// in their order, with `None` for one it can't read. Checkouts of one
+    /// repository share a read of its configuration, unless theirs may differ.
+    pub fn branch_remotes<'a>(
+        &self,
+        checkouts: impl IntoIterator<Item = (&'a Path, &'a str)>,
+        cancellation: &CancellationToken,
+    ) -> Vec<Option<RemoteRecord>> {
+        let mut shared = HashMap::new();
+        checkouts
+            .into_iter()
+            .map(|(worktree, branch)| {
+                let branch = ValidatedBranchName::parse(branch).ok()?;
+                if let Some(common) = shared_configuration(worktree)
+                    && let Some(config) = shared.entry(common).or_insert_with(|| {
+                        self.publishing_config(worktree, cancellation)
+                            .ok()
+                            .filter(|config| !config.is_conditional())
+                    })
+                {
+                    return config.remote(&branch).cloned();
+                }
+                self.branch_remote(worktree, &branch, cancellation)
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn publishing_config(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<PublishingConfig, RepositoryError> {
         let command = self.git_read(
             worktree,
-            ["config", "-z", "--get-regexp", r"^(remote|branch)\."],
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(remote|branch|includeif)\.",
+            ],
         );
         let output = self.run(&command, cancellation)?;
         if !output.success {
             return if output.exit_code == Some(1) {
-                Ok(None)
+                Ok(PublishingConfig::default())
             } else {
                 Err(git_failure(&command, output).into())
             };
         }
-        let config = String::from_utf8_lossy(&output.stdout).into_owned();
-        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
-        let values: BTreeMap<_, _> = config
+        let values = String::from_utf8_lossy(&output.stdout)
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-        let selected = values
-            .get(format!("branch.{}.pushremote", branch.as_str()).as_str())
-            .or_else(|| values.get("remote.pushdefault"))
-            .or_else(|| values.get(format!("branch.{}.remote", branch.as_str()).as_str()));
-        Ok(match selected {
-            Some(name) => remotes.into_iter().find(|remote| remote.name == *name),
-            None => remotes
-                .iter()
-                .find(|remote| remote.name == "origin")
-                .cloned()
-                .or_else(|| (remotes.len() == 1).then(|| remotes[0].clone())),
-        })
+        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
+        Ok(PublishingConfig { remotes, values })
     }
 
     pub(super) fn branch_config(
@@ -3803,7 +3949,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "An existing branch keeps its history; clear the base override or choose a new branch".into()
             ).into());
         }
-        let listed = self.list_worktrees(&repository, cancellation)?;
+        let listed = self.list_checkouts(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
             (
                 BaseRevision::remote_ref(format!("refs/remotes/{remote}/{name}"))?,
@@ -3951,6 +4097,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )?));
         }
         if name.starts_with("refs/heads/") {
+            if let Some(empty) =
+                self.no_commits_base_error(repository, refs, remotes, cancellation)?
+            {
+                return Err(empty.into());
+            }
             return Err(ValidationError::InvalidBase(format!(
                 "Local branch {local_name} does not exist; choose another base"
             ))
@@ -3997,10 +4148,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if candidates.len() == 1 {
             return Ok(BaseRevision::remote_ref(candidates.remove(0))?);
         }
+        if let Some(empty) = self.no_commits_base_error(repository, refs, remotes, cancellation)? {
+            return Err(empty.into());
+        }
         Err(ValidationError::InvalidBase(format!(
             "Cannot uniquely resolve {name}; use a local branch, remote/branch, or full commit ID"
         ))
         .into())
+    }
+
+    fn no_commits_base_error(
+        &self,
+        repository: &Path,
+        refs: &RefListing,
+        remotes: &[RemoteRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ValidationError>, RepositoryError> {
+        if !refs.local.is_empty() || !refs.remote.is_empty() {
+            return Ok(None);
+        }
+        if self.resolve_head(repository, cancellation)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(empty_repository_base_error(remotes)))
     }
 
     pub(super) fn default_worktree_base(
@@ -4046,11 +4216,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
         if refs.local.is_empty() && refs.remote.is_empty() {
-            return Err(match remote.or(remotes.first()) {
-                None => ValidationError::NoCommits,
-                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
-            }
-            .into());
+            return Err(empty_repository_base_error(remotes).into());
         }
         Err(ValidationError::InvalidBase(
             "No default branch was found; choose the branch to start from".into(),
@@ -4465,4 +4631,15 @@ fn here_and_brief(command: CommandSpec) -> CommandSpec {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .timeout(Duration::from_secs(2))
+}
+
+fn empty_repository_base_error(remotes: &[RemoteRecord]) -> ValidationError {
+    let remote = remotes
+        .iter()
+        .find(|remote| remote.name == "origin")
+        .or_else(|| remotes.first());
+    match remote {
+        None => ValidationError::NoCommits,
+        Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+    }
 }

@@ -19,6 +19,10 @@ pub(super) enum Failure {
         guidance: Option<&'static str>,
     },
     Terminal(Box<Details>),
+    /// Another cagents window's browser has the profile they share, so this
+    /// page can't show here meanwhile. Only Linux has browser panes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    BrowserInUse,
 }
 impl Failure {
     pub(super) fn enrich_assigned_failure(&mut self, residency: Option<&Residency>) {
@@ -46,6 +50,7 @@ impl Failure {
             | Self::Creation { message, .. }
             | Self::ChatStart { message, .. } => message,
             Self::Terminal(details) => details.message,
+            Self::BrowserInUse => BROWSER_IN_USE,
         }
     }
 }
@@ -80,6 +85,7 @@ pub(super) struct Details {
     /// in place of what Retry would do.
     retry_refusal: Option<String>,
 }
+const BROWSER_IN_USE: &str = "Another cagents window is showing web pages, and only one window can at a time. Open this page in your system browser, or close that window and retry.";
 /// The daemon answered and does not host this terminal, as after a restart.
 /// Reattaching cannot work, so the failure must not promise it.
 pub(super) const TERMINAL_NOT_HOSTED: &str = "the daemon no longer hosts this shared terminal";
@@ -133,12 +139,20 @@ fn missing_terminal_code(message: &str) -> Option<&'static str> {
         TERMINAL_DAEMON_RESTARTED => Some("terminal_daemon_restarted"),
         TERMINAL_MOVED => Some("terminal_moved"),
         TERMINAL_SUPERSEDED => Some("terminal_superseded"),
-        _ => None,
+        _ => missing_folder(message).map(|_| "terminal_directory_missing"),
     }
+}
+/// The folder a terminal was to start in, when `reason` is the daemon's for
+/// not starting it because that folder is gone.
+fn missing_folder(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix("terminal worker failed to start: pin terminal launch directory ")?
+        .strip_suffix(": No such file or directory (os error 2)")
 }
 pub(super) fn runtime_error_code(message: &str, default: &'static str) -> &'static str {
     missing_terminal_code(message).unwrap_or(default)
 }
+const RESTORE_FOLDER: &str = "Restore the folder and choose Retry, or close this pane and open a terminal in another folder.";
 const RECONNECT: &str = "Reconnect to the existing terminal.";
 /// The daemon holds this terminal's agent, which runs on without its console.
 /// Whatever else the pane would say of the terminal is about a process that no
@@ -219,10 +233,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: Option<&'static str>) -
         };
     }
     let reason = reason.trim();
-    if let Some(path) = reason
-        .strip_prefix("terminal worker failed to start: pin terminal launch directory ")
-        .and_then(|tail| tail.strip_suffix(": No such file or directory (os error 2)"))
-    {
+    if let Some(path) = missing_folder(reason) {
         return Failure::Creation {
             incident: uuid::Uuid::new_v4(),
             code: "terminal_directory_missing",
@@ -230,9 +241,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: Option<&'static str>) -
                 "The terminal’s folder is missing: {}.",
                 bounded_path(Path::new(path))
             ),
-            guidance: Some(
-                "Restore the folder and choose Retry, or close this pane and open a terminal in another folder.",
-            ),
+            guidance: Some(RESTORE_FOLDER),
         };
     }
     let mut chars = reason.chars();
@@ -351,7 +360,7 @@ fn blocked_consequence(session: &TerminalSession) -> Cow<'static, str> {
 /// recovery gave no sentence of its own. The state it explained still applies.
 fn refused_text(code: &str, consequence: &str) -> String {
     match code {
-        "terminal_retired" | "terminal_superseded" => {
+        "terminal_retired" | "terminal_superseded" | "terminal_directory_missing" => {
             format!("Retry didn't start anything. {consequence}")
         }
         "terminal_daemon_restarted" => RETRY_REFUSED_AFTER_CHECK.to_owned(),
@@ -368,7 +377,8 @@ fn terminal_notice(pane: Option<&str>, text: &str) -> String {
 /// Whether the pane's own sentence explains this failure, so a notice about it
 /// can say the same rather than relay the daemon's wording.
 fn pane_explains(code: &str) -> bool {
-    is_missing_terminal(code) || code == "terminals_restoring"
+    is_missing_terminal(code)
+        || matches!(code, "terminals_restoring" | "terminal_directory_missing")
 }
 fn is_missing_terminal(code: &str) -> bool {
     matches!(
@@ -383,6 +393,7 @@ fn is_missing_terminal(code: &str) -> bool {
 fn missing_terminal_consequence(code: &str, session: &TerminalSession) -> Cow<'static, str> {
     match code {
         "terminals_restoring" => restoring_consequence(session),
+        "terminal_directory_missing" => RESTORE_FOLDER.into(),
         "terminal_moved" => RECONNECT.into(),
         "terminal_retired" => RETRY_BLOCKED_RETIRED.into(),
         "terminal_superseded" => blocked_consequence(session),
@@ -413,7 +424,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
         "start_failed" => ("start_failed", "The terminal could not be started."),
         "terminal_directory_missing" => (
             "terminal_directory_missing",
-            "The terminal's launch directory is missing.",
+            "This terminal's folder is missing.",
         ),
         LOGIN_BUSY => (LOGIN_BUSY, account::login::PORT_BUSY),
         "runtime_hydration_failed" => (
@@ -1460,8 +1471,9 @@ impl Cagents {
     /// does, why, and the Retry that reconnects it.
     pub(super) fn disconnected_console_view(&self, card: CardId) -> Option<Element<'_, Message>> {
         let reason = self.disconnected_console(card)?.detail.as_deref();
-        let wrapped = |text: String| -> Element<'static, Message> {
+        let wrapped = |text: String, focus_stop: bool| -> Element<'static, Message> {
             widget::selectable_text(text)
+                .focus_stop(focus_stop)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1478,9 +1490,10 @@ impl Cagents {
             .align_y(Alignment::Center)
             .spacing(space::S)
             .into(),
-            wrapped(format!("{} {RETRY_CONSOLE}", CONSOLE_DISCONNECTED.1)),
+            wrapped(format!("{} {RETRY_CONSOLE}", CONSOLE_DISCONNECTED.1), false),
         ];
-        rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"))));
+        // Copy details leaves the reason out, so Tab stops on it.
+        rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"), true)));
         rows.push(self.terminal_diagnostic_controls(card));
         let takes_press = self.close_control_enabled(card);
         rows.push(

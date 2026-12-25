@@ -255,6 +255,17 @@ impl Cagents {
         }
     }
 
+    /// Whether the chat a command would act on offers the mode Claude Code
+    /// calls Don't ask.
+    pub(in crate::app) fn composing_chat_offers_allowed_only(&self) -> bool {
+        self.composing_card()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                    if super::completion::offers_allowed_only(&runtime.snapshot))
+            })
+    }
+
     /// Keyboard and palette commands use the same pickers as the composer.
     /// Respect the control's availability before capturing a selection gesture.
     pub(in crate::app) fn open_chat_control(
@@ -1298,9 +1309,10 @@ impl Cagents {
         self.status = Some(
             TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
         );
-        if self.workspace_holds_chat_start(card) {
+        if self.window_exit.update_prepared || self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
-            // separate explicit Send or Retry once the writer returns.
+            // separate explicit Send or Retry once the writer returns, or the
+            // update doesn't go ahead.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.is_draft()
             {
@@ -2989,6 +3001,7 @@ impl Cagents {
                     })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
+                        .focus_stop(true)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .into(),
                     crate::ui_controls::button::primary(RELINK_HOME)

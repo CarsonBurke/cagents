@@ -345,7 +345,7 @@ pub enum TopCommand {
         after_help = "Shows its messages, tool calls and compactions."
     )]
     Transcript(TranscriptArgs),
-    /// Start, message, inspect, wait for, and close owned provider agents.
+    /// Start, message, inspect, wait for, and close provider agents.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -372,7 +372,7 @@ pub enum TopCommand {
         after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
     )]
     Compact(compact::CompactArgs),
-    /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
+    /// See who holds a pull request; list, pin, comment on, merge or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "`cagents work show 123` says how pull request 123 stands and which chat holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
     )]
@@ -679,6 +679,24 @@ pub enum DaemonCommand {
         #[arg(long)]
         census: Option<PathBuf>,
     },
+    /// Ask in the terminal whether to set an interrupted update aside, for an
+    /// installer that hasn't changed anything yet.
+    #[command(hide = true)]
+    SettleInterruptedUpdate {
+        /// The installation to replace.
+        #[arg(long)]
+        prefix: PathBuf,
+        /// Set it aside without asking, also if this version would finish it
+        /// itself. Ending the background service that still holds it after a
+        /// restart of the computer is asked about all the same.
+        #[arg(long)]
+        yes: bool,
+        /// After a restart of this computer, go on past programs that may be
+        /// agents in a chat and past a check for them that failed, but never
+        /// past an agent known to be in one.
+        #[arg(long, requires = "yes")]
+        ignore_running_agents: bool,
+    },
     /// Recover retained owners from this candidate's exact Prepared checkpoint.
     RecoverUpdate {
         /// SHA256 of the checkpoint named by the failed update.
@@ -773,11 +791,19 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_relaunch_agents: bool,
     },
-    /// Archive an interrupted upgrade checkpoint without resuming its processes.
+    /// Set an interrupted update aside, so that cagents starts without it.
+    ///
+    /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
+    /// while it finds an agent in a chat that the next service can't take over, and
+    /// names it.
     AbandonUpgrade {
-        /// Require explicit manual recovery of chats in the archived checkpoint.
+        /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]
         yes: bool,
+        /// Go on while agents from before are still running. Two agents can then
+        /// work in one chat.
+        #[arg(long)]
+        ignore_running_agents: bool,
     },
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]
@@ -839,12 +865,23 @@ pub enum TerminalCommand {
         #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
         argv: Vec<String>,
     },
-    /// Write UTF-8 text to a terminal.
+    /// Type text into a terminal. Only --enter, or a line break in the text,
+    /// submits it.
     Write {
         #[arg(help = "The terminal's ID, or at least four characters of it.")]
         terminal_id: Handle<TerminalId>,
-        #[arg(help = "UTF-8 text to write.")]
-        text: String,
+        #[arg(
+            allow_hyphen_values = true,
+            required_unless_present_any = ["file", "enter"],
+            help = "The text, which may begin with `-`; a lone `-` reads standard input."
+        )]
+        text: Option<String>,
+        /// Read the text from this file, or from standard input for `-`.
+        #[arg(long, value_name = "FILE", conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Press Enter after the text, or alone without any.
+        #[arg(long)]
+        enter: bool,
     },
     /// Explicitly terminate a terminal.
     Close {
@@ -902,16 +939,16 @@ pub enum ProjectCommand {
         #[arg(long)]
         last: bool,
     },
-    /// Close a project and delete every channel in it. Close its chats and
-    /// terminals first: with no window open, they may keep running.
+    /// Close a project: stop its chats and terminals, and delete every channel
+    /// in it.
     Close {
         /// A folder or path inside a Git repository, or a key `project list`
         /// prints, which still names a project whose folder was removed
         /// (defaults to the current directory).
         path: Option<PathBuf>,
-        /// Confirm deleting the channels the project still holds. Closing a
-        /// project takes its channels with it in every window, and a shell has
-        /// no sidebar to see them in first.
+        /// Confirm deleting the channels the project still holds and stopping
+        /// what still runs in it. Closing a project takes its channels with it
+        /// in every window, and a shell has no sidebar to see them in first.
         #[arg(long)]
         yes: bool,
     },
@@ -927,7 +964,7 @@ pub enum ChannelCommand {
     /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         target: Option<String>,
         /// Destination channel, in any open project: its title, its ID or at
@@ -968,11 +1005,16 @@ pub enum ChannelCommand {
         #[arg(long, value_name = "N", help = LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Delete a channel in every window. Its chats and terminals keep running,
-    /// so close them first.
+    /// Stop a channel's chats and terminals, then delete it in every window.
+    /// A session shown in another channel too keeps running.
     Close {
         /// The channel's title, its ID or at least four characters of that.
         channel_id: Handle<ChannelId>,
+        /// Confirm stopping what still runs in the channel. Without this, the
+        /// close is refused and names it. Idle chats need no confirmation; a
+        /// terminal always does, since it can't be opened again.
+        #[arg(long)]
+        yes: bool,
     },
     /// Move a channel within its project's list in every window's sidebar:
     /// before or after another channel of the project, or to the top or
@@ -1039,7 +1081,7 @@ pub enum PaneCommand {
             value_parser = parse_given_name
         )]
         name: Option<String>,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to name its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1058,7 +1100,7 @@ pub enum PaneCommand {
     /// person's later drag replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1083,7 +1125,7 @@ pub enum PaneCommand {
         /// The share of the strip: `0.5`, `50%` or `1/2`.
         #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
         width: f32,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to size its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1171,8 +1213,8 @@ pub enum BrowserCommand {
     /// terminals and agents you started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
-    /// Close a browser pane you control. Refused to an agent a sandbox may
-    /// confine.
+    /// Close a browser pane you control or, for an agent with Full approvals,
+    /// any pane, by its whole ID. Refused to an agent a sandbox may confine.
     Close {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,

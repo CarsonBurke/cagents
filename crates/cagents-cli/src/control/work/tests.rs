@@ -768,7 +768,7 @@ fn hints_extend_the_command_that_listed_the_board() {
     let board = board(vec![project("repo")], items);
     let named = Listing {
         program: "cagents --device fw16",
-        project: Some("'my repo'"),
+        project: Some("my repo"),
         column: Some(Column::InProgress),
         ..listing(DEFAULT_LIMIT, false)
     };
@@ -790,6 +790,186 @@ fn hints_extend_the_command_that_listed_the_board() {
         "`cagents --device fw16 work rm CARD --project 'my repo' --dry-run` \
                  shows what removing a landed worktree loses"
     ));
+}
+
+#[test]
+fn unplaced_board_hints_name_the_project_where_follow_ups_need_it() {
+    let landed_card = |project: &cagents::work::Project, branch: &str| {
+        let mut item = card(branch, Column::Landed);
+        item.project = project.repository.clone();
+        item.project_name = project.name.clone();
+        item.worktree = Some(Worktree {
+            path: project
+                .root
+                .as_deref()
+                .unwrap_or(project.repository.as_path())
+                .join(".worktrees")
+                .join(branch),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        item
+    };
+
+    // Outside a project with only one open project, `work show` works without
+    // `--project`, but `work rm --landed` refuses to run unscoped.
+    let spaced = project("my repo");
+    let one_project = board(
+        vec![spaced.clone()],
+        vec![
+            landed_card(&spaced, "done-1"),
+            landed_card(&spaced, "done-2"),
+        ],
+    );
+    let human = board_human(&one_project, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // With `--all`, both `work show` and `work rm --landed` carry `--project`.
+    let all = Listing {
+        all: true,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let human = board_human(&one_project, &all, NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project 'my repo'` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Outside a project with multiple open projects where only one has cards,
+    // `show`, `rm CARD`, and `rm --landed` all name that project.
+    let repo = project("repo");
+    let other = project("other");
+    let one_landed = board(
+        vec![repo.clone(), other.clone()],
+        vec![landed_card(&repo, "done-1")],
+    );
+    let human = board_human(&one_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm CARD --project repo --dry-run` \
+                 shows what removing a landed worktree loses"
+        ),
+        "{human}"
+    );
+
+    let several_landed = board(
+        vec![repo.clone(), other],
+        vec![landed_card(&repo, "done-1"), landed_card(&repo, "done-2")],
+    );
+    let human = board_human(&several_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // When two open projects share a name, disambiguate with the checkout path,
+    // falling back to the repository path when there is no checkout root.
+    let mut first = project("repo");
+    first.repository = "/a/repo/.git".into();
+    first.root = Some("/a/repo".into());
+    let mut second = project("Repo");
+    second.repository = "/b/repo/.git".into();
+    second.root = Some("/b/repo".into());
+    let duplicate_names = board(
+        vec![first.clone(), second.clone()],
+        vec![landed_card(&first, "done-1"), landed_card(&first, "done-2")],
+    );
+    let human = board_human(&duplicate_names, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    let mut bare_first = first;
+    bare_first.root = None;
+    let duplicate_bare = board(
+        vec![bare_first.clone(), second],
+        vec![
+            landed_card(&bare_first, "done-1"),
+            landed_card(&bare_first, "done-2"),
+        ],
+    );
+    let human = board_human(&duplicate_bare, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo/.git` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo/.git --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Project names starting with `-` use `=` so clap does not read a flag,
+    // including when shell-quoted for spaces or carried from `--project`.
+    for (name, expected_flag) in [
+        ("-repo", "--project=-repo"),
+        ("-my repo", "--project='-my repo'"),
+    ] {
+        let dashed = project(name);
+        let dashed_board = board(
+            vec![dashed.clone()],
+            vec![
+                landed_card(&dashed, "done-1"),
+                landed_card(&dashed, "done-2"),
+            ],
+        );
+        let human = board_human(&dashed_board, &listing(DEFAULT_LIMIT, false), NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work show CARD` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+
+        let mut paged_items: Vec<Item> = (0..12)
+            .map(|index| {
+                let mut item = card(&format!("work-{index}"), Column::InProgress);
+                item.project = dashed.repository.clone();
+                item.project_name = dashed.name.clone();
+                item
+            })
+            .collect();
+        paged_items.push(landed_card(&dashed, "done-1"));
+        paged_items.push(landed_card(&dashed, "done-2"));
+        let paged_board = board(vec![dashed], paged_items);
+        let explicit = Listing {
+            project: Some(name),
+            ..listing(DEFAULT_LIMIT, false)
+        };
+        let human = board_human(&paged_board, &explicit, NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work {expected_flag} --column in-progress --limit 0` lists the rest; \
+                     `cagents work show CARD {expected_flag}` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+    }
 }
 
 /// The current directory is placed as the daemon places a session's: a
@@ -1094,7 +1274,7 @@ fn local_user_context() -> ServiceRequestContext {
     }
 }
 
-pub(super) fn hosted_agent_context() -> ServiceRequestContext {
+fn hosted_agent_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::session("test-token".into()),
         person_in_shell: Some(false),
@@ -1165,20 +1345,46 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
     assert!(untrusted.human.contains("cagents work setup trust"));
     std::fs::remove_file(linked.join(".env")).unwrap();
 
-    // Hosted agent sessions cannot grant trust.
-    let agent_trust = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Trust {
-                project: Some(primary.clone()),
-                fingerprint: Some(fingerprint.clone()),
-            },
-        },
-        &hosted,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted agent must not grant worktree setup trust"),
+    // An agent's approval is the daemon's to allow and record: this command
+    // asks it with the exact plan, and records nothing itself either way.
+    let trust = || WorkSetupCommand::Trust {
+        project: Some(primary.clone()),
+        fingerprint: Some(fingerprint.clone()),
     };
-    assert_eq!(agent_trust.kind, "work_setup_user_only");
+    let still_untrusted = || {
+        let shown = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(primary.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(shown.data["trusted"], false);
+    };
+    let refused = setup_with(trust(), &hosted, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    still_untrusted();
+    let approved = setup_with(trust(), &hosted, |request| {
+        let TrustRequest::Trust {
+            primary: asked,
+            plan,
+        } = request
+        else {
+            panic!("expected an approval");
+        };
+        assert_eq!(asked, &primary);
+        assert_eq!(plan.fingerprint, fingerprint);
+        Ok(TrustReply::Trusted)
+    })
+    .unwrap();
+    assert_eq!(approved.data["trusted"], true);
+    still_untrusted();
 
     // Mismatched fingerprint is refused.
     let wrong_fp = match execute_with_context(
@@ -1334,7 +1540,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     // A failing command returns work_setup_failed and preserves the worktree and copies.
     std::fs::write(
         primary.join(".cagents/worktree.toml"),
-        "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+        "copy = [\".env\"]\nsetup = \"seq 1 30; echo boom >&2; exit 7\"\n",
     )
     .unwrap();
     execute_with_context(
@@ -1361,23 +1567,41 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         Ok(_) => panic!("failing setup command must return error"),
     };
     assert_eq!(failed.kind, "work_setup_failed");
-    assert!(failed.message.contains("boom"));
+    assert!(failed.message.ends_with("\n29\n30\nstderr:\nboom"));
+    assert!(
+        failed
+            .message
+            .contains("\nstdout, its last 20 lines:\n11\n")
+    );
+    let details = failed.details.as_ref().unwrap();
+    assert_eq!(details["exit_code"], 7);
+    assert_eq!(details["stderr"], "boom\n");
+    assert!(details["stdout"].as_str().unwrap().starts_with("1\n2\n"));
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.
+    // For an agent it asks the daemon, and changes nothing itself.
     let scoped = hosted_agent_context();
-    let scoped_err = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Untrust {
-                project: Some(primary.clone()),
-            },
-        },
-        &scoped,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted session must not untrust worktree setup"),
+    let untrust = || WorkSetupCommand::Untrust {
+        project: Some(primary.clone()),
     };
-    assert_eq!(scoped_err.kind, "work_setup_user_only");
+    let refused = setup_with(untrust(), &scoped, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    let asked = setup_with(untrust(), &scoped, |request| {
+        assert_eq!(
+            request,
+            &TrustRequest::Untrust {
+                primary: primary.clone()
+            }
+        );
+        Ok(TrustReply::Untrusted { revoked: true })
+    })
+    .unwrap();
+    assert_eq!(asked.data["revoked"], json!(true));
 
     let revoked = execute_with_context(
         WorkCommand::Setup {

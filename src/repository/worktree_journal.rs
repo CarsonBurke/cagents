@@ -828,7 +828,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ).into());
             }
             if let Some(worktree) = self
-                .list_worktrees(&journal.request.repository, cancellation)?
+                .list_checkouts(&journal.request.repository, cancellation)?
                 .iter()
                 .find(|worktree| {
                     worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())
@@ -1493,7 +1493,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             if residual.branch_exists && journal.existing_branch_oid.is_none() {
                 journal.detail = format!(
-                    "The branch {} was left without a worktree. Create the worktree again to use that branch.{}",
+                    "The branch {} was left without a worktree. Create the worktree again, with the base left empty, to use that branch.{}",
                     journal.request.branch.as_str(),
                     failure_reason(journal)
                 );
@@ -1550,7 +1550,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ))
             .into());
         }
-        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+        for worktree in self.list_checkouts(&request.repository, cancellation)? {
             let missing = !worktree.path.exists();
             if (made && worktree.path == request.destination)
                 || (request.replaces_missing

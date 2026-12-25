@@ -108,7 +108,7 @@ RUST_STEPS = {"Build and lint", "Test"}
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
-JOBS = {"ui": 3}
+JOBS = {"ui": 3, "host": 3}
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"

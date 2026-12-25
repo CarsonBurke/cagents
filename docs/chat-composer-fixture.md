@@ -16,6 +16,9 @@ The permission picker can read `get_settings` both idle and during a turn:
 the fixture returns an empty effective settings object and no rule sources,
 matching its default permission setup. Reading settings keeps the turn active;
 this does not simulate editing permission rules or inherited configuration.
+As Claude Code does, the fixture refuses `bypassPermissions` unless its process
+was launched in that mode, so choosing it restarts the process once the chat is
+at rest.
 
 In a terminal pane, such as one a native chat returns to, the same `claude`
 runs [`tests/fixtures/claude-terminal.js`](../tests/fixtures/claude-terminal.js)
@@ -520,6 +523,10 @@ ends successfully, and the next turn then starts every message queued during
 it, as Claude Code does. Anything else makes the provider exit with status 2
 and say so. Use this to check what happens to prompts and messages that wait
 behind an agent's run once that run ends.
+
+Create `home/.claude/fixture-hold-turn` as well to end that turn on a signal
+instead: a timed turn whose time is up goes on until the file is removed.
+Use this where a test has to see something during the turn first.
 
 Create `fixture-stop-before-queued-turn` to pause after a timed turn ends
 with messages queued. A Stop in that gap is acknowledged with the messages

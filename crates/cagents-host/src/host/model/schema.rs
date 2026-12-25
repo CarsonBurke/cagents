@@ -14,7 +14,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// Schema 71 has 154 named objects, the most yet. Keep room to diagnose a small
+// Schemas 71 and 72 have 154 named objects, the most yet. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
 const MAX_SCHEMA_OBJECTS: usize = 156;
 
@@ -270,16 +270,20 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon keeps no sandbox setting with an agent, nor what
+            // started it.
+            72 => super::execution::sandbox::downgrade(&tx)?,
             // An older daemon knows no steward queue, and never takes back that
             // a run's subagents are still at work.
             71 => {
+                super::automations::settle_unsent(&tx, true)?;
                 super::automations::settle_subagents(&tx)?;
                 super::steward_queue::downgrade(&tx)?;
             }
             // An older daemon lets no automation's run wait for a sign-in, or
             // unsent, and sends no notice of a session that can't be released.
             70 => {
-                super::automations::settle_unsent(&tx)?;
+                super::automations::settle_unsent(&tx, false)?;
                 super::automation_sign_ins::downgrade(&tx)?;
                 super::automation_notifications::downgrade(&tx)?;
             }

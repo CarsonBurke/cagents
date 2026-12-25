@@ -298,7 +298,7 @@ pub(in crate::host) fn guard_predecessor_removal(
     };
     let starting = state
         .chat_spawning
-        .values()
+        .owners()
         .chain(
             state
                 .native_actor_startups

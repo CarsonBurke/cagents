@@ -3,7 +3,8 @@
 //! Every human chat, provider CLI in a terminal, delegated agent and
 //! automation appears here, whoever started it, so that sessions working on
 //! related things can find each other. Listing grants no control: closing,
-//! interrupting and answering remain restricted to an agent's owner.
+//! interrupting and answering an agent are for its owner, the person and
+//! agents with Full approvals.
 
 use std::path::PathBuf;
 
@@ -44,12 +45,13 @@ pub enum Relation {
     Myself,
     /// The session that owns the caller's agent.
     Parent,
-    /// An agent the caller owns and therefore may control.
+    /// An agent the caller owns.
     Child,
     Peer,
 }
 
-/// Who may control a delegated agent.
+/// Who a delegated agent works for, which may control it whatever its own
+/// approvals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Owner {
     /// A CLI caller outside any cagents session.
@@ -296,9 +298,15 @@ impl Shown {
     /// to speak for itself.
     pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
         let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        // The turn is over: what it started, or planned, goes on without it.
+        let turn_over = nothing_reported
+            || matches!(
+                reported,
+                ActivityState::LeftRunning | ActivityState::Scheduled
+            );
         match known {
             Standing::Limited => Some(Self::Limited),
-            Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
+            Standing::Failed(failure) if turn_over => Some(Self::Failed(failure)),
             Standing::Starting if nothing_reported => Some(Self::Starting),
             Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
             Standing::NotConnected if nothing_reported => {

@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::Range;
 
-use cosmic::iced::advanced::widget::{Id, operation};
+use cosmic::iced::advanced::widget::{Id, Operation, operation};
 use cosmic::iced::advanced::{Renderer as _, renderer};
 use cosmic::iced::{Border, Color, Point, Rectangle, Size, Vector};
 use cosmic::{Renderer, Theme};
@@ -132,6 +132,23 @@ pub fn draw_focus(renderer: &mut Renderer, theme: &Theme, lines: &[Rectangle], o
             },
             Color::TRANSPARENT,
         );
+    }
+}
+
+/// Handed to an operation by the link that has the keyboard, under its
+/// identity and right after it reports itself as a control.
+pub(crate) struct FocusedLink;
+
+/// Reports the link `id` to `operation` as a control in `bounds`.
+pub fn operate(
+    operation: &mut dyn Operation,
+    id: &Id,
+    bounds: Rectangle,
+    mut focus: StopFocus<'_>,
+) {
+    operation.focusable(Some(id), bounds, &mut focus);
+    if operation::Focusable::is_focused(&focus) {
+        operation.custom(Some(id), bounds, &mut FocusedLink);
     }
 }
 

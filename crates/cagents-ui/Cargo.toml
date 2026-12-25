@@ -81,6 +81,7 @@ libc.workspace = true
 # picker; already in the resolved graph through regex.
 memchr.workspace = true
 notify.workspace = true
+percent-encoding = "2.3"
 postcard = { workspace = true, features = ["use-std"] }
 pulldown-cmark.workspace = true
 regex.workspace = true

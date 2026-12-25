@@ -104,6 +104,10 @@ impl Reads {
                 let (request,): (chat::find::Request,) = decode(args)?;
                 actor.find(&request)
             }))),
+            chat::asked::METHOD => Some(Answer::Value(self.value(request, |args| {
+                let (since,): (u64,) = decode(args)?;
+                actor.asked(since)
+            }))),
             "text_copy" => {
                 let read = (|| {
                     self.source(request)?;

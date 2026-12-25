@@ -6568,6 +6568,39 @@ fn shared_layout_echo_preserves_observed_terminal_exit() {
 }
 
 #[test]
+fn an_end_the_registry_reports_first_is_seen_then() {
+    let (mut app, channel, _, mut pane) = fixture();
+    pane.kind = CardKind::Terminal(fresh_terminal_session(
+        LaunchRecipe::shell(PathBuf::from("/repo")).unwrap(),
+    ));
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    app.workspace_model.views = vec![view.clone()];
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    app.set_residency(pane.id, Residency::Hibernated);
+    assert!(app.terminal_recovery.ends_seen.is_empty());
+
+    let CardKind::Terminal(incoming) = &mut view.panes[0].kind else {
+        panic!()
+    };
+    incoming.continuity = TerminalContinuity::Exited {
+        last_exit: terminal_exit(0, None),
+    };
+    let terminal = incoming.id;
+    drop(app.project_shared_view(&view, &owned));
+    let seen = app.terminal_recovery.ends_seen.get(&terminal).copied();
+    assert!(seen.is_some());
+    // Projected again, it is the same end.
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.terminal_recovery.ends_seen.get(&terminal).copied(),
+        seen
+    );
+}
+
+#[test]
 fn shared_projection_does_not_turn_hydrating_prior_exit_into_a_settled_end() {
     let (mut app, channel, _, mut pane) = fixture();
     pane.kind = CardKind::Terminal(fresh_terminal_session(
@@ -10425,21 +10458,34 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     // Unsaved, the next start reads the old name back and migrates the
     // view again (#3032).
     let mut stream = iced::runtime::task::into_stream(task).expect("projection saves");
-    let saved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
-                result,
-                ..
-            })) = action
+    // The two are written side by side, so either can be told of first.
+    let (mut settings_saved, mut view_saved) = (false, false);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(settings_saved && view_saved) {
+            match stream
+                .next()
+                .await
+                .expect("the projection saves the settings and the view")
             {
-                return result;
+                iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
+                    result,
+                    ..
+                })) => {
+                    result.unwrap();
+                    settings_saved = true;
+                }
+                iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
+                    result,
+                ))) => {
+                    result.unwrap();
+                    view_saved = true;
+                }
+                _ => {}
             }
         }
-        Err("projection did not save the window's settings".into())
     })
     .await
-    .expect("the settings save finishes");
-    saved.unwrap();
+    .expect("both saves finish");
     let view: WindowView =
         serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -11093,16 +11139,17 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         let strip = Cagents::rebuild_workspace(&app.durable);
         app.workspace = Cagents::rebuild_workspace(&Default::default());
         app.status = None;
+        app.notices.clear();
         drop(
             app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
                 stopping,
                 Ok(()),
             ))),
         );
-        assert!(
-            app.status.is_none(),
-            "visited={visited}: nothing went wrong: {:?}",
-            app.status
+        assert_eq!(
+            super::super::tests::last_notice(&app),
+            None,
+            "visited={visited}: nothing went wrong"
         );
         assert!(
             app.closes_out_of_sight(pane.id),

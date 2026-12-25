@@ -54,13 +54,16 @@ use crate::{
     model::TerminalId,
 };
 
-use super::state::{HostLock, HostState, SharedHost};
+use super::{
+    model::CutRun,
+    state::{HostLock, HostState, SharedHost},
+};
 
 /// Who told a chat to stop, or gave it something to do. What the person says
 /// counts for more than what the agent that started the chat's does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Who {
-    /// The agent that started the chat's.
+    /// The agent that started the chat's, or another with Full approvals.
     Owner,
     Person,
 }
@@ -624,6 +627,8 @@ struct Inner {
     /// The chats last found to go on by themselves; see
     /// [`Handle::going_on`].
     going_on: BTreeSet<TerminalId>,
+    /// Those of them last found to wait for it still.
+    waiting: BTreeSet<TerminalId>,
 }
 
 /// What the record adds to what a chat reports of itself.
@@ -672,24 +677,34 @@ fn booted_at() -> Option<u64> {
     crate::chat::now_ms()?.checked_sub(u64::try_from(up.as_millis()).ok()?)
 }
 
+pub(super) const FILE_NAME: &str = "chats.sqlite3";
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join("chats.sqlite3"))
+        Self::at(&dirs.data_dir().join(FILE_NAME))
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let mut store = store::Store::open(path)?;
-        let entries = store.load(now())?;
-        let halted = store
-            .load_halted()?
+        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let mut store = store::Store::open(path)?;
+                let entries = store.load(now())?;
+                let halted = store.load_halted()?;
+                let latest = store.load_latest(now())?;
+                Ok::<_, String>((store, entries, halted, latest))
+            },
+        )?;
+        let halted = halted
             .into_iter()
             .map(|(id, who)| {
                 let stop = Stops::default();
                 (id, Halt { who, stop })
             })
             .collect();
-        let latest = latest::Exchanges::restored(store.load_latest(now())?);
+        let latest = latest::Exchanges::restored(latest);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
@@ -980,8 +995,9 @@ impl Handle {
     /// agent started is left out while that agent is at work: what becomes of
     /// it is still that agent's to say. So is one that was cut off and goes on
     /// by itself, which leaves nobody anything to do.
-    pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
-        let going_on = self.going_on(host);
+    ///
+    /// `going_on` are the chats of [`Self::going_on`].
+    fn chats_beside(&self, host: &SharedHost, going_on: &BTreeSet<TerminalId>) -> Vec<Chat> {
         let inner = self.lock();
         let booted_at = inner.record.booted_at;
         let mut chats: Vec<Chat> = inner
@@ -1018,12 +1034,53 @@ impl Handle {
         all
     }
 
-    /// The chats whose agents were cut off and that cagents has go on by
-    /// themselves, as the registry has it now. The windows are told where that
-    /// differs from what was last found, so one that can't go on after all is
-    /// shown again. Without a courier nothing would start them, and where they
-    /// can't be read none is left out.
-    fn going_on(&self, host: &SharedHost) -> BTreeSet<TerminalId> {
+    #[cfg(test)]
+    pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
+        self.reply(host).chats
+    }
+
+    /// Those of `going_on` that still wait to, each as the chat its agent is in
+    /// now, which can be another than the one that was cut off. An agent whose
+    /// prompt never reached its provider had no work on record to lose.
+    fn waiting(&self, going_on: &[CutRun]) -> Vec<Chat> {
+        let inner = self.lock();
+        going_on
+            .iter()
+            .filter(|cut| cut.waits)
+            .filter_map(|cut| {
+                let session = cut.chat()?;
+                let fact = inner
+                    .record
+                    .entries
+                    .get(&cut.session)
+                    .filter(|entry| matches!(entry.state, State::Left(_)))
+                    .and_then(|entry| entry.fact(inner.record.booted_at))
+                    .unwrap_or_else(|| Fact {
+                        kind: CUT_OFF.into(),
+                        words: "cut off".into(),
+                        unfinished: true,
+                        at_ms: None,
+                        restarted_at_ms: None,
+                        detail: None,
+                        pull_request: None,
+                    });
+                Some(Chat {
+                    session: session.id,
+                    provider: session.launch.provider,
+                    conversation: session.launch.session_id.clone(),
+                    title: None,
+                    fact,
+                })
+            })
+            .collect()
+    }
+
+    /// The runs that were cut off and that cagents has go on by themselves, as
+    /// the registry has it now. The windows are told where that differs from
+    /// what was last found, so a chat that can't go on after all is shown
+    /// again. Without a courier nothing would start them, and where they can't
+    /// be read none is left out.
+    fn going_on(&self, host: &SharedHost) -> Vec<CutRun> {
         let services = host.services();
         let registry = services
             .mailbox()
@@ -1037,17 +1094,19 @@ impl Handle {
             let going_on = registry
                 .as_ref()
                 .map_or_else(
-                    || Ok(BTreeSet::new()),
-                    |registry| registry.cut_off_sessions_going_on(),
+                    || Ok(Vec::new()),
+                    |registry| registry.cut_off_runs_going_on(),
                 )
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "cannot read which agents go on after they were cut off");
-                    BTreeSet::new()
+                    Vec::new()
                 });
+            let all = sessions(&going_on);
+            let waiting = sessions(going_on.iter().filter(|cut| cut.waits));
             let mut inner = self.lock();
-            let changed = inner.going_on != going_on;
+            let changed = (&inner.going_on, &inner.waiting) != (&all, &waiting);
             if changed {
-                inner.going_on.clone_from(&going_on);
+                (inner.going_on, inner.waiting) = (all, waiting);
             }
             (going_on, changed)
         };
@@ -1077,6 +1136,15 @@ impl Handle {
         }
     }
 
+    /// The person stopped what was cut off in `sessions` before it went on,
+    /// which is their word on it as marking it as done is.
+    pub(super) fn stopped_after_cut(&self, host: &SharedHost, sessions: &[TerminalId]) {
+        if self.change(|record| record.settle(sessions)) {
+            host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
+        }
+    }
+
     /// The person says the chats they saw stop left nothing to do.
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
         if self.change(|record| record.settle_seen(seen)) {
@@ -1087,8 +1155,10 @@ impl Handle {
     }
 
     fn reply(&self, host: &SharedHost) -> Reply {
+        let going_on = self.going_on(host);
         Reply {
-            chats: self.chats(host),
+            chats: self.chats_beside(host, &sessions(&going_on)),
+            waiting: self.waiting(&going_on),
             unchecked: Vec::new(),
             settled: self
                 .lock()
@@ -1100,6 +1170,11 @@ impl Handle {
                 .collect(),
         }
     }
+}
+
+/// The processes `runs` were cut off in.
+fn sessions<'a>(runs: impl IntoIterator<Item = &'a CutRun>) -> BTreeSet<TerminalId> {
+    runs.into_iter().map(|cut| cut.session).collect()
 }
 
 /// The agents that still run but whose consoles could not reconnect. Nobody
