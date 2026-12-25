@@ -78,17 +78,13 @@ impl Service for Daemon {
         })
     }
 
-    fn prepare(&self, version: &str) -> Result<(), Refused> {
+    fn look(&self) -> Result<(), Refused> {
         let later = |why: String| Refused {
             why,
             retry: true,
             reason: None,
         };
-        let answer = ask(&Ask {
-            version: Some(version.to_owned()),
-            ..Ask::new(any_version::PREPARE)
-        });
-        match answer {
+        match ask(&Ask::new(any_version::PREPARE)) {
             Ok(Answer {
                 prepare: Some(prepare),
                 ..

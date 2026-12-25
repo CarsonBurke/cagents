@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Install, State, Tree, Wanted, Withdrawn, layout::tests::Fixture};
 use std::{
-    cell::RefCell,
+    cell::Cell,
     io::{BufRead, BufReader, Write},
     time::Duration,
 };
@@ -86,7 +86,8 @@ fn outcome(answer: &Answer) -> &str {
 #[derive(Default)]
 struct Told {
     running: Option<Running>,
-    prepares: RefCell<Vec<String>>,
+    /// How often it was to look.
+    looks: Cell<usize>,
 }
 
 impl Told {
@@ -108,8 +109,8 @@ impl Service for Told {
         self.running.clone()
     }
 
-    fn prepare(&self, version: &str) -> Result<(), Refused> {
-        self.prepares.borrow_mut().push(version.to_owned());
+    fn look(&self) -> Result<(), Refused> {
+        self.looks.set(self.looks.get() + 1);
         Ok(())
     }
 }
@@ -277,18 +278,21 @@ fn the_service_gets_ready_what_isnt_yet() {
             ..Ask::new(PREPARE)
         };
         let answer = answer_to(&ask, &asked.here(service));
-        (outcome(&answer).to_owned(), service.prepares.take())
+        assert_eq!(outcome(&answer), "accepted");
+        service.looks.take()
     };
-    let accepted = "accepted".to_owned();
-    let told = |version: &str| (accepted.clone(), vec![version.to_owned()]);
-    let nothing_to_do = (accepted.clone(), Vec::new());
-    assert_eq!(prepare(&service, "0.2.21"), told("0.2.21"));
-    assert_eq!(prepare(&service, "0.2.20"), nothing_to_do);
+    assert_eq!(prepare(&service, "0.2.21"), 1);
+    assert_eq!(prepare(&service, "0.2.20"), 0);
     asked.is_ready(1);
-    assert_eq!(prepare(&service, "0.2.21"), nothing_to_do);
-    assert_eq!(prepare(&service, "0.2.22"), told("0.2.22"));
+    assert_eq!(prepare(&service, "0.2.21"), 0);
+    assert_eq!(prepare(&service, "0.2.22"), 1);
     // Wanting to run it is another question.
     assert_eq!(asked.install().state(), State::default());
+    for (press, looks) in [("one", 1), ("one", 1), ("", 0)] {
+        answer_to(&go("0.2.21", press), &asked.here(&service));
+        assert_eq!(service.looks.take(), looks, "{press:?}");
+    }
+    asked.change(|state| *state = State::default());
 
     let status = |service: &Told| {
         let answer = answer_to(&Ask::new(STATUS), &asked.here(service));

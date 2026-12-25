@@ -5,7 +5,7 @@
 //! long as the connection lasts. It answers from the installation's files and
 //! from what the service there says about itself, so it works while that is
 //! off, being replaced or of another version. It starts nothing. The service
-//! gets a version ready when it is told to, and brings itself to the one that
+//! looks for a version when it is told to, and brings itself to the one that
 //! [`State::wanted`](crate::State::wanted) names, which is all that is written
 //! here.
 //!
