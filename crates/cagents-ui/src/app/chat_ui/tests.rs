@@ -7562,7 +7562,7 @@ fn narrowing_a_held_window_or_first_presentation_away_from_bottom_is_not_new_act
     runtime.scroll = view::Scroll::new(200.0, 1000.0, 400.0);
     runtime.last_presented_tail = None;
     runtime.last_presented_start = None;
-    runtime.cache.clear();
+    runtime.cache.edit().clear();
     runtime.unseen_activity = false;
 
     let show = |app: &mut Cagents, first: u64, count: u64, after: u64| {
