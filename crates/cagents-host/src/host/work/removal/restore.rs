@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
-    repository::{RepositoryService, WorktreeRecord},
+    repository::{MissingWorktree, RepositoryService, WorktreeRecord},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
     worktree_content::SNAPSHOT_REFS,
@@ -165,8 +165,9 @@ fn shell_word(path: &Path) -> String {
     crate::process::shell_quote(&path.to_string_lossy())
 }
 
-/// The way out for a worktree that is there without its work. Git removes none
-/// that is `locked`.
+/// The way out for a worktree that is there already. Even one that cagents
+/// locked can hold somebody's files, so it is moved, not removed. Git moves
+/// none that is `locked`.
 fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
     let (repository, path) = (shell_word(repository), shell_word(path));
     let unlock = if locked {
@@ -175,7 +176,7 @@ fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
         String::new()
     };
     format!(
-        "If an earlier try left it unfinished and you have changed nothing there since, run {unlock}`git -C {repository} worktree remove --force -- {path}` and try again"
+        "To restore the removed worktree in its place, first move it away with everything in it: run {unlock}`git -C {repository} worktree move -- {path} NEW-PATH` and try again"
     )
 }
 
@@ -227,7 +228,7 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
-            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock}, then `git -C {project} worktree remove -- {word}` and try again"
+            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock} and try again"
         ),
         Err(error) => format!(
             "{what}. Its folder should be {place}, which can't be looked at: {error}. Try again once it can"
@@ -268,6 +269,35 @@ pub(super) fn progress(
         return Ok(Some(Progress::Running));
     }
     Ok(progress)
+}
+
+/// Refuses while Git's record of a later worktree in the same place, whose
+/// folder is gone, holds work: the snapshot is of the earlier one.
+fn refuse_losing_later(
+    repository: &Path,
+    later: Option<&WorktreeRecord>,
+    snapshot: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    let Some(later) = later else {
+        return Ok(());
+    };
+    let common = crate::project_location::common_directory(repository).ok_or_else(|| {
+        format!(
+            "Git still has a record of a worktree at {}, whose folder is gone, but the project's repository can't be read. Try again once it can",
+            later.path.display()
+        )
+    })?;
+    MissingWorktree::check_unsaved(
+        &RepositoryService::system("git"),
+        repository,
+        &common,
+        later,
+        &format!(
+            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
+        ),
+        cancellation,
+    )
 }
 
 /// Refuses unless nothing is at `path` and Git may make a worktree there.
@@ -327,7 +357,11 @@ fn ensure_free(
                     shell_word(repository),
                     shell_word(path)
                 ),
-                progress => start_over(repository, path, progress.is_some()),
+                _ => start_over(
+                    repository,
+                    path,
+                    registered.is_some_and(|record| record.lock.locked),
+                ),
             }
         )),
         (true, false) => Err(format!(
@@ -341,10 +375,13 @@ fn ensure_free(
                     shell_word(path)
                 )
             }),
-            None => format!(
-                "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
-                remove_command(repository, path)
-            ),
+            None => {
+                refuse_losing_later(repository, registered.as_ref(), snapshot, cancellation)?;
+                format!(
+                    "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                    remove_command(repository, path)
+                )
+            }
         }),
     }
 }

@@ -297,13 +297,14 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
             format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
         git(&["worktree", "add", "-q", "../feature tree", "feature"]);
         git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
-        // Git wouldn't remove it before it is unlocked.
+        // Git wouldn't move it before it is unlocked.
         let error = fixture.restore(&snapshot).unwrap_err();
-        let (unlock, remove) = (
+        let (unlock, away) = (
             error.find("worktree unlock -- "),
-            error.find("remove --force"),
+            error.find("worktree move -- "),
         );
-        assert!(unlock.is_some() && unlock < remove, "{error}");
+        assert!(unlock.is_some() && unlock < away, "{error}");
+        assert!(!error.contains("remove --force"), "{error}");
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let error = fixture.restore(&snapshot).unwrap_err();
         assert!(error.contains("worktree unlock -- "), "{error}");
@@ -314,6 +315,46 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
         git(&["worktree", "remove", "../feature tree"]);
     }
     fixture.restore(&snapshot).unwrap();
+}
+
+/// What is in a later worktree is in no snapshot.
+#[test]
+fn a_later_worktree_is_moved_away_with_its_work() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(!error.contains("worktree remove"), "{error}");
+        let commands = error
+            .split('`')
+            .filter(|part| part.starts_with("git ") && part.contains(" worktree "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 1 + usize::from(locked), "{error}");
+        for command in commands {
+            let command = command.replace("NEW-PATH", "../moved");
+            let done = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        }
+        let moved = fixture.repository.with_file_name("moved");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("later")).unwrap(),
+            "only staged\n"
+        );
+        fixture.restore(&snapshot).unwrap();
+    }
 }
 
 /// The person must not be told to unlock or remove what only the record can
@@ -363,6 +404,8 @@ fn a_deletion_cagents_has_yet_to_undo_is_finished_first() {
         error.find("worktree unlock"),
     );
     assert!(deleted.is_some() && deleted < unlock, "{error}");
+    // What only the record holds is looked for once it is unlocked.
+    assert!(!error.contains("worktree remove"), "{error}");
     // Now it is, and asking again doesn't wait for the next regular try.
     std::fs::rename(&elsewhere, &aside).unwrap();
     let error = fixture.restore(&snapshot).unwrap_err();
@@ -475,7 +518,51 @@ fn a_worktree_is_made_only_where_it_was() {
     refused(&root.join("other"), "exists already");
     refused(&fixture.worktree, "is a worktree already");
     std::fs::rename(&fixture.worktree, root.join("moved")).unwrap();
-    refused(&fixture.worktree, "worktree remove -- ");
+    refused(&fixture.worktree, "git worktree repair");
+}
+
+/// The snapshot is of the worktree before it, so whoever does what the refusal
+/// says must still have what was staged in the later one.
+#[test]
+fn work_staged_in_a_later_worktree_whose_folder_is_gone_is_brought_back() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let follow = |refusal: &str, start: &str| {
+            let command = refusal
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("no {start}: {refusal}"));
+            let done = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        };
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+            let error = fixture.restore(&snapshot).unwrap_err();
+            assert!(!error.contains("worktree remove"), "{error}");
+            follow(&error, "git worktree unlock ");
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("still keeps staged changes"), "{error}");
+        assert!(error.contains(&snapshot), "{error}");
+        follow(&error, "mkdir -p ");
+        assert_eq!(
+            std::fs::read_to_string(fixture.worktree.join("later")).unwrap(),
+            "only staged\n"
+        );
+        assert!(fixture.status().contains("later"));
+    }
 }
 
 #[test]
