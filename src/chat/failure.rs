@@ -249,17 +249,13 @@ pub fn answers_one_send(message: &str) -> bool {
 /// What a send's notice says when its automatic account switch was refused
 /// before anything changed for a reason of the daemon's own, such as another
 /// owner of the conversation or a history the other account can't take. The
-/// reason varies, so it follows in [`account_switch_refused`] and the notice
-/// keeps it under Details.
+/// reason varies, so it follows in [`account_switch_refused`].
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
 /// The daemon's refusal of an account switch asked for from a state the
 /// conversation has since moved on from. Nothing closed. What followed may be
 /// only the end of a turn's own reporting, such as its final usage, so whoever
 /// asked may look again and ask from what it finds.
 pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
-/// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
-/// composer, and whether sending again can help depends on the reason.
-pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
 
 /// The report of a send whose automatic account switch was refused before
 /// anything changed, for the refusal's own `reason`.

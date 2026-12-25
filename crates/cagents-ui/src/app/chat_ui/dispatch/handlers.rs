@@ -345,15 +345,8 @@ impl Cagents {
                 // while it was busy only once it is free. Sending
                 // again no longer applies: the provider's own report
                 // and the way back to it stand instead.
-                if runtime.snapshot.exited
-                    && runtime
-                        .error
-                        .as_deref()
-                        .is_some_and(chat::failure::answers_one_send)
-                {
-                    runtime.error = None;
-                }
                 if runtime.snapshot.exited {
+                    runtime.withdraw_send_answer();
                     runtime.side_question_stopped();
                 }
                 let settle_part =

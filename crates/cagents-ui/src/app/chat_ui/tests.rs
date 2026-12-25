@@ -10069,28 +10069,22 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
 #[test]
 fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_account() {
     const REASON: &str = "The conversation history could not be prepared on the alternate account: Transcript diverged from the existing account-switch copy";
-    for (recovery, message, notice, guidance, detail) in [
+    for (recovery, message, notice) in [
         (
             chat::Recovery::Busy,
             crate::terminal_ipc::DAEMON_BUSY,
             chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
-            "Send again in a moment.",
-            None,
         ),
         (
             chat::Recovery::NotAdmitted,
             REASON,
             chat::failure::account_switch_refused(REASON),
-            chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-            Some(REASON),
         ),
         // The daemon's internal reason for a held workspace is not shown.
         (
             chat::Recovery::NotAdmitted,
             crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
             chat::failure::account_switch_refused(SWITCH_WAITED_FOR_WORKSPACE),
-            chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-            Some(SWITCH_WAITED_FOR_WORKSPACE),
         ),
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -10131,33 +10125,13 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
         assert!(!runtime.disconnected);
         assert_eq!(runtime.session, source);
-        assert_eq!(runtime.error.as_deref(), Some(notice.as_str()));
+        assert_eq!(runtime.composer_note(), Some(notice.as_str()));
+        assert_eq!(runtime.error, None);
         assert_eq!(runtime.composer.text().trim(), "Keep this message");
         assert_eq!(runtime.attachments.len(), 1, "the attachment is kept too");
         assert_eq!(runtime.attachments[0].path, PathBuf::from("kept.png"));
         // It answers the send; the conversation and its last turn are fine.
         assert_eq!(runtime.reported_errors().next(), None);
-        // As drawn on screen.
-        app.chat_runtime_mut(target).unwrap().reconcile_failure_ui();
-        let notice = chat_runtime(&app, card)
-            .failure_ui
-            .incidents
-            .iter()
-            .find(|incident| incident.guidance == guidance)
-            .expect("the refusal is shown");
-        assert!(notice.summary.starts_with("Your message wasn't sent."));
-        // A fixed outcome has no details that would only repeat it; the
-        // daemon's own reason is kept under Details.
-        assert_eq!(notice.explained, detail.is_none(), "{recovery:?}");
-        assert!(!notice.summary.contains("diverged"));
-        if let Some(detail) = detail {
-            // Details carry only what the notice doesn't already say.
-            let key = notice.key.clone();
-            let runtime = app.chat_runtime_mut(target).unwrap();
-            runtime.failure_ui.expanded.edit().insert(key.clone());
-            runtime.cache_failure_preview(&key);
-            assert_eq!(runtime.failure_preview(&key), Some((detail, false)));
-        }
 
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         assert!(
@@ -10167,7 +10141,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             "sending again retries the switch"
         );
         assert_eq!(
-            chat_runtime(&app, card).error,
+            chat_runtime(&app, card).composer_note(),
             None,
             "the earlier refusal does not stand over the retry"
         );
@@ -10199,7 +10173,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         );
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected, "the lost connection is shown");
-        assert_eq!(runtime.error, None, "no advice to send again");
+        assert_eq!(runtime.composer_note(), None, "no advice to send again");
         assert_eq!(runtime.composer.text().trim(), "Keep this message");
         assert!(
             app.automatic_chat_account(target, PromptMode::Send)
@@ -10226,7 +10200,7 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
         chat::Recovery::Busy,
     );
     assert_eq!(
-        chat_runtime(&app, card).error.as_deref(),
+        chat_runtime(&app, card).composer_note(),
         Some(chat::failure::delivery::ACCOUNT_SWITCH_BUSY)
     );
     assert!(
@@ -10237,7 +10211,7 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.exited);
-    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.composer_note(), None);
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
     assert!(!app.chat_ui.removed_accounts.contains(&card));
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
@@ -10286,7 +10260,7 @@ fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.exited, "the refusal reads the exit");
-    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.composer_note(), None);
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
     assert!(!app.chat_ui.removed_accounts.contains(&card));
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
@@ -10296,7 +10270,8 @@ fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
 /// so the conversation stays as it was, as with a busy refusal, but the
 /// notice doesn't claim another operation held it: one that took the
 /// connection and never answered may be hung, and one that couldn't be
-/// reached may be gone.
+/// reached may be gone. The composer goes on saying so once the agent begins
+/// another turn, as the message is still there.
 #[test]
 fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
     for (recovery, message, notice) in [
@@ -10314,6 +10289,7 @@ fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
         let source = chat_runtime(&app, card).session.clone();
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         let attempt = chat_runtime_attempt(&app, card);
         fail_start(&mut app, attempt, message, recovery);
@@ -10332,11 +10308,18 @@ fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
         assert_eq!(runtime.target, target);
         assert!(!runtime.disconnected);
         assert_eq!(runtime.session, source);
-        assert_eq!(runtime.error.as_deref(), Some(notice));
+        assert_eq!(runtime.composer_note(), Some(notice));
+        assert_eq!(runtime.error, None);
         assert!(!notice.contains("busy"));
         assert!(chat::failure::answers_one_send(notice));
         assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(runtime.composer.text().trim(), "Keep this message");
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        assert_eq!(chat_runtime(&app, card).composer_note(), Some(notice));
     }
 }
 
@@ -17160,8 +17143,10 @@ fn an_attachment_refusal_is_not_restored_with_a_saved_draft() {
     assert!(runtime.error.is_none());
 }
 
+/// Whether refused or failed, it is the draft's attachment that is missing:
+/// the composer says why, and the chat hasn't failed.
 #[test]
-fn attachment_staging_refusals_are_not_reported_as_io_failures() {
+fn what_stopped_an_attachment_is_said_at_the_composer() {
     let _admission = attachment_draft::test_admission();
     for image_saved in [true, false] {
         for failed in [true, false] {
@@ -17190,17 +17175,13 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.attachment_inserts.count(), 0);
             assert!(runtime.attachments.is_empty());
-            if failed {
-                assert_eq!(runtime.error.as_deref(), Some(message));
-                assert!(runtime.composer_note().is_none());
-                assert_eq!(runtime.reported_errors().collect::<Vec<_>>(), [message]);
-                assert_eq!(runtime.conversation_status_base(false).1, "Error");
-            } else {
-                assert_eq!(runtime.composer_note(), Some(message));
-                assert!(runtime.error.is_none());
-                assert_eq!(runtime.reported_errors().count(), 0);
-                assert_eq!(runtime.conversation_status_base(false).1, "Draft");
-            }
+            assert_eq!(
+                runtime.composer_note(),
+                Some(format!("{message}.").as_str())
+            );
+            assert!(runtime.error.is_none());
+            assert_eq!(runtime.reported_errors().count(), 0);
+            assert_eq!(runtime.conversation_status_base(false).1, "Draft");
         }
     }
 }

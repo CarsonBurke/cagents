@@ -2133,13 +2133,8 @@ impl Cagents {
         }
         // What answered an earlier send, such as a refused switch, no longer
         // describes this attempt, which may take as long to answer.
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
-            && runtime
-                .error
-                .as_deref()
-                .is_some_and(chat::failure::answers_one_send)
-        {
-            runtime.error = None;
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.withdraw_send_answer();
         }
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
@@ -2234,10 +2229,10 @@ impl Cagents {
     /// admitted exactly as it was: still on its own account, with the
     /// message that asked for the switch in its composer. The candidate
     /// never started, so there is nothing to retire and no account to
-    /// restore. While still connected, it says why the send did nothing when
-    /// the daemon `refused` it; one that lost its connection during the wait
-    /// keeps that reason and its own reconnect instead of advice to send
-    /// again.
+    /// restore. While still connected, its composer says why the send did
+    /// nothing, for as long as the message stays as it is, when the daemon
+    /// `refused` it; one that lost its connection during the wait keeps that
+    /// reason and its own reconnect instead of advice to send again.
     pub(super) fn keep_unswitched_conversation(
         &mut self,
         card: CardId,
@@ -2267,7 +2262,7 @@ impl Cagents {
             && !runtime.disconnected
             && !runtime.snapshot.exited
         {
-            runtime.error = Some(match failure.recovery {
+            runtime.note_attempt(match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
@@ -2281,6 +2276,7 @@ impl Cagents {
                 ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
+            runtime.composer_notes.declined = true;
             runtime.keep_refused_send();
         }
         // As a wake read now would have left it.

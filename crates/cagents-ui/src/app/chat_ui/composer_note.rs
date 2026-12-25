@@ -539,6 +539,16 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away what answered an earlier send, such as a refused account
+    /// switch, once sending again is under way or no longer the way on.
+    pub(super) fn withdraw_send_answer(&mut self) {
+        self.error
+            .take_if(|error| chat::failure::answers_one_send(error));
+        self.composer_notes
+            .attempt
+            .take_if(|(note, _)| chat::failure::answers_one_send(note));
+    }
+
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {

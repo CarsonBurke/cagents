@@ -1289,7 +1289,11 @@ impl Runtime {
                     };
                 self.note_attempt(note);
             }
-            clipboard_image::StagingError::Refused(notice) => {
+            // It is about the draft, so it is said there rather than as a
+            // failure of the conversation, which goes on without it.
+            clipboard_image::StagingError::Refused(notice)
+            | clipboard_image::StagingError::Failed(notice) => {
+                let notice = sentence(notice);
                 // An empty draft has nothing to send again, which hides
                 // what is said of sending it.
                 if self.composer_has_draft()
@@ -1302,12 +1306,6 @@ impl Runtime {
                 } else {
                     self.note_attempt(notice);
                 }
-            }
-            clipboard_image::StagingError::Failed(error) => {
-                // The failure card now says what went wrong; an earlier
-                // refusal would read as a second, unrelated problem.
-                self.drop_attempt_note();
-                self.error = Some(error);
             }
         }
     }
@@ -2497,7 +2495,7 @@ impl Cagents {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::tests::{
-        chat_runtime, draft_chat_for_provider, live_chat_for_provider, write,
+        chat_runtime, draft_chat_for_provider, live_chat_for_provider, publish, write,
     };
     use super::*;
     use cosmic::iced::futures::StreamExt;
@@ -3539,11 +3537,62 @@ pub(super) mod tests {
                 runtime.composer.text(),
                 format!("read {} https://example.invalid/source ", missing.display())
             );
-            assert!(runtime.error.as_deref().unwrap().contains(error));
+            assert_eq!(runtime.error, None);
             assert!(runtime.attachments.is_empty());
             assert!(runtime.commands.is_idle());
             assert!(!runtime.attachment_inserts.admission.has_pending_send());
-            assert_eq!(runtime.composer_note(), Some(SEND_AGAIN));
+            let note = runtime.composer_note().unwrap();
+            assert!(note.contains(error), "{note}");
+            assert!(note.ends_with(" Send it again when ready."), "{note}");
+        }
+    }
+
+    /// The agent beginning its next turn doesn't take away why the picture,
+    /// and the message sent with it, are still in the composer.
+    #[test]
+    fn why_a_picture_was_not_saved_outlasts_the_turn_it_was_sent_in() {
+        let _admission = attachment_draft::test_admission();
+        for sent in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("picture-failed"));
+            let target = chat_runtime(&app, card).target;
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.capabilities.attachments = true;
+            });
+            write(&mut app, card, "Look at this");
+            let job = app.chat_runtime_mut(target).unwrap().begin_image_paste();
+            if sent {
+                drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            }
+            assert_eq!(
+                chat_runtime(&app, card)
+                    .attachment_inserts
+                    .admission
+                    .has_pending_send(),
+                sent
+            );
+            drop(app.update(Message::ChatUi(Action::ImageSaved(
+                job,
+                Err(clipboard_image::StagingError::Failed(
+                    "Cannot save the pasted image".into(),
+                )),
+            ))));
+            let note = if sent {
+                "Cannot save the pasted image. Send it again when ready."
+            } else {
+                "Cannot save the pasted image."
+            };
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(note));
+
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.turn_generation += 1;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer_note(), Some(note));
+            assert_eq!(runtime.error, None);
+            assert_eq!(runtime.composer.text().trim_end(), "Look at this");
         }
     }
 
