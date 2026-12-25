@@ -1,42 +1,26 @@
-use crate::{agent::Provider, secure_file};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig};
+use crate::agent::codex::{rollout_ids, thread_index};
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use std::{
     fs, io,
     io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use uuid::Uuid;
 
 use super::super::{open_transcript, require_regular};
 
 const COMPRESSED: &str = ".zst";
-const STATE_DB: &str = "state_5.sqlite";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
 // Codex appends an underscore and the immutable rollout ID on revert.
 pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     let plain = plain_sibling(path);
-    let stem = plain.file_stem()?.to_str()?.strip_prefix("rollout-")?;
     if plain.extension()? != "jsonl" {
         return None;
     }
-    if let Some(timestamp) = stem.get(..19)
-        && let Some((thread, rollout)) = stem
-            .get(19..)
-            .and_then(|ids| ids.strip_prefix('-'))
-            .and_then(|ids| ids.split_once('_'))
-        && thread.len() == 36
-        && rollout.len() == 36
-        && let Ok(thread) = Uuid::parse_str(thread)
-        && Uuid::parse_str(rollout).is_ok()
-        && jiff::civil::DateTime::strptime("%Y-%m-%dT%H-%M-%S", timestamp).is_ok()
-    {
-        return Some((thread, true));
-    }
-    let id = Provider::Codex.session_file_id(&plain)?;
-    Some((Uuid::parse_str(&id).ok()?, false))
+    let (thread, rollout) = rollout_ids(plain.file_stem()?.to_str()?)?;
+    Some((Uuid::parse_str(thread).ok()?, rollout.is_some()))
 }
 
 pub(super) fn plain_sibling(path: &Path) -> PathBuf {
@@ -121,22 +105,7 @@ fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<(), String> {
 pub(super) fn index(home: &Path) -> Result<Option<Connection>, String> {
     let result = (|| {
         check_index_location(home)?;
-        let path = home.join(STATE_DB);
-        if !regular_file(&path)? {
-            return Ok(None);
-        }
-        for suffix in ["-wal", "-shm", "-journal"] {
-            regular_file(&home.join(format!("{STATE_DB}{suffix}")))?;
-        }
-        let db = Connection::open_with_flags(
-            secure_file::sqlite_path(&path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| error.to_string())?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
-            .and_then(|_| db.busy_timeout(Duration::from_millis(500)))
-            .map_err(|error| error.to_string())?;
-        Ok(Some(db))
+        thread_index(home)
     })();
     result.map_err(|error: String| {
         format!(
@@ -144,15 +113,6 @@ pub(super) fn index(home: &Path) -> Result<Option<Connection>, String> {
             home.display()
         )
     })
-}
-
-fn regular_file(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(format!("{} is not a regular file.", path.display())),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 fn check_index_location(home: &Path) -> Result<(), String> {

@@ -223,11 +223,13 @@ transfer() {
     "${client[@]}" local --supervise native-evidence-remote --drain-on-exit --timeout "$transfer_seconds" /dev/null "$@"
 }
 
-# SECONDS may be empty, for no limit.
+# SECONDS may be empty, for no limit. The caller's `limit`, if set, names the
+# setting it came from.
 remote_command() {
     local seconds=$1
     shift
-    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} /dev/null "${client[@]}" low "$@"
+    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} \
+        ${limit:+--timeout-message "stopped the command on $host after $seconds seconds; $limit sets the limit"} /dev/null "${client[@]}" low "$@"
 }
 
 # Replay only transfers of the same data to the same destination, or reads
@@ -250,9 +252,14 @@ retry_transfer() {
 # parse. One function holds it all: Bash reads it whole before running any
 # of it, and its commands read nothing more from that input.
 on_host() {
+    local limit=
     local -a runner=(remote_command "$transfer_seconds")
     case $1 in
-        --long) runner=(remote_command "$command_seconds"); shift ;;
+        --long)
+            limit=CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS
+            runner=(remote_command "$command_seconds")
+            shift
+            ;;
         # The gate there limits each build once it has a slot, and its wait
         # for one is no reason to lose it.
         --build) runner=(remote_command ""); shift ;;

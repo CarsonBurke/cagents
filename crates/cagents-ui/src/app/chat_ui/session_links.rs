@@ -7,9 +7,65 @@ pub enum Destination {
     Window(String, TerminalId),
 }
 
+/// How long the background service has to say which sessions it runs.
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The sessions the background service of the computer this window works on
+/// is running, whichever window shows them, if any.
+fn running_sessions() -> Result<Vec<TerminalId>, String> {
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    crate::control::ControlClient::connect_before(&socket, Instant::now() + RUNNING_TIMEOUT)
+        .and_then(|mut client| client.resident_terminals())
+        .map(|resident| resident.terminals)
+        .map_err(|error| error.to_string())
+}
+
+/// Why no window on this computer leads to the session whose ID starts with
+/// `prefix`: it is open or running elsewhere on `device`, or on this computer
+/// when there is none, or it is over. `open` is what this window knows to be
+/// open there, and `running` asks.
+fn session_not_here(
+    prefix: &str,
+    device: Option<&str>,
+    open: &[TerminalId],
+    running: impl FnOnce() -> Result<Vec<TerminalId>, String>,
+) -> String {
+    let named = |sessions: &[TerminalId]| {
+        sessions
+            .iter()
+            .any(|session| session.to_string().starts_with(prefix))
+    };
+    let there = if named(open) {
+        true
+    } else {
+        match running() {
+            Ok(running) => named(&running),
+            Err(error) => {
+                tracing::warn!(%error, "could not ask whether a linked session is running");
+                return match device {
+                    Some(device) => format!(
+                        "Couldn't ask {device} whether that session is still open. Open the link again once {device} is connected."
+                    ),
+                    None => "Couldn't check whether that session is still open. Open the link again in a moment.".into(),
+                };
+            }
+        }
+    };
+    match (there, device) {
+        (true, Some(device)) => {
+            format!("That session is open on {device}, but in no window on this computer.")
+        }
+        (true, None) => "That session is still open, but no window shows it.".into(),
+        (false, _) => "That session is no longer open.".into(),
+    }
+}
+
+/// The one session among `candidates` that `prefix` names, or why there is
+/// none, which `missing` says when nothing matches.
 fn unique_destination(
     prefix: &str,
     candidates: Vec<(TerminalId, Destination)>,
+    missing: impl FnOnce() -> String,
 ) -> Result<Destination, String> {
     // Saved windows can contain multiple views of the same canonical session.
     // Current-window candidates come first; ambiguity concerns distinct IDs.
@@ -22,7 +78,7 @@ fn unique_destination(
         (Some((_, destination)), None) => Ok(destination),
         // The prefix is the CLI's address for the session, not a name the
         // person was shown, so neither notice repeats it.
-        (None, _) => Err("That session is no longer open.".into()),
+        (None, _) => Err(missing()),
         _ => Err("More than one open session matches this link.".into()),
     }
 }
@@ -89,7 +145,16 @@ impl Cagents {
                 card.existence.is_open() && notification_ui::card_session(card) == Some(session)
             })
         {
-            return self.session_link_resolved(Ok(Destination::Local(session)));
+            return self.session_link_resolved(&prefix, Ok(Destination::Local(session)));
+        }
+        // Another computer can take seconds to answer.
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::SessionLink(prefix.clone()),
+            "Looking for that session…",
+        ));
+        if !self.chat_ui.session_links_sought.insert(prefix.clone()) {
+            return Task::none();
         }
         // Include all windows before accepting an abbreviated identity. A
         // locally unique prefix can still identify another window's session.
@@ -130,7 +195,21 @@ impl Cagents {
             .as_ref()
             .map(|session| session.database_path().to_owned());
         let current_slot = instance::window_slot().to_owned();
+        let device = crate::device::selected().map(|device| device.name.clone());
+        let open = self
+            .workspace_model
+            .agents
+            .iter()
+            .filter(|agent| !agent.closed)
+            .flat_map(|agent| {
+                let session = agent.session.as_ref().map(|session| session.id());
+                session
+                    .into_iter()
+                    .chain(agent.console.as_ref().map(|console| console.id))
+            })
+            .collect::<Vec<_>>();
         cosmic::task::future(async move {
+            let sought = prefix.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut candidates = local;
                 if let Some(store) = store {
@@ -173,29 +252,39 @@ impl Cagents {
                         candidates.push((id, Destination::Window(slot.clone(), id)));
                     }
                 }
-                unique_destination(&prefix, candidates)
+                unique_destination(&prefix, candidates, || {
+                    session_not_here(&prefix, device.as_deref(), &open, running_sessions)
+                })
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
-            Message::ChatUi(Action::SessionResolved(result))
+            Message::ChatUi(Action::SessionResolved(sought, result))
         })
     }
 
+    /// Goes where `result` says the session is that the link to `prefix` names.
     pub(super) fn session_link_resolved(
         &mut self,
+        prefix: &str,
         result: Result<Destination, String>,
     ) -> Task<Message> {
+        self.chat_ui.session_links_sought.remove(prefix);
+        let notice = NoticeKey::SessionLink(prefix.to_owned());
+        self.resolve_notice(notice.clone());
         match result {
             Ok(Destination::Local(session)) => self.update_notifications(
                 notification_ui::Action::Activated(crate::notifications::Target::Session(session)),
             ),
             Ok(Destination::Saved(entry)) => {
                 if self.modal_is_open() {
-                    self.chat_ui.filed_turn.forget();
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Finish the open dialog, then open the session link again.",
-                    ));
+                    self.chat_ui.filed_turn.forget(prefix);
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Finish the open dialog, then open the session link again.",
+                        )
+                        .with_key(notice),
+                    );
                     self.activate_main_window(None)
                 } else {
                     self.filed_turn_reopens(&entry.session);
@@ -206,7 +295,7 @@ impl Cagents {
                 }
             }
             Ok(Destination::Window(slot, session)) => {
-                self.chat_ui.filed_turn.forget();
+                self.chat_ui.filed_turn.forget(prefix);
                 let Some(window) = self.core.main_window_id() else {
                     return handoff_session_window(slot, session, None);
                 };
@@ -225,8 +314,8 @@ impl Cagents {
                 })
             }
             Err(error) => {
-                self.chat_ui.filed_turn.forget();
-                self.status = Some(TransientNotice::warning(Raised::Asked, error));
+                self.chat_ui.filed_turn.forget(prefix);
+                self.status = Some(TransientNotice::warning(Raised::Asked, error).with_key(notice));
                 Task::none()
             }
         }
@@ -291,7 +380,7 @@ pub(super) fn handoff_session_window(
             {
                 return Ok(());
             }
-            instance::launch_window(false, Some(&slot), None).map_err(|error| error.to_string())?;
+            instance::launch_window(&slot).map_err(|error| error.to_string())?;
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if instance::activate_window_session(&slot, session, token.as_deref())
@@ -326,9 +415,48 @@ mod tests {
                 (session, Destination::Local(session)),
                 (session, Destination::Window("peer".into(), session)),
             ],
+            || panic!("found"),
         )
         .unwrap();
         assert!(matches!(destination, Destination::Local(id) if id == session));
+    }
+
+    /// The computer that has to say can take seconds, during which the person
+    /// sees that it was asked and pressing again doesn't ask twice.
+    #[test]
+    fn a_link_says_it_is_looking_and_looks_once() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let link = TerminalId::new().to_string();
+        let press = |app: &mut Cagents, link: &str| {
+            iced::runtime::task::into_stream(app.open_session_link(link.to_owned())).is_some()
+        };
+        let shown = |app: &Cagents| {
+            app.status
+                .as_ref()
+                .map(|notice| (notice.severity, notice.message.clone()))
+        };
+        let looking = Some((
+            NoticeSeverity::Progress,
+            "Looking for that session…".to_owned(),
+        ));
+        assert!(press(&mut app, &link));
+        assert_eq!(shown(&app), looking);
+        assert!(!press(&mut app, &link), "it is being looked for already");
+        assert_eq!(shown(&app), looking);
+        assert!(
+            press(&mut app, &TerminalId::new().to_string()),
+            "another link is another question"
+        );
+
+        let over = "That session is no longer open.";
+        assert!(press(&mut app, "ffffffff"));
+        drop(app.session_link_resolved("ffffffff", Err(over.into())));
+        assert_eq!(
+            shown(&app),
+            Some((NoticeSeverity::Warning, over.to_owned()))
+        );
+        assert!(press(&mut app, "ffffffff"), "it was answered");
+        assert_eq!(shown(&app), looking);
     }
 
     // Activation tokens are a Wayland protocol.
@@ -370,13 +498,56 @@ mod tests {
             (second, Destination::Window("other".into(), second)),
         ];
         // The prefix is an address the person was never shown.
-        let ambiguous = unique_destination("12345678", candidates.clone()).unwrap_err();
+        let ambiguous =
+            unique_destination("12345678", candidates.clone(), || panic!("found twice"))
+                .unwrap_err();
         assert!(ambiguous.contains("More than one"), "{ambiguous}");
         assert!(!ambiguous.contains("12345678"), "{ambiguous}");
         assert!(
-            matches!(unique_destination(&second.to_string(), candidates), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
+            matches!(unique_destination(&second.to_string(), candidates, || panic!("found")), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
         );
-        let missing = unique_destination("missing", Vec::new()).unwrap_err();
-        assert_eq!(missing, "That session is no longer open.");
+        let missing = unique_destination("missing", Vec::new(), || "why".into()).unwrap_err();
+        assert_eq!(missing, "why");
+    }
+
+    /// A session no window here shows may be open in the device's own window,
+    /// or nobody may have been able to ask. Only an answer without it says it
+    /// is over.
+    #[test]
+    fn a_session_is_over_only_when_its_computer_says_so() {
+        let session = TerminalId::new();
+        let prefix = &session.to_string()[..8];
+        assert_eq!(
+            session_not_here(prefix, Some("devbox"), &[session], || {
+                panic!("known already")
+            }),
+            "That session is open on devbox, but in no window on this computer."
+        );
+        let on_device = |running: Result<Vec<TerminalId>, String>| {
+            session_not_here(prefix, Some("devbox"), &[], || running)
+        };
+        assert_eq!(
+            on_device(Ok(vec![TerminalId::new(), session])),
+            "That session is open on devbox, but in no window on this computer."
+        );
+        assert_eq!(
+            on_device(Ok(vec![TerminalId::new()])),
+            "That session is no longer open."
+        );
+        assert_eq!(
+            on_device(Err("connection refused".into())),
+            "Couldn't ask devbox whether that session is still open. Open the link again once devbox is connected."
+        );
+        let here = |running: Result<Vec<TerminalId>, String>| {
+            session_not_here(prefix, None, &[], || running)
+        };
+        assert_eq!(
+            here(Ok(vec![session])),
+            "That session is still open, but no window shows it."
+        );
+        assert_eq!(
+            here(Err("connection refused".into())),
+            "Couldn't check whether that session is still open. Open the link again in a moment."
+        );
     }
 }

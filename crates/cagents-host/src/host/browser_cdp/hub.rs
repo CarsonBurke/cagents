@@ -25,13 +25,14 @@
 //! which Chromium would apply to the person's profile, is sent as its
 //! pages' setting instead.
 //!
-//! Nothing here does I/O: the relays' and agents' links are queues their
-//! threads drain, and opening or closing a pane is [`Work`] the caller runs
-//! outside the hub's lock.
+//! Nothing does I/O under the hub's lock: the relays' and agents' links are
+//! queues their threads drain, opening or closing a pane is [`Work`] the caller
+//! runs once the lock is released, and [`path_fault`] looks at the paths a
+//! command names before it is taken.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -379,6 +380,17 @@ struct Command<'a> {
     params: Option<&'a RawValue>,
     #[serde(default, rename = "sessionId")]
     session: Option<String>,
+    /// What [`path_fault`] said of it.
+    #[serde(skip)]
+    path_fault: Option<String>,
+}
+
+/// What is wrong with a file or directory that an agent's message names, for
+/// [`Hub::client_message`]. It asks the disk, and a mount whose server is
+/// gone never answers, so it is asked before the hub is taken.
+pub(super) fn path_fault(text: &str, directory: Option<&Path>) -> Option<String> {
+    let command = serde_json::from_str::<Command<'_>>(text).ok()?;
+    policy::named_paths(&command.method)?.fault(&strict(command.params).ok()?, directory)
 }
 
 /// A message from the browser.
@@ -1621,9 +1633,15 @@ impl Hub {
 
     // ----- Messages from an agent -----
 
-    /// A message agent connection `key` sent. Answers the work it asks for.
-    pub(super) fn client_message(&mut self, key: ClientKey, text: &str) -> Option<Work> {
-        let command = match serde_json::from_str::<Command<'_>>(text) {
+    /// A message agent connection `key` sent, with what [`path_fault`] says
+    /// of it. Answers the work it asks for.
+    pub(super) fn client_message(
+        &mut self,
+        key: ClientKey,
+        text: &str,
+        path_fault: Option<String>,
+    ) -> Option<Work> {
+        let mut command = match serde_json::from_str::<Command<'_>>(text) {
             Ok(command) => command,
             Err(parse) => {
                 let id = serde_json::from_str::<Value>(text)
@@ -1640,6 +1658,7 @@ impl Hub {
                 return None;
             }
         };
+        command.path_fault = path_fault;
         self.clients.get(&key)?;
         if self.lineage_calls(key) >= CALLS_PER_LINEAGE {
             let session = command.session.as_deref();
@@ -1664,7 +1683,11 @@ impl Hub {
 
     fn session_command(&mut self, key: ClientKey, session: &str, command: Command<'_>) {
         let Command {
-            id, method, params, ..
+            id,
+            method,
+            params,
+            path_fault,
+            ..
         } = command;
         let refuse = |hub: &Self, message: &str| hub.answer(key, error(id, Some(session), message));
         let Some(client) = self.clients.get(&key) else {
@@ -1737,7 +1760,9 @@ impl Hub {
                         &format!("Failed to find browser context for id {named}"),
                     );
                 }
-                let page = match policy::download_behavior(&checked, client.directory.as_deref()) {
+                let page = match policy::download_behavior(&checked, client.directory.as_deref())
+                    .and_then(|page| path_fault.map_or(Ok(page), Err))
+                {
                     Ok(page) => page,
                     Err(message) => return refuse(self, &message),
                 };
@@ -1786,6 +1811,10 @@ impl Hub {
             _ => {}
         }
         let decision = policy::page_command(&method, &checked, client.directory.as_deref());
+        let decision = match (decision, path_fault) {
+            (policy::Verdict::Rewrite(_), Some(fault)) => policy::Verdict::Refuse(fault),
+            (decision, _) => decision,
+        };
         // What the hub read is what the browser gets: a command the policy
         // or the hub inspects is sent as parsed, so neither duplicate keys
         // nor anything the parse dropped reach the browser unchecked.
@@ -1817,7 +1846,11 @@ impl Hub {
 
     fn root_command(&mut self, key: ClientKey, command: Command<'_>) -> Option<Work> {
         let Command {
-            id, method, params, ..
+            id,
+            method,
+            params,
+            path_fault,
+            ..
         } = command;
         let answer = |hub: &Self, result: Value| hub.answer(key, reply(id, None, &result));
         let refuse = |hub: &Self, message: &str| hub.answer(key, error(id, None, message));
@@ -2020,7 +2053,9 @@ impl Hub {
                     return None;
                 }
                 let directory = self.clients.get(&key)?.directory.clone();
-                let page = match policy::download_behavior(&params, directory.as_deref()) {
+                let page = match policy::download_behavior(&params, directory.as_deref())
+                    .and_then(|page| path_fault.map_or(Ok(page), Err))
+                {
                     Ok(page) => page,
                     Err(message) => {
                         refuse(self, &message);
