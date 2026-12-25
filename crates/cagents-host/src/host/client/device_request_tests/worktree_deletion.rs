@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     host::work::removal::deletion::{delete, review},
+    terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_content::Verdict,
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Request, Review, SessionKind},
 };
@@ -50,6 +51,51 @@ fn isolated(test: impl FnOnce(Fixture)) {
 impl Fixture {
     fn review(&self) -> Review {
         review(&self.host, USER, &self.root, &self.worktree).unwrap()
+    }
+
+    /// The review that a client gets which offered `capabilities`.
+    fn review_offering(&self, capabilities: Capabilities) -> Review {
+        use crate::terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            named::{Frame, NamedEnvelope, Operation},
+            read_frame, write_frame,
+        };
+        let proof = self.host.lock().unwrap().proof().clone();
+        let (mut stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(super::super::HANDSHAKE_TIMEOUT))
+            .unwrap();
+        let host = Arc::clone(&self.host);
+        let server = std::thread::spawn(move || super::super::serve_fixture_user(peer, 3, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        write_frame(&mut stream, &capabilities.with_frame(connect)).unwrap();
+        read_frame::<ServerEnvelope>(&mut stream).unwrap().unwrap();
+        let ask = Request::Review {
+            repository: self.root.clone(),
+            path: self.worktree.clone(),
+        };
+        let ask = NamedEnvelope::new(PROTOCOL_VERSION, 2, proof, Request::CAPABILITY, ask).unwrap();
+        write_frame(&mut stream, &ask.wire()).unwrap();
+        let answer = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
+            .unwrap();
+        let Some(Frame::Named(answer)) = answer else {
+            panic!("expected a review");
+        };
+        let Reply::Reviewed(review) = answer.decode_payload().unwrap() else {
+            panic!("expected a review");
+        };
+        drop(stream);
+        server.join().unwrap();
+        *review
     }
 
     fn confirm(&self, review: &Review) -> Confirmed {
@@ -138,6 +184,145 @@ fn unsaved_work_is_restorable_after_the_deletion() {
         let read = |name| std::fs::read_to_string(fixture.root.join(name)).unwrap();
         assert_eq!(read("tracked"), "two\n");
         assert_eq!(read("draft"), "unsaved\n");
+    });
+}
+
+/// Makes a commit in the worktree and names it.
+fn commit(fixture: &Fixture, message: &str) -> String {
+    let arguments = ["commit", "-q", "--allow-empty", "-m", message];
+    git(&fixture.worktree, &arguments);
+    git(&fixture.worktree, &["rev-parse", "HEAD"])
+}
+
+/// Drops all that no ref holds, as Git does in time.
+fn forget(fixture: &Fixture) {
+    git(
+        &fixture.root,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    git(&fixture.root, &["gc", "-q", "--prune=now"]);
+}
+
+#[test]
+fn commits_left_on_a_detached_head_survive_the_deletion() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+
+        let review = fixture.review();
+        assert_eq!(review.inspection().unwrap().verdict, Verdict::Landed);
+        let deleted = fixture.deleted(&fixture.confirm(&review));
+        assert!(deleted.snapshot.is_some());
+        forget(&fixture);
+        git(&fixture.root, &["cat-file", "-e", &left]);
+    });
+}
+
+/// A branch keeps what it moved away from in its own log, which goes with it.
+#[test]
+fn commits_left_by_a_reset_are_saved_once_the_branch_goes_too() {
+    isolated(|fixture| {
+        for delete_branch in [false, true] {
+            let left = commit(&fixture, "left behind");
+            git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+            let mut confirmed = fixture.confirm(&fixture.review());
+            confirmed.delete_branch = delete_branch;
+            let deleted = fixture.deleted(&confirmed);
+            assert_eq!(deleted.branch_error, None);
+            assert_eq!(deleted.snapshot.is_some(), delete_branch);
+            if delete_branch {
+                forget(&fixture);
+            } else {
+                git(
+                    &fixture.root,
+                    &["worktree", "add", "-q", ".worktrees/feature", "feature"],
+                );
+            }
+            git(&fixture.root, &["cat-file", "-e", &left]);
+        }
+    });
+}
+
+#[test]
+fn commits_a_missing_worktree_moved_away_from_are_saved() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert!(!fixture.registered());
+        forget(&fixture);
+        let refname = deleted.snapshot.unwrap().refname;
+        let kept = git(&fixture.root, &["rev-parse", &format!("{refname}^2^@")]);
+        assert!(kept.lines().any(|commit| commit == left), "{kept}");
+        assert_eq!(
+            git(&fixture.root, &["diff", "--stat", "feature", &refname]),
+            ""
+        );
+    });
+}
+
+#[test]
+fn a_log_that_cannot_be_read_keeps_the_worktree() {
+    isolated(|fixture| {
+        let confirmed = fixture.confirm(&fixture.review());
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&admin).join("logs/HEAD"), "damaged\n").unwrap();
+        // Said before any session is closed, and still true after.
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        for error in [refused, fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("without anything unsaved in it"), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.registered());
+    });
+}
+
+/// A review doesn't know yet that the branch goes, and its log with it.
+#[test]
+fn a_branch_log_that_cannot_be_read_keeps_the_sessions() {
+    isolated(|fixture| {
+        let session = spawn(&fixture.host, &fixture.worktree).id;
+        let log = fixture.root.join(".git/logs/refs/heads/feature");
+        std::fs::write(log, "damaged\n").unwrap();
+        let mut confirmed = fixture.confirm(&fixture.review());
+        confirmed.delete_branch = true;
+        let error = fixture.delete(&confirmed).unwrap_err();
+        assert!(error.contains("without anything unsaved in it"), "{error}");
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+        assert!(fixture.unreserved());
+
+        confirmed.delete_branch = false;
+        fixture.deleted(&confirmed);
+        assert!(!fixture.worktree.exists() && !fixture.hosts(session));
+    });
+}
+
+/// It holds what is still there, unless that was unsaved.
+#[test]
+fn a_deletion_that_fails_leaves_no_needless_snapshot() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        let lock = fixture.root.join(".git/config.lock");
+        let fail = || {
+            let confirmed = fixture.confirm(&fixture.review());
+            std::fs::write(&lock, "").unwrap();
+            let error = fixture.delete(&confirmed).unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            assert!(error.contains("Another Git operation"), "{error}");
+            error
+        };
+        let snapshots = || git(&fixture.root, &["for-each-ref", "refs/cagents/snapshots/"]);
+        fail();
+        assert_eq!(snapshots(), "");
+        std::fs::write(fixture.worktree.join("draft"), "unsaved\n").unwrap();
+        assert!(fail().contains("What it held is also saved in"));
+        assert_eq!(snapshots().lines().count(), 1);
+        assert!(fixture.worktree.join("draft").exists() && fixture.registered());
     });
 }
 
@@ -413,6 +598,36 @@ fn a_blocked_worktree_is_kept_with_its_reason() {
 }
 
 #[test]
+fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
+    isolated(|fixture| {
+        let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4a";
+        let reason = format!("cagents is deleting this worktree ({id})");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                &reason,
+                ".worktrees/feature",
+            ],
+        );
+        let records = fixture.root.join(".git/cagents/removals");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join(id), "damaged").unwrap();
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let error = refusal();
+        assert!(error.contains("still has to finish"), "{error}");
+        assert!(error.contains(&id.replace('-', "")), "{error}");
+        std::fs::remove_file(records.join(id)).unwrap();
+        let error = refusal();
+        assert!(error.starts_with("This worktree is locked"), "{error}");
+        assert!(fixture.registered());
+    });
+}
+
+#[test]
 fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
     isolated(|fixture| {
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
@@ -432,6 +647,32 @@ fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
         assert_eq!(fixture.deleted(&confirmed).worktree, None);
         assert!(!fixture.registered());
         git(&fixture.root, &["rev-parse", "refs/heads/feature"]);
+    });
+}
+
+/// Unmounting a disk doesn't change its mount point. The person may still know
+/// that the worktree is gone.
+#[test]
+fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
+    isolated(|fixture| {
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let folder = std::fs::File::open(fixture.worktree.parent().unwrap()).unwrap();
+        folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let review = fixture.review();
+        let Content::Disconnected { branch, token } = review.content.clone() else {
+            panic!("{review:?}");
+        };
+        let all = Capabilities::supported();
+        assert_eq!(fixture.review_offering(all), review);
+        // An app from before it can't read it, and deletes what it is shown.
+        let older = fixture.review_offering(all.without(Capability::WorktreeDisconnected));
+        let expected = Review {
+            content: Content::Missing { branch, token },
+            ..review
+        };
+        assert_eq!(older, expected);
+        fixture.deleted(&fixture.confirm(&older));
+        assert!(!fixture.registered());
     });
 }
 
@@ -473,6 +714,13 @@ fn staged_work_outlives_a_missing_folder() {
         assert!(refused.contains("staged changes"), "{refused}");
         let refused = fixture.delete(&confirmed).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
+        let quoted = |path: &Path| crate::process::shell_quote(&path.to_string_lossy());
+        let remove = format!(
+            "`git -C {} worktree remove -- {}`",
+            quoted(&fixture.root),
+            quoted(&fixture.worktree)
+        );
+        assert!(refused.contains(&remove), "{refused}");
         assert!(fixture.registered());
     });
 }
@@ -508,7 +756,9 @@ fn what_no_snapshot_keeps_is_confirmed_as_it_is_now() {
         std::fs::write(fixture.worktree.join(".env"), "secret\n").unwrap();
         fixture.changed(&confirmed);
         assert!(nested.join("draft").exists());
-        fixture.deleted(&fixture.confirm(&fixture.review()));
+        // Without anything a snapshot could keep, none is taken.
+        let deleted = fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert_eq!(deleted.snapshot, None);
     });
 }
 

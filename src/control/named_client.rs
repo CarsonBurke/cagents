@@ -1025,6 +1025,90 @@ mod tests {
         peer.join().unwrap();
     }
 
+    /// A daemon from before it answers what it always did.
+    #[test]
+    fn a_worktree_that_may_be_on_a_disconnected_disk_is_offered_to_be_read() {
+        use crate::{
+            terminal_ipc::capabilities::{Capability, Hello, read_hello},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let all = Capabilities::supported();
+        let (branch, token) = (Some("feature".to_owned()), "token".to_owned());
+        for (daemon_has, content) in [
+            (
+                all,
+                Content::Disconnected {
+                    branch: branch.clone(),
+                    token: token.clone(),
+                },
+            ),
+            (
+                all.without(Capability::WorktreeDisconnected),
+                Content::Missing { branch, token },
+            ),
+        ] {
+            let review = Review {
+                content,
+                merged_pull_request: None,
+                unpushed: None,
+                sessions: Vec::new(),
+            };
+            let answer = Reply::Reviewed(Box::new(review));
+            let expected = answer.clone();
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let peer = thread::spawn(move || {
+                let proof = HostSessionProof {
+                    host_session_id: "session".into(),
+                    boot_id: "boot".into(),
+                    host_incarnation: "incarnation".into(),
+                };
+                let hello: Hello<ClientEnvelope> =
+                    read_hello(&mut daemon, MAX_FRAME_BYTES).unwrap().unwrap();
+                let offered = hello.capabilities.unwrap().unwrap();
+                assert!(offered.contains(Capability::WorktreeDisconnected));
+                let welcome = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                };
+                let agreed = daemon_has.intersect(offered);
+                write_frame(&mut daemon, &agreed.with_frame(welcome)).unwrap();
+                let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
+                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                else {
+                    panic!("the peer negotiated the named request");
+                };
+                let reply = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    request.request_id,
+                    proof,
+                    Request::CAPABILITY,
+                    answer,
+                )
+                .unwrap();
+                write_frame(&mut daemon, &reply.wire()).unwrap();
+            });
+            let mut client = ControlClient::from_stream(stream).unwrap();
+            let request = Request::Review {
+                repository: "/project".into(),
+                path: "/project/.worktrees/feature".into(),
+            };
+            assert_eq!(client.worktree_deletion(request).unwrap(), Some(expected));
+            peer.join().unwrap();
+        }
+    }
+
     #[test]
     fn a_legacy_hello_never_receives_an_editor_write_or_accounts_history() {
         use crate::device_service::editor::Request;
