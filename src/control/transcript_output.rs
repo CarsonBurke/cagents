@@ -40,6 +40,9 @@ pub const ARRIVED: &str = "Messages arrived while waiting:";
 /// What a failed wait for an accepted run says of it, after why it failed:
 /// `…; work was accepted as agent AGENT run RUN …`.
 pub const WORK_ACCEPTED: &str = "; work was accepted as agent ";
+/// What a message's failed request says when its answer was lost: the daemon
+/// may have taken the message before the connection ended.
+pub const MAY_HAVE_BEEN_SENT: &str = "The message may have been sent all the same";
 
 /// The run a failed wait left behind, whose error is `line`.
 #[cfg(any(test, feature = "ui", feature = "test-support"))]

@@ -324,7 +324,8 @@ fn unanswered(error: ControlError, to: &To) -> AppError {
             "SESSION"
         };
         error.message.push_str(&format!(
-            ". The message may have been sent all the same. Before you send it again, look for it with `{} transcript {session}`; a session at work may show it only once its turn ends",
+            ". {}. Before you send it again, look for it with `{} transcript {session}`; a session at work may show it only once its turn ends",
+            cagents::control::transcript_output::MAY_HAVE_BEEN_SENT,
             super::format::program()
         ));
     }

@@ -272,7 +272,7 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(Line::Ended(Some(error))) => return Err(AppError::new("console_input", error)),
             Ok(Line::Cut) => eprintln!(
-                "Nothing was sent: this terminal passes on at most {TERMINAL_LINE_BYTES} bytes of a line, so the end of yours may be missing. Put the prompt in a file and run `{} agent send {agent} --prompt-file FILE`, or send it in shorter lines.",
+                "Nothing was sent: this terminal passes on at most {TERMINAL_LINE_BYTES} bytes of a line, so the end of yours may be missing. Put the prompt in a file and run `{} agent send {agent} --prompt-file FILE`.",
                 format::program()
             ),
             Ok(Line::NotText) => eprintln!("Nothing was sent: that line isn't UTF-8 text."),

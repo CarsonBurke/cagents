@@ -1155,6 +1155,19 @@ fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
             Tone::Plain,
         ),
         (lost.clone(), "No answer yet", Tone::Warning),
+        (
+            format!(
+                "cagents: The background service closed the connection. {}. Before you send it again, look for it",
+                crate::control::transcript_output::MAY_HAVE_BEEN_SENT
+            ),
+            "Not confirmed",
+            Tone::Warning,
+        ),
+        (
+            "cagents: No such agent 1a2b3c4d".to_owned(),
+            "Not sent",
+            Tone::Error,
+        ),
     ] {
         let item = failed("waited", prompt, &output);
         let coordinated = read(&item);
@@ -1166,6 +1179,12 @@ fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
         assert_eq!(status, ToolStatus::Failed);
         let state = message_state(&step.reading, message, status, printed);
         assert_eq!((state.text.as_ref(), state.tone), (text, tone), "{output}");
+        // With the service gone, nothing tells whether the turn goes on.
+        let goes_on = state
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("goes on"));
+        assert_eq!(goes_on, output.contains(" Running"), "{output}");
     }
 
     // Folded with others, a run that failed is not a message that didn't go.

@@ -1242,8 +1242,13 @@ fn left_run(reading: &Coordination) -> Option<&Run> {
 /// as the run does, but for one still at work, on which only the wait ended.
 fn after_wait(run: &Run, reading: &Coordination, output: &str) -> RowStatus {
     match run.state {
-        None | Some(State::Accepted | State::Running) => RowStatus {
+        Some(State::Accepted | State::Running) => RowStatus {
             detail: Some("The wait ended before the agent answered; its work goes on.".to_owned()),
+            ..RowStatus::warning("No answer yet")
+        },
+        // The background service was lost, perhaps with the agent's turn.
+        None => RowStatus {
+            detail: Some("The wait ended before the agent answered.".to_owned()),
             ..RowStatus::warning("No answer yet")
         },
         Some(State::Failed) => RowStatus {
@@ -1290,10 +1295,20 @@ fn message_state(
         (ToolStatus::Failed | ToolStatus::Stopped, _) => match left_run(reading) {
             // The agent has it; what failed is its work, or the wait for it.
             Some(run) => after_wait(run, reading, output),
-            None => RowStatus {
-                detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-                ..RowStatus::error("Not sent")
-            },
+            None => {
+                let why = failure(reading, output);
+                // Its answer was lost, so it may have arrived.
+                let unconfirmed = reading.cli
+                    && why.contains(crate::control::transcript_output::MAY_HAVE_BEEN_SENT);
+                RowStatus {
+                    detail: Some(why.to_owned()).filter(|why| !why.is_empty()),
+                    ..if unconfirmed {
+                        RowStatus::warning("Not confirmed")
+                    } else {
+                        RowStatus::error("Not sent")
+                    }
+                }
+            }
         },
         // It went, and there is an answer to read: the word says so beside
         // the finish, as "delivered" would not.
