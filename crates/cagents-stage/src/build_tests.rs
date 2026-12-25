@@ -120,6 +120,22 @@ impl World {
         files.insert(path.to_owned(), bytes);
     }
 
+    /// Publishes `status` in one file with its signature.
+    pub(crate) fn say(&self, purpose: Purpose, status: &Value) {
+        let signed = status.to_string();
+        let (_, signatures) = sign_for_test(purpose, &self.key, signed.as_bytes());
+        let envelope = json!({"signed": signed, "signatures": signatures});
+        self.server.files.borrow_mut().insert(
+            "download/update-status/cagents-update-status.json".into(),
+            serde_json::to_vec(&envelope).unwrap(),
+        );
+    }
+
+    /// Makes a release that is published already the one for everybody.
+    pub(crate) fn latest(&self, version: &str) {
+        *self.server.latest.borrow_mut() = Some(version.to_owned());
+    }
+
     /// Publishes `version`, with a patch for each file that `older` has in
     /// another form.
     pub(crate) fn publish(&self, version: &str, files: Files, older: Files) {
@@ -163,7 +179,8 @@ impl World {
         let mut published = self.server.files.borrow_mut();
         published.insert(format!("{base}/{stem}.files.json"), list);
         published.insert(format!("{base}/{stem}.pieces"), pieces);
-        *self.server.latest.borrow_mut() = Some(version.to_owned());
+        drop(published);
+        self.latest(version);
     }
 
     pub(crate) fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
@@ -186,6 +203,7 @@ impl World {
             feed: &self.feed,
             base_only,
             first: None,
+            early: false,
         }
     }
 
@@ -407,11 +425,9 @@ fn versions_that_were_taken_back_or_failed_here_are_left_alone() {
             .iter()
             .map(|version| json!({"version": version, "reason": "it lost messages"}))
             .collect();
-        let status = json!({"number": number, "withdrawn": withdrawn});
-        world.sign(
+        world.say(
             Purpose::Status,
-            "download/v0.2.20/release-status.json",
-            &status,
+            &json!({"number": number, "withdrawn": withdrawn}),
         );
     };
     status(2, &["0.2.20"]);
@@ -435,12 +451,8 @@ fn a_statement_signed_as_something_else_says_nothing() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
     let status = json!({"number": 9, "withdrawn": [{"version": "0.2.20", "reason": "no"}]});
-    world.sign(
-        Purpose::Release,
-        "download/v0.2.20/release-status.json",
-        &status,
-    );
-    // Nor does it keep anybody from the release it lies beside.
+    world.say(Purpose::Release, &status);
+    // Nor does it keep anybody from the releases.
     assert_eq!(world.prepare().unwrap().unwrap().version(), "0.2.20");
     assert_eq!(world.install.state().status_number, 0);
     let world = World::new("0.2.19", &old());

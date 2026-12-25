@@ -245,26 +245,80 @@ fn an_offer_that_was_taken_back_is_none() {
         json!({"number": number, "withdrawn": [
             {"version": "0.2.21", "reason": "it is slow", "targets": targets}]})
     };
-    let say = |version: &str, status| {
-        let path = format!("download/v{version}/release-status.json");
-        world.sign(Purpose::Status, &path, &status);
-    };
+    let say = |status| world.say(Purpose::Status, &status);
+    let taken_back = || world.stager(false).taken_back(&tree).unwrap();
     // For other computers only.
-    say("0.2.21", status(1, &["another-target"]));
+    say(status(1, &["another-target"]));
     assert!(offer(&world).unwrap().is_some());
-    assert_eq!(world.stager(false).taken_back("0.2.21").unwrap(), None);
-    say("0.2.21", status(2, &["another-target", TARGET]));
-    let taken_back = world.stager(false).taken_back("0.2.21").unwrap().unwrap();
-    assert_eq!(taken_back.reason, "it is slow");
-    assert_eq!(world.stager(false).taken_back("0.2.20").unwrap(), None);
+    assert_eq!(taken_back(), None);
+    say(status(2, &["another-target", TARGET]));
+    assert_eq!(
+        taken_back().unwrap(),
+        "cagents 0.2.21 was taken back: it is slow"
+    );
     assert!(offer(&world).unwrap().is_none());
     assert!(next(&world).is_none());
     // The version that replaces it is offered, and the other one goes.
     world.publish("0.2.22", &version("0.2.22", OK), &[]);
-    say("0.2.22", status(3, &[]));
+    say(status(3, &[]));
     assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
     assert_eq!(next(&world).unwrap(), "0.2.22");
     assert!(!tree.root().exists());
+}
+
+#[test]
+fn an_older_release_for_everybody_takes_back_the_newer_one() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let tree = offer(&world).unwrap().unwrap();
+    let taken_back = || world.stager(false).taken_back(&tree).unwrap();
+    assert_eq!(taken_back(), None);
+    world.latest("0.2.20");
+    assert_eq!(
+        taken_back().unwrap(),
+        "cagents 0.2.21 is not offered any more"
+    );
+    assert!(offer(&world).unwrap().is_none());
+    assert!(next(&world).is_none());
+    // Somebody who asks for this very one gets it, and it stays.
+    let asked = Stager {
+        first: Some("0.2.21"),
+        ..world.stager(false)
+    };
+    assert!(asked.offer(&mut |_| {}).unwrap().is_some());
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+    assert_eq!(next(&world).unwrap(), "0.2.21");
+    assert_eq!(taken_back(), None);
+    // Until everybody is offered a newer one.
+    world.publish("0.2.22", &version("0.2.22", OK), &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
+}
+
+#[test]
+fn a_candidate_is_offered_only_to_those_who_want_it_early() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    world.latest("0.2.20");
+    let candidate = json!({"number": 1, "latest": "0.2.20", "candidate": "0.2.21"});
+    world.say(Purpose::Status, &candidate);
+    assert!(offer(&world).unwrap().is_none());
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    let offered = || early.offer(&mut |_| {}).unwrap();
+    let tree = offered().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+    // What nobody signed changes nothing.
+    world.say(Purpose::Release, &json!({"number": 2}));
+    assert_eq!(offered().unwrap().version(), "0.2.21");
+    world.say(Purpose::Status, &json!({"number": 3}));
+    assert!(early.taken_back(&tree).unwrap().is_some());
+    assert!(offered().is_none());
+    assert!(next(&world).is_none());
 }
 
 #[test]

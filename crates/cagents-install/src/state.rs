@@ -34,7 +34,9 @@ pub struct State {
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
     pub withdrawn: Vec<Withdrawn>,
-    /// The highest number of a signed release status seen, so that an old one
+    /// The version that is offered only to those who want it early.
+    pub candidate: Option<String>,
+    /// The highest number of a signed status seen, so that an old one
     /// cannot be passed off as new.
     pub status_number: u64,
     /// The last look at the feed.
@@ -52,6 +54,10 @@ pub struct Staged {
     pub verified: bool,
     #[serde(default)]
     pub tried: bool,
+    /// Somebody asked for this very version, so it stays also if it is not
+    /// offered to everybody, or not any more.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +166,7 @@ impl State {
             presses: take(&mut fields, "presses").unwrap_or_default(),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
+            candidate: take(&mut fields, "candidate"),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
             checked: take(&mut fields, "checked"),
             other: fields,
@@ -181,6 +188,7 @@ impl State {
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
+        put("candidate", json(&self.candidate));
         put("status_number", json(&self.status_number));
         put("checked", json(&self.checked));
         let mut bytes = serde_json::to_vec_pretty(&fields).expect("JSON values are JSON");

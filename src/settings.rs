@@ -1318,6 +1318,10 @@ pub struct AppSettings {
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// Whether this computer also takes new versions that are not offered to
+    /// everybody yet. For the ones a release is tried out on first.
+    #[serde(default)]
+    pub early_updates: bool,
     /// Schedule updates for provider CLIs enrolled in this cagents instance.
     #[serde(default = "default_check_for_updates")]
     pub update_providers_automatically: bool,
@@ -1660,6 +1664,7 @@ impl Default for AppSettings {
             trust_projects_in_chats: default_trust_projects_in_chats(),
             project_trust: BTreeMap::new(),
             check_for_updates: default_check_for_updates(),
+            early_updates: false,
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),

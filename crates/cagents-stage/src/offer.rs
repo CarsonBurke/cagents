@@ -161,6 +161,9 @@ impl Stager<'_> {
         let lock = install.lock()?;
         let current = install.current()?;
         let state = install.state();
+        // Unknown after a look that failed.
+        let latest = state.checked.as_ref();
+        let latest = latest.and_then(|checked| checked.version.as_deref());
         let after = |version: &str| newer(version, current.version());
         // A damaged list, or a folder somebody deleted, is no version either.
         let stands = match install.next() {
@@ -168,6 +171,9 @@ impl Stager<'_> {
             Ok(Some(next)) => {
                 after(next.version()).unwrap_or(false)
                     && !state.refuses(next.name(), next.version())
+                    && latest.is_none_or(|latest| {
+                        self.offered(&state, next.name(), next.version(), latest)
+                    })
                     && next.complete().is_ok()
             }
             Err(_) => false,

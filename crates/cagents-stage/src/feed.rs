@@ -17,7 +17,8 @@ const LIST_LIMIT: u64 = 16 << 20;
 const SIGNATURE_LIMIT: u64 = 64 << 10;
 const STATUS_LIMIT: u64 = 256 << 10;
 const SCHEMA: u32 = 2;
-const STATUS: &str = "release-status.json";
+/// The one address of the status, whichever version is the newest.
+const STATUS: &str = "download/update-status/cagents-update-status.json";
 
 /// Where new versions come from, and whose signature makes them trusted.
 pub struct Feed {
@@ -53,11 +54,23 @@ struct Asset {
     sha256: Digest,
 }
 
-/// Which versions their publisher took back. Every newer one has a higher
-/// number, so that an old one cannot be passed off as the newest.
+/// The status as published: in one file, so that nobody ever sees a new one
+/// beside the signature of the one before.
+#[derive(Deserialize)]
+struct Envelope {
+    /// The status itself, exactly as it was signed.
+    signed: String,
+    signatures: String,
+}
+
+/// Which versions their publisher took back, and which one is offered early.
+/// Every newer status has a higher number, so that an old one cannot be passed
+/// off as the newest.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Status {
     pub(crate) number: u64,
+    #[serde(default)]
+    pub(crate) candidate: Option<String>,
     #[serde(default)]
     withdrawn: Vec<TakenBack>,
 }
@@ -73,11 +86,11 @@ struct TakenBack {
 
 impl Status {
     /// What was taken back for `target`.
-    pub(crate) fn withdrawn(self, target: &str) -> Vec<Withdrawn> {
+    pub(crate) fn withdrawn(&self, target: &str) -> Vec<Withdrawn> {
         self.withdrawn
-            .into_iter()
+            .iter()
             .filter(|it| it.targets.is_empty() || it.targets.iter().any(|it| it == target))
-            .map(|it| it.withdrawn)
+            .map(|it| it.withdrawn.clone())
             .collect()
     }
 }
@@ -158,13 +171,16 @@ impl Feed {
     }
 
     fn metadata(&self, version: &str, patience: &mut Patience) -> Result<Metadata> {
-        let bytes = self.signed(
-            Purpose::Release,
-            version,
-            self.metadata,
-            METADATA_LIMIT,
-            patience,
-        )?;
+        if !semver::Version::parse(version).is_ok_and(|parsed| parsed.to_string() == version) {
+            return Err(invalid(format!("{version:?} is not a version of cagents")));
+        }
+        let path = format!("download/v{version}/{}", self.metadata);
+        let bytes = patience.persist(|| self.fetch.small(&path, METADATA_LIMIT))?;
+        let armored =
+            patience.persist(|| self.fetch.small(&format!("{path}.sig"), SIGNATURE_LIMIT))?;
+        let armored =
+            String::from_utf8(armored).map_err(|_| invalid("the signature is malformed"))?;
+        signature::verify(Purpose::Release, &bytes, &armored, &self.keys)?;
         let metadata: Metadata = serde_json::from_slice(&bytes)
             .map_err(|error| invalid(format!("unreadable release metadata: {error}")))?;
         if metadata.schema_version != SCHEMA || metadata.repository != self.repository {
@@ -175,47 +191,32 @@ impl Feed {
         Ok(metadata)
     }
 
-    /// What `latest` says about itself and the releases before it. One this
-    /// version cannot use is none: a later release may sign it with a key that
-    /// is not known here, and still lead to the version that knows it. Whoever
-    /// could spoil it could also leave it out.
-    pub(crate) fn status(&self, latest: &str, patience: &mut Patience) -> Result<Option<Status>> {
-        let status = self
-            .signed(Purpose::Status, latest, STATUS, STATUS_LIMIT, patience)
-            .and_then(|bytes| {
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| invalid(format!("unreadable release status: {error}")))
-            });
-        match status {
+    /// What the publisher says about the releases. One that is not there or
+    /// that this version cannot use is none, and changes nothing: whoever could
+    /// spoil it could also keep it away.
+    pub(crate) fn status(&self, patience: &mut Patience) -> Result<Option<Status>> {
+        match self.signed_status(patience) {
             Ok(status) => Ok(Some(status)),
             Err(Error::Fetch(FetchError::Missing(_))) => Ok(None),
             Err(error) if error.offline() => Err(error),
             Err(error) => {
-                tracing::warn!(%error, latest, "ignored the status of a release");
+                tracing::warn!(%error, "ignored the status of the releases");
                 Ok(None)
             }
         }
     }
 
-    fn signed(
-        &self,
-        purpose: Purpose,
-        version: &str,
-        name: &str,
-        limit: u64,
-        patience: &mut Patience,
-    ) -> Result<Vec<u8>> {
-        if !semver::Version::parse(version).is_ok_and(|parsed| parsed.to_string() == version) {
-            return Err(invalid(format!("{version:?} is not a version of cagents")));
-        }
-        let path = format!("download/v{version}/{name}");
-        let bytes = patience.persist(|| self.fetch.small(&path, limit))?;
-        let armored =
-            patience.persist(|| self.fetch.small(&format!("{path}.sig"), SIGNATURE_LIMIT))?;
-        let armored =
-            String::from_utf8(armored).map_err(|_| invalid("the signature is malformed"))?;
-        signature::verify(purpose, &bytes, &armored, &self.keys)?;
-        Ok(bytes)
+    fn signed_status(&self, patience: &mut Patience) -> Result<Status> {
+        let unreadable = |error| invalid(format!("unreadable status: {error}"));
+        let bytes = patience.persist(|| self.fetch.small(STATUS, STATUS_LIMIT))?;
+        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(unreadable)?;
+        signature::verify(
+            Purpose::Status,
+            envelope.signed.as_bytes(),
+            &envelope.signatures,
+            &self.keys,
+        )?;
+        serde_json::from_str(&envelope.signed).map_err(unreadable)
     }
 }
 
