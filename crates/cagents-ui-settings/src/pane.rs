@@ -428,7 +428,8 @@ fn toggle<'a>(
 fn decided_there<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
     match device {
         Some(device) => setting.instead(
-            design::body(format!("Chosen on {device}")).wrapping(iced::widget::text::Wrapping::Word),
+            design::body(format!("Chosen on {device}"))
+                .wrapping(iced::widget::text::Wrapping::Word),
         ),
         None => setting,
     }
