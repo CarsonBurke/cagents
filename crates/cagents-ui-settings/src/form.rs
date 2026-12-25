@@ -1925,12 +1925,6 @@ pub fn settings_update(
             _ => Err("Choose a link-opening gesture.".to_owned()),
         },
         SettingsField::ShortcutNewTerminal => {
-            next.keyboard_shortcuts.command_palette =
-                next.keyboard_shortcuts.command_palette.clone();
-            next.keyboard_shortcuts.toggle_inspector =
-                next.keyboard_shortcuts.toggle_inspector.clone();
-            next.keyboard_shortcuts.move_pane_right =
-                next.keyboard_shortcuts.move_pane_right.clone();
             next.keyboard_shortcuts.new_terminal = settings::parse_chords(value);
             Ok(())
         }
