@@ -333,10 +333,7 @@ mod tests {
     type View = Element<'static, &'static str>;
 
     fn button(name: &'static str) -> View {
-        cosmic::widget::button::text(name)
-            .width(Length::Fill)
-            .on_press(name)
-            .into()
+        cosmic::widget::button::text(name).on_press(name).into()
     }
 
     fn question(name: &'static str) -> View {
@@ -385,7 +382,8 @@ mod tests {
     fn a_press_elsewhere_works_however_soon_it_comes() {
         outwait_double_click();
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
-        let elsewhere = Point::new(AT.x + 60.0, AT.y);
+        // Still on the row, which is only as wide as its label.
+        let elsewhere = Point::new(AT.x + 20.0, AT.y);
         assert_eq!(click(window(button("row")), elsewhere), ["row"]);
         // One that closed nothing goes on in the question as before.
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
