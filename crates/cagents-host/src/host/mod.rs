@@ -2065,6 +2065,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut ordinary_cleanup_finished = false;
     let mut cleanup_retries = OwnerCleanupRetries::default();
     let mut listener_retry_at = None;
+    // An accept failure is said once until a client is accepted again.
+    let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -2335,7 +2337,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             #[cfg(all(test, target_os = "linux"))]
             fixture_user.as_ref(),
         ) {
-            Ok(()) => None,
+            Ok(()) => {
+                accept_warned = false;
+                None
+            }
             // Nothing is pending. Park until a peer connects, a client thread
             // exits, a holder exits, a signal arrives, or a scheduled deadline
             // expires. There is no periodic polling timer.
@@ -2344,7 +2349,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
             Err(error) if crate::descriptor::transient_accept_error(&error) => {
-                tracing::warn!(%error, "could not accept a client; retrying");
+                if !accept_warned {
+                    tracing::warn!(%error, "could not accept a client; retrying");
+                }
+                accept_warned = true;
                 listener_retry_at = Some(Instant::now() + Duration::from_millis(100));
                 None
             }

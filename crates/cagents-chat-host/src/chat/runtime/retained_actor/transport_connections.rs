@@ -294,7 +294,6 @@ fn accept(
                     ) => {}
                 // Ending here would end the provider and its commands with it.
                 Err(error) if crate::descriptor::transient_accept_error(&error) => {
-                    tracing::warn!(%error, "the retained helper could not accept a connection; retrying");
                     paused = true;
                 }
                 Err(error) => return Err(error),
