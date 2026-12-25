@@ -62,9 +62,11 @@ mod execution_deltas;
 #[cfg(any(debug_assertions, feature = "development"))]
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
+#[cfg(test)]
+pub(super) use execution::RetainedSendAttempt;
 pub(super) use execution::{
-    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PreLaunchClaim, ResidentRelease,
-    Retained, same_authenticated_terminal,
+    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PendingRetainedSend, PreLaunchClaim,
+    ResidentRelease, Retained, RetainedSendVerdict, same_authenticated_terminal,
 };
 mod late_sync;
 mod limit_waits;
