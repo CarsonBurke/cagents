@@ -2838,12 +2838,17 @@ fn a_message_queued_while_codex_is_idle_starts_a_turn_unless_others_wait() {
         .unwrap();
     let behind = adapter.command(queue()).unwrap();
     assert_eq!(behind.writes[0]["method"], "thread/queue/add");
+    assert!(behind.prompt_queued);
     assert!(!adapter.activity.is_busy());
 
     let mut adapter = super::tests::adapter();
     let alone = adapter.command(queue()).unwrap();
     assert_eq!(alone.writes[0]["method"], "turn/start");
-    assert!(alone.prompt_acknowledgement.is_none());
+    assert!(matches!(
+        &alone.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Pending(request)) if *request == alone.writes[0]["id"]
+    ));
+    assert!(!alone.prompt_queued);
     assert!(adapter.activity.is_busy());
 }
 
@@ -2964,6 +2969,40 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
         queue_turn(&mut adapter, "first", "interrupted");
         let started = queue_started(&mut adapter, &queue);
         assert_eq!(started.is_some(), another);
+    }
+}
+
+/// Codex can refuse what would have started a turn after it closed the
+/// conversation, whose queue is then left alone.
+#[test]
+fn a_message_refused_after_codex_closes_the_conversation_does_not_read_the_queue() {
+    for closed in [false, true] {
+        let mut adapter = adapter();
+        let first = adapter
+            .command(Command::Prompt {
+                text: "first".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, _) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        if closed {
+            adapter
+                .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+                .unwrap();
+        }
+        let refused = adapter
+            .receive(json!({"id":first.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+            .unwrap();
+        assert_eq!(adapter.stopped.is_none(), closed);
+        let read = |write: &Value| {
+            write["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("thread/queue/"))
+        };
+        assert!(!closed || !refused.writes.iter().any(read));
     }
 }
 
