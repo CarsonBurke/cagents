@@ -337,8 +337,14 @@ impl Cagents {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn capture_window_view(&self) -> WindowView {
         let mut view = self.capture_view_but_strip();
+        self.scroll_captured_view(&mut view);
+        view
+    }
+
+    fn scroll_captured_view(&self, view: &mut WindowView) {
         // The workspace's camera is not the scope's under it.
         view.scroll_strip(
             self.slots_ui.installed,
@@ -346,7 +352,6 @@ impl Cagents {
             self.active_workspace.as_deref(),
             self.workspace.camera().offset(),
         );
-        view
     }
 
     /// The window's view, but for how far the strip it shows is scrolled now.
@@ -452,11 +457,15 @@ impl Cagents {
 
     /// The window's view as it is now, to be written off the event loop.
     /// `None` when the window has no store to keep it in.
-    pub(super) fn capture_window_view_save(&self) -> Option<WindowViewSave> {
-        let view = self.capture_window_view();
+    pub(super) fn capture_window_view_save(&mut self) -> Option<WindowViewSave> {
+        let store = self.session.as_ref()?.operation_store();
+        let mut view = self.capture_view_but_strip();
+        self.carry_view_snapshot(&view);
+        self.scroll_captured_view(&mut view);
         Some(WindowViewSave {
-            store: self.session.as_ref()?.operation_store(),
+            store,
             view,
+            carried: self.carried.view_changes(),
             revision: crate::revision::next_revision(),
             committed: Arc::clone(&self.settings_persistence.window_view_save_lane),
         })
@@ -469,7 +478,7 @@ impl Cagents {
         self.save_window_view_task()
     }
 
-    pub(super) fn save_window_view_task(&self) -> Task<Message> {
+    pub(super) fn save_window_view_task(&mut self) -> Task<Message> {
         let Some(save) = self.capture_window_view_save() else {
             return Task::none();
         };

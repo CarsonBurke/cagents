@@ -373,6 +373,7 @@ pub(super) struct WindowSidebarBinding {
 pub(super) struct WindowViewSave {
     pub(super) store: Arc<crate::persistence::StateStore>,
     pub(super) view: WindowView,
+    pub(super) carried: Option<u64>,
     pub(super) revision: u64,
     pub(super) committed: Arc<std::sync::Mutex<u64>>,
 }
@@ -388,7 +389,7 @@ impl WindowViewSave {
         }
         let value = serde_json::to_string(&Whole(&self.view)).map_err(|error| error.to_string())?;
         self.store
-            .save_window_view(&value)
+            .save_window_view_carried(&value, self.carried)
             .map_err(|error| error.to_string())?;
         *committed = self.revision;
         Ok(())
