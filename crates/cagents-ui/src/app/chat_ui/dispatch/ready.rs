@@ -173,7 +173,14 @@ impl Cagents {
             }),
             _ => result,
         };
-        if result.is_err() && attempt.shared_attachment.is_some() {
+        if let Err(failure) = &result
+            && attempt.shared_attachment.is_some()
+        {
+            tracing::warn!(
+                card = %target.card,
+                error = %failure.message,
+                "a chat its shared view moved on did not reattach"
+            );
             // Unproved lineage cannot bind the saved Content to the
             // canonical actor. Keep it as an inert copy and leave
             // reconnection explicit; no provider restart is authorized.
@@ -192,9 +199,18 @@ impl Cagents {
                 })
                 .cloned()
             {
-                let retained = self.retain_unresolved_shared_upgrade(&pane);
+                // The card already shows what its view lists, and storage
+                // still holds the source this attempt saved in its place.
+                // Where storage itself refused the change, what it holds
+                // stays.
+                if !attempt.upgrade_unsaved
+                    && let CardKind::Chat(canonical) = &pane.kind
+                {
+                    self.adopt_shared_chat_identity(target.card, &attempt.session, canonical);
+                }
+                let (retained, _) = self.retain_unresolved_shared_upgrade(&pane);
                 self.persist();
-                return retained.0;
+                return retained;
             }
             return Task::none();
         }
@@ -795,6 +811,13 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                let wants_stop = self.chat_card_runtime_mut(target).is_some_and(|runtime| {
+                    let wants = std::mem::take(&mut runtime.stop_on_return);
+                    if wants {
+                        let _ = runtime.present();
+                    }
+                    wants
+                });
                 if !confirmed {
                     self.end_idle_resume(target);
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -813,6 +836,17 @@ impl Cagents {
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
+                let stop_returned = if wants_stop
+                    && confirmed
+                    && self.chat_runtime(target).is_some_and(|runtime| {
+                        !runtime.disconnected
+                            && !runtime.provider_stopped()
+                            && runtime.snapshot.busy
+                    }) {
+                    self.interrupt_live_turn(target)
+                } else {
+                    Task::none()
+                };
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
@@ -823,6 +857,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let submitted = Task::batch([stop_returned, submitted]);
                 // The focused pane's input takes the keyboard once it
                 // is drawn, unless the person chose another control
                 // while it attached. An attachment that finishes
@@ -876,6 +911,11 @@ impl Cagents {
                         Self::await_kept_place(target)
                     } else {
                         Task::none()
+                    },
+                    if disconnected {
+                        Task::none()
+                    } else {
+                        self.resume_find_after_retarget(target)
                     },
                     usage,
                     limits,
@@ -1184,6 +1224,15 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
+                    if !quiet
+                        || runtime.start_blocked.is_some()
+                        || runtime.resume_failed
+                        || runtime.capacity_refusal.is_some()
+                        || runtime.missing_cli_failure.is_some()
+                        || failure.recovery == chat::Recovery::Fresh
+                    {
+                        runtime.clear_stop_on_return();
+                    }
                     if restored_waiting {
                         self.persist();
                     }

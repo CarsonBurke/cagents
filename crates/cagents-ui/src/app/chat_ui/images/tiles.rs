@@ -225,7 +225,12 @@ impl Runtime {
                 // the tile opens the viewer, which offers another app and
                 // keeps the gallery's arrows.
                 Some((cached, None)) if super::openable(item, cached) => (
-                    design::caption("Preview unavailable").into(),
+                    widget::column::with_children(vec![
+                        design::caption("Preview unavailable").into(),
+                        design::caption("Open to see why").into(),
+                    ])
+                    .align_x(Alignment::Center)
+                    .into(),
                     Some(Action::OpenImage(self.target, owner.clone())),
                     cached.image_error.clone().unwrap_or_else(|| label.clone()),
                 ),
@@ -273,6 +278,13 @@ impl Runtime {
         // A tile that loads rather than opens says so to assistive
         // technology as it does on screen.
         let name = match press {
+            Some(Action::OpenImage(..))
+                if cached.is_some_and(|cached| {
+                    cached.image.is_none() && super::openable(item, cached)
+                }) =>
+            {
+                format!("{label} · Open to see why")
+            }
             Some(Action::LoadImage(..))
                 if cached.is_some_and(|cached| cached.image_unavailable) =>
             {
@@ -510,5 +522,68 @@ mod tests {
             assert_eq!(down.border_width, design::BORDER_WIDTH);
             assert_eq!(down.border_color, accent);
         }
+    }
+
+    #[test]
+    fn openable_undrawable_tile_hints_that_clicking_opens_the_viewer() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        let item = chat::Item {
+            id: "undrawable-tile".into(),
+            role: chat::Role::User,
+            content: ItemContent::Image {
+                path: "/cache/oversized.png".into(),
+                description: "oversized.png".into(),
+                reference: Some(chat::ImageReference {
+                    id: uuid::Uuid::nil(),
+                    number: 1,
+                    device: uuid::Uuid::nil(),
+                    name: "oversized.png".into(),
+                    sha256: String::new(),
+                    extension: "png".into(),
+                }),
+                steered: false,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (mut runtime, _handle) = view::prepared_runtime_for_test(&[item.clone()]);
+        {
+            let cached = runtime
+                .cache
+                .edit()
+                .get_mut(&item.id)
+                .expect("prepared image cache entry");
+            cached.image = None;
+            cached.image_unavailable = true;
+            cached.image_unreadable = false;
+            cached.image_passing = false;
+            cached.image_error = Some("Can't preview oversized.png.".into());
+        }
+
+        let (mut tile, tip) = runtime.image_tile(&item, 1);
+        assert_eq!(tip, "Can't preview oversized.png.");
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(tile.as_widget());
+        let node = tile.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(TILE_WIDTH, 300.0)),
+        );
+        let a11y =
+            tile.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let labels: Vec<String> = a11y
+            .root()
+            .iter()
+            .chain(a11y.children())
+            .filter_map(|entry| entry.node().label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|name| name == "oversized.png · Open to see why"),
+            "expected action hint in tile accessible name, got {labels:?}"
+        );
     }
 }

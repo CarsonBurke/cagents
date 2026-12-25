@@ -1078,13 +1078,19 @@ impl Runtime {
                 .any(|outgoing| !outgoing.in_transcript())
     }
 
+    fn followups_send_now(&self) -> bool {
+        self.followups_wait_for_reader()
+            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
+            || self.send_now_skips_usage()
+    }
+
     /// How many waiting messages Send now would hand to the running turn:
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
     /// as follow-ups for a provider without a queue, cannot go early, unless
     /// no turn runs and they wait for the reader, or for usage.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
-        let held = if self.followups_wait_for_reader() || self.send_now_skips_usage() {
+        let held = if self.followups_send_now() {
             self.followups
                 .iter()
                 .filter(|followup| !self.followup_sending(followup.id))
@@ -1145,7 +1151,9 @@ impl Runtime {
     /// Whether what is queued waits for the reader, as a stop or a refusal
     /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
-        (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
+        (self.snapshot.capabilities.queue_holds
+            || self.followups_wait_for_reader()
+            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some()))
             && !self.snapshot.busy
             && !self.send_now_skips_usage()
             && self.send_now_count() > 0
@@ -1156,10 +1164,7 @@ impl Runtime {
     /// the queue changes, and a turn being stopped takes nothing until it
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
-        self.send_now_offered()
-            && (self.snapshot.send_now_askable()
-                || self.followups_wait_for_reader()
-                || self.send_now_skips_usage())
+        self.send_now_offered() && (self.snapshot.send_now_askable() || self.followups_send_now())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1233,6 +1238,11 @@ impl Runtime {
         } else {
             None
         };
+        let access_wait = if self.followups_wait_for_reader() {
+            None
+        } else {
+            self.followups_wait_for_access(&self.snapshot)
+        };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
                 ("Queued", Some(format!("goes once {provider} connects")))
@@ -1246,6 +1256,9 @@ impl Runtime {
             {
                 queued("waiting for compaction")
             }
+            Some(_) if send_now > 0 && self.send_now_overdue() => {
+                ("Queued", Some(self.overdue_words()))
+            }
             Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
                 ("Queued", Some(format!("goes in at {provider}'s next step")))
@@ -1256,6 +1269,12 @@ impl Runtime {
                 queued("not taken yet, try again")
             }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
+            _ if access_wait == Some(chat::failure::FailureKind::Authentication) => {
+                queued("waiting for sign-in")
+            }
+            _ if access_wait == Some(chat::failure::FailureKind::NoAllowance) => {
+                queued("waiting for usage")
+            }
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
             _ if self.checks_restored_prompts() => queued("checking what was sent"),
@@ -1332,6 +1351,7 @@ impl Runtime {
                  once the queue changes."
             )
             .into(),
+            Some(_) if self.send_now_overdue() => self.overdue_reason(one).into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
@@ -1345,6 +1365,87 @@ impl Runtime {
             )
             .into(),
             None => return None,
+        })
+    }
+
+    /// Why `Send {count} now` names fewer messages than the `listed` rows in
+    /// the queue heading, when it does.
+    fn send_now_excluded_note(&self, count: usize, listed: usize) -> Option<String> {
+        let rest = listed.checked_sub(count).filter(|&rest| rest > 0)?;
+        let provider = self.session.launch.provider.label();
+        let held_followups = if self.followups_send_now() {
+            0
+        } else {
+            self.followups
+                .iter()
+                .filter(|followup| !self.followup_sending(followup.id))
+                .count()
+        };
+        let others = self.waiting_work.rows().len();
+        let with_agent = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|queued| {
+                !self.queue_taken_back(&queued.id)
+                    && !self.is_recalling(&queued.id)
+                    && queued.delivery == chat::QueueDelivery::WithAgent
+            })
+            .count();
+        let recalling = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|queued| !self.queue_taken_back(&queued.id) && self.is_recalling(&queued.id))
+            .count();
+        let leaving = self
+            .commands
+            .unsent()
+            .filter(|outgoing| !outgoing.in_transcript())
+            .count()
+            + self
+                .followups
+                .iter()
+                .filter(|followup| self.followup_sending(followup.id))
+                .count();
+        Some(if held_followups == rest {
+            if self.snapshot.busy && !self.update_holds {
+                if rest == 1 {
+                    "The other message is held here until this turn ends, so it can't go early."
+                        .into()
+                } else {
+                    format!(
+                        "The other {rest} are held here until this turn ends, so they can't go \
+                         early."
+                    )
+                }
+            } else if rest == 1 {
+                "The other message is held here and can't go early.".into()
+            } else {
+                format!("The other {rest} are held here and can't go early.")
+            }
+        } else if others == rest {
+            "What others sent stays queued.".into()
+        } else if with_agent == rest {
+            if rest == 1 {
+                format!("The other message is already with {provider}.")
+            } else {
+                format!("The other {rest} are already with {provider}.")
+            }
+        } else if recalling == rest {
+            if rest == 1 {
+                "The other message is on its way back to the composer.".into()
+            } else {
+                format!("The other {rest} are on its way back to the composer.")
+            }
+        } else if leaving == rest {
+            if rest == 1 {
+                format!("The other message isn't with {provider} yet.")
+            } else {
+                format!("The other {rest} aren't with {provider} yet.")
+            }
+        } else {
+            format!("Only {count} of the {listed} queued messages can be sent now.")
         })
     }
 
@@ -1414,6 +1515,14 @@ impl Runtime {
                  reply being written may be cut short.{stop}"
             )
             .into()
+        };
+        let tooltip: Cow<'_, str> = if !transitioning {
+            match self.send_now_excluded_note(count, listed) {
+                Some(excluded) => format!("{tooltip} {excluded}").into(),
+                None => tooltip,
+            }
+        } else {
+            tooltip
         };
         let tooltip: Cow<'_, str> = if !transitioning && self.send_key_sends_queue() {
             let key = send_chord(enter_sends);
@@ -2506,6 +2615,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -3594,13 +3704,16 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping(),
+                snapshot.stopping() || self.stop_on_return,
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
-            _ => "Ask about these lines",
+            quotes if quotes.iter().all(|quote| quote.subject() == Quoted::Lines) => {
+                "Ask about these lines"
+            }
+            _ => "Ask about this, or say what to do",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
@@ -3703,6 +3816,7 @@ impl Runtime {
             .is_some())
                 && self.composer_keys_rest()
         };
+        let viewing = self.image_viewer.is_some();
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -3757,8 +3871,29 @@ impl Runtime {
                             target, mode,
                         ))));
                     }
-                    // These go between the messages of the conversation.
-                    if own_message_modifiers(press.modifiers)
+                    // Home and End stay in the draft; with Ctrl, or Cmd on
+                    // macOS, they scroll the conversation, as in a box that
+                    // takes typing.
+                    if !viewing
+                        && !press.modifiers.shift()
+                        && crate::settings::primary_alone(
+                            press.modifiers.control(),
+                            press.modifiers.alt(),
+                            press.modifiers.logo(),
+                        )
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::Home | keyboard::key::Named::End
+                            )
+                        )
+                    {
+                        return None;
+                    }
+                    // Plain Page Up/Down scrolls the conversation, and with
+                    // Ctrl+Shift goes between the reader's own messages, as
+                    // in a box that takes typing.
+                    if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(
@@ -3786,7 +3921,6 @@ impl Runtime {
             let take_back =
                 !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
-            let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
             let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
@@ -3968,7 +4102,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4076,7 +4210,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping(),
+                        snapshot.stopping() || self.stop_on_return,
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4096,7 +4230,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

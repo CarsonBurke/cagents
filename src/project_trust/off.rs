@@ -718,7 +718,7 @@ fn secretive(value: &Value) -> bool {
 
 /// Adds the settings of a closer file as Claude Code does: lists add up, and
 /// the closer one's single values count.
-fn merge(into: &mut Value, closer: Value) {
+pub(super) fn merge(into: &mut Value, closer: Value) {
     match (into, closer) {
         (_, Value::Null) => {}
         (Value::Object(into), Value::Object(closer)) => {
@@ -733,7 +733,7 @@ fn merge(into: &mut Value, closer: Value) {
 
 /// Takes `--settings` and `--setting-sources` out of `arguments`, and returns
 /// the value of the first.
-fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
+pub(super) fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
     use fresh::ArgumentArity::{Value, Values};
     let mut settings = None;
     let mut rest = std::mem::take(arguments).into_iter().peekable();
@@ -768,7 +768,7 @@ fn take_settings(arguments: &mut Vec<String>) -> Option<String> {
 
 /// The settings a launch names, in its options or in a file. `None` where they
 /// can't be read.
-fn settings_of(launched: Option<&str>, directory: &Path) -> Option<Value> {
+pub(super) fn settings_of(launched: Option<&str>, directory: &Path) -> Option<Value> {
     let Some(launched) = launched else {
         return Some(Value::Null);
     };
@@ -1057,7 +1057,7 @@ pub fn start_codex_off(
 }
 
 /// `mode`, a chat's, by the names of its settings in `thread/start`.
-fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
+pub(super) fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
     let (approval, sandbox) = codex_launch(spec_mode(Provider::Codex, mode));
     [(&codex::APPROVAL, approval), (&codex::SANDBOX, sandbox?)]
         .into_iter()
@@ -1100,6 +1100,10 @@ fn codex_off(
     // that can't be told.
     let (mut held, mut untold) = (false, false);
     let picked = picked.and_then(codex_modes).unwrap_or_default();
+    if !picked.is_empty() {
+        let (unpicked, _) = codex_off(recipe, place, asked, settings_unread, None, system);
+        trust.unpicked = Some(Box::new(unpicked));
+    }
     let mut launched = codex::launched(&recipe.arguments);
     launched.extend(picked.clone());
     let asked = if picked.is_empty() {

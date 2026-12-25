@@ -60,6 +60,7 @@ pub use snapshot::{
     CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
     Rgb, RowSnapshot, ScrollSnapshot, Underline,
 };
+pub(crate) use startup::LAUNCHED_DAEMON_TIMEOUT;
 pub use startup::{
     HostedTerminalStartError, ReadyDaemon, connect_ready_daemon, connect_ready_daemon_for,
     ensure_daemon_ready, ensure_daemon_ready_for, ensure_daemon_ready_on, past_update,

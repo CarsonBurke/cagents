@@ -20,12 +20,14 @@ mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;
+mod recorded_mode;
 mod saved;
 mod saved_plan;
 mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
@@ -202,11 +204,23 @@ pub struct ProcessSpec {
 }
 impl std::fmt::Debug for ProcessSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let arguments: Vec<_> = self
+            .arguments
+            .iter()
+            .map(|argument| {
+                // Settings or servers handed over whole may hold a key.
+                if argument.trim_start().starts_with('{') {
+                    "<redacted>"
+                } else {
+                    argument
+                }
+            })
+            .collect();
         formatter
             .debug_struct("ProcessSpec")
             .field("transport", &self.transport)
             .field("program", &self.program)
-            .field("arguments", &self.arguments)
+            .field("arguments", &arguments)
             .field("working_directory", &self.working_directory)
             .field("environment", &"<redacted>")
             .finish()
@@ -905,6 +919,10 @@ pub enum ProviderMetadata {
         login_version: Option<String>,
         prepared: Option<acp::Prepared>,
     },
+    Omp {
+        /// The approval mode its process holds, where it is known.
+        approval_mode: Option<&'static str>,
+    },
 }
 
 impl ProviderMetadata {
@@ -945,6 +963,13 @@ impl ProviderMetadata {
         }
     }
 
+    fn omp_approval_mode(&self) -> Option<&'static str> {
+        match self {
+            Self::Omp { approval_mode } => *approval_mode,
+            _ => None,
+        }
+    }
+
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
             Self::Antigravity { login_version, .. } => login_version.as_deref(),
@@ -977,6 +1002,7 @@ impl Prepared {
         use crate::agent::Provider;
         let metadata = adapter.provider_metadata();
         let claude = metadata.prepared_claude_identity();
+        let omp_mode = metadata.omp_approval_mode();
         let acp = metadata.into_prepared_acp();
         let complete = match launch.provider {
             Provider::Claude => claude.is_some(),
@@ -990,8 +1016,15 @@ impl Prepared {
                 launch.provider.label()
             ));
         }
+        let mut launch = launch.clone();
+        // The mode Oh My Pi's settings gave when it was prepared holds for the
+        // session, so the helper is told it. The last one named counts.
+        if let Some(mode) = omp_mode {
+            let arguments = &mut launch.recipe.arguments;
+            arguments.extend(["--approval-mode".into(), mode.into()]);
+        }
         Ok(Self {
-            launch: launch.clone(),
+            launch,
             claude,
             acp,
         })
@@ -1018,8 +1051,9 @@ pub(crate) fn create_prepared(
             &launch,
             acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
         ),
-        // Its command line says all that was decided.
-        Provider::Omp => omp::create(&launch),
+        // Its command line says all that was decided. Its settings, which may
+        // have changed since, are not asked again.
+        Provider::Omp => omp::create_unread(&launch),
         Provider::Codex => Err(
             "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
                 .into(),
@@ -1128,6 +1162,15 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Says that the person's settings were read and turn off neither the
+    /// conversation's project nor one around it. Called before
+    /// [`Self::initialize`].
+    fn project_is_on(&mut self) {}
+    /// What [`Self::trust_project`] left the conversation, for the adapter that
+    /// takes it up from a server that outlives this one.
+    fn project_limits(&self) -> super::native_holder::ProjectLimits {
+        super::native_holder::ProjectLimits::Unrecorded
+    }
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].
@@ -1391,6 +1434,12 @@ pub trait Adapter: Send {
     fn busy_only_for_courier(&self) -> bool {
         false
     }
+    /// The conversation is closing. Ends the wait for a prompt that was
+    /// stopped before its turn started, in case it starts after all: closing
+    /// ends the provider, so it no longer can.
+    fn leave_stopped_prompt(&mut self) -> Option<Step> {
+        None
+    }
 
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
@@ -1622,6 +1671,14 @@ pub fn create_unread_claude(
     settings: Option<claude::ResumeSettings>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
+/// See [`claude::create_anew`].
+pub fn create_claude_anew(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_anew(launch, settings).map(|created| pinned(launch, created))
 }
 
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a

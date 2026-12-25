@@ -1170,6 +1170,7 @@ pub(crate) struct HostLock {
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
     turn: Option<DaemonTurn>,
+    claim_epoch: uuid::Uuid,
 }
 
 impl HostLock {
@@ -1214,6 +1215,7 @@ impl HostLock {
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
         let turn = state.turn;
+        let claim_epoch = state.claim_epoch;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1257,6 +1259,7 @@ impl HostLock {
             lifecycle,
             device_id,
             turn,
+            claim_epoch,
         }
     }
 
@@ -1337,6 +1340,10 @@ impl HostLock {
 
     pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
         self.turn
+    }
+
+    pub(in crate::host) fn claim_epoch(&self) -> uuid::Uuid {
+        self.claim_epoch
     }
 
     pub(in crate::host) fn run(&self) -> DaemonRun {
@@ -2106,6 +2113,7 @@ pub(crate) struct HostState {
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
     turn: Option<DaemonTurn>,
+    claim_epoch: uuid::Uuid,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2389,6 +2397,16 @@ impl HostState {
 
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&mut self, id: TerminalId) {
+        self.publish_chat_added(id, false);
+    }
+
+    /// As [`Self::chat_added`], when `id` reattached to a provider that
+    /// survived an earlier daemon.
+    pub(super) fn chat_reattached(&mut self, id: TerminalId) {
+        self.publish_chat_added(id, true);
+    }
+
+    fn publish_chat_added(&mut self, id: TerminalId, reattached: bool) {
         self.stopped_automation_chats.remove(&id);
         self.services.sandbox_approvals().remove_chat(id);
         self.native_actor_outcomes.forget(id);
@@ -2396,7 +2414,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
         }
-        super::unfinished::hosted(self, id);
+        super::unfinished::hosted(self, id, reattached);
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
@@ -2497,6 +2515,7 @@ impl HostState {
             worktree_restores: Default::default(),
             proof,
             turn,
+            claim_epoch: uuid::Uuid::new_v4(),
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),

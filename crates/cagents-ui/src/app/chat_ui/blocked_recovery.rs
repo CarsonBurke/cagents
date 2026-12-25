@@ -5,11 +5,17 @@ pub(in crate::app) const HEADLINE: &str = "This chat didn’t open.";
 pub(super) const DRAFT_HEADLINE: &str = "This chat couldn't start.";
 pub(in crate::app) const REPLACED_ELSEWHERE: &str =
     "Another window started a new chat in this tab. The earlier chat is still in History.";
+/// The same, of a conversation that was never recorded.
+pub(in crate::app) const UNRECORDED_REPLACED_ELSEWHERE: &str =
+    "Another window started a new chat in this tab. The earlier chat wasn't saved.";
 pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
 pub(super) const REPLACED_CONVERSATION: &str =
     "This tab now shows a different chat. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
+/// What Start a new chat does to a conversation the update stopped before it
+/// was recorded: nothing else leads back to what its tab still shows.
+pub(super) const UNRECORDED_FRESH_TRADEOFF: &str = "The new chat takes this one's place in the tab, so copy anything you need from it first. Any unsent message is kept.";
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =
     "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
@@ -855,6 +861,25 @@ impl Cagents {
     /// agent starts once the registry holds the project (see
     /// [`Self::settle_agent_project_reopens`]).
     fn reopen_agent_project(&mut self, card: CardId, repository: PathBuf) {
+        let Some(agent) = self
+            .chat_return_session(card)
+            .and_then(|source| self.open_agent(card, &source))
+        else {
+            return;
+        };
+        let directory = agent.spec.target.directory.clone();
+        self.reopen_closed_project_for_card(card, repository, &directory);
+    }
+
+    /// Reopens `repository` for any agent pane (chat or terminal) refused
+    /// because its working project is closed, and queues `card` to restart
+    /// once the registry holds the project again.
+    pub(in crate::app) fn reopen_closed_project_for_card(
+        &mut self,
+        card: CardId,
+        repository: PathBuf,
+        directory: &Path,
+    ) {
         if self.refuse_workspace_write() {
             return;
         }
@@ -875,13 +900,7 @@ impl Cagents {
             ));
             return;
         }
-        let Some(agent) = self
-            .chat_return_session(card)
-            .and_then(|source| self.open_agent(card, &source))
-        else {
-            return;
-        };
-        let kind = closed_project_kind(&repository, &agent.spec.target.directory);
+        let kind = closed_project_kind(&repository, directory);
         let name = crate::workspace_model::repository_display_name(&repository, None);
         let observed = self
             .project_close_observations()
@@ -900,7 +919,7 @@ impl Cagents {
         }
     }
 
-    fn agent_project_reopening(&self, repository: &Path) -> bool {
+    pub(in crate::app) fn agent_project_reopening(&self, repository: &Path) -> bool {
         self.project_ui.published_reopens.contains_key(repository)
             || self.project_ui.is_reopening(repository)
     }
@@ -917,7 +936,14 @@ impl Cagents {
         let mut starts = Vec::new();
         for (card, repository) in std::mem::take(&mut self.chat_ui.agent_project_reopens) {
             if self.workspace_model.project(&repository).is_some() {
-                starts.push(self.reopen_stopped(card));
+                if matches!(
+                    self.card_state(card).map(|state| &state.kind),
+                    Some(CardKind::Terminal(_))
+                ) {
+                    starts.push(self.retry_card(card));
+                } else {
+                    starts.push(self.reopen_stopped(card));
+                }
             } else if self.agent_project_reopening(&repository) {
                 self.chat_ui.agent_project_reopens.insert(card, repository);
             }
@@ -1225,8 +1251,10 @@ impl Cagents {
     /// Whether `card` still shows a stopped conversation that its shared pane
     /// has since replaced, as Start a new conversation in another window
     /// does. The pane keeps its allocation, so only the conversation its
-    /// provider named tells the two apart. A start or close under way here
-    /// settles first; a live conversation is never taken down this way.
+    /// provider named tells the two apart, or, where the update stopped it
+    /// before it had one, that the pane now holds a draft. A start or close
+    /// under way here settles first; a live conversation is never taken down
+    /// this way.
     pub(in crate::app) fn chat_shows_replaced_conversation(
         &self,
         card: CardId,
@@ -1239,6 +1267,9 @@ impl Cagents {
             return false;
         }
         let shown = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.reads_unrecorded_chat() => {
+                return runtime.session.id == canonical.id && canonical.is_unstarted();
+            }
             Some(CardRuntime::Chat(runtime))
                 if runtime.start_blocked.is_some()
                     || runtime.disconnected
@@ -1265,6 +1296,8 @@ impl Cagents {
     /// carries no key: attaching the new conversation settles the card's
     /// attach notices, and this one explains that attachment.
     pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId, fresh: bool) {
+        let unrecorded = matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.reads_unrecorded_chat());
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
@@ -1293,7 +1326,9 @@ impl Cagents {
         }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);
-        let explanation = if fresh {
+        let explanation = if fresh && unrecorded {
+            UNRECORDED_REPLACED_ELSEWHERE
+        } else if fresh {
             REPLACED_ELSEWHERE
         } else {
             REPLACED_CONVERSATION

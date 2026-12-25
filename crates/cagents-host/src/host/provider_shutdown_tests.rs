@@ -653,6 +653,7 @@ fn cleanup_refusal_is_reported_and_healthy_owners_still_stop() {
             environment: Default::default(),
         },
         source.clone(),
+        chat::native_holder::ProjectLimits::Nothing,
     )
     .unwrap();
     // Finish the private ledger's first schema commit before the holder's

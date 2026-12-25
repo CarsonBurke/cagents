@@ -22,6 +22,7 @@ pub mod find;
 pub mod fresh;
 pub mod harness;
 pub mod latest;
+pub mod launch_permission;
 pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -95,7 +96,6 @@ pub use file_change::{
     FilePatchCursor, LineOrigin, SearchResult,
 };
 mod session_launch;
-pub use session_launch::antigravity_bypasses;
 #[allow(unused_imports)]
 use session_launch::*;
 #[cfg(feature = "host")]
@@ -108,10 +108,11 @@ pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
     managed_claude_attribution,
 };
+pub use session_launch::{antigravity_bypasses, antigravity_names_permissions};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
-    antigravity_configured_bypass, antigravity_names_permissions, claude_configured_default_mode,
-    fresh_draft_session, fresh_session,
+    antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
+    fresh_session,
 };
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
@@ -1392,6 +1393,13 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Action IDs the provider reads as declining each pending request, by
+    /// request ID, kept by the conversation that reads them; absent when no
+    /// recording is available (such as from a retained helper that predates
+    /// it).
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_declines: std::collections::BTreeMap<String, Vec<String>>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -2997,6 +3005,10 @@ pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too lat
 /// Why an answer that isn't the person's own was refused: its request is
 /// theirs alone; see [`Request::only_a_person_answers`].
 pub const PERSON_ONLY: &str = "Only a person can answer this request";
+/// Why a decline-only answer was refused: its action does not turn the pending
+/// request down, or the request is no longer pending.
+pub const SETTLED_RUN_DECLINE_ONLY: &str =
+    "A settled run may only decline a current pending request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.
@@ -3394,6 +3406,11 @@ pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update"
 /// The summary of that notice where the turn ended with its process, because
 /// cagents or the computer stopped.
 pub const CUT_OFF_NOTICE: &str = "This turn was cut off";
+
+/// The summary of that notice where the reply made way for messages the
+/// person asked to send now. An older client that doesn't know these words
+/// shows them as any other notice.
+pub const CUT_SHORT_NOTICE: &str = "This reply was cut short for your next message";
 
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
@@ -3824,7 +3841,7 @@ pub fn is_stopped_notice(content: &ItemContent) -> bool {
         ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
             if matches!(
                 summary.as_str(),
-                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE
+                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE | CUT_SHORT_NOTICE
             ) && body.is_empty() && from.is_empty() && sender.is_empty()
     )
 }

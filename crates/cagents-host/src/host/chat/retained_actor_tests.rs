@@ -1864,6 +1864,7 @@ def trace(value):
         pass  # Diagnostic I/O must not change the provider's protocol behavior.
 trace({'event':'bootstrap','HOME':os.environ.get('HOME'),'CLAUDE_CONFIG_DIR':os.environ.get('CLAUDE_CONFIG_DIR'),'cwd':os.getcwd(),'scriptroot':str(scriptroot)})
 root=pathlib.Path(os.environ['HOME']).parent
+if (pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or '/nonexistent')/'refuse-start').exists(): sys.exit(4)
 trace({'event':'marker-root','markerroot':str(root)})
 resumed=next((arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--resume=')), None)
 session=resumed or next((arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--session-id=')), 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')

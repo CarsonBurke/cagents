@@ -123,6 +123,7 @@ pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
 mod more_menu;
+mod quotation;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
@@ -556,6 +557,8 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Put this quote of the open pull request in an agent's chat.
+    AskAbout(String),
     /// Say that something the person asked for was refused, where nothing in
     /// the review may show it.
     Refused(String),
@@ -975,6 +978,9 @@ pub struct State {
     existing_checkout: checkout_ui::Confirmation,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
+    /// Whether the shell has chats to ask an agent in about part of a pull
+    /// request.
+    agents: bool,
     /// The steward queue, where the shell has one.
     steward: crate::steward_ui::Shared,
     /// The review whose header's menu is open, by its generation, so that
@@ -1380,6 +1386,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             merges: false,
+            agents: false,
             steward: None,
             more_menu: None,
             steward_asked: None,
@@ -1812,6 +1819,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// The quote the person wants to ask an agent about, if any (last wins).
+    pub ask_about: Option<String>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
     /// Gives the keyboard to a comment that waited for its changes, or to
@@ -1847,6 +1856,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            ask_about: None,
             refused: None,
             focus: ActionTask::none(),
         };
@@ -1915,6 +1925,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::AskAbout(quote) => applied.ask_about = Some(quote),
                 Effect::Refused(said) => applied.refused = Some(said),
             }
         }
@@ -4027,7 +4038,7 @@ impl State {
                     })
                     .into(),
             );
-            rows.extend(self.merge_notes());
+            rows.extend(self.merge_notes(modal_open));
         }
         rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
@@ -6167,6 +6178,8 @@ pub struct ScriptedApi {
     /// Each comment on a pull request itself, with the pull request's ID.
     pub comments: std::sync::Mutex<Vec<(String, String)>>,
     pub comment_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
+    /// Each edited review comment's ID, with its new text.
+    pub updates: std::sync::Mutex<Vec<(String, String)>>,
     pub discarded: std::sync::Mutex<Vec<String>>,
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub merge_base_calls: std::sync::atomic::AtomicUsize,
@@ -6190,6 +6203,7 @@ impl ScriptedApi {
             replies: Default::default(),
             comments: Default::default(),
             comment_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
+            updates: Default::default(),
             discarded: Default::default(),
             merge_base: Default::default(),
             merge_base_calls: Default::default(),
@@ -6353,12 +6367,18 @@ impl GitHubReviewApi for ScriptedApi {
     fn update_comment(
         &self,
         _repository: &GitHubRepoKey,
-        _comment_id: &str,
-        _body: &str,
+        comment_id: &str,
+        body: &str,
         _cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<crate::github::PullRequestComment>, crate::github::GitHubError>
     {
-        unreachable!()
+        self.updates
+            .lock()
+            .unwrap()
+            .push((comment_id.to_owned(), body.to_owned()));
+        Ok(ReviewMutationOutcome::Applied(serde_json::from_value(serde_json::json!({
+            "id":comment_id, "body":body, "createdAt":"2026-01-01T00:00:00Z", "url":"https://github.com/o/r/pull/1#comment"
+        })).unwrap()))
     }
 
     fn delete_comment(

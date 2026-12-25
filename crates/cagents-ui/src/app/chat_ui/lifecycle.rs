@@ -1721,6 +1721,7 @@ impl Cagents {
                             .subscriptions(runtime.target, runtime.syntax_theme),
                     );
                     subscriptions.extend(runtime.composer_rest_subscriptions());
+                    subscriptions.extend(runtime.send_now_subscription());
                 }
             }
         }
@@ -2241,6 +2242,28 @@ impl Cagents {
         self.chat_ui.draft_deliveries.remove(&card);
         self.chat_ui.sending_on_close.remove(&card);
         self.chat_ui.started_elsewhere.remove(&card);
+    }
+
+    /// Drops chat state that does not belong on a pane once it has become a
+    /// terminal and its chat's work is kept apart: whether a message may have
+    /// arrived, prompts held for an update, provider queues and attachments
+    /// owed to a device. Only an ordinary draft mirror stays for older saves.
+    pub(super) fn forget_terminal_chat_state(&mut self, card: CardId) {
+        if self.chat_ui.draft_deliveries.contains_key(&card)
+            || self.chat_ui.sending_on_close.contains_key(&card)
+        {
+            self.chat_ui.drafts.remove(&card);
+            self.chat_ui.draft_attachments.remove(&card);
+        }
+        self.forget_saved_draft_echo(card);
+        self.chat_ui.unconfirmed.remove(&card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
+        self.chat_ui.draft_models.remove(&card);
+        self.chat_ui.unsent_attachments.remove(&card);
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
@@ -2856,7 +2879,7 @@ impl Cagents {
         self.open_agent(card, source).is_some()
     }
 
-    pub(super) fn open_agent(
+    pub(in crate::app) fn open_agent(
         &self,
         card: CardId,
         source: &chat::Session,
@@ -4233,6 +4256,11 @@ impl Cagents {
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
+        let (behind, turn) = if shared_attachment.is_some() {
+            (None, None)
+        } else {
+            self.line_up_chat(card, &session, intent).unzip()
+        };
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -4247,6 +4275,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,
+                behind,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -4254,7 +4283,22 @@ impl Cagents {
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
-            let result = tokio::task::spawn_blocking(move || {
+            let (slot, shown) = match turn {
+                None => (None, false),
+                Some(turn) => match turn.come().await {
+                    start_line::Come::Slot(slot) => (Some(slot), false),
+                    start_line::Come::LetThrough(because) => {
+                        (None, because == start_line::Because::Shown)
+                    }
+                    start_line::Come::GivenUp => {
+                        let failure = chat::StartFailure::retry(start_line::GIVEN_UP);
+                        let ready = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
+                        return Message::ChatUi(Action::Ready(target, ready));
+                    }
+                },
+            };
+            let initially_visible = initially_visible || shown;
+            let start = tokio::task::spawn_blocking(move || {
                 // A panic in the provider handshake has to come back as a
                 // failed start. Unwinding here fails the blocking task; the
                 // UI thread then only sees a join error and can still draw.
@@ -4296,10 +4340,11 @@ impl Cagents {
                         })
                     },
                 )))
-            })
-            .await
-            .map_err(|error| chat::StartFailure::retry(error.to_string()))
-            .and_then(|result| result);
+            });
+            let result = start_line::answer(slot, start)
+                .await
+                .map_err(|error| chat::StartFailure::retry(error.to_string()))
+                .and_then(|result| result);
             let ready = Ready(Arc::new(Mutex::new(Some(result))));
             let retired = retired.lock().unwrap_or_else(|p| p.into_inner()).take();
             Message::ChatUi(match retired {

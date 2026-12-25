@@ -205,6 +205,22 @@ impl Cagents {
         self.unsent_changes_lost_by(LeavingBy::Close)
     }
 
+    /// Whether closing the window would currently lose unsent changes, without
+    /// allocating their formatted names.
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::app) fn has_unsent_changes_at_close(&self) -> bool {
+        let mut unsent = self.workspace_model_tx.unsent.lost_by(LeavingBy::Close);
+        let Some(first) = unsent.next() else {
+            return false;
+        };
+        if self.daemon_health_ui.health.unavailable() {
+            return true;
+        }
+        let now = Instant::now();
+        now.saturating_duration_since(first.queued) >= ANSWERED_WITHIN
+            || unsent.any(|change| now.saturating_duration_since(change.queued) >= ANSWERED_WITHIN)
+    }
+
     /// The same for any way of `leaving`.
     pub(in crate::app) fn unsent_changes_lost_by(&self, leaving: LeavingBy) -> Option<String> {
         self.unsent_changes_at(Instant::now(), leaving)

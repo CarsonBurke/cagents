@@ -452,6 +452,7 @@ impl Runtime {
             .map(Attachment::label)
             .chain(self.attachment_inserts.left_unsent_labels())
             .collect::<Vec<_>>();
+        let unsent = !text.trim().is_empty() || !attached.is_empty();
         let mut children = Vec::new();
         // What was just tried here, answered where the composer will be read
         // once the pane is open, and so ahead of what the pane says of itself.
@@ -459,7 +460,7 @@ impl Runtime {
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
         if let PendingPane::Waiting { held, retry } = pending {
-            let (title, explanation) = self.update_wait.admission(held);
+            let (title, explanation) = self.update_wait.admission(held, unsent);
             if let Some(title) = title {
                 children.push(design::title(title).into());
             }
@@ -545,7 +546,7 @@ impl Runtime {
         }
         // An empty saved draft would only look like something to copy, where
         // the pane may have nothing unsent.
-        if (!fenced && unconfirmed.is_empty()) || !text.is_empty() || !attached.is_empty() {
+        if unsent {
             children.extend(kept_words(
                 "Saved draft",
                 "Copy saved draft",
@@ -605,6 +606,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: Some((scope, proof.clone())),
+                behind: None,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -1470,40 +1472,45 @@ impl Cagents {
             return (Task::none(), None);
         };
         runtime.connection = Connection::AwaitingAdmission;
-        // A view that still lists the card with the same conversation, as
-        // when only the daemon's proof changed again, keeps the draft there.
+        let source = runtime.session.clone();
         // A snapshot can still list a pane another client has closed, so a
         // closed or retired pane doesn't count.
-        let source = runtime.session.clone();
-        if !self.shared_views.closed.contains(&card)
-            && let Some(listed) = self
+        let listed = self
             .workspace_model
             .views
             .iter()
             .filter(|view| !view.retired.contains(&card))
-            .find_map(|view| {
-                view.panes.iter().find(|listed| {
-                    listed.id == card
-                        && matches!(&listed.kind, CardKind::Chat(session) if same_conversation(session, &source))
-                })
-            })
+            .flat_map(|view| &view.panes)
+            .find(|listed| listed.id == card && !self.shared_views.closed.contains(&card))
+            .cloned();
+        if let Some(listed) = listed
+            && let CardKind::Chat(canonical) = &listed.kind
         {
-            let listed = listed.clone();
-            if let CardKind::Chat(canonical) = &listed.kind
-                // Without a confirmed thread, only the daemon's exact upgrade
-                // grant can establish that the actor owns this draft.
-                && canonical.launch.session_id.as_deref().is_some_and(|id| !id.is_empty())
+            // A pending removal belongs to ordinary admission, which releases
+            // or honors it before reusing the pane.
+            let attaches = !self.durable.pending_chat_pane_removals.contains_key(&card)
+                && self.shared_chat_close(card, canonical).is_none()
+                && self.workspace_write_admission().is_some()
+                && !self.shared_views.quarantined.contains(&card);
+            // Without a confirmed thread, only the daemon's exact upgrade
+            // grant can establish that the actor owns this draft.
+            if attaches
+                && canonical
+                    .launch
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
                 && let Some(proof) = canonical.proof.as_ref().filter(|proof| proof.is_complete())
-                && previous.proof.as_ref().is_some_and(HostSessionProof::is_complete)
-                && source.proof.as_ref().is_some_and(HostSessionProof::is_complete)
+                && previous
+                    .proof
+                    .as_ref()
+                    .is_some_and(HostSessionProof::is_complete)
+                && source
+                    .proof
+                    .as_ref()
+                    .is_some_and(HostSessionProof::is_complete)
                 && exact_reopening_successor(previous, canonical, proof)
                 && exact_reopening_successor(&source, canonical, proof)
-                && self.shared_chat_close(card, canonical).is_none()
-                // A pending removal belongs to ordinary admission, which
-                // releases or honors it before reusing the pane.
-                && !self.durable.pending_chat_pane_removals.contains_key(&card)
-                && self.workspace_write_admission().is_some()
-                && !self.shared_views.quarantined.contains(&card)
             {
                 // Only the daemon proof changed, including relative to the
                 // draft's source. Follow the exact published descriptor with
@@ -1521,11 +1528,35 @@ impl Cagents {
                 );
                 return (task, None);
             }
-            return self.admit_shared_chat_inner(&listed, false, true);
+            // A service that takes a chat over publishes it under its own
+            // proof first, and moments later with the name the provider gave
+            // the conversation, while this window still asks about the first.
+            // The grant then has to be asked for again, for what the view
+            // lists now. Not while storage may already be recording the
+            // first: it would no longer hold the source the second succeeds.
+            if attaches
+                && canonical != previous
+                && chat::client::UpgradeRecovery::is_candidate(&source, canonical)
+                && !self
+                    .chat_ui
+                    .rebinding
+                    .iter()
+                    .any(|target| target.card == card)
+            {
+                return self.admit_shared_chat_inner(&listed, true, true);
+            }
+            // The same conversation keeps the draft on the pane that lists it.
+            if same_conversation(canonical, &source) {
+                self.adopt_shared_chat_identity(card, &source, canonical);
+                return self.admit_shared_chat_inner(&listed, false, true);
+            }
         }
         // Otherwise the card's own pane may already be retired or replaced,
         // so its Content can't be assumed to belong there: it is kept as a
         // copy.
+        if let CardKind::Chat(canonical) = &pane.kind {
+            self.adopt_shared_chat_identity(card, &source, canonical);
+        }
         self.admit_shared_chat_inner(&pane, false, false)
     }
 

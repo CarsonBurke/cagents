@@ -1399,11 +1399,13 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let (check, checks) =
-            self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
+        let (check, checks) = self.check_worktree_deletions(
+            selected.iter().filter_map(|row| match row {
                 SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
                 _ => None,
-            }));
+            }),
+            &worktree_deletion::Cause::Chosen,
+        );
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1466,6 +1468,7 @@ impl Cagents {
                 dialog
                     .worktrees()
                     .map(|(project, worktree, _)| (project, worktree)),
+                &worktree_deletion::Cause::Chosen,
             );
             dialog._checks = checks;
             self.sidebar_selection_ui.dialog = Some(dialog);
@@ -1547,7 +1550,12 @@ impl Cagents {
                 SelectionRow::Worktree(project, id) => self
                     .worktree_deletion_consent(id)
                     .map_or_else(Task::none, |consent| {
-                        self.delete_selected_worktree(project, id, consent)
+                        self.delete_selected_worktree(
+                            project,
+                            id,
+                            consent,
+                            worktree_deletion::Cause::Chosen,
+                        )
                     }),
                 SelectionRow::Card(_) => Task::none(),
                 SelectionRow::Project(project_id) => {
@@ -1743,6 +1751,21 @@ impl Cagents {
             );
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
+            if matches!(kind, SelectionRow::Project(_)) {
+                let closing_repos: Vec<&std::path::Path> = dialog
+                    .targets
+                    .iter()
+                    .filter_map(|target| match target.row {
+                        SelectionRow::Project(id) => self
+                            .sidebar_model
+                            .project(id)
+                            .map(|project| project.repository.as_path()),
+                        _ => None,
+                    })
+                    .collect();
+                let kept_elsewhere = self.agents_kept_in_other_projects(&closing_repos);
+                rows.extend(self.kept_elsewhere_rows(&kept_elsewhere, None));
+            }
             rows.extend(note.map(super::notice_detail));
         }
         let question = dialog.question();

@@ -1346,7 +1346,7 @@ pub(super) fn restore_terminal_execution_authority(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .adopt_authenticated_agent_session(&retained, &HostedSession::Terminal(successor))?;
+        .adopt_carried_terminal(&retained, successor)?;
     Ok(())
 }
 
