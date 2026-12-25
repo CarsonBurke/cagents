@@ -3234,7 +3234,7 @@ fn already_closed_terminal_preserves_saved_transcript_and_offers_relaunch() {
     // terminal identity, saved transcript path, and transcript controls intact.
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.durable.cards[0].id;
-    app.durable.cards[0].kind = crate::model::CardKind::Terminal(original.clone());
+    app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Terminal(original.clone());
     app.cards.insert(card, super::super::CardRuntime::Loading);
     app.lifecycle.register(
         card,
@@ -3305,8 +3305,7 @@ fn intentionally_closed_terminal_never_resurrects_automatically() {
         false,
         None,
     )
-    .err()
-    .expect("open_terminal must refuse to spawn an already-closed terminal");
+    .expect_err("open_terminal must refuse to spawn an already-closed terminal");
     assert!(err.contains("already closed"), "{err}");
 
     // Once a stale open pane settles as already-closed, subsequent automatic
@@ -3314,7 +3313,7 @@ fn intentionally_closed_terminal_never_resurrects_automatically() {
     // the person explicitly asks to relaunch.
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.durable.cards[0].id;
-    app.durable.cards[0].kind = crate::model::CardKind::Terminal(original.clone());
+    app.card_state_mut(card).unwrap().kind = crate::model::CardKind::Terminal(original.clone());
     app.cards.insert(card, super::super::CardRuntime::Loading);
     app.lifecycle.register(
         card,
@@ -3344,7 +3343,7 @@ fn intentionally_closed_terminal_never_resurrects_automatically() {
 
     // A pane the person deliberately closed stays closed even if a late
     // already-closed notification arrives for its terminal.
-    app.durable.cards[0].existence = crate::model::Existence::Closed {
+    app.card_state_mut(card).unwrap().existence = crate::model::Existence::Closed {
         tombstone: crate::model::Tombstone {
             operation_id: None,
             closed_at_unix_ms: 1,
@@ -3352,6 +3351,12 @@ fn intentionally_closed_terminal_never_resurrects_automatically() {
         },
     };
     app.saved_terminals.entries.remove(&card);
+    app.lifecycle.register(
+        card,
+        super::super::Exposure::Visible,
+        super::super::Residency::Hydrating { epoch: 2 },
+        std::time::Instant::now(),
+    );
     app.begin_terminal_start(card);
     drop(app.update(super::super::Message::TerminalAlreadyClosed {
         card,
