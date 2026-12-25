@@ -47911,6 +47911,62 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
     assert_eq!(runtime.page_request, None);
 }
 
+/// What a chat kept as it ended may not be all of it. Going to the rest is no
+/// failure of the chat, which shows its result all the same.
+#[test]
+fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = true;
+        snapshot.history.after = 200;
+    });
+    let ask = |app: &mut Cagents, command, result| {
+        drop(app.chat_send(target, command, false));
+        settle(app, card, result);
+    };
+    let unmarked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.error, None);
+        assert!(runtime.failures.is_empty() && runtime.unplaced_failures.is_empty());
+        assert!(runtime.failure_ui.incidents.is_empty());
+        assert_eq!((runtime.page_request, runtime.sought), (None, None));
+    };
+
+    for refusal in [
+        chat::failure::HISTORY_NOT_KEPT,
+        chat::failure::HISTORY_NOT_KEPT_PAUSED,
+    ] {
+        // Scrolling through the space that stands for them.
+        for index in [200, 230] {
+            ask(&mut app, Command::Seek { index }, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+        // Home and End are answered, until something else is shown.
+        for (edge, command) in [
+            (scroll::Edge::Start, Command::Seek { index: 0 }),
+            (scroll::Edge::Latest, Command::Refresh),
+        ] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .scroll_memory
+                .request_edge(None, edge);
+            ask(&mut app, command, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+            ask(&mut app, Command::Seek { index: 300 }, Ok(()));
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+    }
+
+    // Any other reason is a failure.
+    let failure = "The conversation can't be read";
+    ask(&mut app, Command::Seek { index: 200 }, Err(failure.into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.error.as_deref(), Some(failure));
+    assert_eq!(runtime.unplaced_failures, [failure]);
+}
+
 #[test]
 fn chat_discard_clears_all_per_card_side_tables_without_touching_siblings() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

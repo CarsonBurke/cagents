@@ -844,10 +844,57 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         command: Command,
     ) -> Result<(), Rejection> {
+        if let Some(paged) = self.page_ended(&command) {
+            return paged.map_err(Rejection::Refused);
+        }
         let receiver = self.enqueue(run, command).map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+    /// Moves a closed conversation's window as its reader asks, among what its
+    /// helper left here. `None` for any other command, and while there is a
+    /// helper to ask.
+    fn page_ended(&self, command: &Command) -> Option<Result<(), String>> {
+        if self.0.close_only
+            || !matches!(
+                command,
+                Command::Refresh | Command::LoadLater | Command::LoadEarlier | Command::Seek { .. }
+            )
+        {
+            return None;
+        }
+        // Older helpers leave it out of what they publish as they close.
+        let parked = self.state().provider_parked;
+        {
+            let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut shown = self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let newest = self
+                .0
+                .final_newest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let left = self.0.final_left.lock().unwrap_or_else(|p| p.into_inner());
+            let window = shown.as_ref()?;
+            let mut page = match final_snapshot::page(
+                command,
+                window,
+                left.as_deref(),
+                newest.as_deref(),
+                parked && window.read_only_reason.is_none(),
+            ) {
+                Ok(page) => page,
+                Err(refusal) => return Some(Err(refusal)),
+            };
+            page.generation += 1;
+            *shown = Some(Arc::new(page));
+        }
+        (self.0.notify)(Update::Presentation);
+        Some(Ok(()))
     }
     pub fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
