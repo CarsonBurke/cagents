@@ -58,7 +58,7 @@ impl Action {
         Some(match self {
             Self::Attach(_) | Self::Dropped(..) => "nothing was attached",
             Self::Paste(_) => "nothing was pasted",
-            Self::Quote(..) => "nothing was quoted",
+            Self::Quote(..) | Self::QuoteWords(..) => "nothing was quoted",
             Self::Interrupt(_) => "nothing was stopped",
             Self::TakeBackQueued(..) | Self::TakeBackAllQueued(_) => "nothing was taken back",
             Self::RemoveQueued(..) => "the message wasn't removed",

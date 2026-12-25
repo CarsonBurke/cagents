@@ -748,7 +748,7 @@ impl Runtime {
         if self
             .opening_attachment
             .as_ref()
-            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+            .is_some_and(|opening| !self.attachments.contains(&opening.attachment))
         {
             self.opening_attachment = None;
         }
@@ -2089,6 +2089,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            has_keyboard: Default::default(),
             cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
