@@ -24,11 +24,7 @@ pub(super) fn admit(
             .unwrap_or_else(|p| p.into_inner())
             .terminal_id_unused(session.id)
     });
-    if pane.is_some()
-        && session.predecessor.is_none()
-        && session.recovery_origin.is_none()
-        && unused
-    {
+    if pane.is_some() && unused {
         Ok(())
     } else {
         Err(already_started())
