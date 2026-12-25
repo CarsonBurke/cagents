@@ -981,6 +981,21 @@ fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
         .map_or(DaemonTurn::FIRST, |previous| previous.turn.next())
 }
 
+/// Names this process in the record of a lease it keeps for the next daemon, so
+/// that whoever stops the daemon in between finds this one instead. The proof
+/// and the turn stay those of the daemon that ended, which the next one counts
+/// on from.
+#[cfg(feature = "host")]
+pub fn stand_in_for_daemon(lock: &File) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Ended {
+        proof: HostSessionProof,
+        turn: DaemonTurn,
+    }
+    let Ended { proof, turn } = serde_json::from_slice(&lease_handoff::read_owner_bytes(lock)?)?;
+    write_lock_owner_bytes(lock, &lock_owner_bytes(std::process::id(), &proof, turn)?)
+}
+
 /// Keep the inode and the single JSON record legacy readers expect. If the
 /// writer dies after truncation, the file contains a prefix of these bytes.
 #[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
@@ -1767,7 +1782,7 @@ pub fn install_signal_handlers() -> io::Result<()> {
     // SAFETY: zero initialization plus an empty mask forms a valid sigaction.
     // request_termination is async-signal-safe because it only stores into
     // lock-free atomics and writes to descriptors that outlive the process,
-    // and both constants are valid POSIX signals.
+    // and the constants are valid POSIX signals.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
@@ -1776,7 +1791,15 @@ pub fn install_signal_handlers() -> io::Result<()> {
         // Darwin. The wait is woken by the wakeup byte, whether or not the
         // signal also interrupts it.
         action.sa_flags = libc::SA_RESTART;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut current) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // One started to outlive its terminal goes on ignoring that it closed.
+            if signal == libc::SIGHUP && current.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
             if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
                 return Err(io::Error::last_os_error());
             }

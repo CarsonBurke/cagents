@@ -123,6 +123,13 @@ impl Service {
         }
     }
 
+    /// The process that the lease names.
+    fn recorded(&self) -> Option<u32> {
+        let record = fs::read(self.socket().with_file_name("cagentsd.lock")).ok()?;
+        let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
+        record["pid"].as_u64()?.try_into().ok()
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.fixture.root.path().join("daemon.log")).unwrap_or_default()
     }
@@ -226,6 +233,31 @@ fn a_daemon_that_was_told_to_stop_stays_away() {
     service.first = Service::daemon(&service.fixture).spawn().unwrap();
     let next = service.served_by_another_than(0);
     assert_eq!(next, service.first.id());
+}
+
+#[test]
+fn a_daemon_that_waits_to_come_back_can_be_stopped() {
+    let mut service = Service::start();
+    let supervisor = service.supervisor();
+    // Each daemon that ends soon makes the next one wait longer. After four,
+    // it waits for five seconds.
+    let mut serving = service.first.id();
+    for _ in 0..3 {
+        kill_and_see_it_gone(serving);
+        serving = service.served_by_another_than(serving);
+    }
+    kill_and_see_it_gone(serving);
+    let deadline = Instant::now() + SOON;
+    while service.recorded() != Some(supervisor) {
+        assert!(Instant::now() < deadline, "{}", service.log());
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stopped = service
+        .fixture
+        .cli(&["daemon", "stop-for-rebuild", "--including-subagents"]);
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    service.assert_stays_away();
 }
 
 #[test]
