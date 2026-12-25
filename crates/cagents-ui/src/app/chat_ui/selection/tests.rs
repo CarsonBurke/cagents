@@ -504,8 +504,12 @@ fn only_selecting_text_catalogs_the_transcript() {
     ));
 }
 
-#[test]
-fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
+/// What is selected in a transcript of two lines, `selected` at first, after
+/// its menu is opened at each of `points` in turn.
+fn menu_opened_at<const N: usize>(
+    selected: Option<Range<usize>>,
+    points: [(f32, f32); N],
+) -> [Option<&'static str>; N] {
     let renderer = crate::app::tests::headless_renderer();
     let target = Target {
         card: CardId::new(),
@@ -513,7 +517,12 @@ fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
     };
     let text = "the first of them\nand the second";
     let identity = logical_identity("quoted", &[0]);
-    let bookmark = Rc::new(RefCell::new(Bookmark::default()));
+    let at = |byte| Endpoint { identity, byte };
+    let bookmark = Rc::new(RefCell::new(Bookmark {
+        anchor: selected.as_ref().map(|range| at(range.start)),
+        end: selected.as_ref().map(|range| at(range.end)),
+        ..Bookmark::default()
+    }));
     let mut element = transcript_virtualized(
         scroll::transcript(
             selectable_prose::logical_text(
@@ -544,12 +553,12 @@ fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut release = |point: Point| {
+    points.map(|(x, y)| {
         element.as_widget_mut().update(
             &mut tree,
             &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
             Layout::new(&node),
-            mouse::Cursor::Available(point),
+            mouse::Cursor::Available(Point::new(x, y)),
             &renderer,
             &mut ClipboardText::default(),
             &mut Shell::new(&mut Vec::new()),
@@ -560,18 +569,26 @@ fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
             let (anchor, end) = (selected.anchor.unwrap(), selected.end.unwrap());
             &text[anchor.byte..end.byte]
         })
-    };
-    assert_eq!(release(Point::new(20.0, 150.0)), None, "no text is there");
-    assert_eq!(release(Point::new(20.0, 8.0)), Some("the first of them\n"));
+    })
+}
+
+#[test]
+fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
+    let first = Some("the first of them");
+    let beside = (20.0, 150.0);
     assert_eq!(
-        release(Point::new(60.0, 8.0)),
-        Some("the first of them\n"),
-        "it opened on what is selected"
+        menu_opened_at(None, [beside, (20.0, 8.0), (60.0, 8.0), beside]),
+        [None, first, first, first]
+    );
+    // On a word selected, past the middle of its last letter, and past the
+    // last letter of its line.
+    assert_eq!(
+        menu_opened_at(Some(0..3), [(4.0, 8.0), (23.0, 8.0), (100.0, 8.0)]),
+        [Some("the"), Some("the"), first]
     );
     assert_eq!(
-        release(Point::new(20.0, 150.0)),
-        Some("the first of them\n"),
-        "beside the text it is for what is selected"
+        menu_opened_at(Some(4..17), [(290.0, 8.0)]),
+        [Some("first of them")]
     );
 }
 

@@ -226,10 +226,17 @@ impl Cagents {
     /// [`Action::QuoteWords`]: after what is written so far, as Markdown has
     /// it, with the cursor under it for what they say about it.
     pub(super) fn quote_words_in_draft(&mut self, target: Target, words: &str) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(quoted) = quoted_words(words) else {
             return Task::none();
         };
-        let Some(quoted) = quoted_words(words) else {
+        if self.chat_composer_read_only(target.card) {
+            self.say_in_chat(
+                target.card,
+                "This chat takes no message for now, so nothing was quoted.",
+            );
+            return Task::none();
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         // A sent message shown again isn't what they were writing.
@@ -386,6 +393,11 @@ mod tests {
             chat_runtime(&app, chat).commands.is_idle(),
             "nothing is sent"
         );
+        // A message box that can't be written in isn't quoted into either.
+        chat_runtime_mut(&mut app, chat).start_blocked =
+            Some(crate::app::chat_ui::blocked_recovery::Reopen::Unproven);
+        drop(app.handle_chat_ui(Action::QuoteWords(target, "Two.".into())));
+        assert_eq!(draft(&app, chat).trim_end(), both);
     }
 
     /// Lines of an edit the chat reported go in its own message box, named

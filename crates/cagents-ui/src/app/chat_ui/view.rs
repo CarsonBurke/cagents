@@ -3474,7 +3474,6 @@ impl Cagents {
     }
 
     /// Whether `card`'s composer is drawn read-only now.
-    #[cfg(test)]
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
         matches!(

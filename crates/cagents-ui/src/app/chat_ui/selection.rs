@@ -297,7 +297,7 @@ impl Selection<'_> {
         visible: Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        if std::mem::take(&mut state.menu_by_key) || state.dragging || state.pending.is_some() {
+        if state.dragging || state.pending.is_some() {
             return;
         }
         let mut read = self.read(cursor.position(), true);
@@ -310,15 +310,20 @@ impl Selection<'_> {
         };
         let hit = block.start + block.hit;
         let identity = block.identity;
+        // The far half of the last letter selected, and the space after it,
+        // hit its end. A line break's end is the start of the next line.
         let inside = state.ranges(&read).is_some_and(|ranges| {
             read.blocks.iter().zip(ranges.iter()).any(|(other, range)| {
-                std::ptr::eq(other, block) && !range.is_empty() && range.contains(&hit)
+                std::ptr::eq(other, block)
+                    && !range.is_empty()
+                    && (range.contains(&hit)
+                        || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
             })
         });
-        if inside {
+        let range = block.paragraph();
+        if inside || range.is_empty() {
             return;
         }
-        let range = block.hit_range(Unit::Paragraph);
         let at = |byte| Endpoint { identity, byte };
         let (start, end) = (at(range.start), at(range.end));
         state.anchor = Some(start);
@@ -606,6 +611,19 @@ impl Block {
         }
         let range = unit.range(&self.plain, self.hit);
         self.start + range.start..self.start + range.end
+    }
+
+    /// The paragraph hit, without the line break after it; empty where it
+    /// holds nothing to read.
+    fn paragraph(&self) -> Range<usize> {
+        let (text, offset) = match &self.block {
+            Some(block) => (block, 0),
+            None => (&self.plain, self.start),
+        };
+        let mut range = self.hit_range(Unit::Paragraph);
+        let words = text[range.start - offset..range.end - offset].trim_end();
+        range.end = range.start + words.len();
+        range
     }
 
     fn local_byte(&self, endpoint: Endpoint) -> Option<usize> {
@@ -1957,6 +1975,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 );
                 check.0
             };
+        let menu_opens = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
+        ) && !std::mem::take(&mut tree.state.downcast_mut::<State>().menu_by_key);
         // Let changed prose invalidate its retained exchange through its own
         // shell before consuming the event at the transcript boundary.
         self.content.as_widget_mut().update(
@@ -1970,12 +1992,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             viewport,
         );
         // A menu of what is there itself has taken the release.
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
-        ) && takes_press
-            && !shell.is_event_captured()
-        {
+        if menu_opens && takes_press && !shell.is_event_captured() {
             self.select_for_menu(tree, layout, cursor, renderer, shell, visible);
         }
         if (autoscrolled
