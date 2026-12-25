@@ -532,6 +532,7 @@ impl Runtime {
             return false;
         }
         let changed = draft.changed;
+        self.withdraw_dictated_send();
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
@@ -797,7 +798,8 @@ impl Runtime {
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
             self.note(
-                "At the start of the composer, press Up to recall the refused prompt.".into(),
+                "At the start of the composer, press Up to recall the message that wasn't sent."
+                    .into(),
             );
         } else {
             self.show_refused_prompt(text, attachments);
@@ -1963,7 +1965,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -1982,8 +1990,10 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
-            self.attachment_inserts.keep_reopened();
-            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
+            self.keep_reopened_attachments();
+            // The draft stays as it is, and so does a Send waiting for the
+            // last dictated words, unless something it was to carry goes.
+            self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
@@ -2026,6 +2036,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {
@@ -2695,7 +2720,7 @@ impl Runtime {
                         field.id != chat::DENIAL_NOTE
                             || (action == chat::DENY && self.denial_notes.contains(&request.id))
                     })
-                    .cloned()
+                    .map(|value| value.sent(field))
                     .unwrap_or_default(),
             })
             .collect()
@@ -3279,6 +3304,17 @@ impl Runtime {
         self.account_picker = false;
         self.account_query = None;
     }
+
+    /// Closes the lists of where and how a chat starts, which are not drawn
+    /// once it has: one left open would go on taking the composer's keys.
+    pub(in crate::app) fn close_start_pickers(&mut self) {
+        self.model_picker = None;
+        self.close_account_picker();
+        self.close_scope_picker();
+        // The permissions stay open, with the keyboard if they have it.
+        self.picker_keyboard &= self.permission_picker;
+    }
+
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
     pub(in crate::app) fn choosing(&self) -> bool {

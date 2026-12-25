@@ -9,7 +9,7 @@ use crate::{
         steward::{Entry, Queue, Request},
     },
     interaction::tooltip,
-    steward_ui,
+    steward_ui::{self, Landing},
     ui_controls::{Close, popover},
 };
 
@@ -75,8 +75,13 @@ impl State {
         Some((queue, queue.of(&self.queue_item()?)?))
     }
 
-    fn is_merged(&self) -> Option<bool> {
-        Some(self.target.as_ref()?.pull_request.state.0 == "MERGED")
+    fn landing(&self) -> Option<Landing> {
+        let state = &self.target.as_ref()?.pull_request.state;
+        Some(if state.0 == "MERGED" {
+            Landing::Merged
+        } else {
+            Landing::NotMerged
+        })
     }
 
     /// Whether there is something to do with it in the queue: while it is
@@ -100,7 +105,7 @@ impl State {
         let queue = self.steward.as_deref()?;
         let open = self.steward_menu == Some(self.generation);
         let label = match self.stewarded() {
-            Some((queue, entry)) => steward_ui::line(queue, entry, self.is_merged()),
+            Some((queue, entry)) => steward_ui::line(queue, entry, self.landing()),
             None => "Steward".to_owned(),
         };
         let id = self.question_ids.steward.clone();
@@ -124,9 +129,9 @@ impl State {
     /// Its state in the queue, under what else is known of it.
     pub(super) fn steward_note(&self) -> Option<Element<'_, Action>> {
         let (queue, entry) = self.stewarded()?;
-        let merged = self.is_merged();
+        let landing = self.landing();
         // A note the state needs is said here, where there is room for it.
-        let state = steward_ui::state_text(steward_ui::line(queue, entry, merged), entry, merged);
+        let state = steward_ui::state_text(steward_ui::line(queue, entry, landing), entry, landing);
         Some(match &entry.note {
             Some(note) => widget::column::with_children(vec![
                 state,
