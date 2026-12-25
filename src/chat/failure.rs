@@ -186,17 +186,67 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
-/// How a report that Claude didn't change its permission settings opens.
-pub const PERMISSION_CHANGE_FAILED: &str = "Claude couldn't change its permission settings";
-/// How a report that Claude didn't say what its permission settings are opens.
-pub const PERMISSION_READ_FAILED: &str = "Claude couldn't report its permission settings";
+/// How reports about a conversation's permissions open, after the provider's
+/// name. cagents words them all, around what the provider said, so the window
+/// can tell one from a failure of a turn. That holds in a window that didn't
+/// ask for the change, and for a daemon older than the window.
+pub mod permission {
+    use crate::agent::Provider;
 
-/// Whether `message` reports a failure to change or read permission settings,
-/// rather than a failure of a turn or of the conversation.
-pub fn is_of_permission_settings(message: &str) -> bool {
-    [PERMISSION_CHANGE_FAILED, PERMISSION_READ_FAILED]
-        .iter()
-        .any(|opening| message.starts_with(opening))
+    /// Claude refused a change to its settings, or one was no longer possible.
+    pub const CHANGE_FAILED: &str = "couldn't change its permission settings";
+    /// Claude didn't say what its settings are.
+    pub const READ_FAILED: &str = "couldn't report its permission settings";
+    /// Claude never answered a change to its settings.
+    pub const CHANGE_UNCONFIRMED: &str = "didn't confirm the permission settings change";
+    /// Claude took a new entry and then didn't list it.
+    pub const NOT_APPLIED: &str = "did not apply the";
+    /// Claude took an entry's removal and then still listed it.
+    pub const NOT_REMOVED: &str = "did not remove the";
+    /// Claude refused a mode. This is its request's own name.
+    pub const MODE_REFUSED: &str = "set_permission_mode";
+    // An ACP agent's messages name the setting, such as a model, in the same
+    // sentence for each. These are what the sentences read for a mode.
+    /// An ACP agent refused a mode.
+    pub const MODE_NOT_CHANGED: &str = "did not change its mode";
+    /// An ACP agent answered a change of mode without the new one.
+    pub const MODE_UNCONFIRMED: &str = "did not confirm permission mode";
+    /// An ACP agent lists no such mode.
+    pub const MODE_NOT_OFFERED: &str = "does not offer the mode";
+    /// The mode the conversation is in wasn't saved for reopening it.
+    pub const MODE_NOT_SAVED: &str = "could not save its current permission mode";
+    /// As [`MODE_NOT_SAVED`], where a broader mode may be saved instead.
+    pub const MODE_UNSAFE: &str =
+        "stopped because its saved permission mode could not be updated safely";
+    /// The mode wasn't changed, as the saved one could not be narrowed first.
+    /// The whole opening: no provider's name comes before it.
+    pub const MODE_UNPROTECTED: &str = "Could not protect Antigravity's saved permission mode";
+
+    /// Whether `message` reports that permissions could not be changed, read
+    /// or saved, rather than a failure of a turn or of the conversation.
+    pub fn is_reported(message: &str) -> bool {
+        message.starts_with(MODE_UNPROTECTED)
+            || Provider::ALL
+                .into_iter()
+                .filter_map(|provider| message.strip_prefix(provider.label())?.strip_prefix(' '))
+                .any(|report| {
+                    [
+                        CHANGE_FAILED,
+                        READ_FAILED,
+                        CHANGE_UNCONFIRMED,
+                        NOT_APPLIED,
+                        NOT_REMOVED,
+                        MODE_REFUSED,
+                        MODE_NOT_CHANGED,
+                        MODE_UNCONFIRMED,
+                        MODE_NOT_OFFERED,
+                        MODE_NOT_SAVED,
+                        MODE_UNSAFE,
+                    ]
+                    .iter()
+                    .any(|opening| report.starts_with(opening))
+                })
+    }
 }
 
 /// Daemon refusals for cache reads when the requester's chat view changes.

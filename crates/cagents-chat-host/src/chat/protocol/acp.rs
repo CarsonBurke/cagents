@@ -33,6 +33,7 @@
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::failure::permission::{MODE_NOT_SAVED, MODE_UNPROTECTED, MODE_UNSAFE};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -1103,7 +1104,7 @@ impl Acp {
             // already asks, so a reopened conversation does not bypass.
             self.guard_antigravity_mode_change(self.profile.own_mode(target))
                 .map_err(|error| {
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
+                    format!("{MODE_UNPROTECTED}: {error}. The mode change was not made.")
                 })?;
         }
         let mut startup = (self.profile.launch)(&launch)?;
@@ -1267,14 +1268,14 @@ impl Acp {
                 self.last_saved_antigravity_mode = None;
             } else {
                 self.fail_settings(
-                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
+                    format!("Antigravity {MODE_UNSAFE}: {error}. Repair access to cagents' local data before reopening the conversation."),
                     step,
                 );
                 return;
             }
         }
         step.events.push(Event::Error {
-            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            message: format!("Antigravity {MODE_NOT_SAVED}: {error}. The conversation will reopen in a safer mode."),
             fatal: false,
         });
     }
@@ -1371,7 +1372,7 @@ impl Acp {
             {
                 self.setting_failed(
                     &setting,
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
+                    format!("{MODE_UNPROTECTED}: {error}. The mode change was not sent."),
                     step,
                 );
                 continue;

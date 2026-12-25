@@ -822,19 +822,19 @@ impl Claude {
                         let what = if request.get("_cagents_permission_update").is_some()
                             || request.get("_cagents_deferred_update").is_some()
                         {
-                            chat::failure::PERMISSION_CHANGE_FAILED
+                            chat::failure::permission::CHANGE_FAILED
                         } else {
-                            chat::failure::PERMISSION_READ_FAILED
+                            chat::failure::permission::READ_FAILED
                         };
                         step.events.push(Event::Error {
-                            message: format!("{what}: {}", string(response, "error")),
+                            message: format!("Claude {what}: {}", string(response, "error")),
                             fatal: false,
                         });
                     } else if request["_cagents_automatic"] != true {
-                        let what = if request["send_now"] == true {
-                            "send now"
-                        } else {
-                            string(&request, "subtype")
+                        let what = match string(&request, "subtype") {
+                            _ if request["send_now"] == true => "send now",
+                            "set_permission_mode" => chat::failure::permission::MODE_REFUSED,
+                            subtype => subtype,
                         };
                         step.events.push(Event::Error {
                             message: format!("Claude {what}: {}", string(response, "error")),
@@ -944,8 +944,11 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => step.events.push(Event::Error {
-                                            message,
+                                        Some(Err(error)) => step.events.push(Event::Error {
+                                            message: format!(
+                                                "Claude {}: {error}",
+                                                chat::failure::permission::CHANGE_FAILED
+                                            ),
                                             fatal: false,
                                         }),
                                         None => {}
@@ -960,12 +963,12 @@ impl Claude {
                                         if request.get("_cagents_permission_update").is_some()
                                             || request.get("_cagents_deferred_update").is_some()
                                         {
-                                            chat::failure::PERMISSION_CHANGE_FAILED
+                                            chat::failure::permission::CHANGE_FAILED
                                         } else {
-                                            chat::failure::PERMISSION_READ_FAILED
+                                            chat::failure::permission::READ_FAILED
                                         };
                                     step.events.push(Event::Error {
-                                        message: format!("{what}: {error}"),
+                                        message: format!("Claude {what}: {error}"),
                                         fatal: false,
                                     });
                                 }

@@ -9763,6 +9763,84 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
 }
 
+/// Whichever way a change of mode fails, its report is told from a failed
+/// turn's, by a window that didn't ask for the change too.
+#[test]
+fn every_failure_of_a_permission_mode_is_reported_as_one() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    let fail_writes = |acp: &Acp, writes| {
+        acp.antigravity_records
+            .as_ref()
+            .unwrap()
+            .fail_permission_writes
+            .set(writes);
+    };
+    let mode_update = |mode| {
+        update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        )
+    };
+    let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    let reports = |step: &Step, says: &str, ends: bool| {
+        let error = step.events.iter().find_map(|event| match event {
+            Event::Error { message, fatal } => Some((message, *fatal)),
+            _ => None,
+        });
+        let Some((message, fatal)) = error else {
+            panic!("no error that {says}: {:?}", step.events);
+        };
+        assert!(message.contains(says), "{message}");
+        assert_eq!(fatal, ends, "{message}");
+        assert!(chat::failure::permission::is_reported(message), "{message}");
+    };
+    acp.receive(mode_update("auto")).unwrap();
+
+    fail_writes(&acp, 1);
+    let unprotected = acp.command(set_mode("acceptEdits")).unwrap();
+    reports(&unprotected, "Could not protect", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let refused = acp
+        .receive(refusal(only_write(&change), -32602, "Not now"))
+        .unwrap();
+    reports(&refused, "did not change its mode", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let ignored = acp
+        .receive(reply(
+            only_write(&change),
+            json!({"configOptions": agy_new()["configOptions"].clone()}),
+        ))
+        .unwrap();
+    reports(&ignored, "did not confirm permission mode", false);
+
+    let missing = acp.command(set_mode("invented")).unwrap_err();
+    assert!(
+        chat::failure::permission::is_reported(&missing),
+        "{missing}"
+    );
+
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 1);
+    let unsaved = acp.receive(mode_update("accept-edits")).unwrap();
+    reports(&unsaved, "could not save its current", false);
+
+    // Plan can't be saved over the broader mode, so the chat can't go on.
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 2);
+    let unsafe_receipt = acp.receive(mode_update("plan")).unwrap();
+    reports(&unsafe_receipt, "could not be updated safely", true);
+}
+
 #[test]
 fn an_approval_says_how_many_answers_it_leaves_out() {
     let asked = |options: Vec<Value>| {

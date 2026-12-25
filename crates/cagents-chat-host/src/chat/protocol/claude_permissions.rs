@@ -3,6 +3,7 @@
 use crate::chat::{
     PermissionBehavior, PermissionEnvironment, PermissionRule, PermissionSettings,
     PermissionSettingsUpdate,
+    failure::permission::{NOT_APPLIED, NOT_REMOVED},
 };
 use serde_json::{Map, Value, json};
 
@@ -207,11 +208,11 @@ impl Snapshot {
             Ok(())
         } else if should_be_present {
             Err(format!(
-                "Claude did not apply the {description}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
+                "Claude {NOT_APPLIED} {description}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
             ))
         } else {
             Err(format!(
-                "Claude did not remove the {description}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
+                "Claude {NOT_REMOVED} {description}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
             ))
         }
     }

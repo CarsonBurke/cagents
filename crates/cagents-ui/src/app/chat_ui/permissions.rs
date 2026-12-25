@@ -128,7 +128,7 @@ impl Runtime {
     /// reports. The others, such as a turn that failed, the chat itself says.
     fn permission_error(&self) -> Option<&str> {
         self.reported_errors().find(|error| {
-            chat::failure::is_of_permission_settings(error)
+            chat::failure::permission::is_reported(error)
                 || self.commands.permission_error() == Some(*error)
         })
     }
@@ -692,21 +692,33 @@ mod tests {
         });
         assert!(!shows(&app, overloaded));
 
-        // Claude's own answer about its settings.
-        let unchanged = format!("{}: no rule", chat::failure::PERMISSION_CHANGE_FAILED);
-        publish(&mut app, target, &handle, |snapshot| {
-            snapshot.error = Some(unchanged.clone());
-        });
-        assert!(shows(&app, &unchanged));
+        // What the chat host reports of permissions, though this window
+        // asked for no change, as when the chat is open in another one.
+        for reported in [
+            "Claude couldn't change its permission settings: \
+             Only this conversation's permission entries can be removed",
+            "Claude did not apply the permission rule. Check the entry's syntax and \
+             Claude's policy, then try again. The panel shows Claude's actual settings.",
+            "Claude didn't confirm the permission settings change; \
+             the panel shows the settings it reports now",
+            "Claude set_permission_mode: unavailable",
+            "Antigravity could not save its current permission mode: disk full. \
+             The conversation will reopen in a safer mode.",
+        ] {
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.error = Some(reported.into());
+            });
+            assert!(shows(&app, reported), "{reported}");
+        }
 
-        // A mode the provider took, then said it could not change to.
+        // A mode refused in the provider's own words alone.
         publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
         let mode = Command::SetPermissionMode {
             mode: "acceptEdits".into(),
         };
         drop(app.chat_send(target, mode, false));
         settle(&mut app, card, Ok(()));
-        let refused = "Claude set_permission_mode: unavailable";
+        let refused = "Your organization manages the permission mode";
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.error = Some(refused.into());
         });
