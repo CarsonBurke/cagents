@@ -28,7 +28,7 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
          "dictate": {"engine"}}
 # The UI lane selects the application and its view packages. The CLI, host
 # and UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts", "iced_wgpu"},
+PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api", "cagents-window-keeper"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts", "iced_wgpu"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -325,7 +325,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.checked(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client",
-             "--package", "cagents-mobile-api", "--all-targets"],
+             "--package", "cagents-mobile-api", "--package", "cagents-window-keeper", "--all-targets"],
         ])
 
     def test_a_lane_that_builds_tests_also_checks_its_executables_as_they_ship(self):
@@ -411,10 +411,10 @@ class Behavior(unittest.TestCase):
         self.log.unlink()
         self.assertEqual(self.mise_run("test:cli", "--", "--test", "cli", clippy=1).returncode, 1)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api",
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper",
              "--no-fail-fast", "--test", "cli"],
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package",
-             "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--lib", "--bins"],
+             "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper", "--lib", "--bins"],
         ])
 
     def test_a_test_lane_reports_every_failing_target_rather_than_the_first(self):

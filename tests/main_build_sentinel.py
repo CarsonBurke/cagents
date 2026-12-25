@@ -169,6 +169,7 @@ if Path('broken-' + lane).exists():
                         "cagents-git-watch", "cagents-source-control", "cagents-conversation-history",
                         "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
                         "cagents-iced-contracts", "cagents-cosmic-text-contracts", "cagents-mobile-api",
+                        "cagents-window-keeper",
                         "ghostty-vt-sys", "iced_wgpu"):
             manifest = self.origin / "crates" / package / "Cargo.toml"
             manifest.parent.mkdir(parents=True)
