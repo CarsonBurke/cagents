@@ -1349,6 +1349,74 @@ fn check_spawn_replies(close_after_reply: bool) {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn a_shared_terminal_may_take_as_long_to_start_as_a_spawned_one() {
+    let _budget = ordinary_budget::quick();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let pinned = proof("slow-shared-start", "boot", "incarnation");
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let terminal = TerminalId::new();
+    let server = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        write_frame(
+            &mut peer,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned.clone()),
+        )
+        .unwrap();
+        let complete: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // The terminal can take longer to start than an ordinary reply.
+        thread::sleep(ordinary_budget::QUICK + Duration::from_millis(100));
+        for (request_id, message) in [
+            (
+                Some(complete.request_id),
+                ServerMessage::Response {
+                    response: ServerResponse::Spawned {
+                        terminal: TerminalDescriptor::relaunchable(terminal, recipe, None),
+                    },
+                },
+            ),
+            (
+                None,
+                ServerMessage::Synchronized {
+                    terminal_id: terminal,
+                    generation: 0,
+                    event_sequence: 0,
+                },
+            ),
+        ] {
+            let sent = write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: pinned.clone(),
+                    message,
+                },
+            );
+            // A client that gave up reads nothing more.
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let started = client.complete_pending_terminal(
+        crate::model::CardId::new(),
+        terminal,
+        TerminalSpawnOptions::default(),
+    );
+    drop(client);
+    server.join().unwrap();
+    assert_eq!(started.unwrap().session.id, terminal);
+}
+
 #[test]
 fn pending_save_failure_keeps_its_stream_legal_during_recovery_reads() {
     for foreign in [false, true] {
