@@ -130,7 +130,8 @@ pub(super) fn update_window(
     if response == "ok" {
         Ok(())
     } else {
-        Err(io::Error::other(format!("window {slot}: {response}")))
+        let reason = response.strip_prefix("error: ").unwrap_or(&response);
+        Err(io::Error::other(format!("window {slot}: {reason}")))
     }
 }
 
@@ -769,6 +770,10 @@ impl UiUpdateGuard {
 
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
+    ///
+    /// Once a window refuses, the update ends, but the others are still asked
+    /// while there is time, so that the person learns every reason at once.
+    /// None is kept waiting for the next: each is released once it answered.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
@@ -783,14 +788,39 @@ impl UiUpdateGuard {
                 "The windows changed after the desktop check. Existing windows are still open.",
             ));
         }
+        let mut refusals: Vec<io::Error> = Vec::new();
+        // How many of the prepared windows were told that the update ended.
+        let mut told = 0;
         for slot in &slots {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() && !refusals.is_empty() {
+                break;
+            }
             self.prepared.push(slot.clone());
-            update_window(
-                &self.runtime,
-                slot,
-                "update-prepare",
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            )?;
+            refusals.extend(update_window(&self.runtime, slot, "update-prepare", left).err());
+            if refusals.is_empty() {
+                continue;
+            }
+            for slot in self.prepared.split_off(told) {
+                // Dropping the guard tries one that didn't answer again.
+                if update_window(
+                    &self.runtime,
+                    &slot,
+                    "update-cancel",
+                    Duration::from_secs(2),
+                )
+                .is_err()
+                {
+                    self.prepared.push(slot);
+                }
+            }
+            told = self.prepared.len();
+        }
+        if let [first, others @ ..] = &refusals[..] {
+            let every = others.iter().fold(first.to_string(), |every, refusal| {
+                format!("{every}\n{refusal}")
+            });
+            return Err(io::Error::new(first.kind(), every));
         }
         // Pin each prepared process now, while its identity is reviewed. A
         // window that cannot be pinned is never forced closed later.
