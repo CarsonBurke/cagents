@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::MergePullRequest"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::MergePullRequestReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::MergePullRequest": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::MergePullRequestReply": {
+      "Newtype": "Str"
+    }
+  }
+}

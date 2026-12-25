@@ -208,9 +208,10 @@ pub(super) fn spawn_provider(
 /// An owner's decision about the work its provider detached. Until it
 /// decides, each teardown keeps what it did before decisions existed: a
 /// direct provider's leaves that work running unless the provider was
-/// force-stopped, and a native holder stops it with the provider.
+/// force-stopped, and a native holder stops it with the provider, unless the
+/// provider hung up by itself.
 #[derive(Default)]
-pub(super) struct DetachedDecision(std::sync::atomic::AtomicU8, AtomicBool);
+pub(super) struct DetachedDecision(std::sync::atomic::AtomicU8, AtomicBool, AtomicBool);
 
 impl DetachedDecision {
     /// Something outside cagents killed the provider, such as the system
@@ -221,6 +222,12 @@ impl DetachedDecision {
 
     pub(super) fn was_force_stopped(&self) -> bool {
         self.1.load(Ordering::Acquire)
+    }
+
+    /// The server closed its connection unasked. Its commands run on as after
+    /// its own end, as nobody chose to stop them.
+    pub(super) fn hung_up(&self) {
+        self.2.store(true, Ordering::Release);
     }
 
     const STOP: u8 = 1;
@@ -266,6 +273,26 @@ impl DetachedDecision {
         )
     }
 
+    /// What becomes of the work left by a server that ended on its own: as
+    /// with a direct provider, it runs on unless its owner decided to stop it.
+    /// The holder still stops it after a force-stop.
+    pub(super) fn after_exit(&self) -> DetachedWork {
+        self.get().unwrap_or(DetachedWork::Spare)
+    }
+
+    /// Releases a holder whose server ended on its own.
+    pub(super) fn release_ended(
+        &self,
+        holder: &mut super::super::native_holder::Holder,
+        retain: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if self.0.load(Ordering::Acquire) == Self::UPDATE {
+            return holder.close_for_update();
+        }
+        holder.close_inner(retain, self.after_exit())
+    }
+
     pub(super) fn get(&self) -> Option<DetachedWork> {
         match self.0.load(Ordering::Acquire) {
             Self::STOP => Some(DetachedWork::Stop),
@@ -275,6 +302,9 @@ impl DetachedDecision {
     }
 
     pub(super) fn holder(&self) -> DetachedWork {
+        if self.2.load(Ordering::Acquire) {
+            return self.after_exit();
+        }
         self.get().unwrap_or(DetachedWork::Stop)
     }
 }
@@ -506,12 +536,29 @@ pub(super) fn next_newline(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
     }
 }
 
-/// One serialized frame waiting for the provider's stdin.
+/// A command whose acknowledgement waits until its staged write reaches the
+/// provider transport.
+pub(super) enum FlushedCommand {
+    Acknowledge {
+        /// Declared before `hold_written` so dropping an unflushed command
+        /// disconnects `reply` before releasing the courier caller's `written`
+        /// signal, preserving the ordering expected by `begin_courier_prompt`.
+        reply: super::CommandReply,
+        /// Boxed so `FlushedCommand` stays compact for ordinary writes.
+        review_note: Option<Box<super::Item>>,
+        hold_written: Option<crossbeam_channel::Sender<()>>,
+    },
+    /// Notifies a deferred courier steer caller once its write has flushed.
+    NotifyWritten(crossbeam_channel::Sender<()>),
+}
+
+/// One serialized frame waiting for the provider's stdin or WebSocket.
 pub(super) struct QueuedWrite {
     pub(super) bytes: Vec<u8>,
     /// See [`super::super::protocol::Adapter::expendable_write`].
     pub(super) expendable: bool,
     pub(super) queued_turn: Option<QueuedPromptWrite>,
+    pub(super) on_flush: Vec<FlushedCommand>,
 }
 
 pub(super) struct QueuedPromptWrite {

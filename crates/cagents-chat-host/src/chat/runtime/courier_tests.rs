@@ -29,6 +29,7 @@ struct GatedAdapter {
     fail_after_input: bool,
     compact_supported: bool,
     compaction_pending: bool,
+    stop_unconfirmed: bool,
     /// Whether the running turn takes a courier's steer as it is sent.
     steerable: bool,
     /// Whether the provider refuses a steer the actor sends it, as one
@@ -144,6 +145,11 @@ impl Adapter for GatedAdapter {
                         ..Step::default()
                     });
                 }
+                // A stop the provider has yet to answer, and its answer.
+                "stopping" | "stopped" => {
+                    self.stop_unconfirmed = model == "stopping";
+                    Vec::new()
+                }
                 "waiting" => vec![Event::Waiting(true)],
                 "courier-awaited" => {
                     self.awaiting_courier = true;
@@ -256,8 +262,16 @@ impl Adapter for GatedAdapter {
         self.compaction_pending
     }
 
+    fn stop_unconfirmed(&self) -> bool {
+        self.stop_unconfirmed
+    }
+
     fn courier_steers(&self) -> bool {
         self.steerable && !self.steer_pending
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.steerable
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
@@ -510,6 +524,7 @@ impl RequestRaceFixture {
             fail_after_input,
             compact_supported,
             compaction_pending: false,
+            stop_unconfirmed: false,
             steerable: false,
             refuses_steer: false,
             defers_steer: None,
@@ -607,7 +622,7 @@ impl RequestRaceFixture {
     fn resolve_request(&self, action: &str) {
         self.handle
             .command(Command::Answer {
-                request_id: REQUEST.into(),
+                request_id: self.handle.requests()[0].id.clone(),
                 action: action.into(),
                 answers: Vec::new(),
             })
@@ -757,7 +772,7 @@ fn courier_prompt_rechecks_request_published_after_idle_observation() {
     assert_eq!(fixture.prompt_count(), 0);
     assert!(fixture.prompt_texts().is_empty());
     assert_eq!(fixture.provider_write_count(), 0);
-    assert_eq!(fixture.handle.requests()[0].id, REQUEST);
+    assert_eq!(fixture.handle.requests().len(), 1);
     fixture.close();
 }
 
@@ -773,6 +788,7 @@ fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() 
             "courier delivery".into(),
             CourierEntry::Prompt,
             None,
+            Vec::new(),
             std::time::Duration::from_millis(50),
         )
         .unwrap();
@@ -820,6 +836,62 @@ fn compaction_rechecks_actor_admission_and_blocks_courier_until_acknowledged() {
     fixture.finish_compaction();
     assert!(fixture.handle.takes_courier());
     assert_eq!(fixture.prompt_available_count(), announced + 1);
+    fixture.close();
+}
+
+/// The provider can have begun a turn that the stop still ends, along with
+/// what joined it.
+#[test]
+fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("stopping");
+    assert!(!fixture.handle.is_idle());
+    assert!(!fixture.handle.takes_courier());
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("mail during the stop".into(), CourierEntry::Prompt),
+    );
+    let run = fixture.handle.command_for_run(
+        crate::model::RunId::new(),
+        Command::Prompt {
+            text: "run during the stop".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        },
+    );
+    assert!(run.unwrap_err().run_busy());
+    assert_eq!(fixture.prompt_count(), 0);
+    // Nor does an account switch or an update close it yet.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = fixture.handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        fixture.handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("stopped");
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    assert!(fixture.handle.takes_courier());
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+
+    fixture.set_state("busy");
+    fixture.set_state("steerable");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture.set_state("stopping");
+    assert_eq!(fixture.handle.courier_entry(), None);
+    // A turn that never ends can still be updated past, like any other.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Busy
+    );
     fixture.close();
 }
 
@@ -871,7 +943,7 @@ fn ordinary_human_prompt_keeps_adapter_admission_while_request_is_pending() {
         .unwrap();
     fixture.wait_for_provider_writes(1);
     assert_eq!(fixture.prompt_texts(), ["human follow-up"]);
-    assert_eq!(fixture.handle.requests()[0].id, REQUEST);
+    assert_eq!(fixture.handle.requests().len(), 1);
     fixture.close();
 }
 
@@ -1099,22 +1171,29 @@ fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_e
 }
 
 #[test]
-fn courier_steers_no_turn_that_answers_a_correlated_run() {
+fn courier_steers_a_turn_that_answers_a_correlated_run() {
     let mut fixture = RequestRaceFixture::new();
     fixture.set_state("busy");
-    fixture.set_state("steerable");
-    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    // The run starts with no way in, as before its provider confirms it.
     fixture.set_state("correlated");
-    // Only the actor knows of the run, so the courier is refused there.
-    refused(
-        fixture
-            .handle
-            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
-    );
-    // Nor is the courier woken to try again: the turn is not steerable.
+    assert!(!fixture.handle.takes_courier_steers());
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("steerable");
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert!(fixture.handle.takes_courier_steers());
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture
+        .handle
+        .try_courier_prompt("into the run".into(), CourierEntry::Steer)
+        .unwrap();
+    fixture.wait_for_provider_writes(1);
+    assert_eq!(fixture.steered_texts(), ["into the run"]);
+    assert!(fixture.prompt_texts().is_empty());
+    // A question the run waits on goes first. The conversation still says
+    // its turns take messages, so one waits for the answer and not the end.
+    fixture.set_state("waiting");
     assert_eq!(fixture.handle.courier_entry(), None);
-    assert!(fixture.steered_texts().is_empty());
-    assert_eq!(fixture.provider_write_count(), 0);
+    assert!(fixture.handle.takes_courier_steers());
     fixture.close();
 }
 
@@ -1199,6 +1278,7 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();
@@ -1242,6 +1322,7 @@ fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();

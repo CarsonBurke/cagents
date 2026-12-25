@@ -768,19 +768,17 @@ fn capture_viewport_rows<const RETAIN: bool>(
         }
         let mut cells = Vec::with_capacity(snapshot.columns as usize);
         let mut hyperlinks: Vec<HyperlinkSpan> = Vec::new();
-        let mut wrapped = false;
-        let mut has_hyperlink = false;
         let mut text_bytes = 0usize;
+        // Finding a row walks the history from its start, so it is found once.
+        let last = terminal.grid_ref(Point::Screen(PointCoordinate {
+            x: snapshot.columns.saturating_sub(1),
+            y: row as u32,
+        }))?;
+        let flags = last.row()?;
+        let wrapped = flags.is_wrapped()?;
+        let has_hyperlink = flags.has_hyperlink()?;
         for column in 0..snapshot.columns {
-            let reference = terminal.grid_ref(Point::Screen(PointCoordinate {
-                x: column,
-                y: row as u32,
-            }))?;
-            if column == 0 {
-                let row = reference.row()?;
-                wrapped = row.is_wrapped()?;
-                has_hyperlink = row.has_hyperlink()?;
-            }
+            let reference = last.at_column(column)?;
             let style = reference.style()?;
             let mut fg = color(style.fg_color, foreground);
             let mut bg = color(style.bg_color, background);

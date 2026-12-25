@@ -4,6 +4,7 @@
 //! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
 //! `Update::Schedule`, `Update::BackgroundCommands`, `Update::Latest`,
 //! `Update::SideAnswer`, `Update::RecordChanged`, `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`, `Update::QueueEnded`,
+//! `Update::LeftToDo`, `Update::ForkMade`,
 //! `Update::ConversationNameChanged`, `Update::Attention`,
 //! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,
 //! `ChatCommand`, `ChatDeliver`, `ChatVisibility`, `ChatAcknowledge`,
@@ -55,6 +56,13 @@ pub(in crate::host) struct ChatStream {
     /// The terminal such a chat still waits for: one that started, but
     /// couldn't be shown in the chat's place.
     pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
+    /// Whether this daemon knows which permission mode the person last chose:
+    /// it opened the process, or has read the mode since. An earlier daemon
+    /// can have opened it and kept nothing of that.
+    pub(in crate::host) mode_known: bool,
+    /// Whether its process began the conversation, in a permission mode that
+    /// is still to be noted.
+    pub(in crate::host) starts_unnoted: bool,
 }
 
 impl ChatStream {
@@ -75,6 +83,8 @@ impl ChatStream {
             observations,
             returning_terminal: false,
             returning_to: None,
+            mode_known: false,
+            starts_unnoted: false,
         }
     }
 
@@ -1052,6 +1062,13 @@ impl SharedChatPresentation {
             return;
         }
         publish(&self.proof, queues.iter().map(Arc::as_ref), || message);
+    }
+
+    /// Has every window that shows `chat_id` read it again.
+    pub(super) fn announce_changed(&self, chat_id: TerminalId) {
+        if let Some(stream) = self.stream(chat_id) {
+            self.broadcast_stream(&stream.lock(), true, ServerMessage::ChatChanged { chat_id });
+        }
     }
 
     pub(in crate::host) fn is_live_chat(&self, chat_id: TerminalId) -> bool {

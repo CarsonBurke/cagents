@@ -71,7 +71,7 @@ fn runtime_with(children: Vec<chat::Subagent>) -> (Runtime, Arc<ClientHandle>) {
 fn mounted_buttons(runtime: &Runtime, width: f32) -> Vec<(Option<String>, String)> {
     use cosmic::iced::advanced::{Layout, layout, widget::Tree};
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.agents_view();
+    let mut element = runtime.agents_view(&|_| false);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -911,18 +911,18 @@ fn the_section_sorts_once_for_each_publication_not_each_frame() {
     let (mut runtime, _handle) = runtime_with(children);
     let builds = |runtime: &Runtime| runtime.agents_memo.borrow().builds;
     for _ in 0..3 {
-        drop(runtime.agents_view());
+        drop(runtime.agents_view(&|_| false));
         drop(runtime.agents_count());
     }
     assert_eq!(builds(&runtime), 1);
     // Held by the pointer, it still reads nothing new.
     runtime.agents_hold = Some(runtime.agents_now());
-    drop(runtime.agents_view());
+    drop(runtime.agents_view(&|_| false));
     assert_eq!(builds(&runtime), 1);
     // A new publication is read once.
     Arc::make_mut(&mut runtime.snapshot).subagents[1].status = Running;
     runtime.follow_agents_hold();
-    drop(runtime.agents_view());
+    drop(runtime.agents_view(&|_| false));
     drop(runtime.agents_count());
     assert_eq!(builds(&runtime), 2);
     runtime.agents_hold = None;
@@ -1105,8 +1105,119 @@ fn started_agents_join_the_groups_and_open_their_own_panes() {
     assert_eq!(name, "Done · Finished · closed");
 }
 
+/// The row of a closed agent whose chat this window closed can be pressed,
+/// says that it opens, and reopens the chat. One this window kept nothing of
+/// stays a disabled row that says only what the agent did.
+#[test]
+fn a_closed_agents_row_reopens_the_chat_this_window_closed() {
+    use super::super::test_support::{centre, click};
+    use crate::agent_execution::State;
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let kept = started("Kept", State::Succeeded, true, 500, Some(900));
+    let gone = started("Gone", State::Succeeded, true, 400, Some(800));
+    let agent = kept.agent;
+    let provider = crate::agent::Provider::Claude;
+    let mut session = chat::fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        root,
+        &crate::account::Account::system(provider),
+    )
+    .unwrap();
+    let conversation = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".to_owned());
+    session.launch.session_id = conversation.clone();
+    session.proof = Some(crate::model::HostSessionProof {
+        host_session_id: "closed-owner".into(),
+        boot_id: "closed-boot".into(),
+        host_incarnation: "closed-incarnation".into(),
+    });
+    Arc::make_mut(&mut app.durable).cards.push(CardState {
+        id: CardId::from_uuid(agent.as_uuid()),
+        kind: CardKind::Chat(session),
+        existence: crate::app::project_ui::removed_existence("closed by user"),
+        ..crate::app::tests::terminal_card_state()
+    });
+    with_started(app.chat_runtime_mut(target).unwrap(), vec![kept, gone]);
+
+    let mut messages = Vec::new();
+    {
+        let renderer = crate::app::tests::headless_renderer();
+        let runtime = app.chat_runtime(target).unwrap();
+        let mut element = runtime.agents_view(&|agent| app.closed_agent_reopens(agent));
+        let mut tree = Tree::new(element.as_widget());
+        let size = iced::Size::new(320.0, 400.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let rows: Vec<_> = a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+            .map(|node| {
+                (
+                    node.label().unwrap_or_default().to_owned(),
+                    node.is_disabled(),
+                    centre(node.bounds().unwrap()),
+                )
+            })
+            .collect();
+        let told: Vec<_> = rows
+            .iter()
+            .map(|(name, disabled, _)| (name.as_str(), *disabled))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("Kept · Finished · closed, opens its pane", false),
+                ("Gone · Finished · closed", true),
+            ]
+        );
+        for (_, _, at) in rows {
+            click(
+                &mut element,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                iced::mouse::Cursor::Available(at),
+                &iced::Rectangle::with_size(size),
+                &mut messages,
+            );
+        }
+    }
+    let pressed: Vec<_> = messages
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action @ Action::OpenStartedAgent(..)) => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(pressed[..], [Action::OpenStartedAgent(at, id)] if at == target && id == agent),
+        "{pressed:?}"
+    );
+    for action in pressed {
+        drop(app.handle_chat_ui(action));
+    }
+    let reopened = app.durable.cards.iter().filter(|card| {
+        card.existence.is_open()
+            && matches!(&card.kind, CardKind::Chat(session)
+                if session.launch.session_id == conversation)
+    });
+    assert_eq!(reopened.count(), 1);
+}
+
 /// Pressing an open agent's row goes to its pane, and says so when this
-/// device does not have it open.
+/// computer does not have it open.
 #[test]
 fn opening_a_started_agent_goes_to_its_pane() {
     let (mut app, target, _handle) = mounted_chat(&[]);
@@ -1116,7 +1227,7 @@ fn opening_a_started_agent_goes_to_its_pane() {
     )));
     let notice = app.status.take().expect("a notice");
     assert!(
-        format!("{notice:?}").contains("not open on this device"),
+        format!("{notice:?}").contains("not open on this computer"),
         "{notice:?}"
     );
 
@@ -1177,7 +1288,7 @@ fn a_new_listing_of_started_agents_is_read_once() {
         vec![started("Builder", State::Failed, false, 3_000, Some(4_000))],
     );
     drop(runtime.agents_count());
-    drop(runtime.agents_view());
+    drop(runtime.agents_view(&|_| false));
     assert_eq!(builds(&runtime), before + 1);
     assert_eq!(
         runtime.agents_count(),

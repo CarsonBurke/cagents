@@ -717,15 +717,27 @@ fn press_text(
     item: &chat::Item,
     text: &str,
 ) -> Vec<Message> {
-    let Clicked { labels, .. } = click_prompt(renderer, runtime, item);
-    let point = labels
-        .iter()
-        .find(|(label, _)| label == text)
-        .unwrap_or_else(|| panic!("no {text:?} among {labels:?}"))
-        .1
-        .center();
     let item = runtime.active_item(&item.id).unwrap();
-    let mut element = runtime.prompt_view(item);
+    press_in(renderer, runtime.prompt_view(item), text)
+}
+
+/// Press the control drawn with `text` in `element`.
+fn press_in(
+    renderer: &cosmic::Renderer,
+    mut element: Element<'_, Message>,
+    text: &str,
+) -> Vec<Message> {
+    /// Each text drawn, and where.
+    #[derive(Default)]
+    struct Labels(Vec<(String, Rectangle)>);
+    impl Operation for Labels {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_owned(), bounds));
+        }
+    }
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(600.0, 600.0));
     let node = element.as_widget_mut().layout(
@@ -733,6 +745,13 @@ fn press_text(
         renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
+    let Labels(labels) = operated(&mut element, &mut tree, &node, renderer, Labels::default());
+    let point = labels
+        .iter()
+        .find(|(label, _)| label == text)
+        .unwrap_or_else(|| panic!("no {text:?} among {labels:?}"))
+        .1
+        .center();
     let mut messages = Vec::new();
     for event in [
         mouse::Event::CursorMoved { position: point },
@@ -814,22 +833,26 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     drop(app.handle_chat_ui(open));
     assert!(app.external_opens.stored_image_opens.contains_key(&digest));
 
-    // The copy turned out to be gone: the preview stops offering it and
-    // says why.
-    let images::Viewed::Unreadable(missing) = images::missing_for_test(&reference) else {
-        unreachable!()
-    };
-    drop(app.stored_image_kept(
-        "Image 29".into(),
-        reference,
-        Err(images::StoredCopyFailure::Unreadable(missing)),
-    ));
-    let CardRuntime::Chat(runtime) = &app.cards[&target.card] else {
-        unreachable!()
-    };
-    let cached = &runtime.cache[&item.id];
-    assert!(cached.image_unreadable);
-    assert!(!images::openable(&item, cached));
+    // The copy turned out to be gone, or the device didn't send it: the
+    // preview stops offering it, and offers to read it again only where that
+    // may help.
+    for (unreadable, passing) in [
+        (images::Unreadable::missing("Image 29"), false),
+        (images::Unreadable::unsent("Image 29"), true),
+    ] {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
+        cached.image_unreadable = false;
+        drop(app.stored_image_kept(
+            "Image 29".into(),
+            reference.clone(),
+            Err(images::StoredCopyFailure::Unreadable(unreadable)),
+        ));
+        let cached = &app.chat_runtime(target).unwrap().cache[&item.id];
+        assert!(cached.image_unreadable);
+        assert_eq!(cached.image_passing, passing);
+        assert!(!images::openable(&item, cached));
+    }
 }
 
 /// A preview whose stored copy couldn't be read says so and offers no other
@@ -869,6 +892,65 @@ fn a_preview_whose_stored_copy_was_unreadable_offers_no_other_app_until_read_aga
     assert!(!images::openable(&item, cached));
     images::request(&mut runtime, &item.id);
     assert!(!runtime.cache[&item.id].image_unreadable);
+}
+
+/// A picture the device didn't send offers to read it again, alone and as a
+/// tile beside another; one whose stored copy is gone doesn't.
+#[test]
+fn a_picture_the_device_did_not_send_can_be_tried_again() {
+    let renderer = crate::app::tests::headless_renderer();
+    let alone = [image("unsent-image", 47)];
+    let beside = [image("unsent-image", 47), image("unsent-beside", 48)];
+    for (pictures, passing) in [(&alone[..], true), (&beside[..], true), (&alone[..], false)] {
+        let (mut runtime, _handle) = frame_cost::live_runtime(pictures);
+        runtime.visible.store(true, Ordering::Relaxed);
+        images::sync(&mut runtime);
+        for item in pictures {
+            let cached = &runtime.cache[&item.id];
+            let source = cached
+                .image_source
+                .clone()
+                .expect("a recent picture is read");
+            let attempt = cached.image_attempt;
+            let unreadable = if passing {
+                images::Unreadable::unsent("Image 47")
+            } else {
+                images::Unreadable::missing("Image 47")
+            };
+            images::complete(
+                &mut runtime,
+                &source,
+                attempt,
+                images::Viewed::Unreadable(unreadable),
+            );
+        }
+        let item = &pictures[0];
+        if !passing {
+            let Clicked { texts, .. } = click_prompt(&renderer, &runtime, item);
+            assert!(!texts.iter().any(|text| text == "Try again"));
+            continue;
+        }
+        let messages = if let [_, _] = pictures {
+            let shown: Vec<&chat::Item> = pictures
+                .iter()
+                .map(|item| &**runtime.active_item(&item.id).unwrap())
+                .collect();
+            press_in(&renderer, runtime.gallery_view(&shown, true), "Try again")
+        } else {
+            press_text(&renderer, &runtime, item, "Try again")
+        };
+        let [Message::ChatUi(again @ Action::LoadImage(..))] = messages.as_slice() else {
+            panic!("{messages:?}");
+        };
+        let target = runtime.target;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        drop(app.handle_chat_ui(again.clone()));
+        let cached = &app.chat_runtime(target).unwrap().cache[&item.id];
+        assert!(cached.image_source.is_some(), "read again");
+        assert!(!cached.image_unavailable);
+    }
 }
 
 /// A transcript image in a pane on another computer than the window's
@@ -950,7 +1032,11 @@ fn a_pane_held_by_another_device_s_layout_reads_no_image_here() {
     assert_eq!(answers.len(), 2, "the image and the thumbnail");
     for answer in answers {
         match answer {
-            Message::ChatUi(Action::ThumbnailLoaded(_, _, images::Loaded::Failed(reason))) => {
+            Message::ChatUi(Action::ThumbnailLoaded(
+                _,
+                _,
+                images::Viewed::Loaded(images::Loaded::Failed(reason)),
+            )) => {
                 assert_eq!(reason, crate::app::chat_ui::images_elsewhere("garret"));
             }
             Message::ChatUi(

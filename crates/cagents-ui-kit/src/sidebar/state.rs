@@ -309,6 +309,29 @@ impl SidebarState {
         }
     }
 
+    /// Hashes everything [`Self::saved_view`] is made of.
+    pub fn hash_saved_view(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let nav = &*self.nav;
+        nav.query.hash(state);
+        nav.controls_expanded.hash(state);
+        nav.collapsed_projects.hash(state);
+        nav.expanded_worktree_groups.hash(state);
+        nav.selection.hash(state);
+        self.expanded_directories.hash(state);
+        self.collapsed_change_directories.hash(state);
+        nav.in_progress_open.hash(state);
+        nav.filter.hash(state);
+        self.toggled_sections.hash(state);
+        self.panel_open.hash(state);
+        self.files_query.hash(state);
+        self.files_filter_open.hash(state);
+        self.change_list_mode.hash(state);
+        self.change_list_mode_chosen.hash(state);
+        self.changes_tab.hash(state);
+        self.changes_tab_chosen.hash(state);
+    }
+
     /// How changed files are arranged: the user's choice, or flat until they
     /// make one. A flat list reads each file as its name with its folder
     /// beside it, which a short list of changes needs more than a tree.
@@ -556,7 +579,9 @@ impl SidebarState {
             || self.update_concerns.contains_key(&card)
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
+            || self.page_dialogs.contains(&card)
             || self.usage_waits.contains(&card)
+            || self.stopping.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -564,7 +589,9 @@ impl SidebarState {
                 state.update_concerns.remove(&card);
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
+                state.page_dialogs.remove(&card);
                 state.usage_waits.remove(&card);
+                state.stopping.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -758,6 +785,7 @@ impl SidebarState {
             limited: entry.is_some_and(|entry| entry.limited)
                 || self.usage_waits.contains(&card)
                     && activity != Some(crate::agent::ActivityState::Working),
+            stopping: self.stopping.contains(&card),
             ..Evidence::default()
         }
     }
@@ -768,6 +796,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .page_asking(self.page_dialogs.contains(&card))
     }
 
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
@@ -848,6 +877,27 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// Replaces the browser panes out of view whose page waits for the user to
+    /// answer it. Returns whether any card's attention changed.
+    pub fn set_page_dialogs(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .page_dialogs
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.page_dialogs.insert(card);
+                } else {
+                    state.page_dialogs.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
+    }
+
     /// The requests of `project` that wait for the user's approval with no
     /// open pane to show them.
     pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
@@ -886,6 +936,24 @@ impl SidebarState {
             });
         }
         !changed.is_empty()
+    }
+
+    /// Replaces the cards whose agent was asked to stop the turn it works on.
+    pub fn set_stopping(&mut self, cards: BTreeSet<CardId>) {
+        let changed: Vec<_> = self
+            .stopping
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.stopping.insert(card);
+                } else {
+                    state.stopping.remove(&card);
+                }
+            });
+        }
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -1881,10 +1949,13 @@ impl SidebarState {
     pub(super) fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
         match self.active_worktree.as_ref() {
             Some(active) => active.canonical_path == key.canonical_path,
-            None => !self
-                .secondary_worktrees
-                .iter()
-                .any(|secondary| secondary.canonical_path == key.canonical_path),
+            None => {
+                !self.parked_commit_drafts.contains_key(&key.canonical_path)
+                    && !self
+                        .secondary_worktrees
+                        .iter()
+                        .any(|secondary| secondary.canonical_path == key.canonical_path)
+            }
         }
     }
 
@@ -2360,13 +2431,18 @@ impl SidebarState {
         true
     }
 
-    /// Which Git view the panel is showing.
+    /// The Git view chosen for the panel, or picked for it.
     ///
-    /// Public because opening `History` is the only request that view makes:
-    /// the application asks for the first page when this becomes
-    /// [`ChangesTab::History`], and nothing else in the panel asks for one.
+    /// Public because showing `History` is the only request that view makes:
+    /// see [`Self::shows_history`].
     pub fn changes_tab(&self) -> ChangesTab {
         self.changes_tab
+    }
+
+    /// Whether the panel shows `source` as History, chosen or in place of a
+    /// Branch view it isn't offered.
+    pub fn shows_history(&self, source: &SourceControlModel) -> bool {
+        PanelView::Git(self.changes_tab).shown(source) == PanelView::Git(ChangesTab::History)
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its
@@ -2782,7 +2858,7 @@ impl SidebarState {
             SidebarAction::ToggleGitOutput { .. } => {
                 self.git_output_shown = !self.git_output_shown;
             }
-            SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
+            SidebarAction::CancelPublish { .. } | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::TogglePullChoice { key } => {
                 self.pull_choice = match self.pull_choice.take() {
                     Some(shown) if shown == *key => None,
@@ -2795,6 +2871,7 @@ impl SidebarState {
             | SidebarAction::Fetch { .. }
             | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
+            | SidebarAction::CopyCommand { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)

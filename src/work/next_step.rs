@@ -13,8 +13,9 @@ use crate::agent_execution::directory::UsageLimit;
 /// How long what GitHub said of a pull request's checks stands. While someone
 /// looks at the work, the daemon reads the checks of their own pull requests
 /// again every five minutes, at its next poll, and may take two more to say that
-/// nothing else changed. An older read of them failed or was never repeated. It
-/// asks after someone else's more rarely, and those are unread in between.
+/// nothing else changed. It reads those of someone else's again before they are
+/// this old where [`turns_on_checks`]. An older read failed or was never
+/// repeated.
 pub const FRESH_FOR_MS: u64 = 8 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
@@ -130,6 +131,12 @@ pub fn next_step(
                 checked: pull_request.checks.and_then(Checks::outcome).is_some(),
             })),
     )
+}
+
+/// Whether the next step for `pull_request`, once no agent is on it, depends
+/// on having read its checks lately: nothing else already stands against it.
+pub fn turns_on_checks(pull_request: &PullRequest) -> bool {
+    pull_request.ready() && against(pull_request, None).is_none()
 }
 
 /// What GitHub last said stands against an open `pull_request` that no agent

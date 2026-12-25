@@ -7,7 +7,8 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
-const BASE: &str = "https://api.anthropic.com";
+/// Where Claude's requests go unless told otherwise.
+pub(in crate::account) const BASE: &str = "https://api.anthropic.com";
 /// Bounds a runaway file only. Both files hold state that Claude Code grows
 /// without limit, beside the one entry read here, and parsing keeps only that
 /// entry in memory.
@@ -27,6 +28,60 @@ struct StoredLogin {
 struct StoredAccount {
     #[serde(rename = "oauthAccount", default)]
     account: Value,
+}
+
+/// What a home's files say of its sign-in, without the sign-in itself. Not
+/// `Debug`: the answers hold the ends of keys.
+pub(super) struct SignIn {
+    /// Whether a login is stored, expired or not: an expired plan is signed
+    /// out, and never a reason to go on with a key. So is one that can't be
+    /// read, as a key isn't known to be all there is.
+    pub(super) stored: bool,
+    /// What the reader answered when Claude asked whether to use a key, or
+    /// `None` where that can't be read.
+    pub(super) key_answers: Option<Value>,
+}
+
+/// Reads the sign-in stored in `home`, whose global configuration is at
+/// `config`.
+pub(super) fn sign_in(home: &Path, config: &Path) -> SignIn {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(rename = "oauthAccount", default)]
+        owner: Value,
+        #[serde(rename = "customApiKeyResponses", default)]
+        key_answers: Value,
+    }
+
+    let token = match read_json_within(&home.join(".credentials.json"), FILE_LIMIT) {
+        Ok(StoredLogin { oauth }) => ["accessToken", "refreshToken"].iter().any(|token| {
+            oauth[*token]
+                .as_str()
+                .is_some_and(|token| !token.trim().is_empty())
+        }),
+        Err(error) => error != FileError::Missing,
+    };
+    let (owner, key_answers) = match read_json_within::<Config>(config, FILE_LIMIT) {
+        Ok(Config { owner, key_answers }) => (
+            owner.as_object().is_some_and(|owner| !owner.is_empty()),
+            Some(key_answers),
+        ),
+        Err(FileError::Missing) => (false, Some(Value::Null)),
+        // macOS keeps the login in the keychain, so this was the only file
+        // to tell of it.
+        Err(_) => (cfg!(target_os = "macos"), None),
+    };
+    SignIn {
+        stored: token || owner,
+        key_answers,
+    }
+}
+
+/// Leaves a made-up, expired login in `home`, for tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn store_fake_sign_in(home: &Path) {
+    let login = json!({"claudeAiOauth": {"accessToken": "fake-token", "expiresAt": 1}});
+    std::fs::write(home.join(".credentials.json"), login.to_string()).unwrap();
 }
 
 /// Why a request to Claude has no usable answer. It is shown and logged, so
@@ -108,27 +163,69 @@ pub(super) struct Inventory {
 #[derive(Debug)]
 pub(super) struct Unread {
     pub(super) reason: String,
-    pub(super) kinds: UnreadKinds,
+    pub(super) resets: UnreadResets,
 }
 
-/// The kinds of reset an earlier check is still the best evidence of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct UnreadKinds {
+/// The resets an earlier check is still the best evidence of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnreadResets {
+    /// Whether any the answer leaves out may still exist, by kind.
     pub(super) granted: bool,
     pub(super) session: bool,
+    /// Those the answer lists without deciding whether they can be used.
+    pub(super) undecided: Vec<String>,
 }
 
-impl UnreadKinds {
+impl UnreadResets {
     pub(super) const ALL: Self = Self {
         granted: true,
         session: true,
+        undecided: Vec::new(),
     };
 
-    pub(super) fn contains(self, kind: super::super::ResetKind) -> bool {
+    pub(super) fn contains(&self, kind: super::super::ResetKind) -> bool {
         match kind {
             super::super::ResetKind::Granted => self.granted,
             super::super::ResetKind::WeeklySession => self.session,
         }
+    }
+
+    /// Keeps in `snapshot` what `previous` read of these resets.
+    ///
+    /// A reset it could use stays usable, dated by that reading: a check that
+    /// fails says nothing of the reset. Any other is unknown until a check
+    /// reads it.
+    pub(super) fn keep(
+        &self,
+        snapshot: &mut UsageSnapshot,
+        previous: super::super::cache::Entry,
+        now: u64,
+    ) {
+        let now_secs = (now / 1000) as i64;
+        for mut reset in previous.snapshot.resets {
+            // One used since that reading is dated by it, and one that this
+            // check only half read may be counted from before that.
+            let dated = reset.read_at.is_some();
+            reset.read_at = reset.last_read(previous.inventory_observed_at);
+            let stands = reset.read_at.is_some() && reset.is_available(now_secs);
+            if !stands {
+                reset.forget();
+            }
+            if let Some(listed) = snapshot.resets.iter_mut().find(|read| read.id == reset.id) {
+                let used = dated && reset.available_count < listed.available_count;
+                if self.undecided.contains(&reset.id)
+                    && (used || stands && listed.same_grant(&reset))
+                {
+                    *listed = reset;
+                }
+            } else if self.contains(reset.kind) {
+                snapshot.resets.push(reset);
+            }
+        }
+        // This check did read the limits, which may have reset since.
+        let windows = snapshot.windows.clone();
+        let observed_at = snapshot.observed_at;
+        super::super::claude::update_reset_holds(snapshot, &windows, observed_at, now);
     }
 }
 
@@ -192,9 +289,24 @@ fn partial_inventory(
         return Err(reason);
     }
     let mut resets = parse_resets(body, now);
+    let mut undecided = Vec::new();
     for reset in &mut resets {
         if at_limit && reset.kind == ResetKind::WeeklySession {
             continue;
+        }
+        let program = match reset.kind {
+            ResetKind::Granted => &body["cedar_ember"],
+            ResetKind::WeeklySession => &body["juniper_tide"],
+        };
+        // The other answer could still offer one this program doesn't, or
+        // offers only at a limit. An answer that offers the program and not
+        // the reset, or says when or why it can't be used, speaks for itself.
+        let open = match reset.restriction {
+            None => reset.usable || program["eligible"].as_bool() != Some(true),
+            Some(restriction) => restriction == ResetRestriction::RequiresLimit,
+        };
+        if open && !reset.scopes.is_empty() {
+            undecided.push(reset.id.clone());
         }
         reset.usable = false;
         reset.unused_limit_hold = None;
@@ -211,10 +323,11 @@ fn partial_inventory(
         resets,
         unread: Some(Unread {
             reason,
-            kinds: UnreadKinds {
+            resets: UnreadResets {
                 // A program that is not offered can leave its grants out.
                 granted: body["cedar_ember"]["eligible"].as_bool() != Some(true),
                 session: !at_limit,
+                undecided,
             },
         }),
     })
@@ -297,10 +410,10 @@ impl Client {
         }
         // API-key, cloud and externally injected logins have no subscription
         // grants belonging to this on-disk login. Never mix those identities.
-        if account.credential_overrides().is_empty()
-            && super::super::credential_overrides(Provider::Claude)
-                .iter()
-                .any(|name| std::env::var_os(name).is_some())
+        // One the account's commands go without leaves them this login.
+        if prepared_command(account, program, search_path)
+            .1
+            .keeps_credential()
         {
             return Err("Reset credits require the account's stored subscription login".into());
         }
@@ -1028,7 +1141,10 @@ mod offer_context_tests {
                 let mut request = Vec::new();
                 while !request.windows(4).any(|end| end == b"\r\n\r\n") {
                     let mut chunk = [0_u8; 1024];
-                    let count = stream.read(&mut chunk).unwrap();
+                    let count = match stream.read(&mut chunk) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        read => read.unwrap(),
+                    };
                     assert!(count > 0 && request.len() < 16 * 1024);
                     request.extend_from_slice(&chunk[..count]);
                 }
@@ -1425,6 +1541,87 @@ mod unread_tests {
         }
     }
 
+    /// What a failed or half-failed check leaves of an earlier reading.
+    #[test]
+    fn a_check_that_fails_keeps_a_usable_reset_with_the_age_of_its_reading() {
+        use super::super::super::{UsageReset, UsageStatus, cache::Entry, claude::parse_resets};
+        const READ: u64 = (NOW - 300) * 1000;
+        const EARLIER: u64 = READ - 60_000;
+        let previous = || {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", READ);
+            snapshot.resets = parse_resets(&body(true, true), NOW);
+            snapshot
+        };
+        let kept = |unread: &UnreadResets,
+                    answered: Vec<UsageReset>,
+                    change: &dyn Fn(&mut UsageSnapshot)| {
+            let mut previous = previous();
+            change(&mut previous);
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", NOW * 1000);
+            snapshot.resets = answered;
+            let entry = Entry {
+                identity: None,
+                snapshot: previous,
+                inventory_observed_at: Some(READ),
+            };
+            unread.keep(&mut snapshot, entry, NOW * 1000);
+            snapshot
+                .resets
+                .into_iter()
+                .map(|reset| (reset.id, reset.available_count, reset.usable, reset.read_at))
+                .collect::<Vec<_>>()
+        };
+        let row = |id: &str, count, usable, read_at| (id.to_owned(), count, usable, read_at);
+        let (weekly, paused, session) =
+            ("cedar_ember/weekly", "cedar_ember/paused", "juniper_tide");
+        assert_eq!(
+            kept(&UnreadResets::ALL, vec![], &|_| ()),
+            [
+                row(weekly, 1, true, Some(READ)),
+                row(paused, 1, false, Some(READ)),
+                row(session, 1, true, Some(READ)),
+            ]
+        );
+        // An older reading keeps its own age, and one that has expired since
+        // then is no longer usable.
+        assert_eq!(
+            kept(&UnreadResets::ALL, vec![], &|snapshot| {
+                snapshot.resets[0].read_at = Some(EARLIER);
+                snapshot.resets[2].expires_at = Some(NOW as i64);
+            }),
+            [
+                row(weekly, 1, true, Some(EARLIER)),
+                row(paused, 1, false, Some(READ)),
+                row(session, 1, false, Some(READ)),
+            ]
+        );
+
+        // The one answer that came lists the grants but can't say that they
+        // are usable, and says itself that one is paused.
+        let half = settle_inventory(Err(RequestError::TimedOut), Ok(body(true, true)), NOW);
+        let half = half.unwrap();
+        let unread = half.unread.unwrap().resets;
+        let answered = kept(&unread, half.resets.clone(), &|_| ());
+        assert!(answered.contains(&row(weekly, 1, true, Some(READ))));
+        assert!(answered.contains(&row(paused, 1, false, None)));
+        // One used since the reading isn't listed again by such an answer.
+        let used = kept(&unread, half.resets, &|snapshot| {
+            snapshot.resets[0].available_count = 0;
+            snapshot.resets[0].read_at = Some(READ);
+        });
+        assert!(used.contains(&row(weekly, 0, false, Some(READ))));
+
+        // An answer that leaves a grant out of an offered program settles it.
+        let gone = UnreadResets {
+            granted: false,
+            ..UnreadResets::ALL
+        };
+        assert_eq!(
+            kept(&gone, vec![], &|_| ()),
+            [row(session, 1, true, Some(READ))]
+        );
+    }
+
     #[test]
     fn a_failed_check_names_its_step_and_cause() {
         let error =
@@ -1460,10 +1657,15 @@ mod unread_tests {
             .unwrap();
             let unread = inventory.unread.unwrap();
             assert_eq!(
-                unread.kinds,
-                UnreadKinds {
+                unread.resets,
+                UnreadResets {
                     granted: false,
-                    session: !at_limit
+                    session: !at_limit,
+                    undecided: if at_limit {
+                        vec!["cedar_ember/weekly".into()]
+                    } else {
+                        vec!["cedar_ember/weekly".into(), "juniper_tide".into()]
+                    },
                 }
             );
             assert!(
@@ -1506,7 +1708,56 @@ mod unread_tests {
         // A program that is not offered can leave grants out of its answer.
         let inventory =
             settle_inventory(Ok(body(false, false)), Err(RequestError::TimedOut), NOW).unwrap();
-        assert!(inventory.unread.unwrap().kinds.granted);
+        assert!(inventory.unread.unwrap().resets.granted);
+    }
+
+    /// The login's owner is on record where the login itself is in a
+    /// keychain.
+    #[test]
+    fn a_stored_sign_in_is_known_without_its_values() {
+        let read = |login: Option<&str>, config: Option<&str>| {
+            let directory = tempfile::tempdir().unwrap();
+            let [home, path] =
+                [".credentials.json", ".claude.json"].map(|file| directory.path().join(file));
+            if let Some(login) = login {
+                std::fs::write(&home, login).unwrap();
+            }
+            if let Some(config) = config {
+                std::fs::write(&path, config).unwrap();
+            }
+            sign_in(directory.path(), &path)
+        };
+        for (login, config) in [
+            (None, None),
+            (None, Some("{}")),
+            (Some(r#"{"mcpOAuth":{}}"#), Some(r#"{"oauthAccount":null}"#)),
+            (Some(r#"{"claudeAiOauth":{"accessToken":" "}}"#), None),
+        ] {
+            let sign_in = read(login, config);
+            assert!(!sign_in.stored, "{login:?} {config:?}");
+            assert_eq!(sign_in.key_answers, Some(Value::Null));
+        }
+        for (login, config) in [
+            (
+                Some(r#"{"claudeAiOauth":{"accessToken":"fake-token","expiresAt":1}}"#),
+                None,
+            ),
+            (
+                Some(r#"{"claudeAiOauth":{"refreshToken":"fake-token"}}"#),
+                None,
+            ),
+            (Some("not json"), None),
+            (None, Some(r#"{"oauthAccount":{"emailAddress":"fake"}}"#)),
+        ] {
+            let sign_in = read(login, config);
+            assert!(sign_in.stored, "{login:?} {config:?}");
+        }
+        let answers = read(
+            None,
+            Some(r#"{"customApiKeyResponses":{"approved":["tail"]}}"#),
+        );
+        assert_eq!(answers.key_answers, Some(json!({"approved": ["tail"]})));
+        assert_eq!(read(None, Some("not json")).key_answers, None);
     }
 
     #[test]

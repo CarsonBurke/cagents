@@ -357,7 +357,13 @@ impl Cagents {
                 None => Task::none(),
             },
             ImageCommand::OpenExternally => match resolved.external {
-                Some(external) => self.open_image_externally(external),
+                Some(external) => {
+                    let asker = match image {
+                        ImageRef::Viewer(host, _) => host.card(),
+                        ImageRef::Transcript(target, _) => Some(target.card),
+                    };
+                    self.open_image_externally(external, asker)
+                }
                 None => Task::none(),
             },
         }
@@ -568,7 +574,7 @@ mod tests {
         use iced::runtime::{Action, clipboard};
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
-        let task: Task<Message> = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
+        let task = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
         let effect = iced::futures::executor::block_on(
             iced::runtime::task::into_stream(task).unwrap().next(),
         );

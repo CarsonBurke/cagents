@@ -1,5 +1,6 @@
 //! Hit testing reads only the hovered token, never the terminal history or disk.
 use super::{RenderSnapshot, RowSnapshot};
+use cagents::document_link::{RANGE_DASHES, line_fragment, names_file, range_start};
 use std::{path::Path, sync::Arc};
 
 const MAX_TOKEN_CELLS: usize = 4096;
@@ -137,19 +138,23 @@ fn parse(text: &str, cwd: &Path, quoted: bool) -> Option<url::Url> {
     }
     let mut path = text;
     let mut position = None;
-    if let Some((prefix, suffix)) = path.rsplit_once(':')
-        && let Ok(last) = suffix.parse::<usize>()
+    if let Some((prefix, fragment)) = text.split_once('#')
+        && let Some((line, column)) = line_fragment(fragment)
+        && names_file(prefix)
     {
-        if last == 0 {
-            return None;
-        }
+        path = prefix;
+        position = Some(format!("L{line}:{column}"));
+    } else if let Some((prefix, suffix)) = text.rsplit_once(':')
+        && let Some(last) = range_start(suffix)
+    {
         let (prefix, line, column) = match prefix.rsplit_once(':') {
-            Some((prefix, line)) if line.parse::<usize>().is_ok() => {
-                (prefix, line.parse::<usize>().ok()?, last)
+            Some((prefix, line)) if line.parse::<u32>().is_ok() => {
+                (prefix, line.parse::<u32>().ok()?, last)
             }
             _ => (prefix, last, 1),
         };
-        if line == 0 {
+        // Verses, times, ports and versions have ranges too.
+        if line == 0 || (suffix.contains(RANGE_DASHES) && !names_file(prefix)) {
             return None;
         }
         path = prefix;
@@ -263,7 +268,9 @@ fn quoted_position_suffix(rows: &[Arc<RowSnapshot>], quote: Position) -> Vec<Pos
         let cell = &rows[next.0].cells[next.1];
         let value = cell.text.as_str();
         if cell.style.invisible
-            || !value.chars().all(|ch| ch.is_ascii_digit() || ch == ':')
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch == ':' || RANGE_DASHES.contains(&ch))
             || value.is_empty()
         {
             break;
@@ -275,15 +282,17 @@ fn quoted_position_suffix(rows: &[Arc<RowSnapshot>], quote: Position) -> Vec<Pos
         text.push_str(value);
         position = next;
     }
-    if !text.starts_with(':') {
-        return Vec::new();
+    // A dash with no number after it is the sentence's.
+    while text.ends_with(RANGE_DASHES) {
+        text.pop();
+        positions.pop();
+        position = positions.last().copied().unwrap_or(quote);
     }
-    let parts: Vec<_> = text[1..].split(':').collect();
-    if !(1..=2).contains(&parts.len())
-        || !parts
-            .iter()
-            .all(|part| part.parse::<usize>().is_ok_and(|number| number > 0))
-    {
+    let Some(place) = text.strip_prefix(':') else {
+        return Vec::new();
+    };
+    let (line, last) = place.split_once(':').unwrap_or(("1", place));
+    if !matches!(line.parse::<u32>(), Ok(1..)) || range_start(last).is_none() {
         return Vec::new();
     }
     if let Some(after) = next(rows, position)

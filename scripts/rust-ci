@@ -1,11 +1,12 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event push
+  scripts/rust-ci plan LANE --event workflow_run
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A push to main needs
-        every lane. A dispatch needs the lanes it names, and is refused unless
-        it runs on a branch at exactly SHA
+        print `true` when LANE has to run, else `false`. A commit of main needs
+        every lane, and one that `Rust compile` found not to compile there is
+        refused with its verdict. A dispatch needs the lanes it names, and is
+        refused unless it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
@@ -13,7 +14,9 @@
         command's version of the workflow. A lane that already ran at that head,
         or is going to, is named and not started again. Requests for the
         branch's older heads that have not started are cancelled if this one
-        has all their lanes.
+        has all their lanes. Branches take turns on 12 of the account's 20
+        machines, so that main finds one; a lane that has to wait for that is
+        named with the number of jobs before it.
         Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
@@ -60,11 +63,12 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 `check`, `lint` when only warnings failed the lane, or `shipped`
-                 when only the check of the executable as it ships did
+                 `check`, `lint` when only warnings failed the lane, `shipped`
+                 when only the check of the executable as it ships did, or
+                 `compile` when the lane was not tested as `Rust compile` failed it
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
-                 harness, or null when the log does not settle which it was
+                 harness, or null when that was stopped before its end
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
   skipped_tests  [{test, says}]: each test that passed without checking what it is
@@ -82,13 +86,16 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import resource
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -108,13 +115,17 @@ RUST_STEPS = {"Build and lint", "Test"}
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
-JOBS = {"ui": 3}
+JOBS = {"ui": 3, "host": 3}
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
 REPOSITORY = "CarsonBurke/cagents"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
+# Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
+# runs 20 jobs of the account at once and gives a free machine to any that waits, so
+# without them the lanes of main, up to eleven at once, would wait among all of those.
+PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
@@ -127,9 +138,13 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # The test program that takes the most of a lane's time. It runs beside the
 # lane's others, as together they leave cores idle.
 LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
-# How many of its tests run at once where that is more than there are cores,
-# since most of their time goes to waiting for processes.
-LONGEST_THREADS = {"cagents_host": 8}
+# What it runs with. More of the daemon's tests at once than there are cores,
+# since most of their time goes to waiting for processes. The UI's tests change
+# and draw the whole window, which the application does on its main thread, so
+# each gets that thread's stack in place of the 2 MiB of any other: one that
+# overflows ends the program, and the tests after it never run.
+LONGEST_SETTINGS = {"cagents_host": {"RUST_TEST_THREADS": "8"},
+                    "cagents_ui": {"RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)}}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -165,9 +180,34 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
+def uncompiled(lane, run):
+    """The verdict on LANE where main's `Rust compile` RUN found that it does not compile, else None.
+    The tests run beside warnings, so those are no reason, and a lane it left no answer for is built to see."""
+    if run["conclusion"] != "failure":
+        return None
+    github = warm_target.GitHub(REPOSITORY)
+    try:
+        [kept] = github.read(f"actions/runs/{run['id']}/artifacts?name=rust-compile-{lane}-{run['run_attempt']}")["artifacts"]
+        with tempfile.TemporaryDirectory() as scratch:
+            github.download(kept, packed := Path(scratch, "kept.zip"))
+            with zipfile.ZipFile(packed) as files:
+                found = json.loads(files.read("verdict.json"))
+        if (found["result"], found["step"]) != ("failed", "check"):
+            return None
+        return found | {"result": "none", "step": "compile", "diagnostics": []}
+    except (warm_target.Cold, zipfile.BadZipFile, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+        print(f"rust-ci: building the lane to see whether it compiles: {error}", file=sys.stderr)
+        return None
+
+
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "push":
+    if event == "workflow_run":
+        run = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        if found := uncompiled(lane, run):
+            # The job's log then ends with its verdict, as any other's does.
+            print(json.dumps(found), file=sys.stderr)
+            raise Refused(f"the {lane} lane does not compile at {run['head_sha']}, as {run['html_url']} says")
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -235,6 +275,8 @@ class Requests:
         One that was refused, or found nothing to do, has not run."""
         found = {}
         for run in self.runs(head_sha=sha):
+            if run["event"] == "workflow_run":
+                continue  # Listed at main's newest commit, whichever it tests.
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
                 ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
@@ -255,10 +297,23 @@ class Requests:
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
         taken up, where LANES has all they ask for."""
-        return [run for run in self.runs(event="workflow_dispatch", status="queued", branch=branch)
-                if run["head_branch"] == branch and run["head_sha"] != sha
+        return [run for run in self.runs(event="workflow_dispatch", branch=branch)
+                if run["status"] in WAITING and run["head_branch"] == branch and run["head_sha"] != sha
                 and (jobs := self.jobs(run)) and set(jobs) <= set(lanes)
                 and all(job["status"] in WAITING for job in jobs.values())]
+
+    def places(self, leaving):
+        """How many jobs run or wait in each place, but for those of the runs LEAVING."""
+        ahead = dict.fromkeys(PLACES, 0)
+        for run in self.runs(event="workflow_dispatch"):
+            taken = re.findall(r'"(\w+)": "([\w-]+)"', run["display_title"])
+            if not taken or run["status"] == "completed" or any(run["id"] == old["id"] for old in leaving):
+                continue
+            jobs = {} if run["status"] in WAITING else self.jobs(run)
+            for lane, place in taken:
+                if place in ahead and (lane not in jobs or jobs[lane]["status"] != "completed"):
+                    ahead[place] += 1
+        return ahead
 
 
 def request(root, target, names):
@@ -293,10 +348,28 @@ def request(root, target, names):
     if not wanted:
         return
     chosen = ",".join(wanted)
-    shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        ahead = ask.places(older)
+    except Unread as error:
+        print(f"taking any place, as GitHub does not say which are free: {error}", file=sys.stderr)
+        ahead = dict.fromkeys(PLACES, 0)
+    # Among equals any, so that two requests made at once seldom take the same.
+    places = dict(zip(wanted, sorted(random.sample(PLACES, len(PLACES)), key=ahead.get)))
+    start = ("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        shown = ask.github(*start, "-f", f"places={json.dumps(places)}")
+    except Unread as error:
+        if "Unexpected inputs" not in str(error):
+            raise
+        print(f"{branch} has the workflow from before branches took turns; merge main into it", file=sys.stderr)
+        shown, places = ask.github(*start), {}
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
     print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
+    for lane, place in places.items():
+        if ahead[place]:
+            print(f"{lane} starts after {ahead[place]} other job{'s' if ahead[place] > 1 else ''}: "
+                  f"branches take turns on {len(PLACES)} machines, so that main finds one")
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:
@@ -397,8 +470,8 @@ def run_in_two(command, out, environment, longest):
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
-        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        settings = LONGEST_SETTINGS.get(longest, {}) if name == "longest" else {}
+        return {**environment, **settings, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
@@ -419,12 +492,12 @@ def worst(statuses):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
-# A harness ends with its failed tests' names, then its result.
-FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
-# Cargo ends with every harness that failed, in the order they ran.
+# A harness ends with its failed tests' names and its result, and Cargo then names it. A test
+# that runs a harness of its own prints such names too, but another result follows those.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED.*\n(?:(?!test result: ).*\n)*?"
+                      r"error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo ends with every harness that failed, also one that crashed.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
-# Cargo says this of a harness that ended other than by reporting failed tests.
-CRASHED = "process didn't exit successfully"
 # How Cargo ends when a compile or a test failed.
 CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
@@ -469,13 +542,7 @@ def failures(log):
     """The failed tests, each with its harness, and the failed harnesses."""
     listed = TARGETS.findall(log)
     targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
-    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
-    # Cargo and the harnesses write to different streams, so only their order
-    # pairs them; a harness that crashed, or one whose test printed another
-    # harness's result, leaves the pairing unknown.
-    paired = len(targets) == len(blocks) and CRASHED not in log
-    owners = targets if paired else [None] * len(blocks)
-    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+    return [{"target": target, "test": name.strip()} for names, target in FAILURES.findall(log) for name in names.splitlines()], targets
 
 
 def skips(log):
@@ -550,7 +617,7 @@ def verdict(sha, lane, out):
     test_log = "\n".join(test_logs)
     build, statuses = ended(out, "build"), [ended(out, part) for part in parts]
     result, step = judge(build, worst(statuses), build_log, test_log)
-    # Cargo's closing list pairs only with the results in its own log.
+    # Each log ends with a closing list of its own.
     tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
     judged = [judge(build, status, build_log, log) for status, log in zip(statuses, test_logs)]
     unanswered = [(part, status, log) for part, status, log, found in zip(parts, statuses, test_logs, judged)
@@ -650,7 +717,7 @@ def main(arguments=None):
         if options.command == "warm":
             print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane,
                                     warm_target.GitHub(REPOSITORY, *([warm_target.COMPILE_WORKFLOW] if options.compile else [])),
-                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+                                    renews=os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"))
             return 0
         if options.command == "keep":
             print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
@@ -675,7 +742,7 @@ def main(arguments=None):
                 if not os.access(helper, os.X_OK):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
-            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane, "--in-order"), "--", "--show-output"]
             if options.lane in LONGEST:
                 return run_in_two(command, out, environment, LONGEST[options.lane])
             return run(command, out / "test.log", environment)
@@ -690,7 +757,7 @@ def main(arguments=None):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
                 page.write(summary(found))
         # Nothing else tests main in these lanes, so a check lost here is lost.
-        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") == "push")
+        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch")
     except Refused as error:
         print(f"rust-ci: {error}", file=sys.stderr)
         return 2

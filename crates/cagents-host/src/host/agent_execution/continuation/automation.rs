@@ -5,27 +5,28 @@
 //! account is known to be out or signed out, and [held](HeldRun) in the
 //! registry where that stopped it. A held run goes on the way any other
 //! conversation does that a limit stopped. What it adds is here: that it waits
-//! for a sign-in and for capacity too, for as long as that takes and only
-//! while an agent slot is free for it, and that its firing says so.
+//! for a sign-in, for capacity and for the network too, for as long as that
+//! takes and only while an agent slot is free for it, and that its firing says
+//! so.
 
 use super::super::{publish_automation_pane, registry};
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
     account_selection::{self, AccountSelection, ReservationGuard, Work},
-    after, change, give_up, lineage_of, now,
+    after, change, give_up, lineage_of, network, now,
     waits::Followed,
     with_registry,
 };
 use crate::{
     account::{
-        Account, AccountId,
+        Account, AccountId, probe,
         routing::{CapacityScore, Selected},
     },
     agent::Provider,
     agent_execution::{Accepted, HostedSession},
     automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
-        Definition, LeftAccount, LeftBecause, RunAccount, When,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_SIGN_IN,
+        AWAITING_USAGE, AccountReason, Definition, LeftAccount, LeftBecause, RunAccount, When,
     },
     chat,
     commands::RoutingReason,
@@ -35,19 +36,29 @@ use crate::{
     update::in_flight::ResumePoint,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use uuid::Uuid;
 
-impl From<Cause> for LeftBecause {
-    fn from(cause: Cause) -> Self {
-        match cause {
-            Cause::Usage => Self::Usage,
-            Cause::SignIn => Self::SignIn,
-            Cause::Capacity => Self::Capacity,
-        }
+/// How long a run that lost its connection waits for this computer to have a
+/// network before its provider is asked without one.
+const OFFLINE_RETRY: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// Why a run left an account over `cause`. None does over a lost connection,
+/// which it would not have under another either: one that leaves meanwhile does
+/// because its account was removed.
+fn left_because(cause: Cause) -> Option<LeftBecause> {
+    match cause {
+        Cause::Usage => Some(LeftBecause::Usage),
+        Cause::SignIn => Some(LeftBecause::SignIn),
+        Cause::Capacity => Some(LeftBecause::Capacity),
+        Cause::Connection => None,
     }
 }
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
+
+/// How long it is remembered that a firing waited for its round of reads.
+const ROUND_HOLDS: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What waits for an account: a run that has yet to start, or one that was
 /// stopped.
@@ -102,6 +113,7 @@ impl Stop<'_> {
                 format!("{} is signed out. Sign in to it under Accounts", account())
             }
             Cause::Capacity => format!("{provider} has no capacity for it now."),
+            Cause::Connection => format!("{provider} lost its connection."),
         }
     }
 
@@ -120,6 +132,11 @@ impl Stop<'_> {
             }
             Cause::Capacity => {
                 format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
+            }
+            Cause::Connection => {
+                format!(
+                    "{AWAITING_CONNECTION}: {says} The run {verb} by itself once the connection is back."
+                )
             }
         }
     }
@@ -164,6 +181,46 @@ fn read_aside(
     }
 }
 
+/// Whether `firing`, `None` before it is claimed, still waits for `plans` to
+/// be read before it starts on `account`. It does so for one round of reads,
+/// and then goes by what is known, however those went.
+fn waits_for_plans(
+    host: &SharedHost,
+    firing: Option<Uuid>,
+    account: &AccountId,
+    plans: account_selection::RoutingRefresh,
+) -> bool {
+    let Some(courier) = host.services().mailbox() else {
+        return false;
+    };
+    let continuations = courier.continuations();
+    let began = firing.and_then(|firing| continuations.state().rounds.get(&firing).copied());
+    let began = began.or_else(|| {
+        read_aside(host, account, vec![plans]);
+        let mut state = continuations.state();
+        let began = state.read.get(account).copied()?;
+        if let Some(firing) = firing {
+            state.rounds.retain(|_, at| now() < after(*at, ROUND_HOLDS));
+            state.rounds.insert(firing, began);
+        }
+        Some(began)
+    });
+    began.is_some_and(|began| now() < after(began, probe::ROUTING_TIMEOUT))
+}
+
+/// Whether each use of `account`, which an automation's kept agent is on, may
+/// be billed, by its last reading.
+pub(in crate::host) fn may_bill(
+    host: &SharedHost,
+    provider: Provider,
+    account: &AccountId,
+) -> Result<Option<bool>, String> {
+    let accounts = AccountSelection::current(host)?;
+    Ok(accounts
+        .account(provider, account)
+        .and_then(|account| accounts.may_bill(&account)))
+}
+
 /// The account a new run of an automation starts on, reserved for it until
 /// it does.
 pub(in crate::host) struct Routed {
@@ -196,8 +253,13 @@ impl Routed {
 /// the accounts now, as a command is routed. An account known to be out or
 /// signed out gets no work: one that nobody chose is left for another with
 /// room, and otherwise the firing waits. It stays so while nothing newer is
-/// known, since no agent may be running whose usage would tell.
-pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Result<Routed, String> {
+/// known, since no agent may be running whose usage would tell. `firing` is
+/// the one it is for, once claimed.
+pub(in crate::host) fn route(
+    host: &SharedHost,
+    definition: &Definition,
+    firing: Option<Uuid>,
+) -> Result<Routed, String> {
     let spec = &definition.agent;
     let reservations = Arc::clone(host.account_reservations());
     let mut routing = account_selection::Routing::lock(&reservations);
@@ -214,6 +276,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
                 None => AccountReason::Default,
             },
             instead_of,
+            billed: accounts.may_bill(&selected.account),
         });
         let reservation = routing.reserve(
             &selected.account,
@@ -232,11 +295,29 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             .or_else(|| accounts.stopped_when_read(account, model, effort))
     };
     let Some(cause) = stopped(&account) else {
+        // A prompt can't wait, and goes by what was last read.
+        let plans = (spec.account.is_none()
+            && accounts.may_route(Some(&spec.target.repository), spec.provider)
+            && !definition.when.answers_prompts())
+        .then(|| accounts.prepare_refresh_of_plans(host, &account))
+        .flatten();
+        if plans.is_some_and(|plans| waits_for_plans(host, firing, &account.id(), plans)) {
+            let provider = spec.provider.label();
+            return Ok(Routed::to(AccountRoute::Wait {
+                wait: AccountWait {
+                    why: format!(
+                        "{AWAITING_USAGE}: cagents is checking which {provider} plan has room. The run starts by itself then."
+                    ),
+                    sign_in: None,
+                },
+                refusal: format!("Could not start: no {provider} plan is known to have room."),
+            }));
+        }
         let left = accounts
             .preferred(spec)
             .filter(|preferred| preferred.id() != account.id())
             .map(|preferred| LeftAccount {
-                because: stopped(&preferred).map(Into::into),
+                because: stopped(&preferred).and_then(left_because),
                 account: preferred.id(),
             });
         return Ok(on(first, left));
@@ -259,7 +340,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             selected,
             Some(LeftAccount {
                 account: account.id(),
-                because: Some(cause.into()),
+                because: left_because(cause),
             }),
         )),
         None => {
@@ -285,7 +366,15 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
         name: accounts.label(&account),
         every: !others.is_empty() && barred.is_empty(),
         until: until(
-            first_back(&accounts, others.iter().chain([&account]), model, effort),
+            first_back(
+                &accounts,
+                accounts
+                    .could_take(&others, Some(&account), model, effort)
+                    .into_iter()
+                    .chain([&account]),
+                model,
+                effort,
+            ),
             &Calendar::now(),
         ),
     };
@@ -338,6 +427,7 @@ impl AutomationWait {
             Cause::Usage => chat::CONTINUE_PAST_LIMIT,
             Cause::SignIn => chat::CONTINUE_SIGNED_IN,
             Cause::Capacity => chat::CONTINUE_WITH_CAPACITY,
+            Cause::Connection => chat::CONTINUE_CONNECTED,
         }
     }
 
@@ -346,12 +436,55 @@ impl AutomationWait {
     pub(super) fn due(self, waits: &WaitsFor, due: u64) -> u64 {
         match self.cause {
             Cause::SignIn => due.min(waits.seen_ms + account_selection::LOGIN_RECHECK),
-            Cause::Usage | Cause::Capacity => due,
+            Cause::Usage | Cause::Capacity | Cause::Connection => due,
         }
     }
 }
 
 impl LimitWait {
+    /// The account the conversation has, also where that was archived since.
+    pub(super) fn own(&self, accounts: &AccountSelection) -> Option<Account> {
+        accounts.known_account(self.session.launch.provider, self.on.as_ref()?)
+    }
+
+    /// The account to tell the person of: its own, or the entry that was kept
+    /// where its own was archived as a duplicate. The `original` process, while
+    /// it runs, keeps the login it has.
+    pub(super) fn stands_on(&self, accounts: &AccountSelection, original: bool) -> Option<Account> {
+        let own = self.own(accounts)?;
+        let kept = (!original).then(|| accounts.entry_for(&own)).flatten();
+        Some(kept.unwrap_or(own))
+    }
+
+    /// Whether its project chose the account it has. `None` where that isn't
+    /// listed any more, which cleared the choice.
+    pub(super) fn chosen_by_project(
+        &self,
+        host: &SharedHost,
+        accounts: &AccountSelection,
+    ) -> Result<Option<bool>, String> {
+        self.own(accounts)
+            .filter(|own| !accounts.is_archived(own))
+            .map(|own| accounts.chosen_by_project(host, &self.session, &own))
+            .transpose()
+    }
+
+    /// Whether an automation's run waits for a sign-in to `own` that can't
+    /// come: that was archived as a duplicate, and nothing else here has its
+    /// login.
+    pub(super) fn is_stranded(
+        &self,
+        accounts: &AccountSelection,
+        own: &Account,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> bool {
+        self.automation.is_some_and(|automation| {
+            automation.cause == Cause::SignIn
+                || accounts.stops(own, model, effort) == Some(Cause::SignIn)
+        }) && accounts.lacks_entry(own)
+    }
+
     /// Whether what stopped an automation's run on `own` has passed. `None`
     /// where the usage of that account decides, as for any conversation.
     pub(super) fn passed(
@@ -363,20 +496,40 @@ impl LimitWait {
     ) -> Option<bool> {
         let automation = self.automation?;
         let stopped = own.is_some_and(|own| accounts.stops(own, model, effort).is_some());
+        let asked_again = || {
+            automation
+                .again_ms
+                .is_none_or(|again| again <= accounts.now())
+        };
         match automation.cause {
             // It may have been signed in and out of again since, or have run
             // out before that.
             Cause::SignIn => Some(
-                !stopped && own.is_some_and(|own| accounts.signed_in_since(own, self.stopped_ms)),
-            ),
-            Cause::Capacity => Some(
                 !stopped
-                    && automation
-                        .again_ms
-                        .is_none_or(|again| again <= accounts.now()),
+                    && own.is_some_and(|own| {
+                        accounts.signed_in_since(own, self.stopped_ms, automation.billed)
+                    }),
+            ),
+            Cause::Capacity => Some(!stopped && asked_again()),
+            // Without a network it would only be stopped again, once more in
+            // its conversation each time. A provider on this computer or its
+            // own network may answer all the same, so it is asked now and then.
+            Cause::Connection => Some(
+                !stopped
+                    && asked_again()
+                    && (network::may_connect()
+                        || automation
+                            .again_ms
+                            .is_none_or(|again| after(again, OFFLINE_RETRY) <= accounts.now())),
             ),
             Cause::Usage => stopped.then_some(false),
         }
+    }
+
+    /// Whether an automation's run that lost its connection can be asked again,
+    /// under whatever account that is.
+    pub(super) fn is_connected(&self, accounts: &AccountSelection) -> bool {
+        self.stays_on_account() && self.passed(accounts, None, None, None) == Some(true)
     }
 }
 
@@ -418,20 +571,27 @@ impl Continuations {
         };
         if !runs && session.launch.session_id.is_none() {
             // Nothing says which conversation to open again.
-            give_up(host, held.run);
+            give_up(host, held.run, None);
             return Ok(None);
         }
         let accounts = AccountSelection::installation()?;
         let on = accounts
             .running(host, &session)
-            .or_else(|| accounts.bound(&session.launch))
-            .map(|account| account.id());
+            .or_else(|| accounts.bound(&session.launch));
+        let billed = on.as_ref().and_then(|on| accounts.may_bill(on));
+        let on = on.map(|account| account.id());
+        // Its account may have changed since the run went there.
+        let recorded = with_registry(host, |registry| registry.automation_run_account(held.run))?;
+        let billed = recorded
+            .filter(|recorded| Some(&recorded.account) == on.as_ref())
+            .and_then(|recorded| recorded.billed)
+            .or(billed);
         let point = snapshot
             .as_ref()
-            .and_then(|snapshot| ResumePoint::capture(session.launch.provider, snapshot))
+            .and_then(|snapshot| ResumePoint::last_sent(session.launch.provider, snapshot))
             .or_else(|| ResumePoint::saved(&session.launch));
         let kept = match &snapshot {
-            Some(snapshot) => Kept::of(snapshot),
+            Some(snapshot) => Kept::carried(host, &session, snapshot),
             None => Kept {
                 model: held.agent.spec.model.clone(),
                 reasoning: held.agent.spec.reasoning_effort.clone(),
@@ -454,11 +614,26 @@ impl Continuations {
         wait.automation = Some(AutomationWait {
             cause: held.cause,
             again_ms: held.again_ms,
+            billed,
         });
-        with_registry(host, |registry| registry.follow_limit_stop(wait))?;
         let turn = Turn::of(host, chat).filter(|_| runs);
-        self.state().waits.insert(lineage, Followed::at(turn));
+        with_registry(host, |registry| {
+            registry.follow_limit_stop(wait)?;
+            self.state().waits.insert(lineage, Followed::at(turn));
+            Ok(())
+        })?;
         Ok(None)
+    }
+
+    /// Has the reads that firings wait for have begun `earlier`.
+    #[cfg(test)]
+    pub(in crate::host) fn began_reads(&self, earlier: Duration) {
+        let earlier = earlier.as_millis() as u64;
+        let mut state = self.state();
+        let super::State { read, rounds, .. } = &mut *state;
+        for at in read.values_mut().chain(rounds.values_mut()) {
+            *at -= earlier;
+        }
     }
 
     /// Whether `account` may be read again for the firings that wait for it.
@@ -478,7 +653,7 @@ impl Attempt<'_> {
     /// have changed since it was stopped: an account signed in again may be
     /// out of usage.
     pub(super) fn note_cause(&mut self) -> Result<(), String> {
-        let Some(automation) = &mut self.wait.automation else {
+        let Some(automation) = self.wait.automation else {
             return Ok(());
         };
         let provider = self.wait.session.launch.provider;
@@ -487,21 +662,40 @@ impl Attempt<'_> {
             provider,
             self.wait.kept.model.clone(),
         );
+        let (model, effort) = (model.as_deref(), self.wait.kept.reasoning.as_deref());
         let stops = self
             .wait
-            .on
-            .as_ref()
-            .and_then(|on| accounts.account(provider, on))
+            .stands_on(&accounts, self.begin.original)
             .and_then(|own| {
-                accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
+                if accounts.is_removed(&own)
+                    || !self.begin.original && self.wait.is_stranded(&accounts, &own, model, effort)
+                {
+                    // It waits for the usage of the others now, not for a
+                    // sign-in. A lost connection has to be back first.
+                    let connected =
+                        !self.wait.stays_on_account() || self.wait.is_connected(&accounts);
+                    return connected.then_some(Cause::Usage);
+                }
+                accounts.stops(&own, model, effort)
             });
         if let Some(cause) = stops
             && cause != automation.cause
         {
-            *automation = AutomationWait {
+            self.wait.automation = Some(AutomationWait {
                 cause,
                 again_ms: None,
-            };
+                ..automation
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes whether the project of the conversation chose the account it has,
+    /// for once that is removed.
+    pub(super) fn note_choice(&mut self) -> Result<(), String> {
+        let accounts = AccountSelection::installation()?;
+        if let Some(chosen) = self.wait.chosen_by_project(self.host, &accounts)? {
+            self.wait.project_chose = chosen;
         }
         Ok(())
     }
@@ -513,24 +707,20 @@ impl Attempt<'_> {
         };
         let provider = self.wait.session.launch.provider;
         let said = AccountSelection::installation().map(|accounts| {
-            let own = self
-                .wait
-                .on
-                .as_ref()
-                .and_then(|on| accounts.label_of(provider, on));
+            let own = self.wait.stands_on(&accounts, self.begin.original);
             AccountWait {
                 why: Stop {
                     cause: automation.cause,
                     provider,
-                    name: own,
+                    name: own.as_ref().and_then(|own| accounts.label(own)),
                     every: !waits.own,
                     until: until(waits.until_ms, &Calendar::now()),
                 }
                 .waiting(Run::Stopped),
-                sign_in: self
-                    .wait
-                    .on
-                    .clone()
+                sign_in: own
+                    .as_ref()
+                    .map(Account::id)
+                    .or_else(|| self.wait.on.clone())
                     .filter(|_| automation.cause == Cause::SignIn),
             }
         });
@@ -550,8 +740,10 @@ impl Attempt<'_> {
             }),
             instead_of: Some(LeftAccount {
                 account: left,
-                because: Some(automation.cause.into()),
+                because: left_because(automation.cause),
             }),
+            // Work moves only to a plan by itself.
+            billed: Some(false),
         };
         if let Err(error) = with_registry(self.host, |registry| {
             registry.automation_run_went_on(run, on)
@@ -683,6 +875,10 @@ mod tests {
         assert_eq!(
             say(Cause::Capacity, Run::Stopped, Some("Work"), false, back),
             "Waiting for the model: Claude Code has no capacity for it now. The run goes on by itself once it has."
+        );
+        assert_eq!(
+            say(Cause::Connection, Run::Stopped, Some("Work"), false, back),
+            "Waiting for the network: Claude Code lost its connection. The run goes on by itself once the connection is back."
         );
     }
 }

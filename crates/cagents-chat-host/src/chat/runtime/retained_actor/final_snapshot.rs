@@ -4,7 +4,10 @@ use super::transport::RemoteActor;
 use super::transport::{ActorIdentity, PROTOCOL, RetirementReceipt, payload_digest};
 use super::{MAX_FRAME, execution_exit};
 use crate::{
-    chat::{self, Snapshot},
+    chat::{
+        self, Snapshot,
+        failure::{HISTORY_NOT_KEPT, HISTORY_NOT_KEPT_PAUSED, NO_EARLIER_TRANSCRIPT},
+    },
     daemon::holder_registry::{self as registry, Kind, Record},
     model::HostSessionProof,
 };
@@ -34,6 +37,7 @@ pub enum RetirementInspection {
 pub struct VerifiedRetirement {
     receipt: Box<RetirementReceipt>,
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    antigravity_settings: Option<Box<crate::chat::protocol::acp::antigravity::ResumeSettings>>,
     queued_messages: Option<Vec<chat::QueuedMessage>>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
@@ -45,6 +49,12 @@ impl VerifiedRetirement {
 
     pub fn claude_settings(&self) -> Option<&crate::chat::protocol::claude::ResumeSettings> {
         self.claude_settings.as_ref()
+    }
+
+    pub fn antigravity_settings(
+        &self,
+    ) -> Option<&crate::chat::protocol::acp::antigravity::ResumeSettings> {
+        self.antigravity_settings.as_deref()
     }
 
     /// The immutable final queue is replayable only by an exact issued
@@ -84,6 +94,110 @@ impl VerifiedRetirement {
     }
 }
 
+/// The newest messages of a conversation that ended while the window its
+/// readers share was elsewhere in it. Everything else about the conversation
+/// is in the final snapshot, which holds that window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Newest {
+    items: Vec<std::sync::Arc<chat::Item>>,
+    text_copy_sources: chat::TextCopySources,
+    has_earlier: bool,
+    history: chat::HistoryExtent,
+}
+
+impl Newest {
+    pub(super) fn of(snapshot: Snapshot) -> Self {
+        Self {
+            items: snapshot.items,
+            text_copy_sources: snapshot.text_copy_sources,
+            has_earlier: snapshot.has_earlier,
+            history: snapshot.history,
+        }
+    }
+    /// `last`, the final snapshot, with these messages for its window.
+    pub(super) fn shown_in(&self, last: &Snapshot) -> Snapshot {
+        Snapshot {
+            items: self.items.clone(),
+            text_copy_sources: self.text_copy_sources.clone(),
+            has_earlier: self.has_earlier,
+            has_later: false,
+            history: self.history,
+            ..last.clone()
+        }
+    }
+}
+
+/// The window that a reader's `command` moves an ended conversation to from
+/// `shown`. What its helper left is two windows, which may not meet: the one
+/// its readers shared as it ended, `left`, and its `newest` messages. Each
+/// says how far into the conversation it is, so whatever lies between them
+/// stays a gap of its size rather than being passed over.
+///
+/// Neither window has a next page. A reader who goes on past one looks at the
+/// space beside it, and seeks from there. `paused` is whether a message
+/// resumes the conversation, and with it what lies between them.
+pub(super) fn page(
+    command: &chat::Command,
+    shown: &Snapshot,
+    left: Option<&Snapshot>,
+    newest: Option<&Newest>,
+    paused: bool,
+) -> Result<Snapshot, String> {
+    let not_kept = if paused {
+        HISTORY_NOT_KEPT_PAUSED
+    } else {
+        HISTORY_NOT_KEPT
+    };
+    let last = match newest {
+        Some(newest) => Some(newest.shown_in(shown)),
+        None => (!shown.has_later).then(|| shown.clone()),
+    };
+    match command {
+        chat::Command::Refresh => last.ok_or_else(|| not_kept.into()),
+        chat::Command::Seek { index } => {
+            let left = left.map(|left| Snapshot {
+                items: left.items.clone(),
+                text_copy_sources: left.text_copy_sources.clone(),
+                has_earlier: left.has_earlier,
+                has_later: left.has_later,
+                history: left.history,
+                ..shown.clone()
+            });
+            [last, left, Some(shown.clone())]
+                .into_iter()
+                .flatten()
+                .find(|window| holds(window, *index))
+                .ok_or_else(|| not_kept.into())
+        }
+        // The pane takes these two as nothing to load there, and says nothing.
+        chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
+        chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
+            Err(NO_EARLIER_TRANSCRIPT.into())
+        }
+        _ => Err(not_kept.into()),
+    }
+}
+
+/// Whether the conversation's item at `index` is in `window`, or would be
+/// after its newest.
+fn holds(window: &Snapshot, index: u64) -> bool {
+    fn whole(id: &str) -> &str {
+        chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+    }
+    // A long message is one item, however many rows it has.
+    let items = window
+        .items
+        .chunk_by(|row, next| whole(&row.id) == whole(&next.id))
+        .count() as u64;
+    index
+        .checked_sub(window.history.before)
+        .is_some_and(|offset| !window.has_later || offset < items)
+}
+
+/// The most a final publication takes with [`Newest`] in it. One reply carries
+/// both along with the actor's metadata, so this stays well below a frame.
+const MAX_WITH_NEWEST: usize = MAX_FRAME / 2;
+
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     #[serde(
@@ -98,9 +212,20 @@ struct Receipt {
     paired_holder: Option<crate::terminal::holder::Record>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(deserialize_with = "super::reading::told")]
     snapshot: Snapshot,
+    /// Absent where the snapshot holds the newest messages itself, where both
+    /// would not fit, and from an older helper.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::reading::newest"
+    )]
+    newest: Option<Newest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_settings: Option<crate::chat::protocol::acp::antigravity::ResumeSettings>,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached_cleanup_proved: bool,
@@ -127,6 +252,17 @@ impl Receipt {
     fn final_queue(self) -> Option<Vec<chat::QueuedMessage>> {
         (!self.compacted || self.queue_retained).then_some(self.snapshot.queued_messages)
     }
+    /// What is published of it, without the newest messages where they would
+    /// make it too large.
+    fn published(&mut self) -> Result<Vec<u8>, String> {
+        let encode = |receipt: &Self| serde_json::to_vec(receipt).map_err(|e| e.to_string());
+        let bytes = encode(self)?;
+        if self.newest.is_none() || bytes.len() <= MAX_WITH_NEWEST {
+            return Ok(bytes);
+        }
+        self.newest = None;
+        encode(self)
+    }
 }
 fn path(record: &Record) -> Result<PathBuf, String> {
     Ok(registry::directory(Kind::Native)?.join(format!(
@@ -134,6 +270,7 @@ fn path(record: &Record) -> Result<PathBuf, String> {
         record.terminal, record.holder.pid, record.holder.start
     )))
 }
+/// Returns the newest messages it published beside `snapshot`.
 pub(super) fn save(
     installed: bool,
     identity: &ActorIdentity,
@@ -144,12 +281,14 @@ pub(super) fn save(
     scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
     confirmed_session: Option<&str>,
     snapshot: &Snapshot,
+    newest: Option<Newest>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
+    antigravity_settings: Option<crate::chat::protocol::acp::antigravity::ResumeSettings>,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&Receipt {
+) -> Result<Option<Newest>, String> {
+    let mut receipt = Receipt {
         installed,
         identity: identity.clone(),
         proof: proof.clone(),
@@ -159,15 +298,17 @@ pub(super) fn save(
         launch_account_scope: scope.cloned().map_err(str::to_owned),
         confirmed_session: confirmed_session.map(str::to_owned),
         snapshot: snapshot.clone(),
+        newest,
         claude_settings,
+        antigravity_settings,
         #[cfg(target_os = "macos")]
         detached_cleanup_proved,
         compacted: false,
         queue_retained: false,
         queue_digest,
         queue_confirmed,
-    })
-    .map_err(|error| error.to_string())?;
+    };
+    let bytes = receipt.published()?;
     if bytes.len() > MAX_FRAME - 64 * 1024 {
         return Err(
             "The final retained publication exceeds the private bounded snapshot capacity".into(),
@@ -180,7 +321,8 @@ pub(super) fn save(
     } else {
         path.with_extension("final-spared")
     };
-    storage::publish(&path, proof, &bytes)
+    storage::publish(&path, proof, &bytes)?;
+    Ok(receipt.newest)
 }
 
 fn save_at(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -286,13 +428,13 @@ pub(super) fn read(
     identity: &ActorIdentity,
     proof: &HostSessionProof,
     source: &chat::Session,
-) -> Result<Snapshot, String> {
+) -> Result<(Snapshot, Option<Newest>), String> {
     let receipt = read_receipt(&identity.record)?;
     validate_publication(&receipt, identity, proof, source)?;
     if receipt.compacted {
         return Err("The retired actor's final transcript was already released".into());
     }
-    Ok(receipt.snapshot)
+    Ok((receipt.snapshot, receipt.newest))
 }
 fn read_receipt(record: &Record) -> Result<Receipt, String> {
     read_receipt_if_published(record)?
@@ -415,6 +557,7 @@ pub(super) fn close_proved_with_scope(
     }
     Ok(true)
 }
+/// Daemons of every version refuse a longer retirement, so this can't grow.
 const MAX_RETIREMENT: usize = 256 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Retirement {
@@ -426,7 +569,47 @@ struct Retirement {
 fn retirement_path(record: &Record) -> Result<PathBuf, String> {
     Ok(path(record)?.with_extension("retired"))
 }
-pub(super) fn publish_retirement(receipt: RetirementReceipt) -> Result<(), String> {
+/// The retirement of an actor whose owner names it `current`, within the
+/// length its readers accept. The oldest other aliases are left out when they
+/// don't all fit: the final receipt lists every one, and readers take them
+/// from there. An older daemon reads only those kept here.
+fn retirement_bytes(
+    receipt: RetirementReceipt,
+    current: &chat::Session,
+) -> Result<Vec<u8>, String> {
+    let encode =
+        |retirement: &Retirement| serde_json::to_vec(retirement).map_err(|error| error.to_string());
+    let mut retirement = Retirement {
+        protocol: PROTOCOL,
+        semantic_acknowledged: true,
+        receipt,
+    };
+    let mut bytes = encode(&retirement)?;
+    let mut excess = bytes.len().saturating_sub(MAX_RETIREMENT);
+    if excess > 0 {
+        let mut kept = Vec::new();
+        for alias in std::mem::take(&mut retirement.receipt.previous_sources) {
+            if excess > 0 && &alias != current {
+                let length = serde_json::to_vec(&alias)
+                    .map_err(|error| error.to_string())?
+                    .len();
+                excess = excess.saturating_sub(length);
+            } else {
+                kept.push(alias);
+            }
+        }
+        retirement.receipt.previous_sources = kept;
+        bytes = encode(&retirement)?;
+    }
+    if bytes.len() > MAX_RETIREMENT {
+        return Err("Retained semantic retirement proof is oversized".into());
+    }
+    Ok(bytes)
+}
+pub(super) fn publish_retirement(
+    receipt: RetirementReceipt,
+    current: &chat::Session,
+) -> Result<(), String> {
     let path = retirement_path(&receipt.identity.record)?;
     #[cfg(target_os = "macos")]
     let path = if receipt.detached_cleanup_proved {
@@ -434,16 +617,7 @@ pub(super) fn publish_retirement(receipt: RetirementReceipt) -> Result<(), Strin
     } else {
         path.with_extension("retired-spared")
     };
-    let bytes = serde_json::to_vec(&Retirement {
-        protocol: PROTOCOL,
-        semantic_acknowledged: true,
-        receipt,
-    })
-    .map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_RETIREMENT {
-        return Err("Retained semantic retirement proof is oversized".into());
-    }
-    save_at(&path, &bytes)
+    save_at(&path, &retirement_bytes(receipt, current)?)
 }
 pub(super) fn retirement_proved(
     identity: &ActorIdentity,
@@ -516,7 +690,8 @@ fn inspect_retirement_with_proof(
     if bytes.len() > MAX_RETIREMENT {
         return Err("Retained semantic retirement proof is oversized".into());
     }
-    let saved: Retirement = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let mut saved: Retirement =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if saved.receipt.proof.boot_id != current.boot_id || !saved.receipt.proof.is_complete() {
         return Err(
             "Retained semantic retirement belongs to another boot or incomplete attachment".into(),
@@ -534,9 +709,20 @@ fn inspect_retirement_with_proof(
     if registry::retirement_pending(record).map_err(|error| error.to_string())? {
         return Ok(RetirementInspection::ExitedUnproved);
     }
+    // The retirement may name only the newest aliases; see `retirement_bytes`.
+    let kept = std::mem::replace(
+        &mut saved.receipt.previous_sources,
+        std::mem::take(&mut final_receipt.previous_sources),
+    );
+    for alias in kept {
+        if !saved.receipt.previous_sources.contains(&alias) {
+            saved.receipt.previous_sources.push(alias);
+        }
+    }
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
         claude_settings: final_receipt.claude_settings.take(),
+        antigravity_settings: final_receipt.antigravity_settings.take().map(Box::new),
         queue_digest: final_receipt.queue_digest,
         queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
@@ -674,6 +860,7 @@ fn compact(receipt: &mut Receipt) -> bool {
         return false;
     }
     receipt.snapshot = retired_remnant(&receipt.snapshot);
+    receipt.newest = None;
     receipt.compacted = true;
     receipt.queue_retained = true;
     true
@@ -881,24 +1068,29 @@ pub mod fixture {
             Some(&session),
             &snapshot,
             None,
+            None,
             false,
+            None,
             None,
             #[cfg(target_os = "macos")]
             true,
         )
         .unwrap();
-        publish_retirement(RetirementReceipt {
-            #[cfg(target_os = "macos")]
-            detached_cleanup_proved: true,
-            installed: true,
-            identity: identity.clone(),
-            proof: proof.clone(),
-            source: source.clone(),
-            previous_sources: Vec::new(),
-            launch_account_scope: scope.cloned().map_err(str::to_owned),
-            confirmed_session: Some(session),
-            paired_holder: None,
-        })
+        publish_retirement(
+            RetirementReceipt {
+                #[cfg(target_os = "macos")]
+                detached_cleanup_proved: true,
+                installed: true,
+                identity: identity.clone(),
+                proof: proof.clone(),
+                source: source.clone(),
+                previous_sources: Vec::new(),
+                launch_account_scope: scope.cloned().map_err(str::to_owned),
+                confirmed_session: Some(session),
+                paired_holder: None,
+            },
+            &source,
+        )
         .unwrap();
         if stage == Stage::DiscoveryPending {
             identity.record.create(&directory).unwrap();
@@ -937,7 +1129,7 @@ pub mod fixture {
         if !close_proved(&identity, proof, &actor.source)? {
             return Err("Final publication is missing".into());
         }
-        read(&identity, proof, &actor.source)
+        read(&identity, proof, &actor.source).map(|(snapshot, _)| snapshot)
     }
 
     /// Whether the final receipt at `path` was compacted.
@@ -998,7 +1190,9 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
         identity.record.root = reaped_process();
@@ -1033,6 +1227,32 @@ mod tests {
         assert!(
             validate_publication(&contradictory, &identity, &proof, &contradictory.source).is_err()
         );
+        // The newest messages are published where there is room, and the
+        // window readers shared always.
+        let message = |text: String| {
+            std::sync::Arc::new(chat::Item {
+                started_at: None,
+                id: "message".into(),
+                role: chat::Role::Assistant,
+                content: chat::ItemContent::Text {
+                    text,
+                    thinking: false,
+                    phase: Default::default(),
+                },
+                at: None,
+            })
+        };
+        receipt.snapshot.items = vec![message("shared".into())];
+        for (bytes, fits) in [(1024, true), (MAX_WITH_NEWEST, false)] {
+            receipt.newest = Some(Newest::of(Snapshot {
+                items: vec![message("x".repeat(bytes))],
+                ..Default::default()
+            }));
+            let published: Receipt = serde_json::from_slice(&receipt.published().unwrap()).unwrap();
+            assert_eq!(published.newest.is_some(), fits);
+            assert_eq!(published.newest, receipt.newest);
+            assert_eq!(published.snapshot.items, receipt.snapshot.items);
+        }
         receipt.snapshot.exited = false;
         assert!(validate_publication(&receipt, &identity, &proof, &source).is_err());
     }
@@ -1092,7 +1312,9 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         let make = || RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1190,7 +1412,9 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         let retired = RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1457,7 +1681,9 @@ os.waitpid(pid,0)
                 source.launch.session_id.as_deref(),
                 &snapshot,
                 None,
+                None,
                 false,
+                None,
                 None,
                 false,
             )
@@ -1478,8 +1704,10 @@ os.waitpid(pid,0)
             Ok(&captured),
             source.launch.session_id.as_deref(),
             &snapshot,
+            None,
             Some(recovery_digest),
             false,
+            None,
             None,
             #[cfg(target_os = "macos")]
             true,
@@ -1497,7 +1725,7 @@ os.waitpid(pid,0)
             confirmed_session: source.launch.session_id.clone(),
             paired_holder: None,
         };
-        publish_retirement(receipt.clone()).unwrap();
+        publish_retirement(receipt.clone(), &source).unwrap();
         assert!(matches!(
             inspect_retirement(&identity.record, &proof).unwrap(),
             RetirementInspection::Running
@@ -1643,7 +1871,7 @@ os.waitpid(pid,0)
         )
         .unwrap();
         assert!(inspect_retirement(&identity.record, &proof).is_err());
-        publish_retirement(receipt).unwrap();
+        publish_retirement(receipt, &source).unwrap();
         let mut invalid_provider = identity.record.clone();
         invalid_provider.root.pid = -1;
         assert!(inspect_retirement(&invalid_provider, &proof).is_err());
@@ -1665,6 +1893,112 @@ os.waitpid(pid,0)
         );
         drop(parent);
         assert!(!helper.is_current());
+    }
+
+    #[test]
+    fn a_retirement_with_more_aliases_than_fit_is_still_proved_with_all_of_them() {
+        const EXACT: &str = "chat::runtime::retained_actor::final_snapshot::tests::a_retirement_with_more_aliases_than_fit_is_still_proved_with_all_of_them";
+        const ROOT: &str = "CAGENTS_RETIREMENT_ALIASES_FIXTURE";
+        if std::env::var_os(ROOT).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROOT, directory.path())
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated retirement failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let actor = RemoteActor::fixture();
+        let mut identity = actor.identity();
+        identity.record.holder = reaped_process();
+        identity.record.root = reaped_process();
+        let proof = actor.proof();
+        let mut source = super::super::transport::fixture_source();
+        source.id = identity.record.terminal;
+        source.proof = Some(proof.clone());
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        // One alias per daemon that owned the chat. The current descriptor
+        // comes first, where only its name can save it.
+        let mut current = source.clone();
+        current.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        let mut aliases = vec![current.clone()];
+        for daemon in 0..400 {
+            let mut alias = source.clone();
+            let mut issued = proof.clone();
+            issued.host_incarnation =
+                crate::model::HostIncarnation::new(format!("daemon-{daemon}"));
+            alias.proof = Some(issued);
+            alias.launch.recipe.arguments = vec!["x".repeat(1024)];
+            aliases.push(alias);
+        }
+        assert!(serde_json::to_vec(&aliases).unwrap().len() > MAX_RETIREMENT);
+        std::fs::create_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &aliases,
+            None,
+            Err("fixture unknown account"),
+            None,
+            &Snapshot {
+                exited: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            false,
+            None,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+        publish_retirement(
+            RetirementReceipt {
+                #[cfg(target_os = "macos")]
+                detached_cleanup_proved: true,
+                installed: true,
+                identity: identity.clone(),
+                proof: proof.clone(),
+                source: source.clone(),
+                previous_sources: aliases.clone(),
+                launch_account_scope: Err("fixture unknown account".into()),
+                confirmed_session: None,
+                paired_holder: None,
+            },
+            &current,
+        )
+        .unwrap();
+
+        // An older daemon reads this file alone, and only up to this length.
+        let written = std::fs::read(retirement_path(&identity.record).unwrap()).unwrap();
+        assert!(written.len() <= MAX_RETIREMENT);
+        let older: Retirement = serde_json::from_slice(&written).unwrap();
+        assert!(validate_retirement(&older, &identity.record, &proof, Some(&identity)).is_ok());
+        assert!(older.receipt.previous_sources.contains(&current));
+        assert!(older.receipt.previous_sources.contains(&aliases[400]));
+        assert!(!older.receipt.previous_sources.contains(&aliases[1]));
+
+        let RetirementInspection::Verified(retired) =
+            inspect_retirement(&identity.record, &proof).unwrap()
+        else {
+            panic!("the retirement must be proved");
+        };
+        assert_eq!(retired.receipt().previous_sources, aliases);
     }
 
     #[test]
@@ -1705,7 +2039,9 @@ os.waitpid(pid,0)
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            newest: None,
             claude_settings: None,
+            antigravity_settings: None,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(
