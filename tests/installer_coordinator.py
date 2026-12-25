@@ -1465,6 +1465,22 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assert_adopted(result, member)
         self.assertIn("\nName=cagents background service\n", self.managed_link(member).read_text())
 
+    def test_copy_of_an_entry_the_service_wrote_becomes_the_managed_link(self):
+        self.installed_cli(guarded=True)
+        member = "share/autostart/dev.cagents.Cagents.Daemon.desktop"
+        written = b"[Desktop Entry]\nName=an older version's\n"
+        mark = b"# Kept up to date by cagents until somebody changes it: "
+        entry = mark + hashlib.sha256(written).hexdigest().encode() + b"\n" + written
+        copy = self.place_copy(member, entry + b"Hidden=true\n")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"refusing to replace existing file {copy}", result.stderr)
+        self.place_copy(member, entry)
+        self.calls.unlink()
+        result = self.install()
+        self.assert_installed(result, 'installed')
+        self.assert_adopted(result, member)
+
     def test_changed_copy_is_refused_before_installation_changes(self):
         previous = self.installed_cli(guarded=True).parent
         for member in ("bin/cagents", "share/applications/dev.cagents.Cagents.desktop",
