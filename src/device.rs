@@ -3132,23 +3132,30 @@ fn find_runtime_directory() -> io::Result<()> {
 
 /// The device's daemon socket for one bridged connection, starting the
 /// daemon unless `--no-start` says not to.
-///
-/// While an update waits for the windows of the version before it, the daemon
-/// is theirs, and looking for them brings that one back.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
-    if crate::control::daemon_autostart_disabled()
-        || crate::install_guard::staged_owner_bin(
-            &crate::process::current_executable()?,
-            true,
-            #[cfg(target_os = "macos")]
-            None,
-        )?
-        .is_some()
-    {
-        crate::terminal::ipc::daemon_socket_path()
-    } else {
-        crate::terminal::ensure_daemon_ready().map_err(io::Error::other)
+    if crate::control::daemon_autostart_disabled() {
+        return crate::terminal::ipc::daemon_socket_path();
     }
+    let refused = match crate::terminal::ensure_daemon_ready() {
+        Ok(socket) => return Ok(socket),
+        Err(refused) => refused,
+    };
+    // While an update waits for the windows of the version before it, no other
+    // daemon may start, and looking for theirs brings it back. It can't start
+    // while a second look is under way, and streams that a daemon's end closed
+    // all open again at once.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = crate::install_guard::staged_owner_bin(
+        &crate::process::current_executable()?,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+    )?;
+    if owner.is_none() {
+        return Err(io::Error::other(refused));
+    }
+    crate::terminal::ipc::daemon_socket_path()
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
