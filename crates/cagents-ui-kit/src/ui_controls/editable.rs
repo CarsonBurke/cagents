@@ -1016,6 +1016,198 @@ mod tests {
         }
     }
 
+    /// The field's menu is drawn over the window, where a screen reader
+    /// doesn't look, so the field says what is in it, which item the keys are
+    /// on, and does what is chosen there.
+    #[test]
+    fn a_reader_reads_a_fields_open_menu_and_chooses_from_it() {
+        use cosmic::iced::keyboard::{self, Key, key::Named};
+        use cosmic::widget::HasSelectableText;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let down = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::ArrowDown),
+            modified_key: Key::Named(Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let sent_and_copied = [("Cut", 1, 1), ("Copy", 0, 1), ("Select All", 0, 0)];
+        for (chosen, sent, copied) in sent_and_copied {
+            let mut field = TextInput::new("Search settings", "find").on_input(|value| value);
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let mut clipboard = Copied::default();
+            let node = field.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let layout = Layout::new(&node);
+            dispatch(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                Action::Focus,
+                None,
+            );
+            field.inner.select_all(&mut tree.children[0]);
+            let read = |field: &TextInput<'_, String>, tree: &Tree| -> Vec<(NodeId, Node)> {
+                field
+                    .a11y_nodes(layout, tree, mouse::Cursor::Unavailable)
+                    .into()
+            };
+            let menu = |nodes: &[(NodeId, Node)]| {
+                nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Menu)
+                    .map(|(_, node)| node.clone())
+            };
+            assert!(menu(&read(&field, &tree)).is_none());
+
+            let right = pressed(mouse::Button::Right);
+            point(&mut field, &mut tree, &mut clipboard, 10.0, right);
+            let mut over = |field: &mut TextInput<'_, String>, tree: &mut Tree, event: &Event| {
+                let mut messages = Vec::new();
+                let viewport = Rectangle::with_size(window);
+                let mut menu = field
+                    .overlay(tree, layout, &renderer, &viewport, Vector::ZERO)
+                    .expect("the menu is open");
+                let measured = menu.as_overlay_mut().layout(&renderer, window);
+                menu.as_overlay_mut().update(
+                    event,
+                    Layout::new(&measured),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard,
+                    &mut Shell::new(&mut messages),
+                );
+                messages
+            };
+            assert!(over(&mut field, &mut tree, &down).is_empty());
+
+            let nodes = read(&field, &tree);
+            let shown = menu(&nodes).expect("the open menu is in the tree");
+            assert!(shown.is_modal(), "it holds the reader's focus");
+            let items: Vec<_> = nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::MenuItem)
+                .collect();
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|(_, node)| node.label().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Cut", "Copy", "Paste", "Select All"]
+            );
+            assert!(items.iter().all(|(id, node)| {
+                shown.children().contains(id) && node.supports_action(Action::Click)
+            }));
+            assert_eq!(shown.active_descendant(), Some(items[0].0));
+
+            let target = items
+                .iter()
+                .find(|(_, node)| node.label() == Some(chosen))
+                .unwrap()
+                .0;
+            let click = Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            );
+            let messages = over(&mut field, &mut tree, &click);
+            assert_eq!(messages, vec![String::new(); sent], "{chosen}");
+            assert_eq!(clipboard.0, vec!["find".to_owned(); copied], "{chosen}");
+            assert!(menu(&read(&field, &tree)).is_none(), "{chosen} closes it");
+        }
+    }
+
+    /// Text that can be selected opens the same menu, and has to say so itself.
+    #[test]
+    fn a_reader_reads_the_open_menu_of_selectable_text_and_copies_from_it() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let mut text = widget::selectable_text("cargo test");
+        let mut tree = Tree::new(&text as &dyn Widget<String, Theme, Renderer>);
+        let mut clipboard = Copied::default();
+        let opened = [
+            (vec!["Select All"], "Select All"),
+            (vec!["Copy", "Select All"], "Copy"),
+        ];
+        for (offered, chosen) in opened {
+            let right = pressed(mouse::Button::Right);
+            point::<String>(&mut text, &mut tree, &mut clipboard, 2.0, right);
+
+            let text: &mut dyn Widget<String, Theme, Renderer> = &mut text;
+            let node = text.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let layout = Layout::new(&node);
+            let viewport = Rectangle::with_size(window);
+            let measured = text
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open")
+                .as_overlay_mut()
+                .layout(&renderer, window);
+            let read = |text: &dyn Widget<String, Theme, Renderer>, tree: &Tree| {
+                let nodes: Vec<(NodeId, Node)> = text
+                    .a11y_nodes(layout, tree, mouse::Cursor::Unavailable)
+                    .into();
+                nodes
+                    .into_iter()
+                    .filter(|(_, node)| node.role() == Role::MenuItem)
+                    .collect::<Vec<_>>()
+            };
+            let items = read(&*text, &tree);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|(_, node)| node.label().unwrap())
+                    .collect::<Vec<_>>(),
+                offered
+            );
+
+            let target = items
+                .iter()
+                .find(|(_, node)| node.label() == Some(chosen))
+                .unwrap()
+                .0;
+            let click = Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            );
+            let mut messages = Vec::new();
+            text.overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open")
+                .as_overlay_mut()
+                .update(
+                    &click,
+                    Layout::new(&measured),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard,
+                    &mut Shell::new(&mut messages),
+                );
+            assert!(messages.is_empty());
+            assert!(read(&*text, &tree).is_empty(), "{chosen} closes it");
+        }
+        assert_eq!(clipboard.0, ["cargo test"]);
+    }
+
     #[test]
     fn a_text_editor_shares_its_selection_and_pastes_on_a_middle_click() {
         use cosmic::iced::widget::text_editor::{self, Action, Edit};
