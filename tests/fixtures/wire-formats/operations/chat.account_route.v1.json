@@ -1,0 +1,208 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatAccountRoute"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatAccountRouteReply"
+  },
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::account::routing::ScoredWindow": {
+      "Enum": [
+        [
+          "Other",
+          "Unit"
+        ],
+        [
+          "Session",
+          "Unit"
+        ],
+        [
+          "Weekly",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::account::routing::UsageGap": {
+      "Enum": [
+        [
+          "Missing",
+          "Unit"
+        ],
+        [
+          "Stale",
+          "Unit"
+        ],
+        [
+          "Incomplete",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::commands::RoutingReason": {
+      "Enum": [
+        [
+          "SelectedAccount",
+          "Unit"
+        ],
+        [
+          "PaceSurplus",
+          {
+            "Struct": [
+              [
+                "remaining_basis_points",
+                "U16"
+              ],
+              [
+                "window_remaining_basis_points",
+                "U16"
+              ],
+              [
+                "in_flight_debit_basis_points",
+                "U16"
+              ],
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "MissingUsage",
+          {
+            "Struct": [
+              [
+                "gap",
+                {
+                  "Container": "cagents::account::routing::UsageGap"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "UserOverride",
+          "Unit"
+        ],
+        [
+          "Capacity",
+          {
+            "Struct": [
+              [
+                "remaining_basis_points",
+                "U16"
+              ],
+              [
+                "committed_basis_points",
+                "U16"
+              ],
+              [
+                "risk_basis_points",
+                "U16"
+              ],
+              [
+                "risk_window",
+                {
+                  "Container": "cagents::account::routing::ScoredWindow"
+                }
+              ],
+              [
+                "safe",
+                "Bool"
+              ],
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatAccountRoute": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "repository",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "preferred",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatAccountRouteReply": {
+      "Struct": [
+        [
+          "account",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "reason",
+          {
+            "Container": "cagents::commands::RoutingReason"
+          }
+        ]
+      ]
+    }
+  }
+}

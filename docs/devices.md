@@ -87,7 +87,8 @@ cagents --device build-host terminal spawn --cwd /home/user/projects/example
 
 `daemon status` and `daemon stop` never start the device's daemon; status
 reports a stopped one as stopped. Other commands start it unless you pass
-`--no-start`.
+`--no-start`. One that is being replaced is [waited for](daemon.md#while-the-daemon-is-away)
+either way.
 
 Choosing a device from the status-bar menu switches the current client after the
 new connection is ready; the control says **Switching to NAME…** meanwhile. Its
@@ -592,10 +593,14 @@ computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
 `sent from build-host`, and `cagents inbox` names the device before the
 sender's title. The session answers with `cagents reply`, as it would
-anything else, and its reply goes to the device at once. `cagents reply
---wait` waits for the answer as it does between sessions here, and an agent on
-the device can wait for this session's answer while this computer is
-connected. A reply whose answer was lost on the way is sent again, and the
+anything else, and its reply goes to the device at once. `cagents reply --wait` waits for the answer as it does between sessions here,
+and an agent on the device can wait for this session's answer while this
+computer is connected. If the link to the device drops or goes silent during a
+wait (`agent wait`, `terminal wait`, `reply --wait`, `command run --wait`), the
+command retries reconnecting until `--timeout` and re-reads the real state if
+the device answers again; if the device stays unreachable at `--timeout`, it
+fails with a connection error (exit **1**) rather than a stale exit-**3**
+timeout. A reply whose answer was lost on the way is sent again, and the
 device keeps it once. When the device cannot be reached, the reply fails with
 the reason; send it again once the device is back.
 

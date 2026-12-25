@@ -130,9 +130,10 @@ pub(super) enum Admission {
     /// Another session is dialling the device; its master or its record
     /// answers soon.
     Wait,
-    /// The device was found down and is not due another try. Its waiting
-    /// connections fail as the dial that found it did.
-    Down(UnreachableReason),
+    /// The device was found down and is not due another try until the
+    /// recorded time. Its waiting connections fail as the dial that found it
+    /// did.
+    Down(UnreachableReason, SystemTime),
 }
 
 /// How a session connects.
@@ -169,11 +170,18 @@ impl Route {
 
 /// How a connection beside the window's sessions reaches `host`: through the
 /// shared master where one listens, or on its own. It never starts one.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn joining(host: &str) -> Route {
     Destination::of(host)
         .and_then(|destination| destination.listening())
         .map_or(Route::Alone, Route::Join)
+}
+
+/// When a session last reached `host`, or `None` if none did since this
+/// computer started.
+#[cfg(feature = "host")]
+pub(super) fn reached(host: &str) -> Option<SystemTime> {
+    Destination::of(host)?.read_reached()
 }
 
 /// One generation of a destination's shared master.
@@ -301,7 +309,9 @@ impl Destination {
                     unattended
                         || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
                 })
-                .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
+                .map(|down| {
+                    Admission::Down(UnreachableReason::Reported(down.reason), down.retry_after)
+                })
         };
         if let Some(down) = held_back() {
             return down;
@@ -1275,7 +1285,7 @@ mod tests {
 
     fn reported(admission: Admission) -> Option<String> {
         match admission {
-            Admission::Down(UnreachableReason::Reported(reason)) => Some(reason),
+            Admission::Down(UnreachableReason::Reported(reason), _) => Some(reason),
             _ => None,
         }
     }

@@ -951,6 +951,7 @@ esac
             "getconf",
             "gh",
             "gtk-update-icon-cache",
+            "head",
             "id",
             "ln",
             "mkdir",
@@ -964,6 +965,7 @@ esac
             "shasum",
             "sleep",
             "tar",
+            "tr",
             "uname",
             "update-desktop-database",
         ] {

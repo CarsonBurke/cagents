@@ -21,8 +21,8 @@ use crate::{
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
-            ClientEnvelope, ClientRequest, FrameError, PROTOCOL_VERSION, ProtocolError,
-            ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
+            ClientEnvelope, ClientRequest, FrameError, OLDEST_PROTOCOL, PROTOCOL_VERSION,
+            ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
             ServerEnvelope, ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation,
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,
@@ -45,6 +45,8 @@ mod handshake;
 pub(crate) mod invocation;
 mod launch;
 mod named_client;
+mod takeover;
+pub use takeover::{Pauses, Redial, TAKEOVER, daemon_returns, takeover_time};
 pub mod transcript_output;
 
 #[cfg(test)]
@@ -177,6 +179,10 @@ pub enum ControlError {
     /// read it, let alone acted on it.
     #[error(transparent)]
     NotSent(Box<ControlError>),
+    /// The daemon went away after it had the request, which another can't
+    /// simply be asked: see [`ControlClient::outlasting`].
+    #[error("The background service went away before it answered")]
+    Unacknowledged(#[source] Box<ControlError>),
     #[error("daemon protocol version {actual} is unsupported; expected {PROTOCOL_VERSION}")]
     UnsupportedVersion { actual: u16 },
     #[error("the daemon returned an incomplete session proof")]
@@ -304,6 +310,7 @@ impl ControlError {
     pub fn is_connection_closed(&self) -> bool {
         match self {
             Self::ConnectionClosed => true,
+            Self::NotSent(error) | Self::Unacknowledged(error) => error.is_connection_closed(),
             Self::Frame(FrameError::Io(error)) => matches!(
                 error.kind(),
                 io::ErrorKind::BrokenPipe
@@ -320,7 +327,11 @@ impl ControlError {
     /// answered. Nothing here says whether it did, so a command that hands
     /// work over must not tell its caller simply to run it again.
     pub fn may_have_been_carried_out(&self) -> bool {
-        matches!(self, Self::ReplyTimeout { .. }) || self.is_connection_closed()
+        match self {
+            Self::NotSent(_) => false,
+            Self::ReplyTimeout { .. } | Self::Unacknowledged(_) => true,
+            _ => self.is_connection_closed(),
+        }
     }
 
     /// Whether one daemon is taking over from another: the one this connection
@@ -329,7 +340,7 @@ impl ControlError {
     pub fn is_daemon_changing(&self) -> bool {
         match self {
             Self::Connect(_) => true,
-            Self::NotSent(error) => error.is_daemon_changing(),
+            Self::NotSent(error) | Self::Unacknowledged(error) => error.is_daemon_changing(),
             Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
@@ -337,6 +348,27 @@ impl ControlError {
                         && message == crate::terminal_ipc::DAEMON_TAKING_OVER
             }
             _ => self.is_connection_closed(),
+        }
+    }
+
+    /// Whether this is proof that a daemon that leaves, or one that has yet to
+    /// finish taking over, did nothing of the request. Only then can a change
+    /// be asked for again.
+    ///
+    /// This is the one place that decides so. [`ServerMessage::HostShuttingDown`]
+    /// is no proof: a daemon says it to every connection first, and then still
+    /// finishes what it has begun. A last word that does promise that nothing
+    /// unanswered was taken belongs here.
+    fn is_turned_away(&self) -> bool {
+        match self {
+            Self::NotSent(_) => true,
+            Self::Remote { code, message, .. } => {
+                *code == ProtocolErrorCode::DaemonShutdownCommitted
+                    || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+            }
+            _ => false,
         }
     }
 
@@ -368,6 +400,30 @@ impl ControlError {
             other => other.to_string(),
         }
     }
+
+    /// [`Self::reason`] for a command. A window recognizes a lost connection by
+    /// the transport's words and explains it in its own; on a terminal they
+    /// would be all there is, and say nothing of what became of the request.
+    pub fn told(&self) -> String {
+        match self {
+            Self::NotSent(error) if error.is_connection_closed() => {
+                "The background service went away before it got this".into()
+            }
+            Self::NotSent(error) => error.told(),
+            Self::Connect(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                "The background service isn't running, or isn't ready to answer yet".into()
+            }
+            error if error.is_connection_closed() => {
+                "The background service went away before it answered".into()
+            }
+            error => error.reason(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -383,6 +439,21 @@ enum RequestDeadline {
     DeviceProof(Instant),
     #[cfg(feature = "ui")]
     DeviceRead(Instant),
+}
+
+impl RequestDeadline {
+    fn end(self) -> Option<Instant> {
+        match self {
+            Self::AwaitApproval => None,
+            Self::Request(end)
+            | Self::TerminalList(end)
+            | Self::TerminalAttachment(end)
+            | Self::WindowObservation(end)
+            | Self::DeviceProof(end) => Some(end),
+            #[cfg(feature = "ui")]
+            Self::DeviceRead(end) => Some(end),
+        }
+    }
 }
 
 /// Why a request a person is waiting on did not complete, separating the
@@ -570,8 +641,8 @@ pub struct ControlClient {
     device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
     run: DaemonRun,
-    /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
-    /// except for an update source admitted by `from_stream_at_source_protocol`.
+    /// The envelope version this connection speaks: the daemon's own when that
+    /// is older than `PROTOCOL_VERSION`.
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
@@ -620,6 +691,9 @@ pub struct ControlClient {
     /// A socket the next request carries in a descriptor frame right after
     /// its own frame: see [`Self::browser_relay`].
     attachment: Option<std::os::fd::OwnedFd>,
+    /// The way to the daemon that takes over, on a connection that outlasts
+    /// its own: see [`Self::outlasting`].
+    redial: Option<Redial>,
     /// What closes this connection from here. Once cancelled, its end says
     /// nothing about the daemon's health.
     #[cfg(feature = "ui")]
@@ -743,8 +817,9 @@ impl ControlClient {
     }
 
     /// The stream and daemon of a connection that has asked nothing since its
-    /// handshake, for a client that goes on in a protocol of its own, as a
-    /// native chat does, without connecting and handshaking again.
+    /// handshake, for a client that goes on in a way of its own, as a native
+    /// chat does, without connecting and handshaking again. It speaks
+    /// [`Self::protocol`].
     ///
     /// Panics if anything was asked on it: a reply or notification it read
     /// would be lost to the new owner.
@@ -758,12 +833,13 @@ impl ControlClient {
         (stream, DaemonRun { proof, turn })
     }
 
-    /// Hand over a current-protocol connection after ordinary round trips.
-    /// The new owner keeps the request sequence, and must subscribe itself.
+    /// Hand over a connection after ordinary round trips. The new owner keeps
+    /// the request sequence and speaks [`Self::protocol`] on it, and must
+    /// subscribe itself.
     #[doc(hidden)]
     pub fn into_unsubscribed_stream(self) -> (UnixStream, HostSessionProof, u64) {
         assert!(
-            self.protocol == PROTOCOL_VERSION
+            self.protocol >= OLDEST_PROTOCOL
                 && self.observed.is_empty()
                 && self.observed_model.is_empty()
                 && self.observed_notifications.is_empty()
@@ -772,7 +848,7 @@ impl ControlClient {
                 && self.observed_conversation.is_none()
                 && self.attached_chats.is_empty()
                 && self.terminal_streams.is_empty(),
-            "only an unsubscribed current-protocol connection can be handed over"
+            "only an unsubscribed connection to a daemon in this build's range can be handed over"
         );
         (self.stream, self.run.proof, self.next_request_id)
     }
@@ -869,8 +945,14 @@ impl ControlClient {
     /// change only the terminals it controls. Without a token the connection
     /// keeps acting for the user.
     pub fn authenticate(&mut self, authority: Authority) -> Result<(), ControlError> {
-        let reply = self.request_strict(ClientRequest::Authenticate { authority })?;
-        Self::expect_authenticated(reply)
+        let reply = self.request_strict(ClientRequest::Authenticate {
+            authority: authority.clone(),
+        })?;
+        Self::expect_authenticated(reply)?;
+        if let Some(redial) = &mut self.redial {
+            redial.act_for(authority);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ui")]
@@ -2991,13 +3073,41 @@ impl ControlClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ControlError::InvalidTimeout)?;
+        if timeout.is_zero() || Instant::now() >= deadline {
+            return Err(ControlError::WaitTimeout {
+                terminal_id,
+                text: text.to_owned(),
+            });
+        }
+        let remote = crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
         let timed_out = |error: &ControlError| {
             matches!(error, ControlError::WaitTimeout { .. })
                 || terminal_attachment_timed_out(error, deadline)
         };
+        let step_deadline = || {
+            if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            }
+        };
+        let map_step_timeout = |truncated: bool, error: ControlError| {
+            if is_timeout_error(&error) && truncated {
+                ControlError::WaitTimeout {
+                    terminal_id,
+                    text: text.to_owned(),
+                }
+            } else {
+                error
+            }
+        };
         let budget = Some(RequestDeadline::TerminalAttachment(deadline));
         let result = (|| {
-            self.attach_and_synchronize_before(terminal_id, Some(deadline))?;
+            let (attach_deadline, attach_truncated) = step_deadline();
+            self.attach_and_synchronize_before(terminal_id, Some(attach_deadline))
+                .map_err(|error| map_step_timeout(attach_truncated, error))?;
+            let (visible_deadline, visible_truncated) = step_deadline();
             let result = self
                 .expect_accepted_before(
                     ClientRequest::SetVisibility {
@@ -3005,9 +3115,10 @@ impl ControlClient {
                         visibility: TerminalVisibility::Visible,
                     },
                     terminal_id,
-                    budget,
+                    Some(RequestDeadline::TerminalAttachment(visible_deadline)),
                 )
-                .and_then(|()| self.wait_attached(terminal_id, text, deadline));
+                .map_err(|error| map_step_timeout(visible_truncated, error))
+                .and_then(|()| self.wait_attached(terminal_id, text, deadline, remote));
             match result {
                 Ok(snapshot) => {
                     let released = self
@@ -3036,13 +3147,20 @@ impl ControlClient {
             }
         })();
         result.map_err(|error| {
-            if timed_out(&error) {
+            if matches!(error, ControlError::WaitTimeout { .. }) {
+                self.close_terminal_connection();
+                error
+            } else if timed_out(&error) {
                 // A request or frame may still be in flight. Dropping the
                 // connection lets the daemon release all of its attachments.
                 self.close_terminal_connection();
-                ControlError::WaitTimeout {
-                    terminal_id,
-                    text: text.to_owned(),
+                if remote {
+                    error
+                } else {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
                 }
             } else {
                 error
@@ -3280,16 +3398,37 @@ impl ControlClient {
         terminal_id: TerminalId,
         text: &str,
         deadline: Instant,
+        remote: bool,
     ) -> Result<RenderedSnapshot, ControlError> {
         while Instant::now() < deadline {
-            if let Some(snapshot) = self.request_snapshot(terminal_id, deadline)? {
+            let (poll, truncated_by_deadline) = if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            };
+            let map_timeout = |error: ControlError| {
+                if is_timeout_error(&error) && truncated_by_deadline {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
+                } else {
+                    error
+                }
+            };
+            if let Some(snapshot) = self
+                .request_snapshot(terminal_id, poll)
+                .map_err(map_timeout)?
+            {
                 if snapshot.text.contains(text) {
                     if Instant::now() >= deadline {
                         break;
                     }
                     return Ok(snapshot);
                 }
-                self.acknowledge_snapshot(&snapshot, deadline)?;
+                self.acknowledge_snapshot(&snapshot, poll)
+                    .map_err(map_timeout)?;
             }
             let now = Instant::now();
             if now < deadline {
@@ -3525,6 +3664,7 @@ impl ControlClient {
                             )
                     }));
                 }
+                ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 // A subscribed connection can be told about another client's
                 // terminal at any point, including mid-replay.
                 message => {
@@ -3770,14 +3910,20 @@ impl ControlClient {
         request: ClientRequest,
         deadline: Option<Instant>,
     ) -> Result<ServerResponse, ControlError> {
+        // The proof is this connection's and a step of another request, which
+        // is what is asked again and what a caller counts.
+        let (redial, written) = (self.redial.take(), self.requests_written);
         // Renewal can run on a streaming connection. The response reader
         // absorbs events for every terminal already in terminal_streams.
-        match deadline {
+        let reply = match deadline {
             Some(deadline) => {
                 self.request_until(request, None, RequestDeadline::DeviceProof(deadline))
             }
             None => self.request_strict(request),
-        }
+        };
+        self.redial = redial;
+        self.requests_written = written;
+        reply
     }
 
     fn prove_session(
@@ -4137,6 +4283,18 @@ impl ControlClient {
         streaming_terminal: Option<TerminalId>,
         deadline: Option<RequestDeadline>,
     ) -> Result<ServerResponse, ControlError> {
+        let end = deadline.and_then(RequestDeadline::end);
+        self.ask(request, end, |client, request| {
+            client.request_on_connection(request, streaming_terminal, deadline)
+        })
+    }
+
+    fn request_on_connection(
+        &mut self,
+        request: ClientRequest,
+        streaming_terminal: Option<TerminalId>,
+        deadline: Option<RequestDeadline>,
+    ) -> Result<ServerResponse, ControlError> {
         let inventory_deadline = match deadline {
             Some(RequestDeadline::TerminalList(deadline)) => Some(deadline),
             _ => None,
@@ -4357,6 +4515,8 @@ impl ControlClient {
             Some(message) if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {
                 Ok(())
             }
+            // It may still finish the request: see `is_turned_away`.
+            Some(ServerMessage::HostShuttingDown) => Err(ControlError::ConnectionClosed),
             // A daemon dropping a connection sends its reason when it can.
             Some(ServerMessage::Error(error)) => Err(ControlError::ConnectionRejected {
                 code: error.code,

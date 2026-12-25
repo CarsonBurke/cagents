@@ -39,5 +39,6 @@ mod cli_read_contracts;
 mod installer_guard_contract;
 mod installer_lifecycle_contract;
 mod linear_cli_contract;
+mod serving_version_contract;
 mod startup_environment_contract;
 mod ui_launch_handshake_contract;

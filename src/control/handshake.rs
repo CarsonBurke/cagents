@@ -11,14 +11,14 @@ use std::{
 use crate::{
     model::DaemonRun,
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-        ProtocolErrorCode, ServerEnvelope, ServerMessage,
-        capabilities::{Capabilities, Hello, read_hello},
+        ClientEnvelope, ClientRequest, FrameError, MAX_FRAME_BYTES, OLDEST_PROTOCOL,
+        PROTOCOL_VERSION, ProtocolErrorCode, ServerEnvelope, ServerMessage,
+        capabilities::{Capabilities, Hello, read_answer},
         client_session::{
-            DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+            DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
             validate_handshake,
         },
-        decoding_from, write_frame,
+        encoding_for, write_frame,
     },
 };
 
@@ -208,7 +208,7 @@ impl ControlClient {
 
     /// The primary's device, or any other device's bridge, gets the remote
     /// budget.
-    fn handshake_timeout(remote: bool) -> Duration {
+    pub(super) fn handshake_timeout(remote: bool) -> Duration {
         if remote || crate::device::is_remote() {
             REMOTE_HANDSHAKE_TIMEOUT
         } else {
@@ -321,7 +321,12 @@ impl ControlClient {
             next_request_id: 1,
             policy,
         };
-        let (run, capabilities, device_id) = client.handshake(deadline, write_deadline, extend)?;
+        let Greeted {
+            protocol,
+            run,
+            capabilities,
+            device_id,
+        } = client.handshake(deadline, write_deadline, extend)?;
         client
             .stream
             .set_read_timeout(Some(io_timeout()))
@@ -334,7 +339,7 @@ impl ControlClient {
             stream: client.stream,
             run,
             device_id,
-            protocol: policy.protocol(),
+            protocol,
             capabilities,
             next_request_id: client.next_request_id,
             requests_written: 0,
@@ -354,6 +359,7 @@ impl ControlClient {
             terminal_streams: BTreeSet::new(),
             device_peer: None,
             attachment: None,
+            redial: None,
             #[cfg(feature = "ui")]
             given_up: None,
         })
@@ -364,7 +370,7 @@ impl ControlClient {
 /// any prefix or payload bytes already received on this connection.
 struct HandshakeReplyReader<'a, F> {
     reader: DeadlineReader<'a>,
-    extend: Option<F>,
+    extend: &'a mut Option<F>,
 }
 
 impl<F: FnOnce() -> Instant> Read for HandshakeReplyReader<'_, F> {
@@ -395,6 +401,7 @@ pub(super) enum HandshakePolicy {
 }
 
 impl HandshakePolicy {
+    /// The protocol of the first greeting.
     fn protocol(self) -> u16 {
         match self {
             Self::Correlated(protocol) | Self::Source(protocol) => protocol,
@@ -409,16 +416,49 @@ struct HandshakeClient {
     policy: HandshakePolicy,
 }
 
+/// A daemon's answer to one greeting.
+enum Answer {
+    Greeted(Greeted),
+    /// It wants to be greeted in this older protocol.
+    Older(u16),
+}
+
+/// What a daemon that took a greeting said about itself.
+struct Greeted {
+    protocol: u16,
+    run: DaemonRun,
+    capabilities: Capabilities,
+    device_id: Option<crate::device::DeviceId>,
+}
+
 impl HandshakeClient {
+    /// Greets the daemon in the policy's protocol, and once more in the
+    /// daemon's own if that is an older one this build still speaks.
     fn handshake(
         &mut self,
         deadline: Instant,
         write_deadline: Instant,
-        extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<(DaemonRun, Capabilities, Option<crate::device::DeviceId>), ControlError> {
+        mut extend: Option<impl FnOnce() -> Instant>,
+    ) -> Result<Greeted, ControlError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        let protocol = self.policy.protocol();
+        let mut protocol = self.policy.protocol();
+        loop {
+            match self.greet(protocol, request_id, deadline, write_deadline, &mut extend)? {
+                Answer::Greeted(greeted) => return Ok(greeted),
+                Answer::Older(older) => protocol = older,
+            }
+        }
+    }
+
+    fn greet(
+        &mut self,
+        protocol: u16,
+        request_id: u64,
+        deadline: Instant,
+        write_deadline: Instant,
+        extend: &mut Option<impl FnOnce() -> Instant>,
+    ) -> Result<Answer, ControlError> {
         let remote = match self.policy {
             HandshakePolicy::Correlated(_) | HandshakePolicy::ReportCapacity => {
                 crate::device::remote_handshake(&self.stream)
@@ -450,15 +490,17 @@ impl HandshakeClient {
                     .with(Capability::ChatReopens)
             }
             HandshakePolicy::Source(_) => Capabilities::default(),
-            _ if protocol == PROTOCOL_VERSION => Capabilities::for_control_client(),
+            _ if protocol >= OLDEST_PROTOCOL => Capabilities::for_control_client(),
             _ => Capabilities::default(),
         };
         let negotiates = offer != Capabilities::default();
-        if negotiates {
-            write_frame(&mut writer, &offer.with_frame(request))?;
-        } else {
-            write_frame(&mut writer, &request)?;
-        }
+        encoding_for(protocol, || {
+            if negotiates {
+                write_frame(&mut writer, &offer.with_frame(request))
+            } else {
+                write_frame(&mut writer, &request)
+            }
+        })?;
         let started = Instant::now();
         let mut reader = HandshakeReplyReader {
             reader: DeadlineReader::new(&mut self.stream, deadline),
@@ -469,19 +511,39 @@ impl HandshakeClient {
             capabilities: answer,
             device_id,
             turn,
-        }: Hello<ServerEnvelope> =
-            decoding_from(protocol, || read_hello(&mut reader, MAX_FRAME_BYTES))
-                .map_err(|error| {
-                    reply_error(
-                        error,
-                        Some(reader.reader.deadline.saturating_duration_since(started)),
-                    )
-                })?
-                .ok_or(ControlError::ConnectionClosed)?;
+        }: Hello<ServerEnvelope> = read_answer(&mut reader, MAX_FRAME_BYTES)
+            .map_err(|error| {
+                reply_error(
+                    error,
+                    Some(reader.reader.deadline.saturating_duration_since(started)),
+                )
+            })?
+            .ok_or(ControlError::ConnectionClosed)?;
+        let protocol = match Greeting::of(&envelope, protocol, request_id) {
+            Greeting::Answered(protocol) => protocol,
+            Greeting::Again(older) => return Ok(Answer::Older(older)),
+        };
+        // One that leaves may take the connection and say only that.
+        if matches!(envelope.message, ServerMessage::HostShuttingDown) {
+            return Err(ControlError::ConnectionClosed);
+        }
         if envelope.version == protocol
             && let ServerMessage::Error(error) = &mut envelope.message
         {
             error.adapt_legacy_refusal(protocol);
+        }
+        // Or say why, without having read what it was asked.
+        if envelope.request_id.is_none()
+            && let ServerMessage::Error(error) = &envelope.message
+        {
+            let refusal = ControlError::ConnectionRejected {
+                code: error.code,
+                message: error.message.clone(),
+                retryable: error.retryable,
+            };
+            if refusal.is_daemon_changing() {
+                return Err(refusal);
+            }
         }
         // The accept loop can reject a client before reading Connect. Only
         // observers opt into handling this separate, uncorrelated reply.
@@ -541,7 +603,12 @@ impl HandshakeClient {
             proof: proof.clone(),
             turn,
         };
-        Ok((run, capabilities, device_id))
+        Ok(Answer::Greeted(Greeted {
+            protocol,
+            run,
+            capabilities,
+            device_id,
+        }))
     }
 }
 

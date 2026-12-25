@@ -323,8 +323,10 @@ keeps the update in the notices list.
 
 Terminals and Codex chats that support it keep running through an update. If other
 chats are working, choose **Update when idle** to let them finish, or **Update now** to
-stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent
-messages or work in progress on a repository hold the update until you deal with them.
+stop them and resume them afterwards. Windows save and reopen, with unsaved edits and
+drafts as you left them. What can't be kept, such as a save or a message on its way,
+work in progress on a repository, or edits whose copy can't be written, holds the
+update until it is done or you deal with it.
 
 If an update fails, the notice says why and offers **Try again**, and About offers
 **Open update log**. A copy that can't update itself says so in About. For the Debian
@@ -333,14 +335,22 @@ package, About also says when a new release is out and where to get it.
 ### From the command line
 
 ```sh
-cagents daemon upgrade --version 0.2.19
+cagents update
 ```
 
-Name the [release](https://github.com/CarsonBurke/cagents/releases) you want. This
-shows the same review as the app, asks you to confirm, and waits until it is done.
-Agents that are working stop and carry on after the update; `--wait-for-idle` lets them
-finish first. `--yes` skips the question. Without `--version`, it finishes an update
-that is already downloaded.
+This updates to the newest release without asking, and waits until it is done. Agents
+that are working carry on after the update. To get another
+newer [release](https://github.com/CarsonBurke/cagents/releases), name it:
+`cagents update 0.2.21`. If an update already runs, the command waits for that one.
+cagents 0.2.19 and older don't have this command; update them with
+`cagents daemon upgrade --version 0.2.20`.
+
+An agent with **Full approvals** on this computer can run it too. The background
+service then does the update, so it goes on when the agent's own session stops for it.
+Other agents are refused.
+
+`cagents daemon upgrade --version 0.2.21` shows the app's review first and asks you to
+confirm; `--wait-for-idle` lets agents that are working finish.
 
 On Linux, running the installer again also updates. If cagents is running, its windows
 close and open again, and your chats and terminals go on.
@@ -456,6 +466,9 @@ After a successful install or stage, cagents keeps the version served by
 process or the installation's runtime owner. A recovered or abandoned retry
 candidate can be removed after two weeks, once a standalone install has
 verified recovery is settled. Unrecognized files and directories are left alone.
+The background service removes the versions it prepared itself, which have more
+than the version in their folder's name. That includes the one you had, soon
+after you install or select another one this way, so you can't go back to it.
 
 To change which retained version `current` serves without applying it, add
 `--select VERSION` to `--stage-only`.
@@ -514,7 +527,7 @@ nothing.
 
 `--restart-daemon` saves and closes the windows, records the running sessions and
 replaces the daemon at once, interrupting agents that can't continue. Prefer the
-app or `cagents daemon upgrade`, which show you each session first.
+app or `cagents update`.
 [Daemon and upgrades](daemon.md#full-daemon-upgrades) describes it in full.
 
 | Option | Effect |

@@ -39,6 +39,7 @@ mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
+pub mod next_version;
 mod notifications;
 mod phone_access;
 mod private_store;
@@ -63,7 +64,9 @@ mod state;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod try_out;
 mod unfinished;
+mod update_board;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
@@ -91,6 +94,7 @@ use thiserror::Error;
 
 use crate::{
     daemon::{self, HostLease, PlatformError, RuntimePaths},
+    supervisor::Supervision,
     terminal_ipc::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         write_frame,
@@ -312,6 +316,8 @@ impl From<PlatformError> for HostError {
     }
 }
 
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
+
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
 pub fn run_retained_actor_helper() -> Option<Result<std::process::ExitCode, String>> {
@@ -356,6 +362,7 @@ pub struct DaemonAdmission {
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
     standby: Option<daemon::standby::Activated>,
+    supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
     fixture_user: Option<FixtureUser>,
     #[cfg(test)]
@@ -594,6 +601,10 @@ impl DaemonAdmission {
     }
 }
 
+/// How long a daemon that was started again waits for the launch fence. Another
+/// that is starting may hold it for as long as it waits for the lease.
+const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Authenticate startup authority before diagnostics or runtime threads exist.
 ///
 /// # Safety
@@ -601,15 +612,35 @@ impl DaemonAdmission {
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
+    supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     #[cfg(target_os = "macos")]
-    let admission = standby.map_or_else(
-        DaemonAdmissionGuard::acquire,
-        DaemonAdmissionGuard::acquire_for_standby,
-    )?;
+    let acquire = || {
+        standby.map_or_else(
+            DaemonAdmissionGuard::acquire,
+            DaemonAdmissionGuard::acquire_for_standby,
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    let admission = DaemonAdmissionGuard::acquire()?;
+    let acquire = DaemonAdmissionGuard::acquire;
+    // A window that starts in this moment holds the fence too. Whoever starts
+    // a daemon looks again; one that was started again does it itself.
+    let deadline = supervision
+        .successor()
+        .map(|_| Instant::now() + SUCCESSOR_PATIENCE);
+    let admission = loop {
+        match acquire() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && deadline.is_some_and(|deadline| Instant::now() < deadline)
+                    && !daemon::termination_requested() =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            admission => break admission?,
+        }
+    };
     // The authenticated inherited launch fence belongs to the updater until
     // it has reopened and verified every saved window. A plain cold start owns
     // its own post-Ready completion instead.
@@ -636,6 +667,7 @@ pub unsafe fn prepare_daemon_admission(
         #[cfg(target_os = "linux")]
         workspace_candidate,
         standby: None,
+        supervision,
         #[cfg(all(test, target_os = "linux"))]
         fixture_user: None,
         #[cfg(test)]
@@ -647,6 +679,11 @@ pub unsafe fn prepare_daemon_admission(
 /// longer need. The directory is RAM-backed, so leaving this to the next
 /// daemon start lets a long-running daemon hold it for days.
 const RUNTIME_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How often the daemon removes the temporary directories of Codex processes
+/// that have ended. What an agent leaves in one can be large, and `/tmp` is
+/// usually RAM-backed.
+const CODEX_TEMP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How often the daemon stops session scopes that are empty but still loaded.
 const SCOPE_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -683,14 +720,24 @@ fn wait_for_deferred_maintenance(wake: &wake::Wake, delay: Duration) -> bool {
 
 fn start_deferred_maintenance() -> DeferredMaintenance {
     let wake = Arc::new(wake::Wake::default());
-    if let Err(error) = start_codex_temp_sweep_with(
+    // There can be thousands, and nothing waits for them.
+    let mut codex_temp = daemon::codex_temp::Sweep::default();
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-codex-temp",
+        "unused Codex temporary directories",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
-        daemon::codex_temp::sweep,
+        CODEX_TEMP_SWEEP_INTERVAL,
+        move || codex_temp.run(),
     ) {
-        tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+        tracing::warn!(%error, "unused Codex temporary directories were not collected");
     }
-    if let Err(error) = start_scope_collection_with(
+    // An empty session scope stays loaded in the user manager until it exits.
+    // Enrollment withdraws its own, but a manager too slow to answer can
+    // outlast that, and earlier versions left them too.
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-scope-collect",
+        "empty session scopes",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
         SCOPE_COLLECT_INTERVAL,
@@ -699,26 +746,6 @@ fn start_deferred_maintenance() -> DeferredMaintenance {
         tracing::warn!(%error, "empty session scopes were not collected");
     }
     DeferredMaintenance { wake }
-}
-
-fn start_codex_temp_sweep_with(
-    wake: Arc<wake::Wake>,
-    delay: Duration,
-    sweep: impl FnOnce() -> io::Result<()> + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
-    // There can be thousands, and nothing waits for them.
-    thread::Builder::new()
-        .name("cagents-codex-temp".into())
-        .spawn(move || {
-            if !wait_for_deferred_maintenance(&wake, delay) {
-                return;
-            }
-            if let Err(error) = service::attempt("stale Codex temporary directory sweep", || {
-                sweep().map_err(|error| error.to_string())
-            }) {
-                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
-            }
-        })
 }
 
 fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
@@ -757,11 +784,12 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
     .map(drop)
 }
 
-/// An empty session scope stays loaded in the user manager until it exits.
-/// Enrollment withdraws its own, but a manager too slow to answer can outlast
-/// that, and earlier versions left them too. Collecting them waits on the
-/// manager, so it runs beside the daemon, for as long as the process lives.
-fn start_scope_collection_with(
+/// Collects `what` again and again. Collecting waits on the user manager or
+/// looks at every process, so it runs beside the daemon, for as long as the
+/// process lives.
+fn start_deferred_collection_with(
+    name: &'static str,
+    what: &'static str,
     wake: Arc<wake::Wake>,
     initial_delay: Duration,
     interval: Duration,
@@ -769,25 +797,21 @@ fn start_scope_collection_with(
 ) -> io::Result<JoinHandle<()>> {
     let mut next_wait = initial_delay;
     let mut failures = service::Backoff::new(interval);
-    service::spawn("cagents-scope-collect", interval, move || {
+    service::spawn(name, interval, move || {
         if !wait_for_deferred_maintenance(&wake, next_wait) {
             return service::Next::Stop;
         }
-        match service::attempt("empty session scope collection", || {
-            collect().map_err(|error| error.to_string())
-        }) {
-            Ok(0) => {
+        match service::attempt(name, || collect().map_err(|error| error.to_string())) {
+            Ok(collected) => {
                 failures.succeed();
                 next_wait = interval;
-            }
-            Ok(stopped) => {
-                failures.succeed();
-                next_wait = interval;
-                tracing::info!(stopped, "stopped empty session scopes");
+                if collected > 0 {
+                    tracing::info!(collected, "collected {what}");
+                }
             }
             Err(error) => {
                 next_wait = failures.fail();
-                tracing::warn!(%error, "empty session scopes were not collected");
+                tracing::warn!(%error, "{what} were not collected");
             }
         }
         service::Next::Continue
@@ -815,7 +839,7 @@ fn start_runtime_collection(
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -882,7 +906,6 @@ fn start_runtime_collection(
             model.as_ref(),
             &mut closed_session_attention,
             &mut ended_actors,
-            first,
         )
     })
     .map(drop)
@@ -913,11 +936,8 @@ fn collect_runtime_directory(
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
     ended_actors: &mut chat::retained_actor::EndedActorCollection,
-    first: bool,
 ) {
-    if !first {
-        collect_transcript_caches(root);
-    }
+    collect_transcript_caches(root);
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {
@@ -1464,6 +1484,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {
@@ -1671,7 +1700,9 @@ fn initialize_serving_host(
             None
         }
     };
-    collect_transcript_caches(&paths.directory);
+    if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
+        tracing::warn!(%error, "stale terminal report sockets could not be swept");
+    }
     look_for_damage();
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();
@@ -1725,6 +1756,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(test))]
     let provider_scheduler_enabled = true;
     let mut standby = admission.standby.take();
+    let supervision = std::mem::take(&mut admission.supervision);
     #[cfg(target_os = "macos")]
     let mut ready_admission = standby
         .as_mut()
@@ -1762,7 +1794,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let lease = acquire_runtime(admission.lease.take())?;
+    let lease = match supervision.successor() {
+        Some(place) => place.acquire(&paths, &proof)?,
+        None => acquire_runtime(admission.lease.take())?,
+    };
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1872,6 +1907,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     state
         .services
         .set_background_chat_closes(Some(close_journal));
+    if let Err(error) = crate::terminal::recover_orphaned_freezes_in_runtime(
+        &paths.directory,
+        &state.proof().boot_id,
+    ) {
+        tracing::warn!(%error, "could not recover orphaned terminal freezes");
+    }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     // Only the daemon that holds the saved state knows what the person allowed.
     if saved_state_claim.is_some() {
@@ -1892,7 +1933,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .map(|_| reserve_serving_listener(&paths))
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
-    let reserved_listener = None;
+    let reserved_listener = supervision
+        .successor()
+        .map(|place| place.listener(&paths, || reserve_serving_listener(&paths)))
+        .transpose()?;
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()
@@ -2250,6 +2294,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
+    #[cfg(feature = "development")]
+    update_board::follow_fixture(host.services().update_board());
     if !recovery_only {
         // macOS already uses a disk-backed runtime directory. Its parked
         // update rollback can return directly to the older receipt reader.
@@ -2267,7 +2313,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
         ) {
-            tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
+            tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -2379,7 +2425,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
 
     let mut account_refresh = None;
+    let mut next_version = None;
     if !recovery_only {
+        match next_version::start() {
+            Ok(keeper) => {
+                host.services()
+                    .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
+                next_version = keeper;
+            }
+            Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
+        }
         match account_refresh::start(&host) {
             Ok(refresh) => account_refresh = refresh,
             Err(error) => {
@@ -2462,6 +2517,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
+    let arguments = if editor_requested {
+        vec![crate::instance::CEDITOR_NOTIFICATION_ARGUMENT.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let _supervised = supervision.serve(&listener, &lease, arguments);
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2512,6 +2573,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
+            drop(next_version.take());
             drop(deferred_maintenance.take());
         }
         #[cfg(target_os = "linux")]
@@ -2632,8 +2694,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
                 OrdinaryExit::WaitingForControl => {}
-                OrdinaryExit::CommittedUpgrade => break,
+                OrdinaryExit::CommittedUpgrade => {
+                    daemon::supervision::SERVICE.leave();
+                    break;
+                }
                 OrdinaryExit::Draining(drain) => {
+                    // One that ends because its listener broke comes back.
+                    if runtime_error.is_none() {
+                        daemon::supervision::SERVICE.leave();
+                    }
                     ordinary_exit_drain = Some(drain);
 
                     // Stop autonomous producers once, then use the original
@@ -2763,6 +2832,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 
     drop(account_refresh.take());
+    drop(next_version.take());
     drop(deferred_maintenance.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
@@ -3210,31 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_codex_temp_sweep_cancels_promptly_before_delay_without_running() {
-        let wake = Arc::new(wake::Wake::default());
-        let maintenance = DeferredMaintenance {
-            wake: Arc::clone(&wake),
-        };
-        let ran = Arc::new(AtomicUsize::new(0));
-        let ran_in_worker = Arc::clone(&ran);
-        let worker = start_codex_temp_sweep_with(wake, Duration::from_secs(60), move || {
-            ran_in_worker.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-        .unwrap();
-
-        let stopping = Instant::now();
-        drop(maintenance);
-        worker.join().unwrap();
-        assert!(
-            stopping.elapsed() < Duration::from_secs(5),
-            "deferred codex temp sweep did not cancel promptly"
-        );
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn deferred_scope_collection_waits_initial_delay_and_cancels_promptly() {
+    fn a_deferred_collection_waits_initial_delay_and_cancels_promptly() {
         // Cancelling before the initial delay skips the first pass entirely.
         let wake = Arc::new(wake::Wake::default());
         let maintenance = DeferredMaintenance {
@@ -3242,7 +3288,9 @@ mod tests {
         };
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_in_worker = Arc::clone(&ran);
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_secs(60),
             Duration::from_secs(60),
@@ -3257,7 +3305,7 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly before initial delay"
+            "deferred collection did not cancel promptly before initial delay"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
 
@@ -3269,7 +3317,9 @@ mod tests {
         };
         let (passes, passed) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_millis(150),
             Duration::from_secs(60),
@@ -3281,10 +3331,10 @@ mod tests {
         .unwrap();
         let first_pass = passed
             .recv_timeout(Duration::from_secs(5))
-            .expect("scope collection should run after initial delay");
+            .expect("collection should run after initial delay");
         assert!(
             first_pass.saturating_duration_since(started) >= Duration::from_millis(100),
-            "scope collection ran before initial delay elapsed: {:?}",
+            "collection ran before initial delay elapsed: {:?}",
             first_pass.saturating_duration_since(started)
         );
         let stopping = Instant::now();
@@ -3292,12 +3342,12 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly during interval"
+            "deferred collection did not cancel promptly during interval"
         );
         assert_eq!(
             passed.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected),
-            "scope collection ran an extra pass during cancellation"
+            "collection ran an extra pass during cancellation"
         );
     }
 }

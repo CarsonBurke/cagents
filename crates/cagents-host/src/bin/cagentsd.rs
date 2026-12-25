@@ -1,3 +1,5 @@
+use cagents_host::supervisor;
+
 fn command() -> clap::Command {
     clap::Command::new("cagentsd")
         .version(cagents::version())
@@ -6,6 +8,13 @@ fn command() -> clap::Command {
             clap::Arg::new("await-update-handoff")
                 .long("await-update-handoff")
                 .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("supervised")
+                .long(supervisor::SUPERVISED.trim_start_matches("--"))
+                .hide(true)
+                .conflicts_with("await-update-handoff")
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
@@ -26,6 +35,53 @@ fn command() -> clap::Command {
                      Refuses while a daemon runs.",
                 )
                 .value_parser(clap::value_parser!(u32)),
+        )
+        .arg(
+            // The service starts this by itself; see `host::next_version`.
+            clap::Arg::new("prepare-update")
+                .long(cagents_host::host::next_version::PREPARE.trim_start_matches("--"))
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("from")
+                .long("from")
+                .value_name("FOLDER")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
+            clap::Arg::new("first")
+                .long("first")
+                .value_name("VERSION")
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
+            clap::Arg::new("base-only")
+                .long("base-only")
+                .requires("prepare-update")
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("try-out")
+                .long("try-out")
+                .value_name("DIR")
+                .help(
+                    "Say in one line of JSON whether this version can use what is saved here, \
+                     tried on copies in DIR, which must be empty, then exit. The daemon that \
+                     runs goes on, and the copies stay for --back.",
+                )
+                .value_parser(clap::value_parser!(std::path::PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("back")
+                .long("back")
+                .requires("try-out")
+                .action(clap::ArgAction::SetTrue)
+                .help("Try the copies in DIR as another version left them there"),
         )
         .arg(
             clap::Arg::new("ceditor-notifications")
@@ -63,6 +119,9 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if let Some(code) = supervisor::run_if_requested() {
+        return code;
     }
     // SAFETY: helper mode returned above; no thread exists. Every
     // terminal and conversation this daemon starts inherits its environment.
@@ -108,6 +167,32 @@ fn main() -> std::process::ExitCode {
                 eprintln!("cagentsd: {error}");
                 std::process::ExitCode::FAILURE
             }
+        };
+    }
+    if matches.get_flag("prepare-update") {
+        // The service started it, and has nobody to read what it prints. A
+        // panic hook would also record the start of a service.
+        let _trace_writer =
+            cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
+        return cagents_host::host::next_version::prepare(
+            matches
+                .get_one::<std::path::PathBuf>("from")
+                .map(std::path::PathBuf::as_path),
+            matches.get_flag("base-only"),
+            matches.get_one::<String>("first").map(String::as_str),
+        );
+    }
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("try-out") {
+        let outcome = if matches.get_flag("back") {
+            cagents_host::host::try_back(directory)
+        } else {
+            cagents_host::host::try_out(directory)
+        };
+        println!("{outcome}");
+        return if outcome.ok {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
         };
     }
     if matches.get_flag("stored-schema") {
@@ -159,6 +244,17 @@ fn main() -> std::process::ExitCode {
     } else {
         None
     };
+    let supervision = if matches.get_flag("supervised") {
+        match supervisor::Supervision::from_supervisor() {
+            Ok(supervision) => supervision,
+            Err(error) => {
+                eprintln!("cagentsd: go on after the daemon that ended: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        supervisor::Supervision::from_environment()
+    };
     // SAFETY: entry is still single-threaded. After the maintenance flags,
     // whose answers and refusals belong on the caller's stderr, and before
     // admission, so a refused start is in the development log too.
@@ -174,6 +270,7 @@ fn main() -> std::process::ExitCode {
         cagents_host::host::prepare_daemon_admission(
             #[cfg(target_os = "macos")]
             standby.as_ref(),
+            supervision,
         )
     } {
         Ok(admission) => admission,
@@ -229,6 +326,20 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn preparing_an_update_is_asked_for_by_its_own_name() {
+        let parse = |arguments: &[&str]| {
+            super::command().try_get_matches_from([&["cagentsd"][..], arguments].concat())
+        };
+        let prepare = cagents_host::host::next_version::PREPARE;
+        let options = ["--from", "/some/folder", "--first", "0.2.21", "--base-only"];
+        let matches = parse(&[&[prepare][..], &options].concat()).unwrap();
+        assert!(matches.get_flag("prepare-update") && matches.get_flag("base-only"));
+        for serving in [&options[..2], &options[2..4], &options[4..]] {
+            assert!(parse(serving).is_err());
         }
     }
 

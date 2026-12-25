@@ -3,6 +3,7 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 mod hosted;
+mod key_identity;
 mod projection;
 #[cfg(feature = "ui")]
 mod surface;

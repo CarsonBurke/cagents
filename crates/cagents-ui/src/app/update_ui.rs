@@ -1,10 +1,11 @@
 use super::*;
 use crate::model::ChannelId;
-use crate::update::{UpdateJob, UpdatePhase, UpdateState};
-use cagents_ui_settings::UpdateSummary;
+use crate::update::{UpdateJob, UpdatePhase, UpdateState, face::Button};
+use cagents_ui_settings::{UpdateFace, UpdateSummary};
 use cosmic::iced::futures::SinkExt;
 use std::{borrow::Cow, collections::BTreeMap};
 
+mod face;
 mod notice;
 
 /// What started an update check.
@@ -79,6 +80,8 @@ pub(super) struct State {
     put_aside: Option<String>,
     /// On-demand diagnostic records for update notices, keyed by update job ID.
     notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
+    /// An update that the background service carries out by itself.
+    face: face::Face,
 }
 
 /// How often a focused installed window looks for an install that left it
@@ -302,6 +305,16 @@ pub enum Action {
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
+    /// The background service says where updates stand.
+    Stands(Box<crate::update::face::Status>),
+    /// Has the background service update to this version.
+    UpdateTo(String),
+    /// Has it go back to this one.
+    GoBack(String),
+    Answered {
+        pressed: Button,
+        answer: Result<Option<crate::update::direct::Answer>, String>,
+    },
 }
 
 #[derive(Clone, Hash)]
@@ -1368,17 +1381,29 @@ impl Cagents {
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
-        if let Some(reason) = self.draft_blocker() {
+        if let Some(reason) = self.sending_blocker() {
             return Some(reason.into());
+        }
+        // Another form may have closed the dialog over it.
+        if self.device_ui.saving() {
+            return Some("Wait for the device file to be saved before updating.".into());
         }
         if let Some(reason) = self.parked_chat_restart_blocker() {
             return Some(reason.into());
         }
-        for runtime in self.cards.values() {
-            if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.".into());
-            }
-            if let Some(reason) = runtime.restart_blocker() {
+        for (card, runtime) in &self.cards {
+            let reason = match runtime {
+                // Closing asks about an editor's work by itself, so that isn't
+                // among [`CardRuntime::restart_blocker`]'s.
+                CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
+                    // The next process would show what another window put in
+                    // this one's place, or no pane at all.
+                    (editor.is_dirty() && self.shared_views.holds_editor(*card))
+                        .then_some("Save or discard open editor changes before updating.")
+                }),
+                _ => runtime.restart_blocker(),
+            };
+            if let Some(reason) = reason {
                 return Some(reason.into());
             }
         }
@@ -1394,7 +1419,8 @@ impl Cagents {
     }
 
     pub(super) fn has_update_control(&self) -> bool {
-        self.update_ui.updating()
+        self.update_ui.face.is_shown()
+            || self.update_ui.updating()
             || self.update_ui.superseded.is_some()
             || matches!(self.update_ui.result, Some(UpdateState::Available { .. }))
     }
@@ -1479,7 +1505,7 @@ impl Cagents {
             };
             Subscription::batch([release, worker, about])
         };
-        Subscription::batch([progress, installation])
+        Subscription::batch([progress, installation, self.update_news()])
     }
 
     /// Whether About coming into view should look for a release: automatic
@@ -1602,6 +1628,9 @@ impl Cagents {
     pub(super) fn update_control_width(&self) -> f32 {
         if !self.has_update_control() {
             return 0.0;
+        }
+        if let Some(width) = self.update_ui.face.width() {
+            return width;
         }
         match self.idle_wait() {
             Some(wait) => {
@@ -1787,6 +1816,9 @@ impl Cagents {
     }
 
     pub(super) fn update_control(&self) -> Option<Element<'_, Message>> {
+        if let Some(control) = self.face_control() {
+            return Some(control);
+        }
         if let Some(wait) = self.idle_wait() {
             return Some(self.waiting_control(&wait, self.update_popup_is_open()));
         }
@@ -2025,6 +2057,7 @@ impl Cagents {
             available,
             installer,
             detail,
+            face: self.face_summary(),
         }
     }
 
@@ -2163,6 +2196,13 @@ impl Cagents {
                 }
                 _ => Task::none(),
             },
+            Action::Stands(status) => self.update_stands(*status),
+            Action::UpdateTo(version) => self.press_update(Button::Updating { version }),
+            Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
+            Action::Answered { pressed, answer } => {
+                self.update_answered(&pressed, answer);
+                Task::none()
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
