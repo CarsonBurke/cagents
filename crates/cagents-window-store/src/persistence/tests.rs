@@ -2276,7 +2276,7 @@ fn unsent_text_this_build_cannot_read_does_not_keep_the_window_from_loading() {
 }
 
 /// A closed chat's draft is restored for reopening its conversation,
-/// after a restart too; the window holds a bounded number of them.
+/// after a restart too, however many others the window keeps.
 #[test]
 fn kept_chat_drafts_survive_a_restart() {
     use crate::model::{KeptChatDraft, SentAfter};
@@ -2326,7 +2326,8 @@ fn kept_chat_drafts_survive_a_restart() {
         ..draft("unsent", now)
     };
     workspace.kept_chat_drafts.insert(closed, returned.clone());
-    for index in 0..KeptChatDraft::LIMIT {
+    let others = 2 * KeptChatDraft::RECEIPT_LIMIT;
+    for index in 0..others {
         workspace
             .kept_chat_drafts
             .insert(CardId::new(), draft("older", now - 1 - index as i64));
@@ -2339,7 +2340,7 @@ fn kept_chat_drafts_survive_a_restart() {
     let mut lane = SaveLane::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert_eq!(restored.kept_chat_drafts.len(), KeptChatDraft::LIMIT);
+    assert_eq!(restored.kept_chat_drafts.len(), others + 1);
     assert_eq!(restored.kept_chat_drafts[&closed], returned);
     let saved = store.saved_conversations().unwrap();
     assert_eq!(saved[0].card, closed);
@@ -2348,13 +2349,6 @@ fn kept_chat_drafts_survive_a_restart() {
     assert!(
         !restored.kept_chat_drafts.contains_key(&expired),
         "a draft past its retention is not kept"
-    );
-    assert!(
-        !restored
-            .kept_chat_drafts
-            .values()
-            .any(|kept| kept.closed_at_unix_ms == now - KeptChatDraft::LIMIT as i64),
-        "the oldest gives way"
     );
 
     workspace.kept_chat_drafts.clear();

@@ -744,8 +744,9 @@ pub enum SentAfter {
 }
 
 impl KeptChatDraft {
-    /// Closed chats a window keeps drafts for; the oldest give way.
-    pub const LIMIT: usize = 32;
+    /// Entries kept that only remember a returned queue; the oldest give way.
+    /// What the reader wrote is let go only by age.
+    pub const RECEIPT_LIMIT: usize = 32;
     /// How long a draft waits for its chat to reopen. Pasted images it
     /// names are kept as long.
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -767,23 +768,21 @@ impl KeptChatDraft {
         self.confirmed_waiting.is_some() || (self.is_empty() && self.restored_queue.is_some())
     }
 
-    /// Keeps the newest [`Self::LIMIT`] entries closed within
-    /// [`Self::RETENTION_MS`] of `now_unix_ms`. Drafts take priority over
-    /// entries that only remember a returned queue.
+    /// Keeps every draft closed within [`Self::RETENTION_MS`] of
+    /// `now_unix_ms`, and the newest [`Self::RECEIPT_LIMIT`] entries that only
+    /// remember a returned queue.
     pub fn retain_recent(drafts: &mut HashMap<CardId, Self>, now_unix_ms: i64) {
         drafts.retain(|_, draft| {
             draft.has_saved_data()
                 && now_unix_ms.saturating_sub(draft.closed_at_unix_ms) <= Self::RETENTION_MS
         });
-        if drafts.len() <= Self::LIMIT {
-            return;
-        }
-        let mut order = drafts
+        let mut receipts = drafts
             .iter()
-            .map(|(card, draft)| (!draft.is_empty(), draft.closed_at_unix_ms, *card))
+            .filter(|(_, draft)| draft.is_empty())
+            .map(|(card, draft)| (draft.closed_at_unix_ms, *card))
             .collect::<Vec<_>>();
-        order.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, _, card) in order.into_iter().skip(Self::LIMIT) {
+        receipts.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, card) in receipts.into_iter().skip(Self::RECEIPT_LIMIT) {
             drafts.remove(&card);
         }
     }

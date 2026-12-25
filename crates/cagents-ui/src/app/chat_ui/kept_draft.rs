@@ -7,9 +7,8 @@
 //! conversation shows arrived.
 //!
 //! The window keeps this with its workspace, so it survives a restart, for
-//! the newest [`KeptChatDraft::LIMIT`] closed chats, for as long as
-//! [`KeptChatDraft::RETENTION_MS`]. Only what the reader confirmed a close
-//! discards is not kept.
+//! every closed chat, for as long as [`KeptChatDraft::RETENTION_MS`]. Only
+//! what the reader confirmed a close discards is not kept.
 use super::*;
 use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter};
 
@@ -2462,22 +2461,38 @@ mod tests {
     }
 
     #[test]
-    fn a_window_keeps_drafts_for_its_newest_recently_closed_chats() {
+    fn a_window_keeps_every_recent_draft_and_the_newest_receipts() {
         let now = KeptChatDraft::RETENTION_MS * 2;
+        let limit = KeptChatDraft::RECEIPT_LIMIT;
         let draft = |closed_at_unix_ms| KeptChatDraft {
             text: "draft".into(),
             closed_at_unix_ms,
             ..KeptChatDraft::default()
         };
-        let mut drafts = (0..KeptChatDraft::LIMIT + 3)
-            .map(|index| (CardId::new(), draft(now - index as i64)))
+        let receipt = |closed_at_unix_ms| KeptChatDraft {
+            restored_queue: Some(RestoredQueue {
+                source: TerminalId::new(),
+                ids: vec!["returned".into()],
+            }),
+            closed_at_unix_ms,
+            ..KeptChatDraft::default()
+        };
+        let mut drafts = (0..limit + 3)
+            .map(|index| now - index as i64)
+            .flat_map(|closed| [draft(closed), receipt(closed)])
+            .map(|kept| (CardId::new(), kept))
             .collect::<HashMap<_, _>>();
         drafts.insert(CardId::new(), KeptChatDraft::default());
         drafts.insert(CardId::new(), draft(now - KeptChatDraft::RETENTION_MS - 1));
         KeptChatDraft::retain_recent(&mut drafts, now);
-        assert_eq!(drafts.len(), KeptChatDraft::LIMIT);
-        assert!(drafts.values().all(|draft| {
-            draft.closed_at_unix_ms > now - KeptChatDraft::LIMIT as i64 && !draft.is_empty()
-        }));
+        let (receipts, written): (Vec<_>, Vec<_>) =
+            drafts.values().partition(|draft| draft.is_empty());
+        assert_eq!(written.len(), limit + 3, "text goes only by age");
+        assert_eq!(receipts.len(), limit);
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.closed_at_unix_ms > now - limit as i64)
+        );
     }
 }

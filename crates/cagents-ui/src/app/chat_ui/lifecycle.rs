@@ -2371,6 +2371,15 @@ impl Cagents {
     /// stashing its unsent text would pin the string for the lifetime of the
     /// process with nothing able to read it back.
     pub(in crate::app) fn chat_discard(&mut self, card: CardId) {
+        self.chat_abandon_start(card);
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.discard_card_entries(card);
+    }
+
+    /// Gives up `card`'s start under way and leaves the card what the reader
+    /// has not sent, for its close to keep, or for them if it stays after
+    /// all. A message held for that start no longer goes by itself.
+    pub(in crate::app) fn chat_abandon_start(&mut self, card: CardId) {
         // What it leaves running is given up on its device after it has
         // left its channel.
         self.remember_closing_card_device(card);
@@ -2396,8 +2405,7 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
-        self.forget_saved_chat_draft(card);
-        self.chat_ui.discard_card_entries(card);
+        self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)

@@ -3167,7 +3167,9 @@ impl Cagents {
     /// channel the user explicitly asked to delete, so deletion proceeds
     /// immediately instead of timing out into a wall of failed-deletion rows.
     /// Any in-flight daemon start is recorded in `chat_ui.abandoned` by
-    /// `chat_discard` and torn down automatically if it later answers.
+    /// `chat_abandon_start` and torn down automatically if it later answers.
+    /// What was written in the chats stays with them: the channel's retirement
+    /// keeps it, and a deletion that fails leaves it in the pane.
     fn cancel_pending_channel_chat_starts(&mut self, cards: &[CardId]) {
         for &card in cards {
             let had_pending_admission = self.durable.pending_chat_admissions.contains_key(&card);
@@ -3185,7 +3187,7 @@ impl Cagents {
                 || self.chat_start_pending(card)
                 || unattached_chat
             {
-                self.chat_discard(card);
+                self.chat_abandon_start(card);
             }
         }
     }
