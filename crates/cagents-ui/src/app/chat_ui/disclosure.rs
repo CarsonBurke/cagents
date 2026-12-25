@@ -819,13 +819,21 @@ pub(super) enum HeaderAction {
     Active {
         control: Element<'static, Message>,
         said: Option<Element<'static, Message>>,
+        slot_width: f32,
         pinned: bool,
     },
 }
 
 /// Width of a compact header icon action button and the gap separating it from
-/// the headline or `"Copied"` caption to its left.
-const HEADER_ACTION_SLOT: f32 = design::COMPACT_CONTROL_SIZE + step::GAP_XS;
+/// the headline or refusal caption to its left.
+pub(super) const HEADER_ACTION_SLOT: f32 = design::COMPACT_CONTROL_SIZE + step::GAP_XS;
+
+/// Width reserved for a compact `"Copied"` header confirmation button and the
+/// gap separating it from a truncated headline to its left, derived from the
+/// caption width bound so wider system fonts never touch the headline.
+pub(super) fn header_copied_slot() -> f32 {
+    design::caption_width_bound("Copied") + 2.0 * space::XS + step::GAP_XS
+}
 
 /// Horizontal offset from a disclosure button's left edge to its headline cell.
 const HEADER_LABEL_LEFT: f32 = step::TIMELINE_EDGE + design::LEADING_ICON_SIZE as f32 + step::GAP_S;
@@ -1321,11 +1329,13 @@ fn row_full(
         crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE)
     };
     let (label_view, action_span, outer_tooltip) = match &mut header_action {
-        HeaderAction::Active { said, .. } if toggle.is_some() => {
+        HeaderAction::Active {
+            said, slot_width, ..
+        } if toggle.is_some() => {
             let span = Rc::new(Cell::new(0.0));
             // Scope any full-path tooltip strictly to the headline left of
-            // HEADER_ACTION_SLOT so hovering or clicking the overlaid Copy
-            // button never triggers or resurrects the row's path tooltip.
+            // `slot_width` so hovering or clicking the overlaid Copy control
+            // never triggers or resurrects the row's path tooltip.
             let headline = match tooltip {
                 Some(tip) => crate::interaction::tooltip(label.view(), tip),
                 None => label.view(),
@@ -1337,7 +1347,7 @@ fn row_full(
                 None => headline,
             };
             let padded: Element<'static, Message> = widget::container(content)
-                .padding(iced::Padding::ZERO.right(HEADER_ACTION_SLOT))
+                .padding(iced::Padding::ZERO.right(*slot_width))
                 .width(Length::Fill)
                 .into();
             (

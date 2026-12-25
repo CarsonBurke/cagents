@@ -1678,7 +1678,9 @@ impl Runtime {
         open: bool,
     ) -> disclosure::HeaderAction {
         let ItemContent::Command {
-            command, action, ..
+            command,
+            action: command_action,
+            ..
         } = &item.content
         else {
             return disclosure::HeaderAction::None;
@@ -1695,7 +1697,7 @@ impl Runtime {
         {
             return disclosure::HeaderAction::Reserved;
         }
-        let ready = match action {
+        let ready = match command_action {
             chat::CommandAction::Run => "Copy command",
             chat::CommandAction::Search => "Copy pattern",
             chat::CommandAction::Read => "Copy path",
@@ -1703,10 +1705,51 @@ impl Runtime {
             chat::CommandAction::List => "Copy path",
         };
         let state = self.row_copy_state(item, Some(&CopyPart::Input));
-        let copy = Action::Copy(self.target, self.row_target(item), CopyPart::Input);
+        let row = self.row_target(item);
+        // Step headers already carry a trailing status checkmark or red exit
+        // badge, so replace the copy icon with a single compact `"Copied"`
+        // button while confirming rather than putting a second checkmark next
+        // to the row's status. Keep the same owned -> tooltip -> button spine
+        // as `small_icon` so keyboard focus survives Ready -> Copied -> Ready.
+        let (control, said, slot_width) = match &state {
+            super::text_copy::CopyState::Copied => {
+                let copy = Action::Copy(self.target, row.clone(), CopyPart::Input);
+                let caption = widget::container(
+                    design::caption("Copied")
+                        .class(cosmic::theme::Text::Custom(design::timeline_text))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .class(design::transparent())
+                .align_y(Alignment::Center)
+                .height(Length::Fill);
+                let button = widget::button::custom(caption)
+                    .name("Copied")
+                    .class(crate::ui_controls::control_style(false, None))
+                    .height(design::COMPACT_CONTROL_SIZE)
+                    .padding([0, space::XS as u16])
+                    .on_press(action(copy));
+                (
+                    crate::ui_controls::owned(
+                        (row, CopyPart::Input),
+                        crate::interaction::tipless_tooltip(button),
+                    ),
+                    None,
+                    disclosure::header_copied_slot(),
+                )
+            }
+            _ => {
+                let copy = Action::Copy(self.target, row, CopyPart::Input);
+                (
+                    small_icon(state.icon(), state.label(ready), copy),
+                    state.said(),
+                    disclosure::HEADER_ACTION_SLOT,
+                )
+            }
+        };
         disclosure::HeaderAction::Active {
-            control: small_icon(state.icon(), state.label(ready), copy),
-            said: state.said(),
+            control,
+            said,
+            slot_width,
             pinned: state.is_telling(),
         }
     }
@@ -3209,33 +3252,137 @@ mod tests {
             "clicking header outside copy button must still toggle: {toggle_messages:?}"
         );
 
-        // After copying, header shows `"Copied"` and renames the copy button.
+        // Focus the Copy button on `header` (focusable index 1, after the row
+        // toggle at index 0), then transition Ready -> Copied -> Ready on the
+        // SAME widget tree and verify keyboard focus stays on the Copy control
+        // throughout, `"Copied"` sits cleanly between the headline and
+        // `exit 101`, and no duplicate `"Copied"` text appears.
+        struct FocusNth {
+            target: usize,
+            seen: usize,
+            assign: bool,
+            focused: Option<bool>,
+        }
+        impl Operation for FocusNth {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if self.seen == self.target {
+                    if self.assign {
+                        state.focus();
+                    }
+                    self.focused = Some(state.is_focused());
+                }
+                self.seen += 1;
+            }
+        }
+        let mut focus_copy = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: true,
+            focused: None,
+        };
+        header
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus_copy);
+        assert_eq!(focus_copy.focused, Some(true));
+
         let _ = runtime.tell_copy(
             super::text_copy::CopyKey::Row(runtime.row_target(&failed), CopyPart::Input),
             None,
         );
         let mut copied_header = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
-        let (copied_tree, copied_node) =
-            super::super::test_support::laid_out(&mut copied_header, &renderer, viewport.size());
+        tree.diff(copied_header.as_widget_mut());
+        let copied_node = copied_header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let mut check_copied_focus = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: false,
+            focused: None,
+        };
+        copied_header.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&copied_node),
+            &renderer,
+            &mut check_copied_focus,
+        );
+        assert_eq!(
+            check_copied_focus.focused,
+            Some(true),
+            "Copy control must keep keyboard focus across Ready -> Copied"
+        );
         let copied_a11y = copied_header.as_widget().a11y_nodes(
             Layout::new(&copied_node),
-            &copied_tree,
+            &tree,
             iced::mouse::Cursor::Unavailable,
         );
+        let copied_btn_bounds = super::super::test_support::button_bounds(&copied_a11y, "Copied")
+            .expect("header copy button must relabel to Copied after copying");
+        let copied_placed = super::super::test_support::operated(
+            &mut copied_header,
+            &mut tree,
+            &copied_node,
+            &renderer,
+            super::super::test_support::PlacedTexts::default(),
+        )
+        .0;
+        let copied_exit_bounds = copied_placed
+            .iter()
+            .find_map(|(text, bounds)| (text == "exit 101").then_some(*bounds))
+            .expect("failed short command keeps exit 101 pinned while Copied");
         assert!(
-            super::super::test_support::button_bounds(&copied_a11y, "Copied").is_some(),
-            "header copy button must relabel to Copied after copying"
+            (copied_btn_bounds.x1 as f32) <= copied_exit_bounds.x,
+            "Copied button ({copied_btn_bounds:?}) must sit strictly left of exit 101 ({copied_exit_bounds:?})"
         );
-        let copied_texts = super::super::test_support::texts(&mut copied_header, viewport.size());
-        assert!(
-            copied_texts.iter().any(|text| text == "Copied"),
-            "expanded header must show Copied feedback after copying: {copied_texts:?}"
+        assert_eq!(
+            copied_placed
+                .iter()
+                .filter(|(text, _)| text == "Copied")
+                .count(),
+            1,
+            "expanded header must show a single compact Copied label: {copied_placed:?}"
+        );
+        // Clearing Copied returns to Ready on the same tree while keeping focus.
+        runtime.copy_feedback = None;
+        let mut ready_again = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        tree.diff(ready_again.as_widget_mut());
+        let ready_node = ready_again.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let mut check_ready_focus = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: false,
+            focused: None,
+        };
+        ready_again.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&ready_node),
+            &renderer,
+            &mut check_ready_focus,
+        );
+        assert_eq!(
+            check_ready_focus.focused,
+            Some(true),
+            "Copy control must keep keyboard focus across Copied -> Ready"
         );
 
         // On an expanded built-in Read card, hovering the headline opens its
-        // full-path tooltip, sliding onto Copy path immediately closes the
-        // path tooltip and opens Copy path after dwell, and clicking Copy path
-        // does not resurrect the path tooltip.
+        // full-path tooltip, sliding onto Copy path fades out the path tooltip
+        // over HOVER_DURATION and opens Copy path after dwell, and clicking
+        // Copy path does not resurrect the path tooltip.
         use std::time::{Duration, Instant};
         let read_item = runtime.snapshot.items[8].clone();
         runtime.expanded.edit().insert(read_item.id.clone());
