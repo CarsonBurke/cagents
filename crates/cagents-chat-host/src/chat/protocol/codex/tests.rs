@@ -3046,7 +3046,7 @@ fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
         assert_eq!(fork.writes[0]["params"]["serviceTier"], sent);
         adapter
             .pending
-            .retain(|_, pending| !matches!(pending, Pending::Fork));
+            .retain(|_, pending| !matches!(pending, Pending::Fork { .. }));
     }
 }
 
