@@ -87,6 +87,8 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Opening another computer's window for a channel its row names.
+    Elsewhere,
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),

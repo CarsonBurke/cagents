@@ -186,6 +186,10 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RetryWorktreeOperation(_)
         | A::RetryUnavailableProject(_)
         | A::RemoveUnavailableProject(_)
+        // Another computer's row opens on that computer, and its fold is
+        // this window's own.
+        | A::OpenElsewhere { .. }
+        | A::ToggleElsewhere(_)
         | A::SearchChanged(_)
         | A::SetFilter(_)
         | A::HideReadAttention

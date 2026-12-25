@@ -198,7 +198,7 @@ impl SidebarState {
     pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
         if !over {
             self.release_list_hold();
-        } else if !self.list_hovered && !model.projects.is_empty() {
+        } else if !self.list_hovered && !(model.projects.is_empty() && model.elsewhere.is_empty()) {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
             self.list_hovered = true;
@@ -212,8 +212,8 @@ impl SidebarState {
 
     /// Grows the hold with the Working rows that arrived since it was
     /// taken, in the order they arrived, so each keeps its slot as later
-    /// ones come and go. The application runs this at the tail of every
-    /// update.
+    /// ones come and go. The application runs this whenever it rebinds,
+    /// and when another computer's rows change.
     pub fn follow_list(&mut self, model: &SidebarModel, compact: bool) {
         if !self.nav.list_hold.is_held() {
             return;
@@ -228,16 +228,31 @@ impl SidebarState {
         } else {
             Vec::new()
         };
+        let elsewhere: Vec<_> =
+            elsewhere::listed_channels(&model.elsewhere, &self.nav, compact).collect();
         if let Some(hold) = self.nav.list_hold.get()
             && rows.iter().all(|row| hold.in_progress.contains(row))
             && rail.iter().all(|row| hold.rail.contains(row))
+            && elsewhere
+                .iter()
+                .all(|channel| hold.elsewhere.contains(channel))
         {
             return;
         }
         if let Some(hold) = self.nav.list_hold.get_mut() {
             hold.in_progress.extend(rows);
             hold.rail.extend(rail);
+            hold.elsewhere.extend(elsewhere);
         }
+    }
+
+    /// Whether the pointer holds the row of another computer's `channel`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holds_elsewhere(&self, channel: ChannelId) -> bool {
+        self.nav
+            .list_hold
+            .get()
+            .is_some_and(|hold| hold.elsewhere.contains(&channel))
     }
 
     /// Whether the pointer holds the list still.
@@ -285,6 +300,7 @@ impl SidebarState {
             controls_expanded: self.nav.controls_expanded,
             collapsed_projects: self.nav.collapsed_projects.clone(),
             expanded_worktree_groups: self.nav.expanded_worktree_groups.clone(),
+            folded_elsewhere: self.nav.folded_elsewhere.clone(),
             selection: self.nav.selection,
             expanded_directories: self.expanded_directories.clone(),
             collapsed_change_directories: self
@@ -333,6 +349,7 @@ impl SidebarState {
             nav.filter = view.filter;
             nav.collapsed_projects = view.collapsed_projects;
             nav.expanded_worktree_groups = view.expanded_worktree_groups;
+            nav.folded_elsewhere = view.folded_elsewhere;
             nav.selection = view.selection;
             nav.in_progress_open = view.in_progress_open;
         }
@@ -2506,6 +2523,9 @@ impl SidebarState {
             SidebarAction::ToggleProject(project_id) => {
                 toggle_membership(&mut self.nav.collapsed_projects, *project_id);
             }
+            SidebarAction::ToggleElsewhere(key) => {
+                toggle_membership(&mut self.nav.folded_elsewhere, key.clone());
+            }
             SidebarAction::OpenRepository { project_id, .. }
             | SidebarAction::BrowsePullRequests { project_id } => {
                 self.select_checkout_row(SelectionRow::Project(*project_id));
@@ -2828,6 +2848,7 @@ impl SidebarState {
             | SidebarAction::RefreshProject { .. }
             | SidebarAction::RetryUnavailableProject(_)
             | SidebarAction::RemoveUnavailableProject(_)
+            | SidebarAction::OpenElsewhere { .. }
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings

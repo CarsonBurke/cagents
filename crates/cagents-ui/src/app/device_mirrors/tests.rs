@@ -210,6 +210,39 @@ fn each_device_keeps_its_own_registry() {
     assert_eq!(held.identity, identity);
     assert!(held.channel(channel).is_some());
     assert!(app.device_registry(laptop).is_none());
+    // The sidebar lists the studio's project after the window's own, by the
+    // name that opens the studio.
+    let own = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
+    let [listed_project] = app.sidebar_model.elsewhere.as_slice() else {
+        panic!("one project elsewhere")
+    };
+    assert_eq!(listed_project.target, "studio");
+    assert_eq!(listed_project.channels[0].id, channel);
+    assert_eq!(listed_project.away, None);
+    let lost = |endpoint| device_activity::Arrived {
+        endpoint,
+        told: device_activity::Told::Lost(
+            device_activity::Topic::Sessions,
+            device_activity::Loss::Silent,
+        ),
+    };
+    app.device_activity_arrived(lost(studio));
+    let away = &app.sidebar_model.elsewhere[0];
+    assert!(
+        away.away.is_some() && away.channels.len() == 1,
+        "its rows stay"
+    );
+    let revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.elsewhere);
+    app.device_activity_arrived(lost(studio));
+    app.device_activity_arrived(lost(again));
+    assert_eq!(
+        sidebar::SharedRevisioned::revision(&app.sidebar_model.elsewhere),
+        revision
+    );
+    assert_eq!(
+        sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
+        own
+    );
     assert!(
         app.workspace_model == window,
         "the window's own model is the primary's"
@@ -263,18 +296,37 @@ fn each_device_keeps_its_own_registry() {
     assert_eq!(refused.try_recv(), Ok(false));
     assert_eq!(app.device_registry(studio).unwrap().sequence, 5);
 
+    // A row of a computer no longer observed goes with the next news of any.
+    let mut twice = (*app.sidebar_model.elsewhere).clone();
+    let mut duplicate = (*twice[0]).clone();
+    duplicate.target = "again".into();
+    twice.push(Arc::new(duplicate));
+    app.sidebar_model.elsewhere = twice.into();
+    app.device_activity_arrived(lost(laptop));
+    assert!(
+        app.sidebar_model
+            .elsewhere
+            .iter()
+            .all(|project| project.target == "studio")
+            && !app.sidebar_model.elsewhere.is_empty()
+    );
+
     // Hidden behind the experiment, and kept across a failed read.
     app.settings
         .set_experiment(crate::settings::Experiment::MultiDeviceWindow, false);
     assert!(app.device_registry(studio).is_none());
+    app.sync_elsewhere();
+    assert!(app.sidebar_model.elsewhere.is_empty());
     show_devices(&mut app);
     app.device_mirrors_listed(Err("unreadable".into()));
     assert!(app.device_registry(studio).is_some());
+    assert!(!app.sidebar_model.elsewhere.is_empty());
 
     // Removed from the saved devices: forgotten.
     app.device_mirrors_listed(Ok(vec![laptop]));
     assert!(app.device_registry(studio).is_none());
     assert_eq!(app.device_mirrors.observed(), [laptop]);
+    assert!(app.sidebar_model.elsewhere.is_empty());
 }
 
 /// A daemon with no shared workspace leaves nothing of an earlier one.

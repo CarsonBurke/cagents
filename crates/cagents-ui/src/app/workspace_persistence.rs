@@ -754,6 +754,7 @@ impl Cagents {
     }
 
     pub(super) fn focus_attention_card(&mut self, id: CardId) -> Task<Message> {
+        self.stop_awaiting_channel();
         if self.window_exit.exit.is_some()
             || self.workspace_inputs_blocked()
             || self.focused_repository_is_saving()
