@@ -82,6 +82,13 @@ impl State {
         self.looking.remove(&card);
     }
 
+    /// Drops all cached and in-flight visibility checks while keeping
+    /// confirmed ownership and active reading holds.
+    pub(super) fn forget_all_seen(&mut self) {
+        self.not_kept.clear();
+        self.looking.clear();
+    }
+
     pub(super) fn observe_agent(&mut self, agent: &crate::agent_execution::Agent) {
         if !(self.opened.is_empty()
             && self.reading.is_empty()
@@ -254,7 +261,7 @@ impl Cagents {
             && self.automation_pane_source(card).is_some()
     }
 
-    fn automation_pane_in_view(&self, card: CardId) -> bool {
+    pub(super) fn automation_pane_in_view(&self, card: CardId) -> bool {
         self.workspace.focused() == Some(card)
             || self.workspace.visibility(card) == Some(VisibilityClass::Visible)
     }

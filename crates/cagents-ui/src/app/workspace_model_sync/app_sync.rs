@@ -447,6 +447,9 @@ impl Cagents {
             .map(|agent| agent.id)
             .collect::<HashSet<_>>();
         if same_registry {
+            if snapshot_sequence > self.workspace_model.sequence {
+                self.shared_views.automation_interaction.forget_all_seen();
+            }
             let withdrawn = self
                 .workspace_model
                 .agents
@@ -1558,11 +1561,9 @@ impl Cagents {
                     return Task::none();
                 }
                 let closed = self.apply_closed_project_tombstones();
-                Task::batch([
-                    closed,
-                    self.reconcile_workspace_model(),
-                    self.read_all_waiting_work(),
-                ])
+                let reconciled = self.reconcile_workspace_model();
+                let looked = self.look_at_visible_automation_panes();
+                Task::batch([closed, reconciled, looked, self.read_all_waiting_work()])
             }
             ModelUpdate::ReopenFailed {
                 reopen,
@@ -1619,6 +1620,7 @@ impl Cagents {
             // writable, rather than permanently poisoning the scope.
             self.clear_transient_seed_failures();
         }
+        self.shared_views.automation_interaction.forget_all_seen();
         self.install_workspace_model_snapshot(model);
         let device_pick = self.check_device_project_pick_registry();
         // A terminal this window already keeps for itself was closed before
@@ -1654,9 +1656,11 @@ impl Cagents {
                 }
             }
         }
+        let looked = self.look_at_visible_automation_panes();
         Task::batch([
             closed,
             reconciled,
+            looked,
             device_pick,
             self.read_all_waiting_work(),
         ])

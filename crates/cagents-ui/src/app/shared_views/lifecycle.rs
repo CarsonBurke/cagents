@@ -1051,16 +1051,19 @@ impl Cagents {
                     let keep_width = keep_live || self.is_resizing_shared_card(pane.id);
                     // Writing a card copies it while a save still holds it,
                     // so only a card the view changes is written.
-                    let (title, changed) =
-                        self.card_state(pane.id).map_or((None, false), |current| {
-                            let title = (!reported && !keep_live && current.title != pane.title)
-                                .then(|| self.canonical_pane_title(pane))
-                                .filter(|title| current.title != *title);
-                            let changed = title.is_some()
-                                || !keep_width && current.width_fraction != pane.width_fraction
-                                || (!keeps_chat_start && current.kind != *kind);
-                            (title, changed)
-                        });
+                    let (title, kind_changed, changed) =
+                        self.card_state(pane.id)
+                            .map_or((None, false, false), |current| {
+                                let title =
+                                    (!reported && !keep_live && current.title != pane.title)
+                                        .then(|| self.canonical_pane_title(pane))
+                                        .filter(|title| current.title != *title);
+                                let kind_changed = !keeps_chat_start && current.kind != *kind;
+                                let changed = title.is_some()
+                                    || !keep_width && current.width_fraction != pane.width_fraction
+                                    || kind_changed;
+                                (title, kind_changed, changed)
+                            });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
                         if let Some(title) = title {
                             current.title = title.to_owned();
@@ -1075,6 +1078,9 @@ impl Cagents {
                         if observed_exit.is_none() {
                             self.terminal_end_seen(pane.id);
                         }
+                    }
+                    if kind_changed && self.automation_pane_in_view(pane.id) {
+                        tasks.push(self.look_at_automation_pane(pane.id));
                     }
                     // Publishing a locally opened chat can echo its pane
                     // before the provider handshake creates a runtime. Its
@@ -2086,11 +2092,7 @@ impl Cagents {
         } else {
             self.apply_viewport(update, true, DurableChange::None)
         };
-        Task::batch([
-            viewport,
-            self.look_at_visible_automation_panes(),
-            self.lifecycle_sweep(),
-        ])
+        Task::batch([viewport, self.lifecycle_sweep()])
     }
 
     pub(super) fn is_automation_agent_card(&self, card: CardId) -> bool {

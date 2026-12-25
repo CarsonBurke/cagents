@@ -6372,6 +6372,88 @@ fn a_remembered_ordinary_automation_chat_still_claims_on_focus_and_rechecks_afte
     assert!(app.shared_views.automation_interaction.protects(pane.id));
 }
 
+#[test]
+fn a_failed_visibility_check_does_not_retry_on_unrelated_reconcile() {
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    let failed = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, None)
+        .expect("first view asks whether the automation keeps it");
+    drop(app.update(failed));
+
+    // An unrelated reconciliation or unchanged edge must not start a retry
+    // loop or trip the reconcile oracle when skipped.
+    assert_eq!(app.reconcile_shared_views().units(), 0);
+    drop(app.reconcile_workspace_model());
+    assert!(
+        app.shared_views
+            .automation_interaction
+            .seen_reply(pane.id, model.identity, Some(true))
+            .is_none()
+    );
+
+    drop(app.apply_workspace_model_update(ModelUpdate::Changed {
+        sequence: model.sequence,
+        edit: ModelEdit::AgentsChanged,
+        changes: EdgeChanges {
+            identity: Some(model.identity),
+            ..Default::default()
+        },
+    }));
+    assert!(
+        app.shared_views
+            .automation_interaction
+            .seen_reply(pane.id, model.identity, Some(true))
+            .is_none()
+    );
+}
+
+#[test]
+fn same_registry_reconnect_and_newer_read_recheck_remembered_ordinary_panes() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let seen = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(false))
+        .expect("first view asks whether the automation keeps it");
+    drop(app.update(seen));
+    assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+
+    // A same-registry reconnect drops cached "not kept" answers and re-checks
+    // visible automation panes.
+    let reconnected = app.apply_workspace_model_update(connected(model.clone()));
+    assert_ne!(reconnected.units(), 0);
+    let after_reconnect = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(false))
+        .expect("a same-registry reconnect re-checks visible automation panes");
+    drop(app.update(after_reconnect));
+    assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+
+    // A Read snapshot that advances past the last seen sequence (and can
+    // overtake an AgentsChanged edge) also clears "not kept" and re-checks.
+    model.sequence += 1;
+    let read = app.apply_workspace_model_update(ModelUpdate::Read(model.clone()));
+    assert_ne!(read.units(), 0);
+    let after_read = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(true))
+        .expect("a newer Read snapshot re-checks visible automation panes");
+    drop(app.update(after_read));
+
+    // Active reading holds survive both a newer Read and a reconnect.
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.card_state(pane.id).is_some());
+    drop(app.apply_workspace_model_update(connected(model)));
+    assert!(app.card_state(pane.id).is_some());
+}
+
 /// The next run of a reused conversation can wait while the person still has
 /// the last one's pane in view.
 #[test]
