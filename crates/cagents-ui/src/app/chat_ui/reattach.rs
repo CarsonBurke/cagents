@@ -1228,9 +1228,12 @@ mod tests {
         );
     }
 
+    /// The attempt that is out brings `card`'s own conversation back.
     fn reconnect(app: &mut Cagents, card: CardId) {
-        let target = attempt(app, card).expect("an attempt is out");
-        let handle = fixture_handle(app, card, Some("thread"));
+        let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+        let target = attempt.target;
+        let thread = attempt.session.launch.session_id.clone();
+        let handle = fixture_handle(app, card, thread.as_deref());
         answer_start(app, target, Ok(handle));
     }
 
