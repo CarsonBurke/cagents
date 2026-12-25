@@ -189,13 +189,14 @@ pub(super) fn answer(
                 started_here: false,
             })
         }
-        // `request.open.is_none()` intentionally evaluates with
-        // `explicit_retry = true` (so `inspect` still checks `require_ready()`
-        // and reports absence via `Relaunch` -> `Ok(None)`), so `AlreadyClosed`
-        // only arrives for an automatic open (`open.explicit_retry == false`).
-        RecoveryPlan::AlreadyClosed { .. } => {
-            return Err(unavailable(recovery::TERMINAL_ALREADY_CLOSED).into());
-        }
+        // A verified same-boot cleanup receipt proves this terminal already
+        // closed. Do not relaunch it automatically; return `Ok(None)` just like
+        // a read-only inspection so the caller offers relaunch instead of
+        // failing or resurrecting it.
+        // (`request.open.is_none()` evaluates with `explicit_retry = true` and
+        // already returns `Ok(None)` via `Relaunch`, so `AlreadyClosed` only
+        // arrives for an automatic open with `open.explicit_retry == false`.)
+        RecoveryPlan::AlreadyClosed { .. } => return Ok(None),
         RecoveryPlan::Relaunch {
             id,
             recipe,
@@ -601,5 +602,66 @@ mod tests {
                 ..
             } if session.id == agent_r1_id && workers[&session.id] == agent_instance
         ));
+    }
+
+    #[test]
+    fn host_inspect_marks_verified_closed_receipt_already_closed_until_explicit_retry() {
+        let dir = crate::fixture_tempdir().unwrap();
+        let proc_root = crate::fixture_tempdir().unwrap();
+        let proof_1 = proof("host-1");
+        let proof_2 = proof("host-2");
+        let (_lock, _listener, socket) = lease_and_socket(dir.path(), &proof_2);
+
+        let saved = shell_session(dir.path(), &proof_1);
+        let holders = dir.path().join("holders");
+        crate::secure_file::prepare_private_directory(&holders).unwrap();
+        let current = crate::terminal::holder::Process::read(std::process::id() as i32).unwrap();
+        let dead = crate::terminal::holder::Process {
+            pid: current.pid,
+            start: current.start.wrapping_add(1),
+        };
+        let record = crate::terminal::holder::Record {
+            version: 5,
+            build: None,
+            kind: Kind::Terminal,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: proof_1.boot_id,
+            terminal: saved.id,
+            holder: dead.clone(),
+            root: dead,
+        };
+        let recovery = crate::terminal::holder::Recovery {
+            source: saved.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: crate::terminal::TerminalSpawnOptions::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        };
+        crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
+
+        let mut state = HostState::new(proof_2.clone());
+        let _client = state.register_client(1);
+        let host = Arc::new(HostLock::new(state));
+
+        let (plan, _) = inspect_host_recovery(
+            &host,
+            1,
+            &saved,
+            false,
+            &socket,
+            proc_root.path(),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+        assert!(matches!(plan, RecoveryPlan::AlreadyClosed { host } if host == proof_2));
+
+        let (plan, _) =
+            inspect_host_recovery(&host, 1, &saved, true, &socket, proc_root.path(), |_, _| {
+                Ok(None)
+            })
+            .unwrap();
+        assert!(matches!(plan, RecoveryPlan::Relaunch { host, .. } if host == proof_2));
     }
 }
