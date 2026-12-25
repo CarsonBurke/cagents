@@ -45,7 +45,7 @@ pub(super) fn try_each<T: Sync, R: Send, E: Send>(
             .filter_map(|_| {
                 thread::Builder::new()
                     .name("cagents-restore".into())
-                    .spawn_scoped(scope, &run)
+                    .spawn_scoped(scope, run)
                     .inspect_err(|error| {
                         tracing::warn!(%error, "restoring fewer conversations at once");
                     })
