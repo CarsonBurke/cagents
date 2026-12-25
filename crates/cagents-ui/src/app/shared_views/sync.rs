@@ -609,6 +609,14 @@ impl Cagents {
             && self.terminal_start_held(card, false)
     }
 
+    /// Says that the daemon's disk is full, naming the device it is on.
+    pub(in crate::app) fn full_disk() -> String {
+        match crate::device::selected() {
+            Some(device) => format!("The disk on {} is full.", device.name),
+            None => "The disk is full.".to_owned(),
+        }
+    }
+
     /// Whether a peer can see this pane, including an insert already queued
     /// for the registry and a view received before it has been projected.
     pub(in crate::app) fn pane_is_shared(&self, card: CardId) -> bool {
