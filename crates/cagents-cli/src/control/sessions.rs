@@ -398,7 +398,7 @@ fn format_tokens(tokens: u64) -> String {
     }
 }
 
-fn format_member_line(member: &Member) -> String {
+pub(super) fn format_member_line(member: &Member) -> String {
     let id = member.session.id.to_string();
     let short = &id[..id.len().min(8)];
     let provider = member
@@ -1742,8 +1742,7 @@ fn context_parts(
             .run_state
             .map(|state| format!("run {}", super::agents::state_label(state).to_lowercase()))
     };
-    // Only an agent the caller owns can be controlled by its ID; of
-    // anyone else's run, only one needing attention is worth a word.
+    // Of anyone else's run, only one needing attention is worth a word.
     let owned = |who: &str, delegation: &cagents::agent_execution::directory::Delegation| {
         let agent = delegation.agent.to_string();
         let agent = format!("{who} {}", super::format::prefix(&agent, length));

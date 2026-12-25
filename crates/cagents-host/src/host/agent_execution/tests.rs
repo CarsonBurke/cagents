@@ -5771,10 +5771,8 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
 }
 
 #[test]
-fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests() {
-    if isolated("only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests")
-        .is_some()
-    {
+fn a_limited_agent_controls_only_its_own_agents_and_the_person_any() {
+    if isolated("a_limited_agent_controls_only_its_own_agents_and_the_person_any").is_some() {
         return;
     }
     let (host, request, _) = fixture();
@@ -5830,9 +5828,8 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
     child_request.idempotency_key = "child".into();
     let child = submit(&host, &child_authority, child_request).unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
-    // The person may read what any agent asks, since they may answer it.
-    // Everything else stays with the agent that owns it, and an agent reads
-    // only its own.
+    // The person may act on any agent, whoever started it. An agent whose
+    // approvals are limited acts only on its own.
     assert!(
         requests(&owner, Operation::Requests(child.agent.id))
             .unwrap()
@@ -5852,9 +5849,12 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
         },
     };
     let error = requests(&owner, interrupt).unwrap_err();
-    assert!(error.contains("does not own"), "{error}");
+    assert!(error.contains("no active run"), "{error}");
     let error = requests(&child_authority, Operation::Requests(agent)).unwrap_err();
-    assert!(error.contains("does not own"), "{error}");
+    assert!(
+        error.contains("does not own") && error.contains("an agent with Full approvals"),
+        "{error}"
+    );
     assert!(
         close(&host, &child_authority, child.agent.id)
             .unwrap()
@@ -6335,6 +6335,35 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
     );
 }
 
+/// Every request with which a channel or project closes and takes `session`,
+/// one of its conversations, along.
+fn closing_requests(session: &chat::Session, project: &Path) -> [ClientRequest; 5] {
+    [
+        ClientRequest::BeginChatClose {
+            receipt: uuid::Uuid::new_v4(),
+            session: session.clone(),
+        },
+        ClientRequest::ChatCloseRetained {
+            session: session.clone(),
+        },
+        ClientRequest::CloseTerminalChecked {
+            terminal_id: session.id,
+            allow_active: true,
+        },
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::DeleteChannel {
+                id: crate::model::ChannelId::new(),
+            },
+        },
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::CloseConfirmedProject {
+                repository: project.to_owned(),
+                channels: Default::default(),
+            },
+        },
+    ]
+}
+
 fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -6353,7 +6382,8 @@ fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat
 }
 
 /// Nobody owns an automation's run but the automation, so the person answers
-/// what it asks from a shell as they would in a window. No agent may.
+/// what it asks from a shell as they would in a window. An agent may only with
+/// Full approvals.
 #[test]
 fn the_person_answers_what_an_automations_run_asks() {
     if isolated("the_person_answers_what_an_automations_run_asks").is_some() {
@@ -6370,45 +6400,48 @@ fn the_person_answers_what_an_automations_run_asks() {
     assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
     let bystander = agent_authority(&host, bystander.agent.id);
     spec.permission_mode = Some("default".into());
-    let automation = crate::host::automations::service::create(
-        &host,
-        crate::automations::Definition {
-            name: "Asks".into(),
-            prompt: "ASK_PERMISSION".into(),
-            agent: spec,
-            when: crate::automations::When::Schedule(crate::automations::Schedule {
-                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
-                timezone: "UTC".into(),
-            }),
-            builtin: None,
-            visibility: None,
-            session_mode: crate::automations::SessionMode::Fresh,
-            reuse_minutes: None,
-            account_chosen: false,
-            precheck: None,
-        },
-    )
-    .unwrap();
-    let accepted = registry(&host)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .claim_automation(
-            automation.id,
-            automation.execution_revision,
-            None,
-            crate::automations::Trigger::Manual {
-                request: uuid::Uuid::new_v4(),
+    let fire = |name: &str| {
+        let automation = crate::host::automations::service::create(
+            &host,
+            crate::automations::Definition {
+                name: name.into(),
+                prompt: "ASK_PERMISSION".into(),
+                agent: spec.clone(),
+                when: crate::automations::When::Schedule(crate::automations::Schedule {
+                    pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: crate::automations::SessionMode::Fresh,
+                reuse_minutes: None,
+                account_chosen: false,
+                precheck: None,
             },
-            None,
-            true,
-            None,
-            now(),
         )
-        .unwrap()
-        .accepted
         .unwrap();
-    dispatch_accepted(&host, accepted.clone()).unwrap();
+        let claimed = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now(),
+            )
+            .unwrap();
+        let accepted = claimed.accepted.unwrap();
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        (claimed.firing.id, accepted)
+    };
+    let (_, accepted) = fire("Asks");
     let agent = accepted.agent.id;
     let asked = pending(&host, &person, agent);
     let [asked] = asked.as_slice() else {
@@ -6434,12 +6467,6 @@ fn the_person_answers_what_an_automations_run_asks() {
     };
     let refused = answer(&bystander, allow()).unwrap_err();
     assert!(refused.contains("does not own"), "{refused}");
-    // Stopping it goes through its automation, whose history then says so.
-    let interrupt = Control::Interrupt {
-        including_subagents: false,
-    };
-    let refused = answer(&person, interrupt).unwrap_err();
-    assert!(refused.contains("automation cancel"), "{refused}");
     // A shell the person opened in cagents is theirs too, unless an agent
     // runs in it.
     let launch = crate::model::LaunchRecipe {
@@ -6504,27 +6531,56 @@ fn the_person_answers_what_an_automations_run_asks() {
             .unwrap(),
         "it is still the automation's"
     );
+
+    // Another session's agent with Full approvals reads and stops the next
+    // one, whose automation then has it as cancelled.
+    let mut lead = request;
+    let Destination::New(spec) = &mut lead.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    lead.idempotency_key = "lead".into();
+    let lead = submit(&host, &person, lead).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead = agent_authority(&host, lead.agent.id);
+    let (firing, accepted) = fire("Asks again");
+    pending(&host, &lead, accepted.agent.id);
+    super::interrupt(&host, &lead, accepted.agent.id, false).unwrap();
+    let stopped = settled(&host, accepted.run.id);
+    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
+    let registry = registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    assert_eq!(
+        registry.automation_firing(firing).unwrap().state,
+        crate::automations::FiringState::Cancelled
+    );
+    assert!(matches!(
+        registry.agent(accepted.agent.id).unwrap().origin,
+        Origin::Automation { .. }
+    ));
 }
 
 #[test]
-fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it() {
-    if isolated("an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it")
-        .is_some()
+fn a_limited_owner_declines_a_background_request_a_full_agent_may_approve() {
+    if isolated("a_limited_owner_declines_a_background_request_a_full_agent_may_approve").is_some()
     {
         return;
     }
     let (host, mut request, path) = fixture();
-    // Nothing asks this owner, so only its settled run holds it back.
-    let mut parent = request.clone();
-    let Destination::New(spec) = &mut parent.destination else {
-        unreachable!()
+    let session_with = |key: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.prompt = key.into();
+        request.idempotency_key = key.into();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        agent_authority(&host, accepted.agent.id)
     };
-    spec.permission_mode = Some("bypassPermissions".into());
-    parent.prompt = "parent".into();
-    parent.idempotency_key = "parent".into();
-    let parent = submit(&host, &Authority::default(), parent).unwrap();
-    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
-    let owner = agent_authority(&host, parent.agent.id);
+    let owner = session_with("parent", "default");
+    let lead = session_with("lead", "bypassPermissions");
     request.prompt = "BACKGROUND_PERMISSION while the turn ends".into();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;
@@ -6568,7 +6624,7 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
     assert!(!handle.is_completed());
 
     let error = control(answer(&asked.id, "allow")).unwrap_err();
-    assert!(error.contains("only decline"), "{error}");
+    assert!(error.contains("can't approve"), "{error}");
     let error = control(Control::Interrupt {
         including_subagents: true,
     })
@@ -6609,6 +6665,35 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
     .unwrap();
     let after = settled(&host, followup.run.id);
     assert_eq!(after.state, State::Succeeded, "{after:?}");
+
+    // Another session's agent with Full approvals approves such a request, as
+    // the person may.
+    let left = submit(
+        &host,
+        &owner,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "BACKGROUND_PERMISSION again".into(),
+            idempotency_key: "left-again".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, left.run.id).state, State::Succeeded);
+    let asked = pending(&host, &lead, agent);
+    process(
+        &host,
+        lead,
+        Operation::Control {
+            agent,
+            command: answer(&asked[0].id, "allow"),
+        },
+    )
+    .unwrap();
+    eventually(
+        || std::fs::read_to_string(root.join("decisions")).unwrap() == "deny\nallow\n",
+        "the approval never reached the provider",
+    );
     assert!(
         !registry(&host)
             .unwrap()
@@ -7122,8 +7207,7 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
     .unwrap_err();
     assert!(error.contains("no active run"), "{error}");
 
-    // Once a person takes the agent over, its turns are theirs to stop. Its
-    // owner may still see the question the next one raises.
+    // A person who takes the agent over still answers what it asks from here.
     let followup = submit(
         &host,
         &owner,
@@ -7142,14 +7226,8 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         .unwrap()
         .claim_agent_interaction(agent, None)
         .unwrap();
-    let error = control(Control::Interrupt {
-        including_subagents: false,
-    })
-    .unwrap_err();
-    assert!(error.contains("took this agent over"), "{error}");
     assert_eq!(pending_requests(&host, agent), asked);
     assert_eq!(status(&host, &owner, agent).unwrap().1.id, followup.run.id);
-    // The person answers it, since this owner is one.
     control(answer(&asked[0].id, "deny", Vec::new())).unwrap();
     assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
     assert_eq!(
@@ -7538,8 +7616,14 @@ fn a_linked_computers_session_owns_the_agents_it_starts_on_the_device() {
         return;
     }
     let (host, request, registry_path) = fixture();
-    // A live session here: an agent the person started.
-    let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
+    let path_of_project = registry_path.with_file_name("project");
+    // A live session here: an agent the person started, with Full approvals.
+    let mut full = request.clone();
+    let Destination::New(spec) = &mut full.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    let accepted = submit(&host, &Authority::default(), full).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let registry = registry(&host).unwrap();
     let session = registry
@@ -7590,7 +7674,7 @@ fn a_linked_computers_session_owns_the_agents_it_starts_on_the_device() {
     // On the device the session keeps the ceiling it has here, so the agents
     // it starts there get no more than it could give them here.
     let ceiling = caller_ceiling(&host, &local).unwrap();
-    assert!(ceiling.is_some());
+    assert!(ceiling.as_ref().unwrap().may_approve());
     assert_eq!(caller_ceiling(&host, &remote).unwrap(), ceiling);
 
     // Its proof holds the connection to a session's scope, whether or not it
@@ -7648,11 +7732,44 @@ fn a_linked_computers_session_owns_the_agents_it_starts_on_the_device() {
         )
     };
     assert!(requests(&remote).is_ok());
-    // The session's own capability here doesn't own it. The device's person
-    // doesn't either, but may answer any agent on their computer.
-    let error = requests(&local).unwrap_err();
-    assert!(error.contains("does not own"), "{error}");
+    // The session's own capability here doesn't own it, nor does the person
+    // at the device. Both may still act on any agent on their computer.
+    assert!(requests(&local).is_ok());
     assert!(requests(&Authority::default()).is_ok());
+    // The linked session may not, whatever its approvals: it reaches no other
+    // session here, nor closes one or the channel it is in.
+    let control = Operation::Control {
+        agent: accepted.agent.id,
+        command: Control::Interrupt {
+            including_subagents: false,
+        },
+    };
+    for operation in [
+        Operation::Status(accepted.agent.id),
+        Operation::Requests(accepted.agent.id),
+        Operation::Close(accepted.agent.id),
+        control,
+    ] {
+        let error = process(&host, remote.clone(), operation).unwrap_err();
+        assert!(
+            error.contains("does not own") && !error.contains("approvals"),
+            "{error}"
+        );
+    }
+    let HostedSession::Chat(other) = registry
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    for refused in closing_requests(&other, &path_of_project) {
+        let error = dispatch(refused).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{error:?}");
+    }
 
     // A person stops sessions here using the device. This computer no longer
     // vouches for the session, so the open connection cannot prove itself

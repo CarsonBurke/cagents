@@ -1187,8 +1187,8 @@ pub struct AppliedSettings {
 pub struct Interrupted {
     /// The owner's own waiting prompts, withdrawn unsent.
     pub withdrawn: Vec<RunId>,
-    /// The earliest message another session sent that still waits; it runs
-    /// next.
+    /// The earliest prompt or message left waiting, such as one another
+    /// session sent; it runs next.
     pub next: Option<RunId>,
 }
 

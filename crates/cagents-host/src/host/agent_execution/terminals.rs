@@ -74,9 +74,12 @@ enum Access<'a> {
 /// well-behaved one from taking the person's decision, or voice, by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::host) enum Guardrail {
-    /// Answering permission requests, and changing what a conversation may
-    /// do without asking: its permission mode, settings and reviewer.
+    /// Answering a conversation's request in its pane, which hands the
+    /// provider the answer, and any words with it, as the person's.
     Permissions,
+    /// Changing what a conversation may do without asking: its permission
+    /// mode, settings and reviewer.
+    Modes,
     /// Signing in, choosing, changing or recovering with provider accounts.
     Accounts,
     /// Linking another computer, which gives it authority here.
@@ -117,8 +120,12 @@ impl Guardrail {
     pub(in crate::host) fn refusal(self) -> String {
         let (what, instead) = match self {
             Self::Permissions => (
-                "Only the person answers permission requests and changes what a conversation may do without asking",
-                "Ask the person to answer it in cagents.",
+                "Only the person answers a request in its conversation, which records the answer as theirs",
+                "Answer an agent's with `cagents agent answer`, which records this agent.",
+            ),
+            Self::Modes => (
+                "Only the person changes what a conversation may do without asking",
+                "Ask the person to change it in cagents.",
             ),
             Self::Accounts => (
                 "Only the person signs in to, chooses or changes provider accounts",
@@ -290,7 +297,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
         // Retired: the automations that answer prompts are managed as
         // automations.
-        R::RetiredPermissionReviewer => Access::Person(G::Permissions),
+        R::RetiredPermissionReviewer => Access::Person(G::Modes),
         R::WatchNotifications { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification
@@ -480,11 +487,10 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
 fn chat_command(command: &crate::chat::Command) -> Access<'static> {
     use crate::chat::Command as C;
     match command {
-        C::Answer { .. }
-        | C::RevisePlan { .. }
-        | C::SetPermissionMode { .. }
+        C::Answer { .. } | C::RevisePlan { .. } => Access::Person(Guardrail::Permissions),
+        C::SetPermissionMode { .. }
         | C::UpdatePermissionSettings { .. }
-        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),
+        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Modes),
         // A provider's slash commands include its own permission and login
         // commands, so a slash command is the person's as a whole.
         // Sending the person's queued message, or choosing when it goes, is
@@ -854,7 +860,7 @@ fn admit_access(
                     })?;
                     check.into_outcome_with(host, lineage, |_| {
                         let authorized_url = super::super::workspace::preflight_agent_close(
-                            host, lineage, *browser,
+                            host, client_id, lineage, *browser,
                         )?;
                         Ok(
                             super::super::sandbox_approvals::SandboxRequest::BrowserClose {
@@ -1375,6 +1381,17 @@ fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String>
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
+/// Whether `authority` is a session on this computer with Full approvals, as
+/// they are now. It may do through cagents what the person may, recorded as
+/// its own doing. A linked computer's session never is one, whatever its
+/// approvals, nor is the person.
+pub(in crate::host) fn full_agent(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<bool, String> {
+    Ok(!super::super::device_trust::is_peer_capability(authority) && full_access(host, authority)?)
+}
+
 /// Admits typing into a terminal the caller's lineage controls. One it
 /// started is its own work. Its own session, and a delegated agent's, may
 /// show their permission prompts, which only an agent with Full approvals
@@ -1591,9 +1608,9 @@ pub(in crate::host) fn authorize_move(
 /// are limited acts only on the panes of sessions it controls (its own
 /// session, a terminal it started, or the session or console of an agent it
 /// delegated to, as for terminal control), and one with Full approvals on
-/// any pane but a browser pane. A browser pane is the agent's only while it
-/// controls it, as `cagents browser close` would close it, whatever its
-/// approvals: those rules are the browser's own. Any other pane that shows
+/// any pane but a browser pane. A browser pane is the agent's to move or name
+/// only while it controls it, whatever its approvals: those rules are the
+/// browser's own. Any other pane that shows
 /// no session, such as an editor, is a Full agent's only.
 pub(in crate::host) fn authorize_pane(
     host: &SharedHost,
@@ -1704,7 +1721,7 @@ fn controls_browser(
 
 fn foreign_browser(pane: crate::model::CardId) -> ProtocolError {
     denied(format!(
-        "Pane {pane} is a browser pane that belongs to another session or the person. An agent moves and closes only the browser panes it or an agent it started opened, as `cagents browser close` does; ask the person to move or close it"
+        "Pane {pane} is a browser pane that belongs to another session or the person. An agent moves only the browser panes it or an agent it started opened, so ask the person to move it. `cagents browser close` closes it if this agent has Full approvals"
     ))
 }
 
@@ -1714,18 +1731,16 @@ fn foreign_browser_rename(pane: crate::model::CardId) -> ProtocolError {
     ))
 }
 
-/// A Full agent's workspace edit that would move, close or name a browser
-/// pane keeps to the browser's rules, as [`authorize_pane`] does: the pane it
-/// names, or every pane of the channel or project it closes.
+/// A Full agent's workspace edit that would move or name a browser pane keeps
+/// to the browser's rules, as [`authorize_pane`] does. Closing one is open to
+/// it whoever has the pane, by itself or with its channel or project, as it
+/// is with `cagents browser close`.
 fn keeps_browser_panes(
     host: &SharedHost,
     lineage: Lineage,
     request: &ClientRequest,
 ) -> Result<(), ProtocolError> {
-    use crate::workspace_model::{
-        ModelEdit as E,
-        views::{Change, Scope},
-    };
+    use crate::workspace_model::{ModelEdit as E, views::Change};
     let (ClientRequest::EditWorkspaceModel { edit } | ClientRequest::ApplyWorkspaceEdit { edit }) =
         request
     else {
@@ -1736,13 +1751,8 @@ fn keeps_browser_panes(
     let Ok(edit) = edit.clone().canonicalized() else {
         return Ok(());
     };
-    enum Closes {
-        Pane(Scope, crate::model::CardId),
-        Scope(Scope),
-        Project(std::path::PathBuf),
-    }
     let mut act = PaneAct::Move;
-    let closes = match edit {
+    let (scope, id) = match edit {
         E::ChangeView {
             scope,
             change:
@@ -1750,53 +1760,29 @@ fn keeps_browser_panes(
             ..
         } if before.agent_title != pane.agent_title => {
             act = PaneAct::Rename;
-            Closes::Pane(scope, pane.id)
+            (scope, pane.id)
         }
         E::ChangeView {
             scope,
-            change: Change::Transfer { id, .. } | Change::Remove { id } | Change::Move { id, .. },
+            change: Change::Transfer { id, .. } | Change::Move { id, .. },
             ..
-        } => Closes::Pane(scope, id),
-        E::ChangeView {
-            scope,
-            change: Change::RemoveSource { before, .. },
-            ..
-        } => Closes::Pane(scope, before.id),
-        E::DeleteChannel { id } => Closes::Scope(Scope::Channel(id)),
-        E::CloseProject { repository } | E::CloseConfirmedProject { repository, .. } => {
-            Closes::Project(repository)
-        }
+        } => (scope, id),
         _ => return Ok(()),
     };
-    let (panes, named) = {
+    let named = {
         let registry = registry(host).map_err(internal)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let view = |scope: &Scope| {
-            registry
-                .view_snapshot(scope)
-                .map(|(view, _)| view.map(|view| view.panes).unwrap_or_default())
-                .map_err(internal)
-        };
-        match closes {
-            Closes::Pane(scope, id) => (view(&scope)?, Some(id)),
-            Closes::Scope(scope) => (view(&scope)?, None),
-            Closes::Project(repository) => {
-                (registry.project_panes(&repository).map_err(internal)?, None)
-            }
-        }
+        let (view, _) = registry.view_snapshot(&scope).map_err(internal)?;
+        view.and_then(|view| view.panes.into_iter().find(|pane| pane.id == id))
     };
-    for pane in panes {
-        if named.is_some_and(|id| id != pane.id) {
-            continue;
-        }
-        if let crate::model::CardKind::Browser(browser) = &pane.kind
-            && !controls_browser(host, lineage, pane.id, browser.id)?
-        {
-            return Err(match act {
-                PaneAct::Move | PaneAct::Arrange => foreign_browser(pane.id),
-                PaneAct::Rename => foreign_browser_rename(pane.id),
-            });
-        }
+    if let Some(pane) = named
+        && let crate::model::CardKind::Browser(browser) = &pane.kind
+        && !controls_browser(host, lineage, pane.id, browser.id)?
+    {
+        return Err(match act {
+            PaneAct::Move | PaneAct::Arrange => foreign_browser(pane.id),
+            PaneAct::Rename => foreign_browser_rename(pane.id),
+        });
     }
     Ok(())
 }

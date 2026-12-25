@@ -26,6 +26,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
+
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
 const LIVE_AGENT_ROWS: &str = "SELECT rowid, id, origin, record, session_id FROM agents WHERE closed=0 AND workspace_visible=1";
@@ -4482,6 +4486,34 @@ impl Registry {
         Ok(true)
     }
 
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
     /// cannot tell whether a claimed prompt reached the provider, so only a
     /// queued one gives its message back.
@@ -4673,6 +4705,11 @@ fn apply_run_update(
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
@@ -4825,6 +4862,12 @@ fn apply_run_update(
                 if result.diagnostic.is_none() {
                     result.diagnostic = went_on;
                 }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;
