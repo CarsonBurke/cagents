@@ -1710,7 +1710,7 @@ pub(in crate::host) struct ClientStanding {
     pub(in crate::host) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
     pub(in crate::host) agent_client_authorities:
         BTreeMap<ClientId, crate::agent_execution::Authority>,
-    /// The chat each update connection closes next, to open it again.
+    /// The chat each update connection closes next, for the person to resume.
     reopening: BTreeMap<ClientId, TerminalId>,
 }
 

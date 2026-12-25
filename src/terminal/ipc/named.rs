@@ -562,8 +562,9 @@ impl Operation for ChatSettle {
     type Reply = ChatUnfinishedReply;
 }
 
-/// Says that this connection closes `chat` to open it again, as an update
-/// does. Without it a close is for good, and ends the conversation's schedule.
+/// Says that the person can resume `chat` after this connection closes it, as
+/// after an update. Without it a close is for good, and ends the
+/// conversation's schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatReopens {
     pub chat: TerminalId,

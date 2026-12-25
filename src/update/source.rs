@@ -653,7 +653,7 @@ impl Client {
     /// Ends one listed conversation through the source's own authenticated
     /// close: attached, as any client the source did not open must be, and
     /// answered only once the source confirms its provider's teardown. The
-    /// update opens it again, so it keeps its schedule.
+    /// person can resume it after the update, so it keeps its schedule.
     pub(crate) fn close_chat(
         &mut self,
         session: crate::chat::Session,

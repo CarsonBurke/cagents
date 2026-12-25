@@ -1292,9 +1292,10 @@ pub(super) fn process_inner(
                 (closed, _) => closed,
             }?;
             // What the reader closes for good takes its schedule with it. An
-            // update opens what it closes again, so that keeps its schedule.
-            // One from before it said so can't be told apart from a reader, so
-            // what a chat was asked and said stays either way.
+            // update closes chats for the reader to resume later, and says so,
+            // so those keep theirs. One from before it said so can't be told
+            // apart from a reader, so what a chat was asked and said stays
+            // either way.
             if !host.client_standing().is_reopening(client, chat_id) {
                 super::super::schedules::closed(host, chat_id);
             }

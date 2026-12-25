@@ -2987,7 +2987,7 @@ baseline path. An update source from protocol 298 onward can negotiate
 rereading every paired terminal. The updater still checks the full inventory
 at the start of each interruption pass, if the generation changes, and before
 preparation. It can negotiate `chat.reopens.v1` too, which tells the source
-that the update opens the chat it closes again, so its schedule stays.
+that the person can resume the chat the update closes, so its schedule stays.
 
 Name the capability after the operation and include a revision, such as
 `workspace.sequence.named.v1`. Check the negotiated name before sending.

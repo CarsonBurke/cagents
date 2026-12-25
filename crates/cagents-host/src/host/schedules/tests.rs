@@ -1775,7 +1775,7 @@ mod service {
     }
 
     #[test]
-    fn closing_a_conversation_to_open_it_again_keeps_its_schedule() {
+    fn a_conversation_closed_to_be_resumed_keeps_its_schedule() {
         let close = |reopens: bool| {
             let fixture = Fixture::new();
             let chat = fixture.chat(true, false);
@@ -1795,7 +1795,7 @@ mod service {
             fixture.tick();
             fixture.schedule(&chat).jobs.len()
         };
-        assert_eq!(close(true), 1, "an update opens it again");
+        assert_eq!(close(true), 1, "the person can resume it after an update");
         assert_eq!(close(false), 0, "a reader closed it for good");
     }
 
