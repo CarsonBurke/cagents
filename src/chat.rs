@@ -188,6 +188,33 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
                 .any(|phrase| lower.contains(phrase)))
 }
 
+/// Whether a sign-in failure says that there was a sign-in and it no longer
+/// works. Most only say that one is needed, which is as true of an account
+/// that never had one. Claude's reports say more, see
+/// [`claude_login::ClaudeLogin`].
+pub fn sign_in_lapsed(provider: Provider, message: &str) -> bool {
+    if provider != Provider::Codex {
+        return false;
+    }
+    // What a check on this computer added isn't the provider's report.
+    let message = message
+        .split_once(SIGN_IN_VERIFICATION_MARKER)
+        .map_or(message, |(original, _)| original);
+    let lower = message.to_ascii_lowercase();
+    [
+        "expired",
+        "revoked",
+        "already been used",
+        "could not be refreshed",
+        "logged out",
+        "sign in again",
+        "signing in again",
+        "log in again",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Whether a sign-in failure comes from an agent that keeps its sign-in where
 /// the agents cagents starts can't read it while the desktop keyring is
 /// locked: an Antigravity too old to keep it in a file. Signing in again
