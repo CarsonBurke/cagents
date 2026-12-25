@@ -144,9 +144,9 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     state.update(Action::DiscardDraft(asked));
     assert!(state.unsent().is_empty());
 
-    // An edit comes back to its own automation, against the revision it was
-    // written on: a later one is not replaced unasked.
-    let (mut state, _) = editing(None, None);
+    // An edit comes back to its own automation, against the revision and the
+    // definition it was written on: a later one is not replaced unasked.
+    let (mut state, existing) = editing(None, None);
     write(&mut state);
     let written = state.draft.as_ref().unwrap().values();
     let base = state.draft.as_ref().unwrap().base;
@@ -156,12 +156,40 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
     assert!(!state.draft_dirty(), "a new one is another form");
     state.update(Action::CancelEdit);
     selected.revision += 1;
+    selected.definition.prompt.push_str(" And say so.");
     state.selected = Some(selected);
     state.update(Action::Edit);
     let draft = state.draft.as_ref().unwrap();
     assert!(draft.values() == written);
     assert_eq!(draft.base, base);
-    assert_eq!(draft.saved, None);
+    assert_eq!(draft.saved.as_deref(), Some(&existing.definition));
+}
+/// JSON can't name every path, and one it can't must not keep the rest of what
+/// is written from being saved.
+#[test]
+fn an_edit_of_an_automation_whose_path_cant_be_saved_is_kept_without_it() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    let directory = std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec());
+    existing.definition.agent.target.directory = directory.into();
+    state.targets[0].target = existing.definition.agent.target.clone();
+    state.selected = Some(existing.clone());
+    state.update(Action::Edit);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.saved.as_deref(), Some(&existing.definition));
+
+    let left = state.unsent();
+    assert_eq!(left[0].name, "Renamed");
+    assert_eq!(left[0].target, None);
+    assert_eq!(left[0].saved, None);
+    let kept = serde_json::to_string(&left).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::automations::UnsentAutomation>>(&kept).unwrap(),
+        left
+    );
 }
 /// A new automation's name is under "Show more settings", which opens so that
 /// it is seen to be back.
@@ -7790,6 +7818,67 @@ fn an_edit_replaces_one_made_elsewhere_only_when_saved_again() {
         Some(Effect::Request { request: Request::Edit { revision, .. }, .. })
             if revision == now.revision
     ));
+}
+
+/// Opens the form of `now` with what the window had saved of the edit in it.
+fn reopen_edit(state: &mut State, now: &Automation, left: serde_json::Value) {
+    state.draft = None;
+    state.restore_unsent(serde_json::from_value(left).unwrap());
+    state.selected = Some(now.clone());
+    state.update(Action::Edit);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed");
+}
+
+/// An edit that came back with its window is told of another made meanwhile,
+/// and saved at once over an automation only paused or enabled since.
+#[test]
+fn an_edit_that_came_back_tells_another_edit_from_a_pause() {
+    for edited in [false, true] {
+        let (mut state, mut now) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 3;
+        now.enabled = !now.enabled;
+        if edited {
+            now.definition.prompt.push_str(" And say so.");
+        }
+        let left = serde_json::to_value(state.unsent()).unwrap();
+        reopen_edit(&mut state, &now, left);
+        let again = refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone()));
+        assert_eq!(state.draft.as_ref().unwrap().replaces, edited);
+        let again = if edited {
+            assert!(again.is_none(), "it is not replaced unasked");
+            state.update(Action::Save)
+        } else {
+            again
+        };
+        assert!(matches!(
+            again,
+            Some(Effect::Request { request: Request::Edit { revision, definition, .. }, .. })
+                if revision == now.revision && definition.name == "Renamed"
+        ));
+    }
+}
+
+/// Without the definition it began from, as one kept by an older cagents, or
+/// with one this can't read, an edit still comes back, and asks before it
+/// replaces a later revision.
+#[test]
+fn an_edit_kept_without_what_it_began_from_asks_before_it_replaces() {
+    for unreadable in [None, Some(serde_json::json!({ "started_by": "later" }))] {
+        let (mut state, mut now) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 1;
+        let mut left = serde_json::to_value(state.unsent()).unwrap();
+        let record = left[0].as_object_mut().unwrap();
+        assert!(record.remove("saved").is_some());
+        if let Some(unreadable) = unreadable {
+            record.insert("saved".into(), unreadable);
+        }
+        reopen_edit(&mut state, &now, left);
+        assert_eq!(state.draft.as_ref().unwrap().saved, None);
+        assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now)).is_none());
+        assert!(state.draft.as_ref().unwrap().replaces);
+    }
 }
 
 /// A refusal the automation's state doesn't explain is shown as it came, also

@@ -4,10 +4,21 @@
 use super::*;
 use crate::{automations::UnsentAutomation, commands::UnsentAgent};
 
+/// Whether JSON, which keeps what is unsent, can name `target`'s paths.
+fn can_be_kept(target: &Target) -> bool {
+    [&target.repository, &target.directory]
+        .into_iter()
+        .all(|path| path.to_str().is_some())
+}
+
 impl Draft {
     fn unsent(&self) -> UnsentAutomation {
         UnsentAutomation {
             base: self.base,
+            saved: self
+                .saved
+                .clone()
+                .filter(|saved| can_be_kept(&saved.agent.target)),
             builtin: self.builtin.clone(),
             name: self.name.clone(),
             prompt: self.prompt.text(),
@@ -30,16 +41,11 @@ impl Draft {
                 }),
             },
             account_chosen: self.account_chosen,
-            // JSON, which keeps it, can't name any other path.
             target: self
                 .target
                 .and_then(|index| self.targets.get(index))
                 .map(|choice| &choice.target)
-                .filter(|target| {
-                    [&target.repository, &target.directory]
-                        .into_iter()
-                        .all(|path| path.to_str().is_some())
-                })
+                .filter(|target| can_be_kept(target))
                 .cloned(),
             trigger: TRIGGERS[self.trigger].into(),
             schedule: SCHEDULES[self.schedule].into(),
@@ -76,9 +82,10 @@ impl Draft {
     /// takes its place unasked.
     fn put_back(&mut self, unsent: UnsentAutomation) {
         if self.base != unsent.base {
-            // Changed elsewhere since, it is not replaced unasked.
+            // An edit made elsewhere since is not replaced unasked. Without
+            // the definition this one began from, any change may be one.
             self.base = unsent.base;
-            self.saved = None;
+            self.saved = unsent.saved;
         }
         self.builtin = unsent.builtin;
         self.name = unsent.name;

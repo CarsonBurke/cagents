@@ -780,6 +780,17 @@ pub struct UnsentAutomation {
     /// The automation it changes and the revision that was read; none for a
     /// new one.
     pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
     /// The built-in it began as.
     pub builtin: Option<builtin::Reference>,
     pub name: String,
@@ -808,6 +819,13 @@ pub struct UnsentAutomation {
     pub precheck: bool,
     pub shell: String,
     pub timeout: String,
+}
+
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
 /// Whether the automation's agent should appear automatically at its destination.

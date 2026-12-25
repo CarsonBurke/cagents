@@ -2237,6 +2237,15 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
         }],
         automations: vec![crate::automations::UnsentAutomation {
             base: Some((uuid::Uuid::from_u128(5), 2)),
+            saved: crate::automations::builtin::default(
+                crate::automations::builtin::MERGED_WORKTREES,
+                crate::agent_execution::Target {
+                    repository: "/work/app".into(),
+                    directory: "/work/app".into(),
+                    placement: None,
+                },
+            )
+            .map(Box::new),
             builtin: None,
             name: "Morning review".into(),
             prompt: "Read the failed checks.".into(),
