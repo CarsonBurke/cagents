@@ -1300,10 +1300,8 @@ mod tests {
     fn takeover_fullscreen_waits_for_both_presentation_and_previous_process_exit() {
         // Predecessor exits early before the replacement window presents its
         // first frame: entering full screen waits until presentation arrives.
-        let mut early_exit = State {
-            enter_fullscreen_after_takeover: true,
-            ..State::default()
-        };
+        let mut early_exit = State::default();
+        early_exit.enter_fullscreen_after_takeover = true;
         assert!(
             !early_exit.note_before_ended(true),
             "must not enter full screen while the window is still hidden"
@@ -1319,19 +1317,15 @@ mod tests {
         );
 
         // Normal ordering: window presents first, then predecessor exits.
-        let mut presented_first = State {
-            enter_fullscreen_after_takeover: true,
-            ..State::default()
-        };
+        let mut presented_first = State::default();
+        presented_first.enter_fullscreen_after_takeover = true;
         assert!(!presented_first.note_window_presented());
         assert!(presented_first.note_before_ended(true));
         assert!(!presented_first.note_before_ended(true));
 
         // Timed-out predecessor clears the pending request even after presentation.
-        let mut timed_out = State {
-            enter_fullscreen_after_takeover: true,
-            ..State::default()
-        };
+        let mut timed_out = State::default();
+        timed_out.enter_fullscreen_after_takeover = true;
         assert!(!timed_out.note_before_ended(false));
         assert!(!timed_out.enter_fullscreen_after_takeover);
         assert!(!timed_out.note_window_presented());
