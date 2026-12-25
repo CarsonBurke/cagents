@@ -188,6 +188,14 @@ pub(super) enum NoticeKey {
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
+    /// Reading this device project, which lost the connection. An outage the
+    /// window's banner names withdraws it.
+    ProjectLost(ProjectId),
+    /// Following this project's Git state as it changes. Its folder being
+    /// gone withdraws it.
+    GitWatch(ProjectId),
+    /// Reading this project's Git status. Its folder being gone withdraws it.
+    GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to

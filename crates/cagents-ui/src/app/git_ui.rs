@@ -28,21 +28,31 @@ const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What the window says when it can't follow `project`'s Git state as it
 /// changes, and falls back to reading it once a minute.
-fn git_watch_unavailable(project: &str, error: impl std::fmt::Display) -> TransientNotice {
+fn git_watch_unavailable(
+    project: ProjectId,
+    name: &str,
+    error: impl std::fmt::Display,
+) -> TransientNotice {
     TransientNotice::warning(
         Raised::Background,
-        format!("Changes to {project}'s files may take up to a minute to show here."),
+        format!("Changes to {name}'s files may take up to a minute to show here."),
     )
     .with_cause(error)
+    .with_key(NoticeKey::GitWatch(project))
 }
 
 /// What the window says when reading `project`'s Git status failed; it reads
 /// it again shortly on its own.
-fn git_read_failed(project: &str, error: impl std::fmt::Display) -> TransientNotice {
+fn git_read_failed(
+    project: ProjectId,
+    name: &str,
+    error: impl std::fmt::Display,
+) -> TransientNotice {
     TransientNotice::warning(Raised::Background, format!(
-        "Couldn't read {project}'s Git status, so its changes may be out of date. cagents keeps trying."
+        "Couldn't read {name}'s Git status, so its changes may be out of date. cagents keeps trying."
     ))
     .with_cause(error)
+    .with_key(NoticeKey::GitStatus(project))
 }
 
 impl Cagents {
@@ -1095,7 +1105,7 @@ impl Cagents {
                     .is_some_and(|entry| entry.fallback.as_ref() != Some(error))
             {
                 let name = self.git_notice_project(project);
-                self.status = Some(git_watch_unavailable(&name, error));
+                self.status = Some(git_watch_unavailable(project, &name, error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
                 self.refresh_ui
@@ -1367,7 +1377,7 @@ impl Cagents {
                     let name = self.git_notice_project(project);
                     let entry = self.refresh_ui.git.entries.get_mut(&project).unwrap();
                     if entry.read_failure.as_ref() != Some(&error) {
-                        self.status = Some(git_read_failed(&name, &error));
+                        self.status = Some(git_read_failed(project, &name, &error));
                     }
                     entry.read_failure = Some(error);
                     entry.read_retry_at = Some(Instant::now() + READ_RETRY_INTERVAL);
@@ -1396,20 +1406,14 @@ impl Cagents {
     /// Says on `project`'s row that its folder is gone, and stops reading and
     /// watching it. Its next read waits for the folder, or for Try again.
     fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
-        let name = self.git_notice_project(project);
         self.refresh_ui.git.forget(project);
         if self.sidebar_model.project(project).is_none() {
             return Task::none();
         }
         // An earlier read or the watcher may have run into the same thing
         // first, and the row now says it better.
-        if self.status.as_ref().is_some_and(|notice| {
-            [git_watch_unavailable(&name, ""), git_read_failed(&name, "")]
-                .iter()
-                .any(|own| own.message == notice.message)
-        }) {
-            self.status = None;
-        }
+        self.resolve_notice(NoticeKey::GitWatch(project));
+        self.resolve_notice(NoticeKey::GitStatus(project));
         finish_repository_load_failure(&mut self.sidebar_model, project, reason);
         self.refresh_ui.gone.insert(project, false);
         // The Changes panel reads the folder once more, to say so itself
