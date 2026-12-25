@@ -238,7 +238,7 @@ fn discover_with_context(
     }
     Err(DiscoverError::GitDiscoveryFailed {
         directory,
-        diagnostic: diagnostic.to_owned(),
+        diagnostic: cagents_os::credentials::lines_without_credentials(diagnostic),
     })
 }
 

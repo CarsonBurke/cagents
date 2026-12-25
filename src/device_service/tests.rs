@@ -899,6 +899,47 @@ fn remote_unstage_refuses_damaged_head_without_changing_the_index() {
 }
 
 #[test]
+fn device_git_errors_read_like_the_others() {
+    const ADDRESS: &str = "https://user:made-up-token@example.invalid/a.git";
+    const SHOWN: &str = "https://[redacted]@example.invalid/a.git";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+
+    // Git quotes a setting that isn't the yes or no it wants.
+    git_output(root, &["config", "add.ignoreErrors", ADDRESS]);
+    let printed = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "--", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(!printed.status.success());
+    let printed = String::from_utf8(printed.stderr).unwrap();
+    assert!(printed.contains(ADDRESS), "{printed}");
+    let refused = execute(Operation::Git {
+        root: root.into(),
+        operation: GitOperation::Stage {
+            paths: vec!["a.txt".into()],
+        },
+    })
+    .unwrap_err();
+    assert_eq!(refused, printed.replace(ADDRESS, SHOWN));
+
+    // This one stops Git from finding the repository.
+    git_output(root, &["config", "core.bare", ADDRESS]);
+    let cancellation = crate::process::CancellationToken::new();
+    for refused in [
+        execute(Operation::Discover { path: root.into() }).unwrap_err(),
+        crate::git_lock::common_dir(root, &cancellation).unwrap_err(),
+        crate::git_lock::primary_checkout(root, &cancellation).unwrap_err(),
+    ] {
+        assert!(refused.contains(SHOWN), "{refused}");
+        assert!(!refused.contains(ADDRESS), "{refused}");
+    }
+}
+
+#[test]
 fn worktree_creation_uses_the_exact_device_branch_tip() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
         module_path!(),

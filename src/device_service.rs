@@ -729,7 +729,8 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             expected,
             content,
         } => write_with_sync(&root, &path, &expected, &content, fs_safety::sync_directory),
-        Operation::Git { root, operation } => git(root, operation),
+        Operation::Git { root, operation } => git(root, operation)
+            .map_err(|error| cagents_os::credentials::lines_without_credentials(&error)),
     }
 }
 
