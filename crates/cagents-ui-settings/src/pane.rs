@@ -478,8 +478,9 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
 
 const SAME_AS_TERMINAL: &str = "Same as the terminal";
 
-/// How many panes this window has room for whatever the setting, so a person
-/// can pick a limit that matters. Empty until the window is measured.
+/// How many panes Fit panes to window and workspace slots show at this width,
+/// so a person can pick a limit that matters without contradicting side-by-side
+/// half-window splits. Empty until the window is measured.
 fn side_by_side_detail(workspace_width: f32) -> String {
     if !workspace_width.is_finite() || workspace_width <= 0.0 {
         return String::new();
@@ -489,8 +490,8 @@ fn side_by_side_detail(workspace_width: f32) -> String {
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
         *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => "This window is too narrow for two.".to_owned(),
-        room => format!("This window has room for {room}."),
+        1 => "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time.".to_owned(),
+        room => format!("Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to {room}."),
     }
 }
 
@@ -2167,16 +2168,10 @@ fn settings_layout<'a>(
     let mut results = Vec::new();
     let mut page_description = None;
     for category in categories {
-        let filter = if context.pressed_key.is_some()
-            || settings_widgets::matches(category.label(), query)
+        let category_matched = settings_widgets::matches(category.label(), query)
             || category
                 .former_label()
-                .is_some_and(|label| settings_widgets::matches(label, query))
-        {
-            ""
-        } else {
-            query
-        };
+                .is_some_and(|label| settings_widgets::matches(label, query));
         let mut groups = settings_category_controls(category, draft, context, conflicts_only);
         // A page with one group of its own name would say it twice, once as
         // the page title and again, larger, as the section title. Its
@@ -2188,12 +2183,16 @@ fn settings_layout<'a>(
             page_description = Some(group.untitled()).filter(|detail| !detail.is_empty());
         }
         results.extend(groups.into_iter().filter_map(|group| {
-            let filter = if conflicts_only && group.title() == "Keyboard shortcuts" {
-                ""
+            // Pressed-key and conflict filters view Keyboard directly rather
+            // than cross-category search results, so keep plain group titles
+            // there while preserving breadcrumbs for category-name search.
+            if context.pressed_key.is_some()
+                || (conflicts_only && group.title() == "Keyboard shortcuts")
+            {
+                group.view(category.label(), "")
             } else {
-                filter
-            };
-            group.view(category.label(), filter)
+                group.view_matching(category.label(), query, category_matched)
+            }
         }));
     }
     if conflicts_only && results.len() == 1 {
@@ -2695,6 +2694,7 @@ fn keyboard_groups<'a>(
             .into(),
     ])
     .spacing(space::XS)
+    .wrap()
     .into();
     let mut controls =
         vec![setting_field("Filter shortcuts", "", filter_controls).label_in_control()];
@@ -2768,13 +2768,7 @@ fn keyboard_groups<'a>(
             if !fixed_shortcut_matches_pressed_key(fixed, pressed_key) {
                 continue;
             }
-            let row = widget::row::with_children(vec![
-                design::body(fixed.label)
-                    .width(Length::FillPortion(3))
-                    .into(),
-                // The keys end where a bound row's do, before the Record
-                // and Reset buttons a fixed chord has no use for, so the
-                // Keys column keeps one edge.
+            let controls: Vec<Element<'a, Action>> = vec![
                 widget::container(interaction::chords_caps(
                     fixed
                         .chords
@@ -2782,16 +2776,25 @@ fn keyboard_groups<'a>(
                         .map(|chord| interaction::KeyChord::new(*chord)),
                 ))
                 .padding([0.0, space::S])
-                .align_x(Alignment::End)
-                .width(Length::FillPortion(4))
+                .center_y(Length::Shrink)
                 .into(),
-                iced::widget::Space::new()
-                    .width(2.0 * design::COMPACT_CONTROL_SIZE + 2.0)
-                    .into(),
-                design::caption("Fixed").width(64).into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center);
+                // Match customizable shortcut rows: keys end before the Record
+                // and Reset slots and wrap cleanly beneath the label in narrow
+                // panes.
+                widget::row::with_children(vec![
+                    iced::widget::Space::new()
+                        .width(2.0 * design::COMPACT_CONTROL_SIZE + 2.0)
+                        .into(),
+                    design::caption("Fixed").width(64).into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+            ];
+            let row = ui_controls::labeled_controls(design::body(fixed.label), controls)
+                .min_label(SHORTCUT_LABEL_MIN_WIDTH)
+                .spacing(2.0)
+                .label_gap(space::S);
             rows.push(
                 setting_field(fixed.label, "", row.into())
                     .label_in_control()
@@ -3028,12 +3031,18 @@ mod keyboard_table_tests {
         assert_eq!(side_by_side_detail(f32::NAN), "", "unmeasured");
         assert_eq!(
             side_by_side_detail(700.0),
-            "This window is too narrow for two."
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time."
         );
         // A 2560 px window less the sidebar, whatever the setting says.
-        assert_eq!(side_by_side_detail(2_300.0), "This window has room for 4.");
+        assert_eq!(
+            side_by_side_detail(2_300.0),
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 4."
+        );
         // Wider than the largest setting still names that most.
-        assert_eq!(side_by_side_detail(8_000.0), "This window has room for 8.");
+        assert_eq!(
+            side_by_side_detail(8_000.0),
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 8."
+        );
     }
 
     #[cfg(target_os = "linux")]
