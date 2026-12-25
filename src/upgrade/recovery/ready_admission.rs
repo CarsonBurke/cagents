@@ -360,6 +360,10 @@ pub(super) fn verify_ready_workspace_retry(
 /// before its first grant: `restore` beside an interrupted initialization
 /// contradicts that order, and nothing then proves what was granted.
 ///
+/// A selected daemon grants originals without a receipt of its own, so a later
+/// start may follow such grants. The holders cover that: each accepts only the
+/// lease's owner, and only once its previous owner is gone.
+///
 /// The caller first proves the claimant exited, so no receipt can still appear.
 #[cfg(any(all(target_os = "macos", feature = "host"), test))]
 pub(super) fn verify_selected_initialization(
