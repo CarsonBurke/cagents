@@ -1271,9 +1271,9 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
 
     save_resume_sessions_after_reboot(&path, true).unwrap();
     assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
-    let saved = load(&path).unwrap();
+    let kept = load(&path).unwrap();
     assert_eq!(
-        saved,
+        kept,
         AppSettings {
             resume_sessions_after_reboot: true,
             ..chosen.clone()

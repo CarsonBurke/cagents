@@ -136,6 +136,10 @@ impl Monitor {
                 })
                 .unwrap_or_else(|p| p.into_inner());
             if observation.returns != returns {
+                drop(observation);
+                // Two waiters whose requests keep failing would otherwise
+                // wake each other without a pause.
+                std::thread::sleep(left.min(GIVE_UP_POLL));
                 return;
             }
         }
