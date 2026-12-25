@@ -1,4 +1,4 @@
-use super::super::test_support::isolated_test;
+use super::super::test_support::{finish_all as finish, isolated_test};
 use super::*;
 use crate::lsp::LspFileEdits;
 
@@ -21,21 +21,6 @@ fn rename() -> RefactorPurpose {
     RefactorPurpose::Rename {
         old: "foo".into(),
         new: "bar".into(),
-    }
-}
-
-/// Runs `task` and all it leads to, as the save that follows other files.
-async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
-    use iced::futures::StreamExt;
-    let mut tasks = vec![task];
-    while let Some(task) = tasks.pop() {
-        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-            while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(action) = action {
-                    tasks.push(runtime.update(action));
-                }
-            }
-        }
     }
 }
 

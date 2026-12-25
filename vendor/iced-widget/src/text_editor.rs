@@ -888,6 +888,21 @@ where
         {
             let state = tree.state.downcast_mut::<State<Highlighter>>();
 
+            // cagents: the content holds all of a finished drag by the next
+            // frame. A press before it may paste the selection, or drop it.
+            if matches!(
+                event,
+                Event::Window(window::Event::RedrawRequested(_))
+                    | Event::Mouse(mouse::Event::ButtonPressed(_))
+            ) && std::mem::take(&mut state.drag_finished)
+                && let Some(selection) = self
+                    .content
+                    .selection()
+                    .filter(|selection| !selection.is_empty())
+            {
+                clipboard.write(clipboard::Kind::Primary, selection);
+            }
+
             match event {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(
                     modifiers,
@@ -975,15 +990,6 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
-                // cagents: the content holds all of the drag by now.
-                if std::mem::take(&mut state.drag_finished)
-                    && let Some(selection) = self
-                        .content
-                        .selection()
-                        .filter(|selection| !selection.is_empty())
-                {
-                    clipboard.write(clipboard::Kind::Primary, selection);
-                }
                 if state.focus.is_some() {
                     for text in state.pending_paste.drain_ready() {
                         shell.publish(on_edit(Action::Edit(Edit::Paste(
@@ -1067,7 +1073,7 @@ where
                     // Every editor hears the release; only the one the press
                     // was in may publish. The drag's last steps can still be
                     // messages the application has yet to apply, so it is
-                    // read at the next frame.
+                    // read at the next frame or press.
                     if state.drag_click.take().is_some() {
                         state.drag_finished = true;
                         shell.request_redraw();

@@ -52,13 +52,7 @@ fn is_hash(part: &str) -> bool {
 }
 
 fn machine() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(id) = fs::read_to_string("/etc/machine-id")
-        && !id.trim().is_empty()
-    {
-        return Some(fingerprint(id.trim().as_bytes()));
-    }
-    crate::mobile::host_name().map(|name| fingerprint(name.as_bytes()))
+    crate::mobile::machine_id().map(|id| fingerprint(id.as_bytes()))
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {

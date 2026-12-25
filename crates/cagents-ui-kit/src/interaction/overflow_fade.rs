@@ -562,7 +562,7 @@ impl<Message> Widget<Message, Theme, Renderer> for FadeOverflow<'_, Message> {
                 renderer,
                 theme,
                 style,
-                child,
+                child.with_virtual_offset(layout.virtual_offset()),
                 cursor,
                 &clip,
             );

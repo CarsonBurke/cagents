@@ -111,7 +111,7 @@ impl StartupTrouble {
                 "cagents needs some disk space to open",
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
-                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                    "Everything saved so far is kept, and opens again once there is space.",
                 ],
             ),
             Self::UpdateInterrupted => (
@@ -806,6 +806,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+            cagents_ui::window_scope::start();
         }
         // The installed fonts can be read during the daemon check and the
         // workspace read. The application waits for this before it shapes any

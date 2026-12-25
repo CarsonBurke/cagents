@@ -595,11 +595,43 @@ fn canonical_chord(value: &str) -> String {
     )
 }
 
+/// Refuses a chord of a `changed` entry that `table` gives to another action
+/// as well. Only one of the two would answer to it, and the shortcut settings
+/// would take no further change until the pair was found.
+fn refuse_taken_chord(table: &toml::Table, changed: &[String]) -> Result<(), String> {
+    let (shortcuts, _) = parse_shortcuts(table.clone()).map_err(|error| error.to_string())?;
+    let entries = shortcut_entries(&shortcuts);
+    let chords: Vec<(&String, &str, String)> = entries
+        .iter()
+        .filter_map(|(key, value)| {
+            let written = value.as_str()?.trim();
+            Some((key, written, canonical_chord(written)))
+        })
+        .filter(|(_, _, chord)| !chord.is_empty())
+        .collect();
+    for (key, written, chord) in chords.iter().filter(|(key, ..)| changed.contains(key)) {
+        if let Some((other, ..)) = chords
+            .iter()
+            .find(|(other, _, taken)| other != key && taken == chord)
+        {
+            let action = |key: &str| key.replace('_', " ");
+            return Err(format!(
+                "Shortcuts weren't saved. {written} for \"{}\" already belongs to \"{}\", \
+                 which changed outside this window. Choose another.",
+                action(key),
+                action(other),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Saves the shortcuts that differ from `base`, what this window last read or
 /// wrote, leaving the file's other entries as they are: another window's
 /// changes, or ones made by hand since. A file that cannot be read is left
-/// alone, since what it binds would be lost. Without a `base` the file is
-/// replaced whatever it holds.
+/// alone, since what it binds would be lost, and so is one that gives a
+/// changed action's chord to another. Without a `base` the file is replaced
+/// whatever it holds.
 pub fn save_shortcuts(
     settings: &Path,
     base: Option<&EditorShortcuts>,
@@ -616,7 +648,9 @@ pub fn save_shortcuts(
         // back to its default.
         if let Some(mut current) = current {
             table.retain(|key, value| base.get(key) != Some(&*value));
+            let changed: Vec<String> = table.keys().cloned().collect();
             current.extend(table);
+            refuse_taken_chord(&current, &changed)?;
             table = current;
         }
     }

@@ -146,6 +146,8 @@ mod notification_ui;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+#[cfg(test)]
+mod pane_divider_tests;
 mod pane_follow;
 mod pane_inspector;
 mod pane_retention;
@@ -207,6 +209,7 @@ mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
 mod worktrees_pane;
+use workspace_model_sync::LeavingBy;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -2581,6 +2584,10 @@ impl Application for Cagents {
             self.notices
                 .record(TransientNotice::warning(Raised::Background, notice));
         }
+        while let Some(notice) = crate::editor::unsaved::take_notice() {
+            self.notices
+                .record(TransientNotice::warning(Raised::Background, notice));
+        }
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
@@ -2681,8 +2688,19 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match (self.dispatching == 0)
+            .then(|| self.catch_up_shown_changes())
+            .flatten()
+        {
+            Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
         let task = match self.commit_box_due() {
             Some(focus) => Task::batch([task, focus]),
+            None => task,
+        };
+        let task = match self.held_edit_due() {
+            Some(open) => Task::batch([task, open]),
             None => task,
         };
         self.sync_refresh_reconciliation_deadline();

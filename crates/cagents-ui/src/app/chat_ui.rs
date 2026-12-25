@@ -154,7 +154,7 @@ mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
 mod changes;
-pub(in crate::app) use changes::Follow as FollowChanges;
+pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit};
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
@@ -564,6 +564,7 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -1280,6 +1281,8 @@ pub(super) struct State {
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
+    /// Agents to start once the closed project each works in is open again.
+    agent_project_reopens: HashMap<CardId, PathBuf>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -1390,6 +1393,7 @@ impl Default for State {
             blocked_starts: HashMap::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
+            agent_project_reopens: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
@@ -1476,6 +1480,7 @@ impl State {
             parked,
             fresh_offers,
             blocked_starts,
+            agent_project_reopens,
             blocked_details,
             folded_queues,
             removed_accounts,
@@ -1563,6 +1568,7 @@ impl State {
         parked.remove(&card);
         fresh_offers.remove(&card);
         blocked_starts.remove(&card);
+        agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
@@ -2303,6 +2309,9 @@ struct CachedItem {
     /// app could be given it either; otherwise its bytes were read and only
     /// drawing them here failed.
     image_unreadable: bool,
+    /// Its stored copy couldn't be read for a reason that may pass, so the
+    /// reader can have it read again.
+    image_passing: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -2630,6 +2639,7 @@ impl CachedItem {
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
             cached.image_unreadable = previous.image_unreadable;
+            cached.image_passing = previous.image_passing;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -2841,7 +2851,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
-            image_unreadable,
+            (image_unreadable, image_passing),
             image_error,
             image_attempt,
             image_wait,
@@ -2858,7 +2868,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
-                    cached.image_unreadable,
+                    (cached.image_unreadable, cached.image_passing),
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -3020,6 +3030,7 @@ impl CachedItem {
             image_item,
             image_unavailable,
             image_unreadable,
+            image_passing,
             image_error,
             image_attempt,
             image_wait,
@@ -3874,14 +3885,7 @@ fn combine_followups<'a>(
             text.push_str(followup.text.trim_end());
         }
         for attachment in &followup.attachments {
-            if !attachments
-                .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
-            {
+            if !attachments.iter().any(|old| old.is_same(attachment)) {
                 attachments.push(attachment.clone());
             }
         }
@@ -4932,6 +4936,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// What the open `+` menu, or its fork chooser, holds.
+const COMPOSER_MENU: &str = "chat-actions-menu";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.

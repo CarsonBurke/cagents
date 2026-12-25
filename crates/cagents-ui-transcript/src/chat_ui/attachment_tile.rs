@@ -121,6 +121,15 @@ impl operation::Focusable for State {
 const FACE: usize = 0;
 const CLOSE: usize = 1;
 
+/// The layout of the face or the ×, scrolled as far as the tile is.
+fn part(layout: Layout<'_>, index: usize) -> Layout<'_> {
+    layout
+        .children()
+        .nth(index)
+        .expect("a tile's face and ×")
+        .with_virtual_offset(layout.virtual_offset())
+}
+
 impl<Message> Tile<'_, Message> {
     fn revealed(&self, state: &State) -> bool {
         self.inline || self.close_shown || state.hovered || state.focused || self.marked
@@ -247,11 +256,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
             // Only the × taking the event ends it here: a press another tile
             // already took still has to take focus away from this one.
             let captured = shell.is_event_captured();
-            let close = layout.children().nth(CLOSE).expect("a tile's ×");
             self.children[CLOSE].as_widget_mut().update(
                 &mut tree.children[CLOSE],
                 event,
-                close,
+                part(layout, CLOSE),
                 cursor,
                 renderer,
                 clipboard,
@@ -336,7 +344,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         if self.revealed(state) {
             let close = self.children[CLOSE].as_widget().mouse_interaction(
                 &tree.children[CLOSE],
-                layout.children().nth(CLOSE).expect("a tile's ×"),
+                part(layout, CLOSE),
                 cursor,
                 viewport,
                 renderer,
@@ -365,9 +373,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         use cosmic::iced::advanced::Renderer as _;
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
-        let mut parts = layout.children();
-        let face = parts.next().expect("a tile's face");
-        let close = parts.next().expect("a tile's ×");
         if self.inline {
             renderer.fill_quad(
                 renderer::Quad {
@@ -394,7 +399,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
             renderer,
             theme,
             style,
-            face,
+            part(layout, FACE),
             cursor,
             viewport,
         );
@@ -437,7 +442,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
                     renderer,
                     theme,
                     style,
-                    close,
+                    part(layout, CLOSE),
                     cursor,
                     viewport,
                 );
@@ -567,6 +572,58 @@ mod tests {
         let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
         for id in ids {
             assert!(nodes.contains(&iced_accessibility::A11yId::from(id)));
+        }
+    }
+
+    /// A finger's place is the window's, not the scrolled page's.
+    #[test]
+    fn a_tiles_face_and_close_button_know_how_far_it_is_scrolled() {
+        use crate::workspace_widget::forwarding_test::leaf;
+        let (face, face_visits) = leaf::<usize>(Size::new(56.0, 24.0), Vec::new());
+        let (close, close_visits) = leaf::<usize>(Size::new(16.0, 16.0), Vec::new());
+        let mut element: Element<'_, usize> =
+            tile(widget::Id::unique(), face, close, "Image 1".into(), None)
+                .inline()
+                .into();
+        let mut renderer = crate::tests::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200.0, 60.0)),
+        );
+        let offset = cosmic::iced::Vector::new(12.0, 30.0);
+        let layout = Layout::new(&node).with_virtual_offset(offset);
+        let viewport = layout.bounds();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorLeft),
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        element.as_widget().mouse_interaction(
+            &tree,
+            layout,
+            mouse::Cursor::Unavailable,
+            &viewport,
+            &renderer,
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &Theme::default(),
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        assert_eq!(face_visits.offsets("draw"), [offset]);
+        for kind in ["update", "mouse_interaction", "draw"] {
+            assert_eq!(close_visits.offsets(kind), [offset], "{kind}");
         }
     }
 

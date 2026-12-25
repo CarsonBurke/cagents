@@ -943,7 +943,7 @@ async fn a_rename_reaches_an_open_file_with_a_byte_order_mark() {
         rust_manager, workspace,
     };
     use crate::model::RepositoryView;
-    use crate::repository_widget::test_support::{finish, isolated_test};
+    use crate::repository_widget::test_support::{finish, finish_all, isolated_test};
     use serde_json::json;
     if isolated_test(
         "editor_assistance::tests::a_rename_reaches_an_open_file_with_a_byte_order_mark",
@@ -1042,7 +1042,7 @@ async fn a_rename_reaches_an_open_file_with_a_byte_order_mark() {
         {
             RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
                 let task = runtime.apply_workspace_edit(card, edit, purpose, Vec::new());
-                drop(finish(&mut runtime, task).await);
+                finish_all(&mut runtime, task).await;
             }
             outcome => panic!("{outcome:?}"),
         }
@@ -1063,7 +1063,8 @@ async fn a_rename_reaches_an_open_file_with_a_byte_order_mark() {
         RefactorAction::Undo,
         Vec::new(),
     );
-    drop(finish(&mut runtime, task).await);
+    finish_all(&mut runtime, task).await;
     assert_eq!(read(&other), "\u{feff}main();\n");
+    assert_eq!(read(&file), "fn main() {}\n");
     manager.shutdown();
 }

@@ -62,8 +62,8 @@ pub enum Action {
     /// Sends a first message the update restore refused, once the daemon no
     /// longer says that refusal stands.
     SendAgain(Target),
-    /// Starts again a conversation the update stopped (see
-    /// `blocked_recovery::Reopen::UpdateStopped`).
+    /// Starts again a conversation whose refusal the reader can lift (see
+    /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
     /// Formulas have been rasterized, which drawing the visible
@@ -417,6 +417,9 @@ pub enum Action {
     /// Captured by the rendered surface, independently of later focus changes.
     OpenDocumentFrom(Target, Option<PathBuf>, String),
     OpenChangedFile(Target, PathBuf),
+    /// Opens the edited file that waited for its worktree's changes; see
+    /// [`Cagents::held_edit_due`].
+    OpenHeldEdit,
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
@@ -449,7 +452,7 @@ pub enum Action {
     RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
-    ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
+    ThumbnailLoaded(Target, Arc<PathBuf>, images::Viewed),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
@@ -1135,6 +1138,7 @@ impl Action {
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
             Self::OpenDocumentFrom(..) => "OpenDocumentFrom",
             Self::OpenChangedFile(..) => "OpenChangedFile",
+            Self::OpenHeldEdit => "OpenHeldEdit",
             Self::ChangedFileResolved(..) => "ChangedFileResolved",
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",

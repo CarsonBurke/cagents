@@ -96,7 +96,10 @@ impl Action {
     pub(super) fn is_user_action(&self) -> bool {
         matches!(
             self,
-            Self::Requested(_, ClipboardPaste::Requested { key: None, .. })
+            Self::Requested(
+                _,
+                ClipboardPaste::Requested { key: None, .. } | ClipboardPaste::Selection { .. }
+            )
         )
     }
 }
@@ -262,11 +265,15 @@ impl Cagents {
 
     pub(super) fn handle_terminal_transfer(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Requested(_, ClipboardPaste::Interrupted) => {
-                self.cancel_stale_terminal_transfers();
-                Task::none()
-            }
-            Action::Requested(card, ClipboardPaste::Requested { input, key }) => {
+            Action::Requested(card, request) => {
+                let (input, key, selection) = match request {
+                    ClipboardPaste::Requested { input, key } => (input, key, false),
+                    ClipboardPaste::Selection { input } => (input, None, true),
+                    ClipboardPaste::Interrupted => {
+                        self.cancel_stale_terminal_transfers();
+                        return Task::none();
+                    }
+                };
                 if !self
                     .live_transfer_terminal(card)
                     .is_some_and(|handle| input.belongs_to(handle))
@@ -274,11 +281,17 @@ impl Cagents {
                     input.discard();
                     return Task::none();
                 }
-                let remote = self
-                    .card_endpoint(card)
-                    .map_or(true, |endpoint| endpoint.is_remote());
+                let contents = if selection {
+                    // Always text, and nothing to say when there is none.
+                    clipboard::read_primary().map(|text| Ok(text.map(Clipboard::Text)))
+                } else {
+                    let remote = self
+                        .card_endpoint(card)
+                        .map_or(true, |endpoint| endpoint.is_remote());
+                    read_clipboard(remote, key.is_none())
+                };
                 let id = self.begin_transfer(card, input, TransferSource::PastedImage);
-                read_clipboard(remote, key.is_none()).map(move |contents| {
+                contents.map(move |contents| {
                     cosmic::Action::App(Message::TerminalTransfer(Action::Read {
                         id,
                         key: key.clone(),
@@ -840,6 +853,63 @@ mod tests {
         }));
         assert!(app.terminal_ui.paste.is_none());
         assert!(app.terminal_ui.transfers.is_empty());
+        assert!(!input.belongs_to(&terminal));
+    }
+
+    /// A middle click reads the primary selection and nothing else, and with
+    /// nothing selected gives its place in the input up without a word.
+    #[test]
+    fn a_middle_click_reads_the_primary_selection_alone() {
+        use iced::futures::StreamExt;
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let (handle, _receiver) =
+            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(session.id);
+        let terminal = TerminalSurface::from(handle);
+        app.cards
+            .insert(card, CardRuntime::Terminal(terminal.clone()));
+        let input = terminal.reserve_input().unwrap();
+        let action = Action::Requested(
+            card,
+            ClipboardPaste::Selection {
+                input: input.clone(),
+            },
+        );
+        assert!(action.is_user_action());
+        app.status = None;
+        let task = app.handle_terminal_transfer(action);
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        iced::futures::executor::block_on(async {
+            let Some(iced::runtime::Action::Clipboard(clipboard::Action::Read {
+                target: iced::advanced::clipboard::Kind::Primary,
+                channel,
+            })) = stream.next().await
+            else {
+                panic!("the selection is read first");
+            };
+            channel.send(Ok(None)).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(
+                Message::TerminalTransfer(read),
+            ))) = stream.next().await
+            else {
+                panic!("nothing else is read");
+            };
+            assert!(matches!(
+                read,
+                Action::Read {
+                    key: None,
+                    contents: Ok(None),
+                    ..
+                }
+            ));
+            drop(app.handle_terminal_transfer(read));
+        });
+        assert!(app.terminal_ui.transfers.is_empty());
+        assert!(app.status.is_none());
         assert!(!input.belongs_to(&terminal));
     }
 

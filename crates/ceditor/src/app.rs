@@ -790,6 +790,8 @@ pub enum Message {
     Theme(AppTheme),
     Scale(f32),
     SettingsSaved(Result<(), String>),
+    /// How a write of the shortcuts went, by the capture it was of.
+    ShortcutsSaved(u64, Result<(), String>),
     FileRevealed(Result<cagents_ui_kit::file_manager::RevealOutcome, String>),
     /// A tab's image encoded for Copy image, by the copy it was for.
     ImageEncoded(u64, Result<cagents_ui_kit::image_clipboard::Png, String>),
@@ -1370,6 +1372,9 @@ pub struct Editor {
     /// order; the loser is dropped instead of resurrecting stale values.
     preference_lane: Arc<std::sync::Mutex<PreferenceLanes>>,
     preference_generation: u64,
+    /// The newest capture of the shortcuts, the only one whose outcome is
+    /// told: it carries every change the earlier ones did.
+    shortcuts_generation: u64,
     /// How many times this editor has confirmed Reset all.
     settings_resets: u64,
     /// Hands external URLs to the desktop; tests record them instead.
@@ -1556,12 +1561,17 @@ const SESSION_SETTLE: Duration = Duration::from_millis(1500);
 /// Hands one captured preference write to the blocking pool and reports the
 /// outcome on a later frame.
 fn preference_task(save: PreferenceSave) -> Task<Message> {
+    let file = save.write.file();
+    let generation = save.generation;
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || save.run())
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-        Message::SettingsSaved(result)
+        match file {
+            PreferenceFile::Shortcuts => Message::ShortcutsSaved(generation, result),
+            _ => Message::SettingsSaved(result),
+        }
     })
 }
 

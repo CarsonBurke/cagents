@@ -187,7 +187,7 @@ fn widget(
         )
         .on_focus(Message::Focus)
         .on_shortcut(|_| Some(Message::Shortcut))
-        .on_paste(|_| Message::Paste);
+        .on_clipboard_paste(false, |_| Message::Paste);
     widget.snapshot_override = Some(Arc::new(RenderSnapshot {
         generation: 1,
         rows: 1,

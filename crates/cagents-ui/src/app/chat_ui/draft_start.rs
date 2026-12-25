@@ -1626,8 +1626,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -2303,8 +2302,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
@@ -3735,13 +3733,13 @@ impl Cagents {
     /// file link names that pane's computer's file.
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
-            Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
+            Ok(url) if matches!(url.scheme(), "https" | "http" | "file" | "mailto") => {
                 self.open_clicked_link_from(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(
                     Raised::Asked,
-                    "Chat can only open web links and files.",
+                    "Chat can only open web links, mail addresses and files.",
                 ));
                 Task::none()
             }

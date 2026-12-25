@@ -16436,8 +16436,8 @@ fn clipboard_png() -> clipboard_image::Image {
     clipboard_image::Image::try_from((bytes, "image/png".to_owned())).unwrap()
 }
 
-/// A pasted image on its way to a device, with a Send waiting for it.
-fn waiting_device_paste(
+/// A pasted image on its way to a device.
+fn loading_device_paste(
     app: &mut Cagents,
     target: Target,
 ) -> attachment_inserts::Work<draft_input::Image> {
@@ -16447,6 +16447,15 @@ fn waiting_device_paste(
         .attachment_inserts
         .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
+    job
+}
+
+/// A pasted image on its way to a device, with a Send waiting for it.
+fn waiting_device_paste(
+    app: &mut Cagents,
+    target: Target,
+) -> attachment_inserts::Work<draft_input::Image> {
+    let job = loading_device_paste(app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(
         runtime
@@ -16581,6 +16590,53 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert!(runtime.attachment_inserts.unsent.is_none());
     assert_eq!(runtime.composer.text(), "Look at this ");
     assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// A dictated message waits for its last words before it waits for its image.
+/// Stopped or failed by then, the transfer keeps the Send for Retry too.
+#[test]
+fn a_dictated_send_goes_with_the_image_a_device_is_sent_again() {
+    use dictation::tests::{SESSION, final_text, hear, listen_in, stopped};
+
+    if !on_fixture_device("a_dictated_send_goes_with_the_image_a_device_is_sent_again") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    for cancelled in [true, false] {
+        let (mut app, card, target) = draft_app();
+        listen_in(&mut app, card, SESSION, "Look at", 7);
+        let job = loading_device_paste(&mut app, target);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(chat_runtime(&app, card).has_deferred_dictation_send());
+        drop(app.update(Message::ChatUi(if cancelled {
+            Action::CancelAttachmentTransfers(target)
+        } else {
+            Action::ImageSaved(
+                job,
+                Err(clipboard_image::StagingError::Failed(
+                    "fixture stopped responding while the image was sent.".into(),
+                )),
+            )
+        })));
+        hear(&mut app, final_text("this"));
+        hear(&mut app, stopped(SESSION));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes without the image");
+        assert_eq!(runtime.composer.text().trim_end(), "Look at this");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+        assert!(
+            unsent
+                .caption()
+                .ends_with("The image wasn't sent, so neither was your message.")
+        );
+
+        drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    }
 }
 
 /// One image can fail while another is still on its way. Both are said, and
@@ -16899,6 +16955,294 @@ fn identical_history_prose_does_not_borrow_an_earlier_turns_image_authority() {
     });
 }
 
+/// What Up brings into the composer, newest first. Leaves the draft as it was.
+fn recalled(app: &mut Cagents, target: Target) -> Vec<(String, Vec<Attachment>)> {
+    let mut recalled = Vec::new();
+    while chat_runtime(app, target.card).history.index() != Some(0) {
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(app, target.card);
+        if !runtime.history.is_browsing() {
+            break;
+        }
+        recalled.push((
+            runtime.composer.text().trim_end().to_owned(),
+            runtime.attachments.clone(),
+        ));
+    }
+    while chat_runtime(app, target.card).history.is_browsing() {
+        drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+    }
+    recalled
+}
+
+/// The words of what Up brings into the composer, newest first.
+fn recalled_words(app: &mut Cagents, target: Target) -> Vec<String> {
+    let recalled = recalled(app, target).into_iter();
+    recalled.map(|(words, _)| words).collect()
+}
+
+/// A message of the reader's in a Codex transcript.
+fn codex_message(turn: &str, words: &str) -> Arc<chat::Item> {
+    item(format!("{turn}/input/0"), chat::Role::User, text(words))
+}
+
+/// A window's worth of what an agent says while it works.
+fn long_work() -> Vec<Arc<chat::Item>> {
+    (0..128)
+        .map(|step| presentation_text(&format!("step-{step}"), "Working"))
+        .collect()
+}
+
+#[test]
+fn up_recalls_a_message_that_a_long_turn_pushed_out_of_the_window() {
+    // The transcript can show a message before its sending is confirmed.
+    for shown_first in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        write(&mut app, card, "Fix the build");
+        submit(&mut app, card);
+        let show = |app: &mut Cagents| {
+            publish(app, target, &handle, |snapshot| {
+                snapshot.items = vec![codex_message("first", "Fix the build")];
+            });
+        };
+        if shown_first {
+            show(&mut app);
+        }
+        settle(&mut app, card, Ok(()));
+        if !shown_first {
+            show(&mut app);
+        }
+        assert_eq!(recalled_words(&mut app, target), ["Fix the build"]);
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = long_work();
+        });
+        assert_eq!(recalled_words(&mut app, target), ["Fix the build"]);
+
+        // What arrives while the reader looks through them waits.
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let next = |snapshot: &mut Snapshot| {
+            snapshot.items.remove(0);
+            snapshot
+                .items
+                .push(codex_message("second", "Run the tests"));
+        };
+        publish(&mut app, target, &handle, next);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Fix the build");
+        drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items.remove(0);
+            snapshot.items.push(presentation_text("ran", "They pass"));
+        });
+        assert_eq!(
+            recalled_words(&mut app, target),
+            ["Run the tests", "Fix the build"],
+            "shown first: {shown_first}"
+        );
+    }
+}
+
+#[test]
+fn up_recalls_what_the_conversation_still_has_in_its_order() {
+    let (mut app, _, target, handle) = history_app();
+    let show = |app: &mut Cagents, has_later, items: &[Arc<chat::Item>]| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_later = has_later;
+            snapshot.items = items.to_vec();
+        });
+        recalled_words(app, target)
+    };
+    let one = codex_message("one", "Plan it");
+    let answer = presentation_text("answer", "Done");
+    let latest = [
+        one.clone(),
+        answer.clone(),
+        codex_message("two", "Go on"),
+        presentation_text("again", "Done"),
+        codex_message("three", "Go on"),
+    ];
+    let all = ["Go on", "Go on", "Plan it"];
+    assert_eq!(show(&mut app, false, &latest), all);
+    // How far back a page is that shares nothing with these can't be told.
+    let distant = [codex_message("zero", "Long ago"), answer.clone()];
+    assert_eq!(show(&mut app, true, &distant), all);
+    let before = [codex_message("half", "Look around"), one.clone()];
+    assert_eq!(
+        show(&mut app, true, &before),
+        ["Go on", "Go on", "Plan it", "Look around"]
+    );
+    // A rewind took the last two.
+    let rewound = [one, answer];
+    assert_eq!(show(&mut app, false, &rewound), ["Plan it", "Look around"]);
+}
+
+#[test]
+fn up_keeps_a_message_that_another_like_an_earlier_one_followed() {
+    let (mut app, _, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("one", "Go on"), codex_message("two", "Fix")];
+    });
+    // One sent elsewhere is all the page shows, then its answer.
+    let mut items = long_work();
+    items.push(codex_message("three", "Go on"));
+    for step in ["done", "tested"] {
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items.clone();
+        });
+        assert_eq!(
+            recalled_words(&mut app, target),
+            ["Go on", "Fix", "Go on"],
+            "before {step}"
+        );
+        items.push(presentation_text(step, "Done"));
+    }
+}
+
+#[test]
+fn up_recalls_the_message_that_started_the_chat() {
+    let (mut app, card, _) = starting_app();
+    attach_start(&mut app, card, Some(KNOWN_THREAD));
+    settle(&mut app, card, Ok(()));
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    let handle = runtime.handle().unwrap().clone();
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("first", "hello")];
+    });
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+        snapshot.items = long_work();
+    });
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+}
+
+#[test]
+fn up_recalls_an_unconfirmed_message_like_the_last_but_for_its_file() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![
+            codex_message("first", "Read this"),
+            item(
+                "first/input/1",
+                chat::Role::User,
+                ItemContent::Image {
+                    path: "/fixture/a.txt".into(),
+                    description: String::new(),
+                    reference: None,
+                    steered: false,
+                },
+            ),
+        ];
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.attach([PathBuf::from("/fixture/b.txt")]);
+    write(&mut app, card, "Read this");
+    submit(&mut app, card);
+    let unconfirmed = chat::failure::delivery::UNACKNOWLEDGED_INPUT;
+    settle(&mut app, card, Err(unconfirmed.into()));
+    assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+    let read = |path: &str| ("Read this".to_owned(), vec![Attachment::file(path)]);
+    assert_eq!(
+        recalled(&mut app, target),
+        [read("/fixture/b.txt"), read("/fixture/a.txt")]
+    );
+}
+
+#[test]
+fn up_recalls_only_messages_of_the_thread_shown() {
+    let (mut app, _, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("one", "Plan it")];
+    });
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.session_id = Some("0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c".into());
+        snapshot.items = vec![codex_message("other", "Try another way")];
+    });
+    assert_eq!(recalled_words(&mut app, target), ["Try another way"]);
+}
+
+#[test]
+fn up_recalls_a_message_shown_in_parts_whole_and_once() {
+    let (mut app, _, target, handle) = history_app();
+    let long = "Words that go on. ".repeat(chat::TRANSCRIPT_PART_BYTES / 16);
+    let long = long.trim_end();
+    let parts = |turn: &str, window| {
+        logical_prose::parts(&format!("{turn}/input/0"), long, window)
+            .iter()
+            .map(|part| item(part.id.clone(), chat::Role::User, part.content.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The second time, its start has left the window.
+    for window in [0..2, 1..2] {
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = parts("long", window);
+        });
+        assert!(recalled_words(&mut app, target) == [long]);
+    }
+    // Only the end of another is no message to send.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = parts("other", 1..2);
+    });
+    assert!(recalled_words(&mut app, target) == [long]);
+}
+
+#[test]
+fn up_recalls_a_message_with_its_files() {
+    let notes = Attachment::file("/fixture/notes.txt");
+    let kept = Attachment::file("/fixture/kept.txt");
+    // Antigravity's IDs don't say which items make up a message.
+    for (provider, ids) in [
+        (Provider::Codex, ["a/input/0", "a/input/1", "b/input/0"]),
+        (Provider::Claude, ["a:0", "a:1", "b:0"]),
+        (Provider::Antigravity, ["a", "b", "c"]),
+    ] {
+        let (mut app, _, target, handle) = history_app_for(provider);
+        let file = |id: &str, path: &str| {
+            item(
+                id,
+                chat::Role::User,
+                ItemContent::Image {
+                    path: path.into(),
+                    description: String::new(),
+                    reference: None,
+                    steered: false,
+                },
+            )
+        };
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = vec![
+                item(ids[0], chat::Role::User, text("Read these")),
+                file(ids[1], "/fixture/notes.txt"),
+                presentation_text("answer", "Done"),
+                file(ids[2], "/fixture/notes.txt"),
+            ];
+        });
+        assert_eq!(
+            recalled(&mut app, target),
+            [
+                (String::new(), vec![notes.clone()]),
+                ("Read these".to_owned(), vec![notes.clone()]),
+            ],
+            "{provider:?}"
+        );
+
+        // The draft's own files go along, each once.
+        let draft = vec![notes.clone(), kept.clone()];
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_attachments(draft.clone());
+        assert_eq!(
+            recalled(&mut app, target)[1].1,
+            [kept.clone(), notes.clone()]
+        );
+        assert_eq!(chat_runtime(&app, target.card).attachments, draft);
+    }
+}
+
 #[test]
 fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_only_inputs() {
     chat::attachment_assets::with_test_image(|first| {
@@ -17006,11 +17350,14 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
 
         let handle = runtime.handle().unwrap().clone();
         let publication = runtime.snapshot.as_ref().clone();
-        let history = runtime.history.entries().to_vec();
+        let history: Vec<_> = runtime.history.entries().into_iter().cloned().collect();
         runtime.set_visible(false).unwrap();
         runtime.cool();
         assert_eq!(runtime.history.index(), Some(0));
-        assert_eq!(runtime.history.entries(), history);
+        assert_eq!(
+            runtime.history.entries(),
+            history.iter().collect::<Vec<_>>()
+        );
         assert_eq!(runtime.attachments, [first.clone()]);
         assert_eq!(runtime.unsent_attachments(), [draft.clone()]);
         assert_eq!(runtime.unsent_text(), "Unsent image draft");
@@ -17031,7 +17378,10 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
         runtime.set_visible(true).unwrap();
         handle.replace_snapshot_for_test(publication);
         runtime.refresh();
-        assert_eq!(runtime.history.entries(), history);
+        assert_eq!(
+            runtime.history.entries(),
+            history.iter().collect::<Vec<_>>()
+        );
         assert_eq!(runtime.attachments, [draft]);
     });
 }
@@ -19152,6 +19502,9 @@ pub(in crate::app) fn live_chat_in(
     settle(app, card, Ok(()));
     if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
         preparation::drain_fixture(runtime);
+        // No fixture transcript shows the message that started it, so Up
+        // doesn't offer it either.
+        runtime.history.release_if_idle();
     }
     assert!(chat_runtime(app, card).queued.is_none());
     card
@@ -44500,6 +44853,49 @@ fn a_pane_start_off_the_primary_is_blocked_not_retried() {
     let refused = pane_start_elsewhere();
     assert_eq!(refused.message, PANE_START_ELSEWHERE);
     assert_eq!(refused.recovery, chat::Recovery::Blocked);
+}
+
+/// A mail address in a conversation goes to the desktop's mail application,
+/// also where web links open in a browser pane, and nothing else does.
+#[test]
+fn a_mail_address_opens_in_the_mail_application() {
+    let (mut app, card, target) = live_app(Some("mail-link"));
+    app.settings.link_open_destination = crate::settings::LinkOpenDestination::IntegratedBrowser;
+    let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+    app.system_url_opener =
+        cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+    let panes = app.workspace.order().count();
+    let click = |app: &mut Cagents, action: Action| {
+        opened.lock().unwrap().clear();
+        app.status = None;
+        let task = app.handle_chat_ui(action);
+        crate::app::tests::current_thread_runtime().block_on(async {
+            use iced::futures::StreamExt;
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while stream.next().await.is_some() {}
+            }
+        });
+        assert_eq!(app.workspace.order().count(), panes);
+        std::mem::take(&mut *opened.lock().unwrap())
+    };
+    let mail = "mailto:someone@example.com?subject=Hello";
+    for action in [
+        Action::OpenSharedDocument(target, mail.into()),
+        // From a chat that doesn't say which folder it is in.
+        Action::OpenDocumentFrom(target, None, mail.into()),
+        Action::OpenSharedUrl(target, mail.into()),
+    ] {
+        assert_eq!(click(&mut app, action), [Url::parse(mail).unwrap()]);
+        assert!(app.status.is_none());
+    }
+    for action in [
+        Action::OpenSharedDocument(target, "tel:5550100".into()),
+        Action::OpenSharedUrl(target, "tel:5550100".into()),
+    ] {
+        assert!(click(&mut app, action).is_empty());
+        assert!(app.status.is_some(), "it says why nothing opened");
+    }
+    assert!(app.workspace.card(card).is_some());
 }
 
 /// A file the reader attached by its path, such as a spreadsheet, opens
