@@ -7,7 +7,7 @@ use std::{
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
-use cagents_window_store::{CarriedBarrier, StateStore};
+use cagents_window_store::{CarriedBarrier, StateStore, StoreError};
 
 use super::super::{
     Opening,
@@ -135,7 +135,9 @@ impl Leaving {
             Err(error) => {
                 tracing::error!(%error, "this window's data could not be opened again");
                 self.hold.let_go();
-                end(How::Lost { readable: false })
+                end(How::Lost {
+                    readable: !matches!(error, StoreError::UnsupportedSchema { .. }),
+                })
             }
         }
     }
