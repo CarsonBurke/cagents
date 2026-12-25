@@ -811,6 +811,7 @@ fn create_inner(
             courier_steer: None,
             courier_refused_turn: None,
             interrupted_turn: None,
+            closing: false,
             cursor: None,
             history_initialized: false,
             received_live_plan: false,
@@ -1410,6 +1411,8 @@ struct Codex {
     courier_refused_turn: Option<String>,
     /// The turn last sent a `turn/interrupt`, answered or not.
     interrupted_turn: Option<String>,
+    /// The chat is closing, which interrupts every turn that still starts.
+    closing: bool,
     cursor: Option<String>,
     history_initialized: bool,
     received_live_plan: bool,

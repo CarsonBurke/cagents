@@ -592,7 +592,7 @@ fn goes_on_to_the_next_turn(codex: &mut Codex) {
 fn closing_interrupts_the_turn_a_goal_goes_on_to_once() {
     let mut codex = in_a_goals_turn();
     assert!(codex.unstopped_turn_runs());
-    let first = codex.command(Command::Interrupt).unwrap();
+    let first = codex.interrupt_for_close().unwrap();
     assert_eq!(first.writes[0]["params"]["turnId"], "one");
     assert!(!codex.unstopped_turn_runs());
 
@@ -605,7 +605,7 @@ fn closing_interrupts_the_turn_a_goal_goes_on_to_once() {
         .unwrap();
     assert!(refused.events.is_empty() && refused.writes.is_empty());
 
-    let second = codex.command(Command::Interrupt).unwrap();
+    let second = codex.interrupt_for_close().unwrap();
     assert_eq!(methods(&second), ["turn/interrupt"]);
     assert_eq!(second.writes[0]["params"]["turnId"], "two");
     assert!(!codex.unstopped_turn_runs());
@@ -623,9 +623,9 @@ fn closing_interrupts_the_turn_a_goal_goes_on_to_once() {
 fn closing_after_a_stop_interrupts_the_goals_next_turn_once() {
     let mut codex = in_a_goals_turn();
     let stop = codex.interrupt_by_reader().unwrap();
-    codex.command(Command::Interrupt).unwrap();
+    codex.interrupt_for_close().unwrap();
     goes_on_to_the_next_turn(&mut codex);
-    let closing = codex.command(Command::Interrupt).unwrap();
+    let closing = codex.interrupt_for_close().unwrap();
     assert_eq!(closing.writes[0]["params"]["turnId"], "two");
     codex
         .receive(json!({"id":stop.writes[0]["id"],
@@ -638,10 +638,30 @@ fn closing_after_a_stop_interrupts_the_goals_next_turn_once() {
 #[test]
 fn an_interrupt_refused_while_its_turn_runs_is_said() {
     let mut codex = in_a_goals_turn();
-    let step = codex.command(Command::Interrupt).unwrap();
+    let step = codex.interrupt_for_close().unwrap();
     let refused = codex
         .receive(json!({"id":step.writes[0]["id"],
             "error":{"code":-32600,"message":"not now"}}))
+        .unwrap();
+    assert!(
+        refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
+/// What follows can be a queued message's turn, which goes on.
+#[test]
+fn a_stop_that_came_after_its_turn_is_said() {
+    let mut codex = in_a_goals_turn();
+    codex.receive(updated("Fix the build", "paused")).unwrap();
+    let stop = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&stop), ["turn/interrupt"]);
+    goes_on_to_the_next_turn(&mut codex);
+    let refused = codex
+        .receive(json!({"id":stop.writes[0]["id"],
+            "error":{"code":-32600,"message":"no active turn to interrupt"}}))
         .unwrap();
     assert!(
         refused

@@ -286,10 +286,12 @@ impl Codex {
                     return Ok(step);
                 }
                 if let Pending::Interrupt(turn) = &pending
+                    && self.closing
                     && self.turn() != Some(turn.as_str())
                 {
-                    // The turn ended by itself first, so nothing is left of
-                    // it to stop.
+                    // The turn ended by itself first, and closing interrupts
+                    // one that follows it. After a Stop, one that follows can
+                    // run on, so the reader is told.
                     tracing::debug!(%error, "Codex had ended the turn to interrupt");
                     return Ok(step);
                 }

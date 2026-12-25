@@ -1047,8 +1047,12 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// The daemon's own interrupt, for an update. Closing a chat sends
-    /// [`Command::Interrupt`] itself.
+    /// The interrupt that closing the chat sends.
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update.
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }

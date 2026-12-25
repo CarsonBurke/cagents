@@ -6876,9 +6876,10 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
 }
 
 /// A provider that starts its next turn by itself, as Codex does for a goal,
-/// and is asked for something whenever a turn ends.
+/// and with `asks` is asked for something whenever a turn ends.
 #[derive(Default)]
 struct TurnAfterTurn {
+    asks: bool,
     running: Option<u64>,
     interrupted: Option<u64>,
 }
@@ -6909,8 +6910,8 @@ impl Adapter for TurnAfterTurn {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         self.running = frame["turn"].as_u64();
         let writes = match self.running {
-            Some(_) => Vec::new(),
-            None => vec![json!("suggest")],
+            None if self.asks => vec![json!("suggest")],
+            _ => Vec::new(),
         };
         Ok(Step {
             writes,
@@ -6923,17 +6924,19 @@ impl Adapter for TurnAfterTurn {
     }
 }
 
-/// Closes the chat during its first turn, which ends as the second starts.
-fn close_as_the_next_turn_starts(spec: ProcessSpec) {
-    let mut adapter: Box<dyn Adapter> = Box::new(TurnAfterTurn::default());
+/// Closes the chat during its first turn. Returns how closing failed, as it
+/// does when its time is up with a turn that nothing interrupted.
+fn close_in_the_first_turn(spec: ProcessSpec, asks: bool) -> Option<String> {
+    let mut adapter: Box<dyn Adapter> = Box::new(TurnAfterTurn {
+        asks,
+        ..TurnAfterTurn::default()
+    });
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     until(&handle, |snapshot| snapshot.busy);
     handle.close().unwrap();
-    // The second turn ends only once it is interrupted. Without that, closing
-    // fails when its time is up.
-    assert_eq!(handle.failure(), None);
+    handle.failure()
 }
 
 #[test]
@@ -6956,14 +6959,20 @@ expect({"interrupt": 2})
 send(None)
 sys.stdin.read()
 "#;
-    close_as_the_next_turn_starts(json_lines_spec(
+    let spec = json_lines_spec(
         vec!["-I".into(), "-c".into(), peer.into()],
         "/usr/bin/python3",
-    ));
+    );
+    assert_eq!(close_in_the_first_turn(spec, true), None);
 }
 
-#[test]
-fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
+/// As [`close_in_the_first_turn`], over a WebSocket. The server answers each
+/// expected request with the turns that then run, and `ends` the connection.
+fn close_a_websocket_in_the_first_turn(
+    asks: bool,
+    exchanges: Vec<(Value, Vec<Option<u64>>)>,
+    ends: impl FnOnce(tungstenite::WebSocket<UnixStream>) + Send + 'static,
+) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     use tungstenite::Message;
 
@@ -6977,13 +6986,7 @@ fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
-        for (wanted, turns) in [
-            (json!("hello"), vec![Some(1)]),
-            (json!({"interrupt": 1}), vec![None, Some(2)]),
-            (json!("suggest"), Vec::new()),
-            (json!({"interrupt": 2}), vec![None]),
-            (json!("suggest"), Vec::new()),
-        ] {
+        for (wanted, turns) in exchanges {
             let asked = socket.read().unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(asked.to_text().unwrap()).unwrap(),
@@ -6996,17 +6999,69 @@ fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
             }
             socket.flush().unwrap();
         }
-        assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+        ends(socket);
     });
-    close_as_the_next_turn_starts(ProcessSpec {
+    let spec = ProcessSpec {
         transport: TransportSpec::UnixWebSocket {
             socket: path,
             device: metadata.dev(),
             inode: metadata.ino(),
         },
         ..json_lines_spec(Vec::new(), "/nonexistent/codex-websocket-fixture")
-    });
+    };
+    let failure = close_in_the_first_turn(spec, asks);
     server.join().unwrap();
+    failure
+}
+
+#[test]
+fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
+    let asked = (json!("suggest"), Vec::new());
+    for asks in [true, false] {
+        let mut exchanges = vec![
+            (json!("hello"), vec![Some(1)]),
+            (json!({"interrupt": 1}), vec![None, Some(2)]),
+        ];
+        exchanges.extend(asks.then(|| asked.clone()));
+        exchanges.push((json!({"interrupt": 2}), vec![None]));
+        exchanges.extend(asks.then(|| asked.clone()));
+        let failure = close_a_websocket_in_the_first_turn(asks, exchanges, |mut socket| {
+            assert!(matches!(
+                socket.read().unwrap(),
+                tungstenite::Message::Close(_)
+            ));
+        });
+        assert_eq!(failure, None, "asks: {asks}");
+    }
+}
+
+#[test]
+fn a_turn_that_starts_after_the_websockets_close_frame_fails_nothing() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), vec![None]),
+    ];
+    let failure = close_a_websocket_in_the_first_turn(false, exchanges, |mut socket| {
+        assert!(matches!(
+            socket.read().unwrap(),
+            tungstenite::Message::Close(_)
+        ));
+        // Already on its way. Tungstenite sends no text after a close.
+        let start = br#"{"turn":2}"#;
+        let mut frame = vec![0x81, start.len() as u8];
+        frame.extend_from_slice(start);
+        socket.get_mut().write_all(&frame).unwrap();
+    });
+    assert_eq!(failure, None);
+}
+
+#[test]
+fn a_websocket_lost_before_the_interrupted_turn_ends_fails_the_close() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), Vec::new()),
+    ];
+    assert!(close_a_websocket_in_the_first_turn(false, exchanges, drop).is_some());
 }
 
 // Use the real Claude adapter with a private synthetic executable. The

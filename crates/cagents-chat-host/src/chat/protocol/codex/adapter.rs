@@ -73,6 +73,11 @@ impl Adapter for Codex {
         self.stop_with_goal(stopped, "user")
     }
 
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.closing = true;
+        self.command(Command::Interrupt)
+    }
+
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         let stopped = self.command(Command::Interrupt);
         self.stop_with_goal(stopped, "automatic")
