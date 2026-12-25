@@ -54,11 +54,7 @@ impl Told for Resident {
 impl Told for Snapshot {
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
-        // Each by itself, so that a long conversation is read once and not
-        // again for every message in it that has a part left out.
-        if let Some(Value::Array(items)) = told.get_mut("items") {
-            items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
-        }
+        read_items(&mut told);
         leave_out(&mut told, &["session_id", "native_continuity"])
     }
 }
@@ -118,6 +114,14 @@ fn ended_run(entry: &Value) -> Option<Value> {
 /// [`Update::Presentation`](super::super::Update::Presentation) as written,
 /// which no helper has as an outcome.
 const UNREAD_OUTCOME: &str = "Presentation";
+
+/// Each message by itself, so that a long conversation is read once and not
+/// again for every message in it that has a part left out.
+fn read_items(told: &mut Value) {
+    if let Some(Value::Array(items)) = told.get_mut("items") {
+        items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
+    }
+}
 
 /// Nobody may take part of a request for all of it, so one that does not read
 /// whole says so, and is left to a person.
