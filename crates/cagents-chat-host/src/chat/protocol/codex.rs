@@ -739,6 +739,7 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            mode_unreported: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -782,6 +783,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            interrupted: InterruptedTurn::None,
             stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
@@ -961,6 +963,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
 
+/// The turn an interrupt was for, by the ID Codex gave it.
+#[derive(Default, PartialEq, Eq)]
+enum InterruptedTurn {
+    /// No interrupt was sent, or its turn has no name yet.
+    #[default]
+    None,
+    Named(String),
+    Ended,
+}
+
 /// A stop, which leaves the queue for the reader. Codex starts nothing from it
 /// after an interrupted turn, not even a message added since, until asked for
 /// one by name; a message written since asks for all of it.
@@ -989,8 +1001,11 @@ enum Pending {
     GoalStop {
         /// The turn that interrupt named.
         turn: Option<String>,
-        /// The interrupt waits for a `turn/start` to name its turn.
-        held: bool,
+        /// What becomes of a turn that begins before the answer.
+        next_turn: goal::NextTurn,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
@@ -1027,8 +1042,11 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A `thread/settings/update` for permissions, until Codex answers.
-    PermissionMode,
+    /// A `thread/settings/update` for the permission `mode`, until Codex
+    /// answers.
+    PermissionMode {
+        mode: String,
+    },
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
     TurnModel {
@@ -1118,6 +1136,9 @@ const SANDBOXES: [(&str, &str); 3] = [
 ];
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// How long a permission mode Codex took is still expected in its report.
+const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permission mode a thread's approval policy and sandbox make: a named
 /// mode for its pair, and otherwise the pair as a launch spells it, such as
@@ -1275,6 +1296,10 @@ struct Codex {
     goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    /// The mode Codex last took without reporting it yet, and when. Its
+    /// answer comes before the report, which may never come when the choice
+    /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
+    mode_unreported: Option<(String, std::time::Instant)>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -1343,6 +1368,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The turn the last interrupt was for.
+    interrupted: InterruptedTurn,
     /// The stop of the running turn, or of the last, until another starts.
     stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not

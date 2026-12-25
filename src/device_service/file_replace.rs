@@ -268,7 +268,10 @@ fn replace<G>(
 pub enum Failure {
     /// The device's cagents predates these saves, so nothing was sent.
     Outdated,
+    /// The device's file is as it was.
     Failed(String),
+    /// Asked for without hearing how it went, so it may have happened.
+    Unanswered(String),
 }
 
 #[cfg(feature = "ui")]
@@ -287,20 +290,39 @@ fn able(client: crate::control::ControlClient) -> Result<crate::control::Control
 }
 
 #[cfg(feature = "ui")]
-fn request(client: &mut crate::control::ControlClient, request: Request) -> Result<Reply, Failure> {
+fn request(
+    client: &mut crate::control::ControlClient,
+    request: Request,
+    failed: impl FnOnce(crate::control::ControlError) -> Failure,
+) -> Result<Reply, Failure> {
     client
         .request_named_until(
             request,
             std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
         )
-        .map_err(|error| Failure::Failed(super::reader_message(error)))?
+        .map_err(failed)?
         .ok_or(Failure::Outdated)
 }
 
+/// Why a look, which changes nothing, failed.
 #[cfg(feature = "ui")]
-fn unexpected() -> Failure {
-    Failure::Failed("Unexpected device file reply".into())
+fn unseen(error: crate::control::ControlError) -> Failure {
+    Failure::Failed(super::reader_message(error))
 }
+
+/// Why asking to replace the file failed.
+#[cfg(feature = "ui")]
+fn unreplaced(error: crate::control::ControlError) -> Failure {
+    let failure = super::editor_save_failure(error);
+    if failure.outcome_unknown {
+        Failure::Unanswered(failure.message)
+    } else {
+        Failure::Failed(failure.message)
+    }
+}
+
+#[cfg(feature = "ui")]
+const UNEXPECTED: &str = "Unexpected device file reply";
 
 /// Which version of `path` in `root` the selected device holds. It reads the
 /// whole file to say, which `cancel` ends the wait for.
@@ -312,9 +334,9 @@ pub fn request_look(
 ) -> Result<Looked, Failure> {
     let (client, _hang_up) =
         super::connect_unless(cancel, super::reader_message).map_err(Failure::Failed)?;
-    match request(&mut able(client)?, Request::Look { root, path })? {
+    match request(&mut able(client)?, Request::Look { root, path }, unseen)? {
         Reply::Looked(looked) => Ok(looked),
-        Reply::Replaced(_) => Err(unexpected()),
+        Reply::Replaced(_) => Err(Failure::Failed(UNEXPECTED.into())),
     }
 }
 
@@ -337,8 +359,8 @@ pub fn request_replace(
         root: root.clone(),
         path: path.clone(),
     };
-    let Reply::Looked(looked) = request(&mut client()?, look)? else {
-        return Err(unexpected());
+    let Reply::Looked(looked) = request(&mut client()?, look, unseen)? else {
+        return Err(Failure::Failed(UNEXPECTED.into()));
     };
     if looked.sha256 == sha256 {
         return Ok(Saved {
@@ -371,10 +393,11 @@ pub fn request_replace(
             staged,
             sha256,
         },
+        unreplaced,
     )?;
     match replaced {
         Reply::Replaced(saved) => Ok(saved),
-        Reply::Looked(_) => Err(unexpected()),
+        Reply::Looked(_) => Err(Failure::Unanswered(UNEXPECTED.into())),
     }
 }
 

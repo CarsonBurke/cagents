@@ -126,6 +126,10 @@ once one has gone ahead of it. The command prints
 `agent wait` with the whole ID of the prompt's own run for that reason; a prefix
 finds only the run that `agent list` shows.
 
+Codex working on a goal is idle for a moment between two turns, so `agent wait
+AGENT` calls a Codex agent done only once it has been idle twice in a row, half
+a second apart.
+
 An interrupt also stops a turn the agent began by itself, such as when its
 background work ended, although no run of yours is active.
 

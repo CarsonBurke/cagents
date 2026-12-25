@@ -1216,16 +1216,13 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
-        {
+        } else if !self.stop_unconfirmed() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1255,7 +1252,9 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
                 )
             })
         {
@@ -1673,6 +1672,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {

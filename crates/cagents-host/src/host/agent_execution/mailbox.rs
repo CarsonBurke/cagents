@@ -999,7 +999,7 @@ pub(in crate::host) fn device_reply(
         original,
         body: outgoing.body.clone(),
         wait_ms: outgoing.wait_ms,
-        id: id.unwrap_or_else(MessageId::new),
+        id: id.unwrap_or_default(),
     }))
 }
 
@@ -1212,7 +1212,7 @@ fn leave_as(
             Some(kept) => kept,
             None => {
                 let message = Message {
-                    id: id.unwrap_or_else(MessageId::new),
+                    id: id.unwrap_or_default(),
                     from,
                     to: Party {
                         lineage: to,

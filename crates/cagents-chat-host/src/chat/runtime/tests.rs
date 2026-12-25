@@ -12115,10 +12115,11 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     };
     let mut state = Snapshot::default();
     state.capabilities.queue = true;
-    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, command(text, mode)) {
-        Command::Prompt { mode, .. } => mode,
-        other => panic!("{other:?}"),
-    };
+    let goes =
+        |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
+            Command::Prompt { mode, .. } => mode,
+            other => panic!("{other:?}"),
+        };
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
     state.busy = true;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
@@ -12128,6 +12129,36 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// A provider that has yet to answer a stop can have begun another turn, which
+/// ends with the stop and takes what joined it along.
+#[test]
+fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
+    use super::super::PromptMode;
+    let mut state = Snapshot::default();
+    for (queue, text, mode, goes) in [
+        (true, "next", PromptMode::Send, PromptMode::Queue),
+        (true, "next", PromptMode::Steer, PromptMode::Queue),
+        (true, "/clear", PromptMode::Send, PromptMode::Send),
+        // The provider says why it can't go.
+        (false, "next", PromptMode::Send, PromptMode::Send),
+        (false, "next", PromptMode::Steer, PromptMode::Steer),
+    ] {
+        state.capabilities.queue = queue;
+        for busy in [false, true] {
+            state.busy = busy;
+            let command = Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            };
+            let Command::Prompt { mode: went, .. } = meets_turn(&state, true, command) else {
+                panic!("still a message");
+            };
+            assert_eq!(went, goes, "{text} {mode:?} {busy} {queue}");
+        }
+    }
 }
 
 /// A message the provider only takes into its queue may run now, later or
@@ -12445,6 +12476,69 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
     }
 }
 
+/// The other account's process gets the mode this one shows, which isn't yet
+/// the one the person chose last.
+#[test]
+fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
+    struct Choosing;
+    impl Adapter for Choosing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            panic!("no provider output expected")
+        }
+
+        fn mode_pending(&self) -> bool {
+            true
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Choosing.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Choosing), initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    let generation = handle.0.state.lock().unwrap().generation;
+    assert_eq!(
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    // What a retained chat's helper runs when the switch spares nothing.
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    assert!(!handle.is_completed());
+    handle.close().unwrap();
+}
+
 #[test]
 fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     struct Compacting;
@@ -12509,4 +12603,186 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     );
     assert!(!handle.is_completed());
     handle.close().unwrap();
+}
+
+/// Says back each frame it is sent, until it is asked to close.
+const ECHOING_SERVER: &str = r#"
+import base64, hashlib, re, socket, sys
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen(1)
+connection, _ = listener.accept()
+stream = connection.makefile("rwb")
+request = b""
+while not request.endswith(b"\r\n\r\n"):
+    request += stream.read(1)
+key = re.search(rb"(?i)sec-websocket-key: *(\S+)", request).group(1)
+accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+stream.write(
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+)
+stream.flush()
+while head := stream.read(2):
+    mask = stream.read(4)
+    said = bytes(byte ^ mask[at % 4] for at, byte in enumerate(stream.read(head[1] & 127)))
+    stream.write(bytes([head[0], len(said)]) + said)
+    stream.flush()
+    if head[0] & 15 == 8:
+        break
+"#;
+
+/// As a goal has Codex do, the provider is in its next turn by the time the
+/// end of the one the close interrupted is read.
+#[test]
+fn a_close_ends_with_the_turn_it_interrupted_though_another_began() {
+    struct GoesOn {
+        interrupts: Arc<std::sync::atomic::AtomicUsize>,
+        ended: bool,
+    }
+    impl Adapter for GoesOn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![json!({"asked":"start"})],
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert!(matches!(command, Command::Interrupt));
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            self.ended = false;
+            Ok(Step {
+                writes: vec![json!({"asked":"stop"})],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let status = |busy| Event::Status {
+                busy,
+                detail: "Working".into(),
+            };
+            self.ended = frame["asked"] == "stop";
+            Ok(Step {
+                events: if self.ended {
+                    vec![status(false), status(true)]
+                } else {
+                    vec![status(true)]
+                },
+                ..Step::default()
+            })
+        }
+
+        fn interrupted_turn_ended(&self) -> bool {
+            self.ended
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket = directory.path().join("server").join("control.sock");
+    let lines = (TransportSpec::JsonLines, "/bin/cat", Vec::new());
+    let listener = (
+        TransportSpec::OwnedUnixWebSocket {
+            socket: socket.clone(),
+        },
+        "/usr/bin/python3",
+        vec![
+            "-c".to_owned(),
+            ECHOING_SERVER.to_owned(),
+            socket.to_str().unwrap().to_owned(),
+        ],
+    );
+    for (transport, program, arguments) in [lines, listener] {
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport,
+            program: program.into(),
+            arguments,
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter = Box::new(GoesOn {
+            interrupts: interrupts.clone(),
+            ended: false,
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        handle.close().unwrap();
+        assert_eq!(handle.failure(), None, "{program}");
+        assert_eq!(interrupts.load(Ordering::SeqCst), 1, "{program}");
+        assert!(handle.is_completed(), "{program}");
+    }
+}
+
+#[test]
+fn idle_close_waits_while_the_provider_is_about_to_go_on() {
+    struct GoesOn(Arc<AtomicBool>);
+    impl Adapter for GoesOn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            panic!("no provider output expected")
+        }
+
+        fn next_turn_due(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let due = Arc::new(AtomicBool::new(true));
+    let mut adapter = Box::new(GoesOn(due.clone()));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    let generation = {
+        let mut snapshot = handle.0.state.lock().unwrap();
+        snapshot.native_continuity = super::super::NativeContinuity::Durable {
+            provider_version: "fixture".into(),
+        };
+        snapshot.generation
+    };
+    let close = || {
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap()
+    };
+    assert_eq!(close(), IdleCloseOutcome::Unready);
+    assert!(!handle.is_completed());
+    due.store(false, Ordering::SeqCst);
+    assert_eq!(close(), IdleCloseOutcome::Granted);
 }

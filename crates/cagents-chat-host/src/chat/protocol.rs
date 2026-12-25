@@ -988,6 +988,16 @@ pub trait Adapter: Send {
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
     }
+    /// Whether the turn the last [`Command::Interrupt`] was for has ended. A
+    /// provider that begins turns by itself may be in another by then.
+    fn interrupted_turn_ended(&self) -> bool {
+        false
+    }
+    /// Whether the provider, idle now, is about to begin another turn by itself.
+    /// True only for a moment, so one that never does holds nothing up.
+    fn next_turn_due(&self) -> bool {
+        false
+    }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.
@@ -1004,6 +1014,11 @@ pub trait Adapter: Send {
     }
     /// A user operation outside the parent turn still awaits the provider.
     fn control_pending(&self) -> bool {
+        false
+    }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
         false
     }
     /// The first pending outcome that can settle without another frame.
@@ -1088,6 +1103,12 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
         false
     }
     /// Whether the provider says it is compacting the conversation now, by

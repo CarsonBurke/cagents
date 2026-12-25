@@ -125,8 +125,16 @@ impl Codex {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
                 }
-                Pending::GoalStop { turn, held } => {
-                    self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                Pending::GoalStop {
+                    turn,
+                    next_turn,
+                    until,
+                } => {
+                    // Once given up, the turn that runs can be the reader's,
+                    // and they were told that the goal may go on.
+                    if until.is_some() {
+                        self.goal_stop_answered(turn.as_deref(), next_turn, &frame, &mut step)?;
+                    }
                     return Ok(step);
                 }
                 pending => pending,
@@ -929,6 +937,7 @@ impl Codex {
                                 .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
+                            self.interrupted = InterruptedTurn::Ended;
                         } else {
                             self.call(
                                 &mut step,
@@ -937,6 +946,7 @@ impl Codex {
                                 Pending::Other,
                             )?;
                             self.held_stop = HeldStop::Sent;
+                            self.interrupted = InterruptedTurn::Named(id.to_owned());
                         }
                     }
                     // An active-status update may announce newer work before
@@ -1316,7 +1326,16 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other | Pending::PermissionMode => {
+                Pending::PermissionMode { mode } => {
+                    // The report may have come first. With another choice
+                    // still unreported, the mode shown may not be the last.
+                    if self.mode_unreported.is_some()
+                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    {
+                        self.mode_unreported = Some((mode, std::time::Instant::now()));
+                    }
+                }
+                Pending::Other => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
@@ -1698,6 +1717,10 @@ impl Codex {
                 }
                 self.materialized = true;
                 if method == "turn/completed" {
+                    if matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == turn_id)
+                    {
+                        self.interrupted = InterruptedTurn::Ended;
+                    }
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 if method == "turn/completed" && current {
@@ -1749,6 +1772,7 @@ impl Codex {
                 if current {
                     if method == "turn/completed" {
                         self.submissions.turn_ended();
+                        self.goals.expect_turn();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1872,6 +1896,7 @@ impl Codex {
                     && self.turn_boundary.current() == Some(turn)
                 {
                     self.goals.turn_item(&params["item"]);
+                    self.end_unwanted_turn(&mut step)?;
                 }
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);

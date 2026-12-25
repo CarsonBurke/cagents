@@ -1896,7 +1896,12 @@ impl Cagents {
         }
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
-            self.durable.cards.iter().find(|card| card.id == canonical)
+            // One a save only left out is mounted again like one never shown.
+            self.durable
+                .cards
+                .iter()
+                .find(|card| card.id == canonical)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.

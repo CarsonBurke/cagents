@@ -129,6 +129,7 @@ pub(super) fn switch_account(
             until,
             withdrawn: &withdrawn,
             chosen: false,
+            keeps_settings: true,
         }),
         execution_environment.clone(),
     )

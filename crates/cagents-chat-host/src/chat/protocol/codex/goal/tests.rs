@@ -179,6 +179,12 @@ fn turn(method: &str, id: &str, status: &str) -> Value {
         "turn":{"id":id,"status":status,"items":[]}}})
 }
 
+/// The turn's first item, which no message began.
+fn works(turn: &str) -> Value {
+    json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":turn,"startedAtMs":1,
+        "item":{"type":"reasoning","id":"thought","summary":[],"content":[]}}})
+}
+
 fn slash(codex: &mut Codex, command: &str) -> Result<Step, String> {
     codex.command(Command::Slash {
         command: command.into(),
@@ -617,8 +623,68 @@ fn a_stop_reaches_the_turn_a_goal_had_just_begun() {
         .receive(json!({"id":stop.writes[0]["id"],
             "result":{"goal":goal_of("Fix the build", "paused")}}))
         .unwrap();
-    assert_eq!(methods(&answered), ["turn/interrupt"]);
-    assert_eq!(answered.writes[0]["params"]["turnId"], "two");
+    // It could be a queued message's, until its first item shows.
+    assert!(answered.writes.is_empty());
+    let shown = codex.receive(works("two")).unwrap();
+    assert_eq!(methods(&shown), ["turn/interrupt"]);
+    assert_eq!(shown.writes[0]["params"]["turnId"], "two");
+    assert!(!codex.interrupted_turn_ended(), "a close waits for it");
+}
+
+/// The reader has Codex work on the goal again, whatever becomes of the stop.
+#[test]
+fn a_goal_typed_after_a_stop_keeps_its_turn() {
+    for typed in ["/goal resume", "/goal Fix the docs"] {
+        for answers in [true, false] {
+            let mut codex = adapter();
+            codex.receive(updated("Fix the build", "active")).unwrap();
+            let stop = codex.interrupt_by_reader().unwrap();
+            slash(&mut codex, typed).unwrap();
+            codex
+                .receive(turn("turn/started", "two", "inProgress"))
+                .unwrap();
+            codex.receive(works("two")).unwrap();
+            let settled = if answers {
+                codex
+                    .receive(json!({"id":stop.writes[0]["id"],
+                        "result":{"goal":goal_of("Fix the build", "paused")}}))
+                    .unwrap()
+            } else {
+                let deadline = codex.outcome_deadline().unwrap();
+                codex.expire_outcome(deadline).unwrap()
+            };
+            assert!(settled.writes.is_empty(), "{typed}, answers: {answers}");
+            assert!(
+                !settled
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
+            );
+            assert!(!codex.stop_unconfirmed());
+        }
+    }
+}
+
+/// What is sent waits for that turn anyway, and Codex may be busy ending it.
+#[test]
+fn a_stop_is_not_given_up_while_its_own_turn_runs() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert_eq!(codex.outcome_deadline(), None);
+    codex
+        .receive(turn("turn/completed", "one", "interrupted"))
+        .unwrap();
+    let deadline = codex.outcome_deadline().unwrap();
+    let given_up = codex.expire_outcome(deadline).unwrap();
+    assert!(given_up.writes.is_empty());
+    // The goal may still go on, so another stop asks again.
+    let again = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&again), ["thread/goal/set"]);
+    assert!(codex.outcome_deadline().is_some());
 }
 
 /// The stop names its turn once, whichever way it does.
@@ -853,6 +919,23 @@ fn only_a_goal_the_limit_stopped_goes_on_by_itself() {
     assert_eq!(methods(&step), ["turn/start"]);
 }
 
+/// The person stopped it, though the limit was reported before the pause.
+#[test]
+fn a_goal_with_a_stop_unanswered_does_not_go_on_by_itself() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex.interrupt_by_reader().unwrap();
+    codex
+        .receive(updated("Fix the build", "usageLimited"))
+        .unwrap();
+    let refused = codex.command(Command::Prompt {
+        text: chat::CONTINUE_PAST_LIMIT.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    assert!(refused.err().unwrap().contains("still stopping"));
+}
+
 #[test]
 fn a_message_the_limit_stopped_is_answered_rather_than_the_goal() {
     // From Codex's queue.
@@ -941,4 +1024,55 @@ fn a_stop_before_the_goal_goes_on_again_is_kept() {
     let answered = shown(&mut codex, &mut snapshot, refused(&asked));
     assert!(answered.writes.is_empty());
     assert!(!snapshot.busy, "nothing holds the close");
+}
+
+#[test]
+fn a_closes_interrupt_is_over_when_its_own_turn_ends() {
+    let mut codex = adapter();
+    for frame in [
+        updated("Fix the build", "active"),
+        turn("turn/started", "one", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    assert!(!codex.interrupted_turn_ended());
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+    for frame in [
+        turn("turn/completed", "one", "interrupted"),
+        turn("turn/started", "two", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+        assert!(codex.interrupted_turn_ended());
+    }
+    assert!(codex.activity.is_busy());
+    // Another interrupt is for the turn that runs now.
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+}
+
+#[test]
+fn a_goals_next_turn_is_due_for_a_moment_after_the_last() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert!(codex.next_turn_due(), "the goal was just set");
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    assert!(!codex.next_turn_due(), "it is under way");
+    codex
+        .receive(turn("turn/completed", "one", "completed"))
+        .unwrap();
+    assert!(codex.next_turn_due());
+    // What Codex counts meanwhile makes the wait no longer.
+    let ended = codex.goals.next_turn_from;
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert_eq!(codex.goals.next_turn_from, ended);
+    codex.goals.next_turn_from = Instant::now().checked_sub(NEXT_TURN_WAIT);
+    assert!(!codex.next_turn_due(), "Codex never went on");
+
+    for status in ["paused", "usageLimited", "complete"] {
+        codex.receive(updated("Fix the build", status)).unwrap();
+        assert!(!codex.next_turn_due(), "{status}");
+    }
 }
