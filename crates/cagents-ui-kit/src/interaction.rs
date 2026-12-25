@@ -2014,6 +2014,19 @@ pub fn is_plain_down(event: &cosmic::iced::keyboard::Event) -> bool {
     )
 }
 
+/// Whether `event` is Escape pressed alone.
+pub fn is_plain_escape(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modifiers,
+            ..
+        } if modifiers.is_empty()
+    )
+}
+
 /// An unmodified Space press restated as Enter, the key that presses a
 /// focused button.
 fn space_as_enter(event: &Event) -> Option<Event> {

@@ -1483,7 +1483,14 @@ impl Cagents {
                     Projection::Full,
                 );
             }
-            if self.sidebar_state.controls_expanded() {
+            // The sidebar answers an Escape pressed in it. One pressed in a
+            // pane is the pane's, and leaves the search over there alone.
+            if self.sidebar_state.controls_expanded()
+                && !self
+                    .workspace
+                    .focused()
+                    .is_some_and(|card| self.card_holds_keyboard(card))
+            {
                 return (
                     self.dispatch(Message::Sidebar(SidebarAction::ToggleControls)),
                     Projection::Full,

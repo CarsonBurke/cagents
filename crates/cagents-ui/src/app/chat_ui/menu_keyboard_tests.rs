@@ -378,3 +378,27 @@ fn a_step_between_panes_rests_no_key() {
         runtime.composer_rests.set(None);
     }
 }
+
+/// Escape closes the sidebar's search from the sidebar's own controls. Pressed
+/// in a chat it is the chat's, and the search stays as it was.
+#[test]
+fn an_escape_pressed_in_a_chat_leaves_the_sidebars_search_open() {
+    use crate::app::sidebar;
+    let (mut app, card) = draft(Provider::Codex);
+    super::new_chat_scope_tests::add_project(&mut app, "acme-api", "/workspace/acme-api");
+    let toggle = sidebar::search_toggle_focus_id();
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+
+    let control = card_control_id(card, PERMISSION_PICKER_CONTROL);
+    window.focus(&control);
+    window.press(Named::Escape);
+    assert!(window.app.sidebar_state.controls_expanded());
+    assert_eq!(window.focused(), Some(control));
+
+    window.focus(&toggle);
+    window.press(Named::Escape);
+    assert!(!window.app.sidebar_state.controls_expanded());
+    assert_eq!(window.focused(), Some(toggle));
+}
