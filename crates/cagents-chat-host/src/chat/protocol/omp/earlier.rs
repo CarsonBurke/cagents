@@ -269,9 +269,15 @@ impl Earlier {
         } else if role == "assistant" {
             self.awaits_call = false;
         }
-        // OMP asked again for a reply that broke off, and got it whole.
+        // OMP asked again for a reply that broke off, and got it whole. It goes
+        // on from one that had made calls, whose work isn't done again.
         let retried = role == "assistant"
-            && !matches!(message["retryRecovery"], Value::Null | Value::Bool(false));
+            && !matches!(message["retryRecovery"], Value::Null | Value::Bool(false))
+            && !message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|block| text(block, "type") == "toolCall");
         if retried || held.holds(&message) {
             // The results of its calls go with it.
             let calls: HashSet<&str> = message["content"]

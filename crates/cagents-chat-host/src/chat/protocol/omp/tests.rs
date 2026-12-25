@@ -8433,19 +8433,49 @@ fn a_reply_that_was_retried_is_shown_once() {
     session.message(&numbered(1));
     session.message(
         &json!({"role":"assistant","timestamp":2,"stopReason":"error",
-        "retryRecovery":{"kind":"made-up"},"content":[
-            {"type":"text","text":"Mess"},
-            {"type":"toolCall","id":"cut","name":"bash","arguments":{"command":"make"}}]}),
-    );
-    session.message(
-        &json!({"role":"toolResult","timestamp":3,"toolCallId":"cut",
-        "toolName":"bash","content":[{"type":"text","text":"Aborted"}]}),
+        "retryRecovery":{"kind":"made-up"},"content":[{"type":"text","text":"Mess"}]}),
     );
     session.message(&numbered(4));
     let summary = session.compaction(1000);
 
     let (items, _) = session.reopen(&[summary]).earlier();
     assert_eq!(items.iter().map(said).collect::<Vec<_>>(), words([1, 4]));
+}
+
+/// OMP goes on from the calls a broken off reply had made, and doesn't make
+/// them again.
+#[test]
+fn a_retried_replys_finished_calls_are_shown() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.message(
+        &json!({"role":"assistant","timestamp":2,"stopReason":"error",
+        "retryRecovery":{"kind":"made-up"},"content":[
+            {"type":"text","text":"Building"},
+            {"type":"toolCall","id":"made","name":"bash","arguments":{"command":"make"}}]}),
+    );
+    session.message(
+        &json!({"role":"toolResult","timestamp":3,"toolCallId":"made",
+        "toolName":"bash","content":[{"type":"text","text":"Built"}]}),
+    );
+    session.message(&numbered(4));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    let [first, text, call, last] = items.as_slice() else {
+        panic!("not a reply with its call: {items:?}");
+    };
+    assert_eq!(
+        [first, text, last].map(said),
+        ["Message 1", "Building", "Message 4"]
+    );
+    let ItemContent::Command {
+        command, output, ..
+    } = &call.content
+    else {
+        panic!("not a command: {call:?}");
+    };
+    assert_eq!((command.as_str(), output.as_str()), ("make", "Built"));
 }
 
 /// The sessions can be kept elsewhere than the rest of OMP's data.
