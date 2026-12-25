@@ -29475,16 +29475,21 @@ fn reasoning_action_draft_default_is_sent_when_startup_reports_an_override() {
 /// lists `listed`; returns the card once the conversation is ready. The
 /// model is chosen for this draft.
 fn queued_on(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
-    queued_with(app, model, true, listed)
+    queued_on_model(app, model, true, listed)
 }
 
 /// [`queued_on`], with `model` only remembered from an earlier chat.
 fn queued_on_remembered(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
     drop(app.remember_chat_model(Provider::Codex, Some(model.into()), None));
-    queued_with(app, model, false, listed)
+    queued_on_model(app, model, false, listed)
 }
 
-fn queued_with(app: &mut Cagents, model: &str, chosen: bool, listed: Vec<chat::Model>) -> CardId {
+fn queued_on_model(
+    app: &mut Cagents,
+    model: &str,
+    chosen: bool,
+    listed: Vec<chat::Model>,
+) -> CardId {
     let _ = app.observe_listed_models(
         Provider::Codex,
         vec![
