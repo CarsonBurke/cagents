@@ -8,6 +8,7 @@ this version then loses something, the version or the rule is wrong:
 
 - the wire: src/terminal/ipc/named.rs
 - the stores: crates/cagents-host/src/host/model/schema/additions.rs
+- a window's store: crates/cagents-window-store/src/persistence/keep_unknown.rs
 - helpers: crates/cagents-chat-host/src/chat/runtime/retained_actor/reading.rs
 
 Only the programs are made to build. Tests that hold this version to what it
@@ -41,6 +42,7 @@ CHAT = "src/chat.rs"
 CHAT_HELPER = "crates/cagents-chat-host/src/chat/runtime/retained_actor/transport"
 TERMINAL_HELPER = "crates/cagents-terminal-host/src/terminal/worker/holder"
 ADDITIONS = "crates/cagents-host/src/host/model/schema/additions.rs"
+WINDOW_STORE = "crates/cagents-window-store/src/persistence/core.rs"
 
 
 class Failed(Exception):
@@ -125,6 +127,28 @@ impl Operation for MadeUpNext {
              INSERT INTO made_up_next (started_ms) VALUES (unixepoch() * 1000);",
         )
         .map_err(failed)?;
+"""),
+    ]),
+    # The numbers that say whether a card changed stay: as with a field a later
+    # release adds, the next save of a card has to read the row to keep it.
+    ("a field in every card, terminal and channel a window keeps", [
+        Edit(WINDOW_STORE, "        migrate(&mut connection)?;", below="""\
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE cards SET content_json = json_set(content_json, '$.made_up_next', 'kept')
+                 WHERE CASE WHEN json_valid(content_json)
+                            THEN json_type(content_json) = 'object'
+                                 AND json_type(content_json, '$.made_up_next') IS NULL END;
+             UPDATE terminal_recipes SET recipe_json = json_set(recipe_json, '$.made_up_next', 'kept')
+                 WHERE CASE WHEN json_valid(recipe_json)
+                            THEN json_type(recipe_json) = 'object'
+                                 AND json_type(recipe_json, '$.made_up_next') IS NULL END;
+             UPDATE metadata SET value = (
+                     SELECT json_group_array(json(json_set(channel.value, '$.made_up_next', 'kept')))
+                     FROM json_each(metadata.value) AS channel)
+                 WHERE key LIKE 'workspace:%:navigation:threads' AND json_valid(value);
+             COMMIT;",
+        )?;
 """),
     ]),
     ("a chat helper's feature, made-up-next-1", [
