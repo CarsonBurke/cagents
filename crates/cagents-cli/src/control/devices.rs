@@ -160,6 +160,7 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     let ours = cagents::terminal_ipc::PROTOCOL_VERSION;
     let (older, blocked) = match &check {
         Check::Older { version, blocked } => (Some(version.clone()), blocked.clone()),
+        Check::Update { blocked, .. } | Check::Install { blocked } => (None, blocked.clone()),
         _ => (None, None),
     };
     let (state, protocol, human) = match check {
@@ -181,12 +182,18 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
                 )
             ),
         ),
-        Check::Update { protocol } => (
+        Check::Update { protocol, blocked } => (
             "update",
             protocol,
             format!(
-                "{name} runs an older cagents{}; `cagents device update {name}` installs this computer's version there.",
-                protocol.map_or_else(String::new, |protocol| format!(" (protocol {protocol})"))
+                "{name} runs an older cagents{}{}",
+                protocol.map_or_else(String::new, |protocol| format!(" (protocol {protocol})")),
+                blocked.map_or_else(
+                    || format!(
+                        "; `cagents device update {name}` installs this computer's version there."
+                    ),
+                    |blocked| format!(". It can't be updated from here: {blocked}"),
+                )
             ),
         ),
         Check::UpdateWhenStopped { protocol } => (
@@ -198,11 +205,18 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             }
             .to_string(),
         ),
-        Check::Install => (
+        Check::Install { blocked } => (
             "install",
             None,
-            format!(
-                "{name} has no cagents; `cagents device update {name}` installs this computer's version there."
+            blocked.map_or_else(
+                || {
+                    format!(
+                        "{name} has no cagents; `cagents device update {name}` installs this computer's version there."
+                    )
+                },
+                |blocked| {
+                    format!("{name} has no cagents, and it can't be installed from here: {blocked}")
+                },
             ),
         ),
         Check::Newer { protocol } => (
@@ -221,7 +235,8 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             "protocol": protocol,
             "expected": ours,
             "version": older,
-            "blocked": blocked,
+            "blocked": blocked.as_ref().map(|blocked| &blocked.reason),
+            "install_command": blocked.as_ref().and_then(|blocked| blocked.command.as_ref()),
             "note": note,
         }),
         human: match &note {

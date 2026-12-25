@@ -24,6 +24,8 @@ struct Release {
     asked: bool,
     /// The older release it runs.
     older: Option<String>,
+    /// What to do on the device instead, when this computer can't update it.
+    blocked: Option<Blocked>,
     /// Dismissed for as long as this window is open.
     dismissed: bool,
 }
@@ -61,12 +63,31 @@ impl Need {
     }
 }
 
+/// Why this computer can't send its cagents to a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    pub(super) reason: String,
+    /// What to run on the device instead, when this computer's cagents names
+    /// one. The reason can repeat what the device said, so none is read out of
+    /// it.
+    pub(super) command: Option<String>,
+}
+
+impl From<String> for Blocked {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            command: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Offer {
     device: String,
     need: Need,
     /// Why this computer cannot send its cagents there, when it cannot.
-    blocked: Option<String>,
+    blocked: Option<Blocked>,
     /// Whether a retry should replace this window. An intervening successful
     /// open clears the retry while allowing the update to report its result.
     retry_replace: Option<bool>,
@@ -227,12 +248,12 @@ pub enum Action {
     Offer {
         device: String,
         need: Need,
-        blocked: Option<String>,
+        blocked: Option<Blocked>,
         replace: bool,
     },
     /// This window's device runs this older release, which this computer can
-    /// update.
-    Behind(String),
+    /// update, or names the command that does.
+    Behind(String, Option<Blocked>),
     Start(String),
     Progress(String),
     Cancel,
@@ -274,7 +295,7 @@ pub struct Unsettled {
 struct Subject<'a> {
     device: &'a str,
     need: Need,
-    blocked: Option<&'a str>,
+    blocked: Option<&'a Blocked>,
     offer: bool,
 }
 
@@ -296,7 +317,7 @@ impl Cagents {
             return Some(Subject {
                 device: &offer.device,
                 need: offer.need.clone(),
-                blocked: offer.blocked.as_deref(),
+                blocked: offer.blocked.as_ref(),
                 offer: true,
             });
         }
@@ -328,7 +349,7 @@ impl Cagents {
                 state.release.older.as_ref().map(|version| Subject {
                     device: &device.name,
                     need: Need::Behind(version.clone()),
-                    blocked: None,
+                    blocked: state.release.blocked.as_ref(),
                     offer: false,
                 })
             }
@@ -349,9 +370,9 @@ impl Cagents {
             return Task::none();
         }
         release.older = None;
-        cosmic::iced::Task::future(read_release()).and_then(|version| {
+        cosmic::iced::Task::future(read_release()).and_then(|(version, blocked)| {
             Task::done(cosmic::Action::App(Message::DeviceUpdate(Action::Behind(
-                version,
+                version, blocked,
             ))))
         })
     }
@@ -402,8 +423,10 @@ impl Cagents {
                 });
                 Task::none()
             }
-            Action::Behind(version) => {
-                self.device_update_ui.release.older = Some(version);
+            Action::Behind(version, blocked) => {
+                let release = &mut self.device_update_ui.release;
+                release.older = Some(version);
+                release.blocked = blocked;
                 Task::none()
             }
             Action::Start(device) => {
@@ -592,7 +615,7 @@ impl Cagents {
 pub(super) fn strip<'a, M: Clone + 'static>(
     device: &str,
     need: &Need,
-    blocked: Option<&str>,
+    blocked: Option<&Blocked>,
     status: Option<&RunStatus>,
     start: Option<M>,
     dismiss: Option<Option<M>>,
@@ -678,13 +701,24 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         ),
     };
     // What stops this computer sending its cagents replaces the advice to.
-    let detail = match (status, blocked) {
-        (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
-        _ => detail,
+    let (detail, command) = match (status, blocked) {
+        (None, Some(blocked)) if need.sendable() => {
+            (Some(blocked.reason.clone()), blocked.command.clone())
+        }
+        _ => (detail, None),
     };
     let mut text = vec![design::heading(heading).into()];
     if let Some(detail) = detail {
         text.push(design::caption(detail).into());
+    }
+    // To be selected and copied.
+    if let Some(command) = command {
+        text.push(
+            widget::selectable_text(command)
+                .font(cosmic::iced::Font::MONOSPACE)
+                .size(design::TEXT_CAPTION)
+                .into(),
+        );
     }
     if let Some(RunStatus::Failed {
         report: Some(report),
@@ -779,8 +813,9 @@ const RELEASE_RETRY: Duration = Duration::from_secs(10);
 const RELEASE_ATTEMPTS: usize = 6;
 
 /// The older release this window's device runs, when this computer can update
-/// it. One that never says, or can't be updated from here, is offered nothing.
-async fn read_release() -> Option<String> {
+/// it or knows what to run there instead. One that never says, or can't be
+/// updated, is offered nothing.
+async fn read_release() -> Option<(String, Option<Blocked>)> {
     let version = served_release().await?;
     if !crate::device::provision::is_older_release(&version, crate::version()) {
         return None;
@@ -792,8 +827,9 @@ async fn read_release() -> Option<String> {
     .await
     .ok()?
     .ok()?;
-    match checked(&output)?.need {
-        Some(Need::Behind(version)) => Some(version),
+    let Checked { need, blocked, .. } = checked(&output)?;
+    match need {
+        Some(Need::Behind(version)) => Some((version, blocked)),
         _ => None,
     }
 }
@@ -1048,6 +1084,8 @@ fn note(data: &serde_json::Value) -> Option<String> {
 /// the device needs, if anything, and what the person should act on.
 pub(super) struct Checked {
     pub need: Option<Need>,
+    /// Why this computer can't send its cagents there, when it can't.
+    pub blocked: Option<Blocked>,
     pub note: Option<String>,
 }
 
@@ -1067,14 +1105,18 @@ pub(super) fn checked(output: &str) -> Option<Checked> {
         "update" => Some(Need::Update(protocol)),
         "update_when_stopped" => Some(Need::UpdateWhenStopped(protocol?)),
         "newer" => Some(Need::Newer(protocol?)),
-        // Usable, and only worth saying where this computer can change it.
-        "older" if data["blocked"].is_null() => {
+        // Usable, and only worth saying with a way to change it.
+        "older" if data["blocked"].is_null() || data["install_command"].is_string() => {
             Some(Need::Behind(data["version"].as_str()?.to_owned()))
         }
         _ => None,
     };
     Some(Checked {
         need,
+        blocked: data["blocked"].as_str().map(|reason| Blocked {
+            reason: reason.to_owned(),
+            command: data["install_command"].as_str().map(str::to_owned),
+        }),
         note: note(data),
     })
 }

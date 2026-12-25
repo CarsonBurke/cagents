@@ -329,6 +329,40 @@ enum Daemon<Build> {
     Unknown(String),
 }
 
+/// Why this computer can't install or update cagents on a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    pub reason: String,
+    /// What to run on the device instead. It is this computer's own, never
+    /// anything the device said, so it can be offered to be copied.
+    pub command: Option<String>,
+}
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)?;
+        match &self.command {
+            Some(command) => write!(f, "\n\n{command}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+impl From<&io::Error> for Blocked {
+    fn from(error: &io::Error) -> Self {
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<Self>())
+            .cloned()
+            .unwrap_or_else(|| Self {
+                reason: error.to_string(),
+                command: None,
+            })
+    }
+}
+
 /// What [`update`] would do, found the same way and without changing the
 /// device.
 #[derive(Debug, PartialEq, Eq)]
@@ -338,18 +372,24 @@ pub enum Check {
     /// from here replaces unless `blocked` says why it can't.
     Older {
         version: String,
-        blocked: Option<String>,
+        blocked: Option<Blocked>,
     },
     /// It has an older cagents; its daemon, if it answered, speaks `protocol`.
+    /// An update from here replaces it unless `blocked` says what to run there
+    /// instead.
     Update {
         protocol: Option<u16>,
+        blocked: Option<Blocked>,
     },
     /// Its live daemon must be stopped before updating.
     UpdateWhenStopped {
         protocol: u16,
     },
-    /// It has no cagents.
-    Install,
+    /// It has no cagents. An update from here installs it unless `blocked`
+    /// says why it can't.
+    Install {
+        blocked: Option<Blocked>,
+    },
     /// It has a newer cagents, which is never replaced.
     Newer {
         protocol: u16,
@@ -388,27 +428,65 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
             Err(error) => (
                 Check::Older {
                     version: version.to_owned(),
-                    blocked: Some(error.to_string()),
+                    blocked: Some(Blocked::from(&error)),
                 },
                 None,
             ),
         });
     }
+    let protocol = match daemon {
+        Daemon::Speaks(protocol) => Some(protocol),
+        _ => remote.protocol,
+    };
+    if let Some(refused) = install_refused(&remote, &planned)
+        .or_else(|| update_needs_installer(&remote, protocol, &planned))
+    {
+        return Ok((refused, None));
+    }
     let plan = planned?;
     let check = match plan.action {
         Action::Nothing => Check::Compatible,
-        Action::Install { upgrade: false, .. } => Check::Install,
+        Action::Install { upgrade: false, .. } => Check::Install { blocked: None },
         Action::Install { .. } | Action::Upgrade { .. } | Action::MacRelease { .. } => {
             Check::Update {
-                protocol: match daemon {
-                    Daemon::Speaks(protocol) => Some(protocol),
-                    _ => remote.protocol,
-                },
+                protocol,
+                blocked: None,
             }
         }
         Action::MacInstaller => unreachable!("Installer requirement was reported by verification"),
     };
     Ok((check, plan.note))
+}
+
+/// What a device without cagents lacks when this computer can't install it
+/// there, such as one of another architecture, or a Mac that needs its own
+/// installer. It was inspected all the same, and the reason says what to do.
+/// What only went wrong for now, such as reading the release, stays an error.
+fn install_refused(remote: &Remote, planned: &io::Result<Plan>) -> Option<Check> {
+    let error = planned.as_ref().err()?;
+    if remote.resolved.is_some()
+        || !remote.inspected()
+        || error.kind() != io::ErrorKind::Unsupported
+    {
+        return None;
+    }
+    Some(Check::Install {
+        blocked: Some(error.into()),
+    })
+}
+
+/// What an older device needs instead of an update from here when there is a
+/// command to run on it, as on a Mac that needs its own installer first.
+fn update_needs_installer(
+    remote: &Remote,
+    protocol: Option<u16>,
+    planned: &io::Result<Plan>,
+) -> Option<Check> {
+    let blocked = Blocked::from(planned.as_ref().err()?);
+    (remote.resolved.is_some() && blocked.command.is_some()).then_some(Check::Update {
+        protocol,
+        blocked: Some(blocked),
+    })
 }
 
 /// Brings `device` to the build this executable belongs to. `device` must be
@@ -782,13 +860,13 @@ fn verify_mac_release(
     if *action == Action::MacInstaller {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!(
-                "Install cagents {version} on {} with the macOS installer before reconnecting. Run this on the Mac:
-
-{}",
-                device.name,
-                crate::update::installer_command(Some(&version)),
-            ),
+            Blocked {
+                reason: format!(
+                    "Install cagents {version} on {} with the macOS installer. Run this on the Mac:",
+                    device.name
+                ),
+                command: Some(crate::update::installer_command(Some(&version))),
+            },
         ));
     }
     Ok(Some((version, digest)))
@@ -1025,7 +1103,27 @@ fn probe_script(executable: &str, wanted: &str) -> String {
     )
 }
 
+/// The device's own name for its system or architecture, which messages
+/// repeat, when it is one short plain word.
+fn plain_word(value: &str) -> String {
+    let plain = value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    if plain {
+        value.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 impl Remote {
+    /// Whether the inspection ran there, rather than something else that
+    /// answered in its place, such as a menu the account starts with.
+    fn inspected(&self) -> bool {
+        !self.os.is_empty() && !self.arch.is_empty()
+    }
+
     /// An inspection fallback exists, but the bridge cannot invoke it through
     /// the executable this device profile currently selects.
     fn missing_profile_message(&self, device: &Device) -> String {
@@ -1052,8 +1150,8 @@ impl Remote {
                 continue;
             };
             match key {
-                "os" => remote.os = value.to_owned(),
-                "arch" => remote.arch = value.to_owned(),
+                "os" => remote.os = plain_word(value),
+                "arch" => remote.arch = plain_word(value),
                 "glibc" => {
                     remote.glibc = value
                         .strip_prefix("glibc ")
@@ -1197,7 +1295,7 @@ fn plan(
             let selected = semver::Version::parse(current).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
-                    format!("Could not compare the version selected on {name}: {current}"),
+                    format!("Could not tell which version of cagents {name} selects. Review the installation on the Mac before reconnecting."),
                 )
             })?;
             let desired = semver::Version::parse(version).map_err(io::Error::other)?;
@@ -1227,6 +1325,11 @@ fn plan(
                 .off_path
                 .then(|| unreachable_note(device, &installed_link)),
         });
+    }
+    if !remote.inspected() {
+        return Err(io::Error::other(format!(
+            "{name} was reached, but didn't say what system it runs. Your account there may start a menu or a fixed command instead of the ones SSH sends."
+        )));
     }
     if remote.os != "Linux" || remote.arch != "x86_64" {
         return refuse(format!(

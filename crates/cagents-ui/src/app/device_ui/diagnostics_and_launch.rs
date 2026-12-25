@@ -486,7 +486,7 @@ pub(super) fn diagnose_with(
             (Some(need), _) if !matches!(need, device_update_ui::Need::Behind(_)) => {
                 OpenFailure::Needs {
                     need,
-                    blocked: None,
+                    blocked: checked.blocked,
                 }
             }
             // Compatible, so something else failed, such as an executable
@@ -507,9 +507,13 @@ pub(super) fn diagnose_with(
     match device_update_ui::mismatch(&status) {
         Some(actual) => OpenFailure::Needs {
             need: device_update_ui::Need::of_protocol(actual),
-            blocked: Some(refusal.unwrap_or_else(|| {
-                format!("This computer cannot update {name}; update cagents there.")
-            })),
+            blocked: Some(
+                refusal
+                    .unwrap_or_else(|| {
+                        format!("This computer cannot update {name}; update cagents there.")
+                    })
+                    .into(),
+            ),
         },
         None => OpenFailure::Other(failed()),
     }

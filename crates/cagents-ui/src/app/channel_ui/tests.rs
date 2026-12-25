@@ -1480,6 +1480,8 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
             PendingDeletion {
                 deadline,
                 requested_here: true,
+                asked: false,
+                accepted: None,
             },
         );
         drop(app.handle_channel_ui(Action::RetryDelete(doomed, deadline)));
@@ -2449,6 +2451,37 @@ fn a_replayed_creation_of_a_closed_project_channel_closes_its_session() {
     )));
     assert!(!channel_exists(&app, id));
     assert!(!app.card_state(card).unwrap().existence.is_open());
+}
+
+/// A channel deleted while the background service is away comes back if the
+/// window closes first, which closing says.
+#[test]
+fn closing_names_a_deletion_the_unreachable_service_never_took() {
+    let (mut app, _doomed, survivor, _card) = channel_with_a_conversation();
+    let (publisher, requests) = test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.workspace_model
+        .channels
+        .push(crate::workspace_model::ModelChannel {
+            id: survivor,
+            repository: "/repo".into(),
+            title: "Migration".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        });
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    drop(app.delete_channel(survivor));
+    assert!(app.channel_ui.deletion_asked(survivor));
+    let lost = app.unsent_changes_at_close().unwrap();
+    assert!(
+        lost.ends_with("deleting the channel “Migration”."),
+        "{lost}"
+    );
+    while requests.try_recv().is_ok() {}
+    assert_eq!(app.unsent_changes_at_close(), None);
 }
 
 /// Another window can delete a channel, or remove its project, while
