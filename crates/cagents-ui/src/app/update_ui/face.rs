@@ -87,7 +87,7 @@ fn follow(news: &async_channel::Sender<Status>) {
                     // A later service may see this otherwise, and must not be
                     // asked without a pause.
                     if asked.elapsed() < Duration::from_millis(100) {
-                        thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             });
@@ -150,7 +150,7 @@ impl Cagents {
     pub(in crate::app) fn follow_updates(&mut self) {
         let (sender, receiver) = async_channel::bounded(4);
         self.update_ui.face.news = Some(receiver);
-        let _ = thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("cagents-updates".into())
             .spawn(move || follow(&sender));
     }
