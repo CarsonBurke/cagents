@@ -1438,6 +1438,7 @@ fn stopped(
     let super::resume::Resolved::Stopped(id, _) = super::resume::resolve(
         listing.members(),
         agents,
+        origin,
         handle,
         |lineage| registry.lineage_succession(lineage),
         mine,
