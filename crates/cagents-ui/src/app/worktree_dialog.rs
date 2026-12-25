@@ -810,11 +810,16 @@ impl Cagents {
                 Task::none()
             }
             Err(error) => {
+                let place = if crate::device::is_remote() {
+                    "a terminal on the device"
+                } else {
+                    "a terminal"
+                };
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
                         format!(
-                            "Created the worktree, but couldn't finish setting it up. To do it yourself, run `cagents work setup prepare {}` in a terminal: it copies the files and prints the setup command.",
+                            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare {}` in {place}: it copies the files and prints the setup command.",
                             cagents::pull_request_signals::shell_quote(
                                 &worktree.display().to_string()
                             ),
@@ -3329,7 +3334,7 @@ mod tests {
         let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
-            "Created the worktree, but couldn't finish setting it up. To do it yourself, run `cagents work setup prepare '/tmp/my worktree'` in a terminal: it copies the files and prints the setup command."
+            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare '/tmp/my worktree'` in a terminal: it copies the files and prints the setup command."
         );
         assert_eq!(notice.details.as_deref(), Some("The disk is full."));
     }
@@ -3511,6 +3516,19 @@ mod tests {
         assert!(app.notice_stands(NoticeKey::WorktreeCreate(operation)));
         drop(app.acknowledge_notices(None));
         assert!(app.project_ui.dismissed_creations.is_empty());
+
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/srv/trees/topic-one".into(),
+            result: Err("The disk is full.".into()),
+        }));
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert!(
+            notice.message.contains(
+                "`cagents work setup prepare /srv/trees/topic-one` in a terminal on the device:"
+            ),
+            "{}",
+            notice.message
+        );
     }
 
     #[test]
