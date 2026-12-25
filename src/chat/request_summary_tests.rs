@@ -434,7 +434,7 @@ fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
         ..field("Database?", "Pick one")
     }];
     assert_eq!(summary(&claude_one).as_deref(), Some("Pick one"));
-    assert!(claude_one.summary(None, None).unwrap().whole);
+    assert!(question(&claude_one).whole);
 
     let mut codex = request(
         RequestKind::Question,
