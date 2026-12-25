@@ -8166,6 +8166,34 @@ fn start_stale_codex_routing(
     )
 }
 
+/// A message that waited while another turn began in its chat, such as from a
+/// phone, isn't sent into that one, and the chat says so.
+#[test]
+fn a_message_whose_chat_went_on_while_it_waited_for_an_account_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+    drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+        target, receipt,
+    ))));
+
+    assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    let note = runtime.composer_note().unwrap();
+    assert!(note.contains("changed while checking usage"), "{note}");
+}
+
 /// From Send on, the daemon asks the conversation nothing ahead of a message
 /// that waits for an account, or that found none.
 #[test]

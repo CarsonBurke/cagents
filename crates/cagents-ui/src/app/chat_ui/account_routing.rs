@@ -1511,7 +1511,10 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target {
+        if runtime.target != target
+            || runtime.revision != send.revision
+            || runtime.snapshot.turn_generation != send.turn_generation
+        {
             // Such as one the daemon moved to another account meanwhile.
             let target = runtime.target;
             if !runtime.composer_has_draft() {
@@ -1522,11 +1525,6 @@ impl Cagents {
                 SendRefusal::StaleComposer,
                 "The chat changed while checking usage. Your message is kept. Press Send again.",
             );
-        }
-        if runtime.revision != send.revision
-            || runtime.snapshot.turn_generation != send.turn_generation
-        {
-            return Task::none();
         }
         if runtime.chosen_permission_mode() != send.settings.permission_mode.as_deref() {
             return self.decline_send(
