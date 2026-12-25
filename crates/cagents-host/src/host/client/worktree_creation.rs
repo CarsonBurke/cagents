@@ -1,7 +1,7 @@
 //! Serves [`crate::worktree_creation::Request`] to a window on another
 //! computer.
 
-use super::super::agent_execution::terminals::admit_person_or_full;
+use super::super::agent_execution::terminals::{Act, admit_person_or_full, folder_name};
 use super::*;
 use crate::{
     device_service::{self, GitOperation},
@@ -62,17 +62,25 @@ pub(super) fn answer(
         |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
     let request = Request::decode(request).map_err(refused)?;
     let baseline = baseline(&request, root(&request));
+    // Changes what a project may run in each new worktree.
+    let approves = match &request {
+        Request::Trust { .. } => Some("trust_worktree_setup"),
+        Request::Untrust { .. } => Some("untrust_worktree_setup"),
+        _ => None,
+    };
     {
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_shared_request(host, client_id, &baseline)?;
-    }
-    // What a project may run in each new worktree is recorded as what it is,
-    // whoever approves it.
-    match &request {
-        Request::Trust { .. } => admit_person_or_full(host, client_id, "trust_worktree_setup")?,
-        Request::Untrust { .. } => admit_person_or_full(host, client_id, "untrust_worktree_setup")?,
-        _ => {}
+        if approves.is_some() {
+            // As `admit_shared_request`, but logged as what it is, below.
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            admit_person_or_full(host, client_id)?;
+            crate::host::account_lifecycle::admit(host, &baseline)?;
+            crate::host::worktree_removal::admit(host, &baseline)?;
+        } else {
+            admit_shared_request(host, client_id, &baseline)?;
+        }
     }
     // Git can take minutes, which must not hold the fence that shutdown and
     // upgrades take. A running creation refuses those itself.
@@ -121,7 +129,13 @@ pub(super) fn answer(
         // Runs to its end without its window, since half of it would be left
         // for a person to sort out.
         Request::Trust { .. } | Request::Untrust { .. } | Request::ReconcilePullRequest(_) => {
-            carry_out(request, &CancellationToken::new())
+            let act =
+                approves.map(|name| Act::begin(host, client_id, name, folder_name(root(&request))));
+            let answer = carry_out(request, &CancellationToken::new());
+            if let Some(act) = act {
+                act.end_with(&answer);
+            }
+            answer
         }
         Request::Project { .. }
         | Request::Branches { .. }

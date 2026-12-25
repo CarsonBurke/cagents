@@ -56,19 +56,18 @@ pub(super) fn merge(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::{github::merging::Request, host::agent_execution::terminals::admit_person_or_full};
+    use crate::{
+        github::merging::{Reply, Request},
+        host::agent_execution::terminals::{Act, Outcome, admit_person_or_full},
+    };
     let asked = std::time::Instant::now();
     ensure_open(host, None)?;
     let MergePullRequest(request) = payload::<MergePullRequest>(frame)?;
-    let named = match &request {
-        Request::Ask(_) => "ask_about_merging",
-        Request::Merge(_) => "merge_pull_request",
-    };
     {
         // Held only to admit it: GitHub can take minutes to answer.
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_person_or_full(host, client_id, named)?;
+        admit_person_or_full(host, client_id)?;
     }
     let work = host.services().work().ok_or_else(|| {
         ProtocolError::new(
@@ -77,10 +76,29 @@ pub(super) fn merge(
             true,
         )
     })?;
-    reply::<MergePullRequest>(
-        frame,
-        proof,
-        MergePullRequestReply(work.merging(request, asked)),
-        Vec::new(),
-    )
+    // Asking changes nothing, so only a merge is an act.
+    let act = match &request {
+        Request::Ask(_) => None,
+        Request::Merge(confirmed) => {
+            let key = &confirmed.pull_request;
+            Some(Act::begin(
+                host,
+                client_id,
+                "merge_pull_request",
+                format!(
+                    "{}/{}#{}",
+                    key.repository.owner, key.repository.name, key.number
+                ),
+            ))
+        }
+    };
+    let answer = work.merging(request, asked);
+    if let Some(act) = act {
+        act.end(match &answer {
+            Reply::Merged { .. } => Outcome::Done,
+            Reply::Failed(_) => Outcome::Refused,
+            Reply::Unknown(_) | Reply::Question(_) => Outcome::Unknown,
+        });
+    }
+    reply::<MergePullRequest>(frame, proof, MergePullRequestReply(answer), Vec::new())
 }

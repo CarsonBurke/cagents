@@ -456,12 +456,8 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
         refused(&host, client, request);
     }
     // Nor what a local agent with Full approvals may do as the person does.
-    let error = super::super::agent_execution::terminals::admit_person_or_full(
-        &host,
-        client,
-        "merge_pull_request",
-    )
-    .unwrap_err();
+    let error =
+        super::super::agent_execution::terminals::admit_person_or_full(&host, client).unwrap_err();
     assert!(error.message.contains("capability has ended"), "{error:?}");
     assert!(
         super::super::agent_execution::terminals::authenticate(&host, client, &lowered).is_err()
@@ -579,7 +575,7 @@ fn remove_worktree() -> crate::terminal::ipc::ClientRequest {
 
 /// A linked computer's session runs on that computer, not as this one's
 /// user, so Full approvals there reach no further here: it is refused what
-/// a local agent with Full approvals may do, in the words it always was.
+/// a local agent with Full approvals may do, and told who can.
 #[test]
 fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     use crate::terminal::ipc::ClientRequest;
@@ -626,7 +622,7 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         assert_eq!(
             error.message,
-            "An agent session's connection may only read terminals and change its own",
+            "An agent session's connection may only read terminals and change its own. Ask the person to do this in cagents.",
             "{request:?}"
         );
     }
@@ -635,19 +631,9 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
     for client in [client, relay] {
-        for request in [
-            "ask_about_merging",
-            "merge_pull_request",
-            "restore_worktree",
-            "trust_worktree_setup",
-            "untrust_worktree_setup",
-        ] {
-            let error = super::super::agent_execution::terminals::admit_person_or_full(
-                &host, client, request,
-            )
+        let error = super::super::agent_execution::terminals::admit_person_or_full(&host, client)
             .unwrap_err();
-            assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{request}");
-        }
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         let error =
             super::super::agent_execution::terminals::admit(&host, client, &remove_worktree())
                 .unwrap_err();

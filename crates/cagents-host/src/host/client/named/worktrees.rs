@@ -83,6 +83,7 @@ pub(super) fn delete(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::host::agent_execution::terminals::{Act, Outcome, folder_name};
     use crate::host::work::removal::deletion;
     use crate::worktree_deletion::{Reply, Request};
     let request = payload::<Request>(frame)?;
@@ -118,7 +119,17 @@ pub(super) fn delete(
                 .map(|review| Reply::Reviewed(Box::new(review)))
         }
         Request::Delete(confirmed) => {
+            let act = Act::begin(
+                host,
+                client_id,
+                "remove_worktree",
+                folder_name(&confirmed.path),
+            );
             let outcome = deletion::delete(host, client_id, &confirmed);
+            act.end(match &outcome {
+                Ok(Reply::Deleted(_)) => Outcome::Done,
+                _ => Outcome::Refused,
+            });
             // Wake retention even on partial failure after sessions closed.
             crate::daemon::wake();
             outcome
@@ -170,6 +181,9 @@ pub(super) fn restore(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::host::agent_execution::terminals::{
+        Act, Outcome, admit_person_or_full, folder_name,
+    };
     let request = payload::<crate::work::Restore>(frame)?;
     let baseline = ClientRequest::Work(crate::work::Request::Remove(Box::new(
         crate::work::Removal {
@@ -189,17 +203,25 @@ pub(super) fn restore(
         let _shared = gate.shared();
         ensure_request_open(host, &baseline)?;
         ensure_startup_recovery_request(host, &baseline)?;
-        crate::host::agent_execution::terminals::admit_person_or_full(
-            host,
-            client_id,
-            "restore_worktree",
-        )?;
+        admit_person_or_full(host, client_id)?;
         host.worktree_restores().begin()
     };
+    // Until it is back, the snapshot's name is all that says which it is.
+    let act = Act::begin(
+        host,
+        client_id,
+        "restore_worktree",
+        folder_name(std::path::Path::new(&request.snapshot)),
+    );
     let restored = crate::host::work::removal::restore::restore(
         &request,
         &crate::repository::CancellationToken::new(),
-    )
-    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    );
+    match &restored {
+        Ok(restored) => act.about(folder_name(&restored.path)).end(Outcome::Done),
+        Err(_) => act.end(Outcome::Refused),
+    }
+    let restored = restored
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     reply::<crate::work::Restore>(frame, proof, restored, Vec::new())
 }

@@ -364,23 +364,49 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     }
     // It may merge a pull request, ask about that, bring a removed worktree
     // back and approve a project's setup commands, as the person may.
-    for request in [
-        "ask_about_merging",
-        "merge_pull_request",
-        "restore_worktree",
-        "trust_worktree_setup",
-        "untrust_worktree_setup",
-    ] {
-        for client in [FULL, USER] {
-            super::terminals::admit_person_or_full(&host, client, request).unwrap();
+    for client in [FULL, USER] {
+        super::terminals::admit_person_or_full(&host, client).unwrap();
+    }
+    let message = refusal(super::terminals::admit_person_or_full(&host, LIMITED));
+    assert!(
+        message.contains("because its approvals are limited"),
+        "{message}"
+    );
+    // It says what the person can do about it.
+    assert!(
+        message.contains("ask the person to do this, or to give this agent Full approvals"),
+        "{message}"
+    );
+    // The log names each such act once, when it is over, with what came of it:
+    // not the check before it, nor what the person does.
+    let log = root.join("acts.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        use super::terminals::{Act, Outcome};
+        admit(FULL, &ClientRequest::ChatCapacityInspect).unwrap();
+        admit(FULL, &remove).unwrap();
+        super::terminals::admit_person_or_full(&host, FULL).unwrap();
+        for outcome in [Outcome::Done, Outcome::Refused, Outcome::Unknown] {
+            for client in [FULL, USER] {
+                Act::begin(&host, client, "merge_pull_request", "o/r#7".into()).end(outcome);
+            }
         }
-        let message = refusal(super::terminals::admit_person_or_full(
-            &host, LIMITED, request,
-        ));
-        assert!(
-            message.contains("because its approvals are limited"),
-            "{message}"
-        );
+    });
+    let log = std::fs::read_to_string(log).unwrap();
+    let lines = log.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{log}");
+    for (line, outcome) in lines.iter().zip(["done", "refused", "unknown"]) {
+        for part in [
+            "agent_lineage=",
+            "request=\"merge_pull_request\"",
+            "subject=\"o/r#7\"",
+            &format!("outcome=\"{outcome}\""),
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
     }
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.

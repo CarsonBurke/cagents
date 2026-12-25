@@ -694,7 +694,8 @@ the pull request is still at that commit, and `--title` and `--body` change what
 the merge's commit says.
 
 An agent with **Full approvals** on this computer can merge with that command, by
-the same rules, and the background service's log says which agent did. cagents
+the same rules, and the background service's log says which agent merged what,
+and what came of it. cagents
 refuses other agents, and every agent on a linked computer. That covers merging
 from cagents only. An agent that may run `gh` can still merge with it, as one can
 for work you marked
@@ -1344,7 +1345,7 @@ containers are not seen; stop them first. Sessions in other worktrees keep
 running, and the daemon refuses to upgrade or shut down until the removal
 finishes. Agents may read plans. One with **Full approvals** on this computer may
 also remove a worktree, under the same checks, and the background service's log
-says which agent did.
+says which agent did, and what came of it.
 
 ## Windows
 
