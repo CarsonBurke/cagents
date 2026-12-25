@@ -109,6 +109,7 @@ impl Adapter for Codex {
         } else {
             return Err(inactive.into());
         }
+        self.stop_queue();
         self.stop_with_goal(Ok(step), "automatic")
     }
 
@@ -385,18 +386,26 @@ impl Adapter for Codex {
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
-            Command::Interrupt => match self.turn().map(str::to_owned) {
-                Some(turn) => {
-                    self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?;
-                    self.interrupted = InterruptedTurn::Named(turn);
-                }
-                None if self.starting_turn() => {
-                    self.held_stop = HeldStop::Waiting;
-                    self.interrupted = InterruptedTurn::None;
-                }
-                None if self.withhold_text_for_goal() => self.interrupted = InterruptedTurn::None,
-                None => return Err("There is no known active Codex turn to interrupt".into()),
-            },
+            Command::Interrupt => {
+                self.interrupted = match self.turn().map(str::to_owned) {
+                    Some(turn) => {
+                        self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?;
+                        InterruptedTurn::Named(turn)
+                    }
+                    None if self.starting_turn() => {
+                        self.held_stop = HeldStop::Waiting;
+                        InterruptedTurn::None
+                    }
+                    // First, as it also keeps what it withholds from being sent.
+                    None if self.withhold_text_for_goal() => InterruptedTurn::None,
+                    // The turn has stopped, and what was written since is
+                    // about to start the next.
+                    None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => InterruptedTurn::Ended,
+                    None => return Err("There is no known active Codex turn to interrupt".into()),
+                };
+                self.stop_queue();
+            }
             // The client's form of the model's own `interrupt_agent`: a child
             // is a thread of its own, so interrupting its turn reaches neither
             // the parent nor its siblings. Unlike input, this is not refused
@@ -624,6 +633,9 @@ impl Codex {
                 }
                 PromptMode::Queue
             }
+            // With nothing to wait for, it starts the turn itself. Codex would
+            // leave it in the queue after a stop.
+            PromptMode::Queue if self.nothing_ahead() => PromptMode::Send,
             mode => mode,
         };
         for attachment in &attachments {
@@ -688,6 +700,9 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                if let Some(stopped) = &mut self.stopped {
+                    stopped.written.push(client);
+                }
             }
         }
         Ok(())

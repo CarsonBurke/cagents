@@ -556,6 +556,9 @@ impl Codex {
             .find(|frame| frame["method"] == "turn/interrupt")
             .and_then(|frame| frame["params"]["turnId"].as_str())
             .map(str::to_owned);
+        if between {
+            self.stop_queue();
+        }
         self.idle_retirement.refresh_goal();
         let mut pause = Step::default();
         let paused = self.call(
@@ -589,17 +592,33 @@ impl Codex {
         frame: &Value,
         step: &mut Step,
     ) -> Result<(), String> {
+        // The goal had begun another turn before cagents heard of it. A held
+        // stop goes to its turn by itself. It is the same stop, so a message
+        // queued since still goes after it.
+        let next = self
+            .turn()
+            .filter(|turn| !held && Some(*turn) != interrupted)
+            .map(str::to_owned);
         match frame.get("error") {
-            // The goal had begun another turn before cagents heard of it. A
-            // held stop goes to its turn by itself.
-            None if !held && self.turn().is_some() && self.turn() != interrupted => {
-                let interrupt = self.command(Command::Interrupt)?;
-                step.writes.extend(interrupt.writes);
+            None => {
+                if let Some(turn) = next {
+                    let params = json!({"threadId":self.thread,"turnId":turn});
+                    self.call(step, "turn/interrupt", params, Pending::Other)?;
+                    self.interrupted = InterruptedTurn::Named(turn);
+                }
             }
-            None => {}
             // It ended before the stop reached it, so nothing goes on.
             Some(error) if has_no_goal(error) => {}
             Some(error) => step.events.push(not_paused(reason(error))),
+        }
+        if !self.activity.is_busy() {
+            if interrupted.is_some() {
+                // The turn ended before the stop reached it, and Codex goes on
+                // to its queue.
+                self.stopped = None;
+            } else {
+                self.read_stopped_queue(step);
+            }
         }
         Ok(())
     }

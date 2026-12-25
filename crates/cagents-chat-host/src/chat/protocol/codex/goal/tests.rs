@@ -619,6 +619,7 @@ fn a_stop_reaches_the_turn_a_goal_had_just_begun() {
         .unwrap();
     assert_eq!(methods(&answered), ["turn/interrupt"]);
     assert_eq!(answered.writes[0]["params"]["turnId"], "two");
+    assert!(!codex.interrupted_turn_ended(), "a close waits for it");
 }
 
 /// The stop names its turn once, whichever way it does.

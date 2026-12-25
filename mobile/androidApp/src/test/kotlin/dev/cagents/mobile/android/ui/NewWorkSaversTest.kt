@@ -23,9 +23,11 @@ class NewWorkSaversTest {
         assertEquals(channel, NewWorkTarget.Saver.roundTrip(channel))
         val anywhere = NewWorkTarget("sheet-3", project = null)
         assertEquals(anywhere, NewWorkTarget.Saver.roundTrip(anywhere))
+        val about = NewWorkTarget("sheet-4", "/home/person/shop/.git", computer = "desk", about = "https://example.com/pull/7")
+        assertEquals(about, NewWorkTarget.Saver.roundTrip(about))
         assertNull(NewWorkTarget.Saver.roundTrip(null))
         // As the last version of the app saved it.
-        assertNull(NewWorkTarget.Saver.restore(listOf("sheet-1", "", "", "terminal", "desk")))
+        assertNull(NewWorkTarget.Saver.restore(listOf("sheet-1", "", "", "desk")))
     }
 
     @Test

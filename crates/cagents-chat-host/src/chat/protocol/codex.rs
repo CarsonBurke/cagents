@@ -783,6 +783,7 @@ fn create_inner(
             history_turn: None,
             held_stop: HeldStop::None,
             interrupted: InterruptedTurn::None,
+            stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
@@ -969,6 +970,16 @@ enum InterruptedTurn {
     None,
     Named(String),
     Ended,
+}
+
+/// A stop, which leaves the queue for the reader. Codex starts nothing from it
+/// after an interrupted turn, not even a message added since, until asked for
+/// one by name; a message written since asks for all of it.
+struct Stopped {
+    /// The last request sent before it. One since that starts a turn ends it.
+    after: u64,
+    /// The `clientUserMessageId`s of the messages queued since.
+    written: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1345,6 +1356,8 @@ struct Codex {
     held_stop: HeldStop,
     /// The turn the last interrupt was for.
     interrupted: InterruptedTurn,
+    /// The stop of the running turn, or of the last, until another starts.
+    stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not
     /// replace it; they can arrive after a newer turn's start.
     turn_boundary: NamedTurnBoundary,
