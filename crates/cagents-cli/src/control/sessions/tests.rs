@@ -1367,7 +1367,7 @@ fn readable_session_rows_keep_identity_and_delegation_context_without_repeating_
         lines[1],
         "00000000-0000-4000-8000-000000000001  claude    waiting  \
              linked; \"review  title\"; \
-             user agent 00000000-0000-4000-8000-000000000002, run outcome uncertain"
+             user agent 00000000-0000-4000-8000-000000000002, run outcome unknown"
     );
     // The project is named once, with the checkout its directories are
     // relative to; the view is the session's own directory.
@@ -1649,7 +1649,7 @@ fn rows_say_whose_agent_runs_need_attention() {
     assert_eq!(row(Relation::Parent, State::Running), "my parent");
     assert_eq!(
         row(Relation::Child, State::Succeeded),
-        "my agent 00000000, run succeeded"
+        "my agent 00000000, run finished"
     );
 }
 

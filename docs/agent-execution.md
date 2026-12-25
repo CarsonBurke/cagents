@@ -102,9 +102,9 @@ that is working or has succeeded gets none. A wait on several runs prints one
 hint after them all, with `AGENT` where more than one agent fits.
 
 ```text
-AGENT     NAME      PROVIDER  STATE      RUN
-ffbf7ea4            claude    Succeeded  28b753a6
-e65cfab6  reviewer  claude    Succeeded  4d29f256
+AGENT     NAME      PROVIDER  STATE     RUN
+ffbf7ea4            claude    Finished  28b753a6
+e65cfab6  reviewer  claude    Finished  4d29f256
 (project App at ~/app)
 hint: `cagents agent status AGENT` shows its latest result
 ```
@@ -366,7 +366,7 @@ cagents work show 123   # which chat holds a pull request, instead of asking eac
 $ cagents ls --limit 3
 SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 9f005968  claude    working  system    me
-7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run succeeded
+7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run finished
 3e81d0aa  codex     working  09f8da2b
 +14 more chats and terminals (idle 12, exited 2)
 (project cagents at ~/src/cagents)

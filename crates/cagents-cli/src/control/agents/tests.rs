@@ -2027,7 +2027,7 @@ fn summary(agent: &str, run: &str) -> Summary {
 }
 
 #[test]
-fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
+fn readable_agent_list_labels_queued_waiting_and_unknown_results_with_an_empty_state() {
     assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
@@ -2045,7 +2045,11 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+    assert!(
+        list_human(std::slice::from_ref(&entry), &[], &[], "cagents").contains("Outcome unknown")
+    );
+    entry.state = cagents::agent_execution::State::Accepted;
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Queued"));
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
@@ -2067,8 +2071,8 @@ fn an_agent_cut_off_after_its_run_says_so() {
     let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
     assert_eq!(
         human,
-        "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
-             abcdef00  claude    Succeeded  12345678  cut off; 1 command was still running: Run host tests\n\
+        "AGENT     PROVIDER  STATE     RUN       STOPPED\n\
+             abcdef00  claude    Finished  12345678  cut off; 1 command was still running: Run host tests\n\
              (project at /repo)\n\
              hint: `cagents agent status abcdef00` shows its latest result; \
              `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
@@ -2163,9 +2167,9 @@ fn agent_rows_are_placed_by_project() {
     let human = list_human(&[first.clone(), second.clone()], &projects, &[], "cagents");
     assert_eq!(
         human,
-        "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
-             abcdef00-0  claude    Running    12345678-0  .worktrees/fix\n\
-             abcdef00-1  claude    Succeeded  99999999-0\n\
+        "AGENT       PROVIDER  STATE     RUN         DIRECTORY\n\
+             abcdef00-0  claude    Running   12345678-0  .worktrees/fix\n\
+             abcdef00-1  claude    Finished  99999999-0\n\
              (project Repo at /repo)\n\
              hint: `cagents agent status AGENT` shows its latest result; \
              `cagents agent wait abcdef00-0` waits for its run",
@@ -2176,7 +2180,7 @@ fn agent_rows_are_placed_by_project() {
     elsewhere.agent.spec.target.directory = "/other/sub".into();
     let human = list_human(&[first, elsewhere], &projects, &[], "cagents");
     assert!(
-        human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
+        human.starts_with("AGENT       PROVIDER  STATE     RUN         PROJECT  DIRECTORY\n"),
         "{human}"
     );
     assert!(
