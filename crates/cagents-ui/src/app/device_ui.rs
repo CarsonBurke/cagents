@@ -1927,6 +1927,11 @@ impl Cagents {
         })
     }
 
+    /// What [`Action::SwitchAnyway`] lets go of.
+    fn changes_lost_by_switch(&self) -> Option<String> {
+        self.unsent_changes_lost_by(LeavingBy::SwitchDevice)
+    }
+
     pub(super) fn switch_activation_token(
         window: Option<window::Id>,
     ) -> iced::Task<Option<String>> {
@@ -1964,6 +1969,24 @@ impl Cagents {
                 Some(window::UserAttention::Informational),
             ),
         ])
+    }
+
+    /// Closes this window for the one a switch opened, unless something here
+    /// still has to be finished or answered first.
+    fn leave_for_opened_window(
+        &mut self,
+        opened: OpenedSwitch,
+        source_token: Option<String>,
+    ) -> Task<Message> {
+        let reason = self.device_switch_blocker().or_else(|| {
+            self.changes_lost_by_switch()
+                .map(|_| "Choose there whether to switch before your changes are saved.")
+        });
+        match reason {
+            // The banner says what it waits for.
+            Some(reason) => self.hold_device_switch(opened, reason, source_token),
+            None => self.commit_application_exit(opened.placement()),
+        }
     }
 
     /// Keeps the switch to `opened` for the person to finish or give up, and
@@ -2052,11 +2075,15 @@ impl Cagents {
 
     /// Says why this window can't leave for another device yet, where the
     /// person who just asked it to sees it.
-    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
+    fn refuse_device_switch(
+        &mut self,
+        reason: impl Into<String>,
+        refusal: SwitchRefusal,
+    ) -> Task<Message> {
         self.report_switch_refusal(
             TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                 .with_details(reason),
-            SwitchRefusal::Blocked(reason),
+            refusal,
         );
         self.open_chrome_popup(chrome_ui::Popup::Notices)
     }
@@ -2083,6 +2110,7 @@ impl Cagents {
         }
         let stands = match self.device_ui.switch_refusal {
             Some(SwitchRefusal::Blocked(reason)) => self.device_switch_blocker() == Some(reason),
+            Some(SwitchRefusal::LosesChanges) => self.changes_lost_by_switch().is_some(),
             Some(SwitchRefusal::Busy) => self.device_ui.busy,
             Some(SwitchRefusal::Undecided) => self.device_ui.ready_switch.is_some(),
             Some(SwitchRefusal::Failed) | None => true,
@@ -2097,7 +2125,10 @@ impl Cagents {
             return Task::none();
         };
         if let Some(reason) = self.device_switch_blocker() {
-            return self.refuse_device_switch(reason);
+            return self.refuse_device_switch(reason, SwitchRefusal::Blocked(reason));
+        }
+        if let Some(lost) = self.changes_lost_by_switch() {
+            return self.refuse_device_switch(lost, SwitchRefusal::LosesChanges);
         }
         let slot = opened.slot.clone();
         self.withdraw_switch_refusal();
@@ -2217,7 +2248,10 @@ impl Cagents {
         if self.device_ui.busy
             && matches!(
                 action,
-                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+                Action::Device(_)
+                    | Action::OpenDeviceWindow(_)
+                    | Action::FinishSwitch
+                    | Action::SwitchAnyway
             )
         {
             let reason = "Wait for the current device operation to finish, then try again.";
@@ -2312,6 +2346,12 @@ impl Cagents {
             | Action::ShowWindow(_)
             | Action::WindowShown { .. } => unreachable!("held windows handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
+            Action::SwitchAnyway => {
+                if self.device_ui.ready_switch.is_some() && self.device_switch_blocker().is_none() {
+                    self.give_up_unsent_changes(LeavingBy::SwitchDevice);
+                }
+                return self.finish_device_switch();
+            }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 self.withdraw_switch_refusal();
@@ -2332,11 +2372,7 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if let Some(reason) = self.device_switch_blocker() {
-                            // The banner says what it waits for.
-                            return self.hold_device_switch(opened, reason, source_token);
-                        }
-                        return self.commit_application_exit(opened.placement());
+                        return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(false) => {
                         self.report_switch_refusal(
@@ -2469,11 +2505,7 @@ impl Cagents {
                 }
                 match result {
                     Ok(Some(opened)) => {
-                        if let Some(reason) = self.device_switch_blocker() {
-                            // The banner says what it waits for.
-                            return self.hold_device_switch(opened, reason, source_token);
-                        }
-                        return self.commit_application_exit(opened.placement());
+                        return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
@@ -2523,7 +2555,7 @@ impl Cagents {
                     return self.open_chrome_popup(chrome_ui::Popup::Notices);
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
-                    return self.refuse_device_switch(reason);
+                    return self.refuse_device_switch(reason, SwitchRefusal::Blocked(reason));
                 }
                 let source = (name
                     == crate::device::selected()
@@ -2696,7 +2728,7 @@ impl Cagents {
                     saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
                     unsaved: self.device_ui.dirty(),
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::OpenListedInSystemApp(name) => {
                 if !self.device_ui.open || self.modal_over_form_dialogs() {
@@ -2731,7 +2763,7 @@ impl Cagents {
                     saved: None,
                     unsaved: false,
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::Close => {
                 let was_open = self.device_ui.open;
@@ -3935,15 +3967,23 @@ impl Cagents {
         } else {
             self.device_switch_blocker()
         };
+        let lost = blocker
+            .is_none()
+            .then(|| self.changes_lost_by_switch())
+            .flatten();
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
                 device_label(&opened.device)
             ))
             .into(),
-            design::body(blocker.unwrap_or("Finish switching to close this window."))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .into(),
+            design::body(match (blocker, &lost) {
+                (Some(blocker), _) => Cow::Borrowed(blocker),
+                (None, Some(lost)) => Cow::Owned(lost.clone()),
+                (None, None) => Cow::Borrowed("Finish switching to close this window."),
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -3951,11 +3991,18 @@ impl Cagents {
             crate::ui_controls::button::secondary("Keep both windows")
                 .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
                 .into(),
-            crate::ui_controls::button::primary("Finish switching")
-                .on_press_maybe(
-                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
-                )
-                .into(),
+            if lost.is_some() {
+                crate::ui_controls::button::destructive("Switch anyway")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
+                    .into()
+            } else {
+                crate::ui_controls::button::primary("Finish switching")
+                    .on_press_maybe(
+                        (enabled && blocker.is_none())
+                            .then_some(Message::Device(Action::FinishSwitch)),
+                    )
+                    .into()
+            },
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);

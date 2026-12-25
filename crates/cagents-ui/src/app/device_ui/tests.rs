@@ -670,6 +670,93 @@ fn a_window_left_open_by_a_switch_is_named_until_it_lets_go() {
     assert_eq!(said(&app), None);
 }
 
+/// Changes that a switch would lose hold it as other unfinished work does, so
+/// the window that opened hears of them, whether they are found when the device
+/// connects or when the person finishes the switch.
+#[tokio::test]
+async fn a_switch_held_by_lost_changes_is_reported_to_the_opened_window() {
+    use iced::futures::StreamExt as _;
+
+    for finishing in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: "Lexer".into(),
+            })
+        );
+
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        let action = if finishing {
+            app.device_ui.ready_switch = Some(opened);
+            Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            }
+        } else {
+            Action::DeviceOpened {
+                device: "fixture-device".into(),
+                result: Ok(Some(opened)),
+                replace: true,
+                source_token: None,
+            }
+        };
+        let task = app.update(Message::Device(action));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_some());
+
+        // No window has this slot, so none takes the report.
+        let mut effects = iced::runtime::task::into_stream(task).expect("it is reported");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Device(
+                    Action::HeldWindowReported { slot, .. },
+                ))) = effect
+                {
+                    return Some(slot);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the report ends");
+        assert_eq!(told, Some(slot), "finishing: {finishing}");
+    }
+}
+
+/// A refusal to finish a switch that loses changes goes once none is lost.
+#[test]
+fn a_refusal_over_lost_changes_goes_with_them() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    assert!(
+        app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: "Lexer".into(),
+        })
+    );
+    let (opened, _) = OpenedSwitch::fixture("fixture-device");
+    app.device_ui.ready_switch = Some(opened);
+
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    app.settle_device_switch();
+    assert_eq!(
+        app.device_ui.switch_refusal,
+        Some(SwitchRefusal::LosesChanges)
+    );
+    while requests.try_recv_request().is_ok() {}
+    app.settle_device_switch();
+    assert!(app.device_ui.switch_refusal.is_none());
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -4783,6 +4870,84 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
         app.device_ui.notice.as_deref(),
         Some("report.pdf isn't on the device any more.")
     );
+}
+
+/// The process waits for a copy's read of the device, which can take half an
+/// hour for a large file, so closing the pane it was opened from ends that one
+/// and leaving the window ends them all.
+#[test]
+fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Automations));
+    let first = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    let second = app.workspace.focused().unwrap();
+    assert_ne!(first, second);
+    for (path, askers) in [
+        ("/remote/first.mkv", vec![first]),
+        ("/remote/both.mkv", vec![first, second]),
+        ("/remote/second.mkv", vec![second]),
+    ] {
+        for asker in askers {
+            drop(app.open_device_file_in_system(path.into(), Some(asker)));
+        }
+    }
+    let opened = |app: &Cagents, name: &str| {
+        let (id, open) = app
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.source.path().ends_with(name))
+            .unwrap();
+        (*id, open.fetch.token())
+    };
+    let (closed, closed_read) = opened(&app, "first.mkv");
+    let (_, shared_read) = opened(&app, "both.mkv");
+    let (_, other_read) = opened(&app, "second.mkv");
+    let refresh = app.external_opens.copy_refreshes.token();
+
+    drop(app.update(Message::CloseCard(first)));
+    drop(app.update(Message::CommitClose(first)));
+    assert!(
+        !app.card_state(first)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(closed_read.is_cancelled());
+    assert!(
+        !app.external_opens.device_file_opens.contains_key(&closed)
+            && !app.notices.has(NoticeKey::DeviceFileOpen(closed)),
+        "nothing says it is still on its way"
+    );
+    assert!(!shared_read.is_cancelled(), "the other pane asked too");
+    assert!(!other_read.is_cancelled() && !refresh.is_cancelled());
+
+    drop(app.close_application(None));
+    assert!(shared_read.is_cancelled() && other_read.is_cancelled());
+    assert!(refresh.is_cancelled());
+}
+
+/// A copy whose pane closes just as it arrives has nobody to open it, so it
+/// doesn't stay in the cache.
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
+    use cosmic::iced::futures::StreamExt as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let cache = tempfile::tempdir().unwrap();
+    let folder = cache.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("video.mkv");
+    std::fs::write(&copy, "video").unwrap();
+    let task = app.device_file_fetched(
+        uuid::Uuid::new_v4(),
+        Ok(Box::new(super::file_ui::Fetched {
+            copy,
+            save_back: None,
+        })),
+    );
+    let mut stream = iced::runtime::task::into_stream(task).expect("the copy is removed");
+    while stream.next().await.is_some() {}
+    assert!(!folder.exists());
+    assert!(cache.path().exists());
 }
 
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {

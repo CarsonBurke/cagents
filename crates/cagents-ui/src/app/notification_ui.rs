@@ -1332,6 +1332,7 @@ impl Cagents {
             self.notification_ui.inbox_activation = None;
         }
         if matches!(&action, Action::Activated(_)) {
+            self.asked_from_outside();
             self.notification_ui.lifecycle_activation = None;
             self.notification_ui.session_activation = None;
             self.notification_ui.merged_worktree_activation = None;
@@ -1895,7 +1896,12 @@ impl Cagents {
         }
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
-            self.durable.cards.iter().find(|card| card.id == canonical)
+            // One a save only left out is mounted again like one never shown.
+            self.durable
+                .cards
+                .iter()
+                .find(|card| card.id == canonical)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.

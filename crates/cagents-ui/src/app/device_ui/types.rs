@@ -321,6 +321,9 @@ pub enum Action {
         source_token: Option<String>,
     },
     FinishSwitch,
+    /// Finishes the switch although changes the background service hasn't
+    /// taken are lost.
+    SwitchAnyway,
     KeepBothWindows,
     /// The window of `slot` was told that this one is still open, for as long
     /// as `report` is kept.
@@ -350,6 +353,8 @@ pub enum Action {
 pub(super) enum SwitchRefusal {
     /// This window waits for what this says.
     Blocked(&'static str),
+    /// Leaving loses changes, which the banner asks about.
+    LosesChanges,
     /// Another device operation is under way.
     Busy,
     /// An earlier switch is neither finished nor given up.
@@ -365,6 +370,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which

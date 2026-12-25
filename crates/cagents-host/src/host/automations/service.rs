@@ -235,10 +235,8 @@ fn process_user(
                 handle()?;
             }
             let automation = enabled(host, id, revision, value, confirmed)?;
-            if !value {
-                // A run of it that waits to go on no longer does.
-                agent_execution::mailbox::wake(host);
-            }
+            // A run of it that waits to go on may no longer do so.
+            agent_execution::mailbox::wake(host);
             Response::Automation(Box::new(automation))
         }
         Request::Remove { id, revision } => {

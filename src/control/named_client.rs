@@ -367,6 +367,32 @@ impl ControlClient {
         )
     }
 
+    /// Leaves a message once however often it is asked; see
+    /// [`crate::terminal_ipc::named::SendOnce`]. `Ok(None)` from a daemon
+    /// that predates it, which has left nothing.
+    pub fn send_once(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::agent_execution::mailbox::Handed>, ControlError> {
+        use crate::terminal_ipc::named::SendOnce;
+        if !self.supports(SendOnce::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        // It may reopen a stopped conversation first, as a prompt does.
+        let handed = self.request_named_until(
+            SendOnce {
+                authority,
+                id,
+                outgoing,
+            },
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )?;
+        Ok(handed.map(|handed| handed.0))
+    }
+
     /// Interrupts an agent the caller owns; see
     /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
     /// daemon that predates it, which a caller asks through `Control` instead.
@@ -777,8 +803,7 @@ impl ControlClient {
         deadline: Instant,
         cancel: &crate::process::CancellationToken,
     ) -> Result<Option<R::Reply>, ControlError> {
-        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
-        let _hang_up = cancel.hang_up(connection);
+        let _hang_up = self.hang_up_on(cancel)?;
         self.request_named_until(request, deadline)
     }
 
