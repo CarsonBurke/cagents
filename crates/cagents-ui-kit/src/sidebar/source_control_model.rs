@@ -743,7 +743,8 @@ pub struct SourceControlModel {
     pub unborn: bool,
     /// The push target when the branch already has an upstream.
     pub upstream: Option<PushTarget>,
-    /// The commit last read there.
+    /// The commit the same snapshot has there, which `tracking` and
+    /// `upstream_replaced` count to.
     pub(super) upstream_oid: Option<Oid>,
     /// True when the branch has an upstream and is not ahead of it.
     pub up_to_date: bool,
