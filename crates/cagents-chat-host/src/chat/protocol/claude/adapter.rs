@@ -963,14 +963,13 @@ impl Adapter for Claude {
     /// Claude Code takes a "next" message into the running turn at its next
     /// step, or starts the next turn with it if none is left, once the
     /// person's turn has started. It says so as it queues the message, which
-    /// stays out of the person's queue. A turn answering a correlated run,
-    /// being stopped, making way for a Send now or compacting takes none.
+    /// stays out of the person's queue. A turn being stopped, making way for
+    /// a Send now or compacting takes none.
     fn courier_steers(&self) -> bool {
         self.ready
             && self.async_input
             && self.activity.is_busy()
             && self.turn_start.is_confirmed()
-            && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
             && self.send_now_request.is_none()
@@ -979,6 +978,10 @@ impl Adapter for Claude {
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
             && self.courier_refused_turn != Some(self.attention_generation)
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.async_input
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {

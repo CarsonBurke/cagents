@@ -291,6 +291,7 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -460,6 +461,7 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -554,6 +556,7 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -753,6 +756,7 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -863,6 +867,7 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
         continuations: Default::default(),
         update_runtime: None,
         scanned_generation: Mutex::new(None),
@@ -947,6 +952,7 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -1243,6 +1249,7 @@ impl Delivering {
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -2592,13 +2599,19 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     fixture.actor.set_state("busy");
     let message = &fixture.messages[0];
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         None,
         "a turn that cannot be steered keeps it waiting"
     );
     fixture.actor.set_state("steerable");
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         Some((fixture.session, Taken::Steered))
     );
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
@@ -2720,7 +2733,10 @@ fn a_sender_waits_briefly_for_a_steer_its_provider_takes_at_the_turns_next_step(
     fixture.actor.set_state("steer-late");
     let message = fixture.messages[0].clone();
     let started = Instant::now();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert!(
         started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
         "{:?}",
@@ -2750,7 +2766,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 0);
@@ -2766,7 +2785,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2790,7 +2812,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
             clients: BTreeSet::new(),
         },
     );
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, None);
     assert_eq!(
         told(&message, handed),
@@ -2804,7 +2829,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     fixture.actor.set_state("steerable");
     fixture.hold_followups(true);
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, &message, None)
+            .unwrap(),
         None
     );
     assert!(fixture.actor.steered_texts().is_empty());
@@ -2819,7 +2847,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
         crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
     );
     let message = fixture.messages[0].clone();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);

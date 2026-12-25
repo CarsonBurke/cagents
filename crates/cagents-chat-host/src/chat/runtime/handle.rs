@@ -1421,6 +1421,16 @@ impl Handle {
             }
         }
     }
+    /// Whether the conversation's agent takes the courier's messages into its
+    /// running turns at all, even if this one takes none at the moment: its
+    /// provider may still hold an earlier message, or the turn may wait on a
+    /// question. A helper that predates it reports no.
+    pub fn takes_courier_steers(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_steers(),
+            Owner::Remote(remote) => remote.state().takes_courier_steers,
+        }
+    }
     /// The provider-confirmed permission mode. A local actor reads it
     /// without publishing a snapshot.
     pub fn permission_mode(&self) -> Option<String> {
