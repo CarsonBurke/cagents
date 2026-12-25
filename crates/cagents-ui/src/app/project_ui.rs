@@ -1333,9 +1333,9 @@ impl Cagents {
             })
             .map(|card| card.id)
             .collect::<Vec<_>>();
-        let mut kept = false;
+        let mut kept = super::chat_ui::KeptWork::default();
         for card in cards {
-            kept |= self.keep_unsent_on_close(card);
+            kept = kept.max(self.keep_unsent_on_close(card));
             self.chat_discard(card);
             self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
@@ -1343,9 +1343,7 @@ impl Cagents {
             }
             Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
         }
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         let active_here = self.durable.channels.iter().any(|channel| {
             channel.project_id == id && self.durable.active_channel == Some(channel.id)
         }) || self
@@ -1392,7 +1390,7 @@ impl Cagents {
                     },
                     |worktree| worktree.path.clone(),
                 );
-                self.select_worktree(path, false)
+                self.unasked(|app| app.select_worktree(path, false))
             } else {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
@@ -2260,9 +2258,9 @@ impl Cagents {
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
-                        let mut kept = false;
+                        let mut kept = super::chat_ui::KeptWork::default();
                         for &id in &ids {
-                            kept |= self.keep_unsent_on_close(id);
+                            kept = kept.max(self.keep_unsent_on_close(id));
                             self.chat_discard(id);
                             self.teardown_removed_card(id);
                             if let Some(card) = self.card_state_mut(id) {
@@ -2327,7 +2325,9 @@ impl Cagents {
                         // window into the project.
                         let select =
                             match (self.durable.active_channel, self.active_workspace.clone()) {
-                                (Some(channel), _) => self.select_channel(channel),
+                                (Some(channel), _) => {
+                                    self.unasked(|app| app.select_channel(channel))
+                                }
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
                                     let scope = if active.starts_with(&target.path) {
@@ -2335,7 +2335,7 @@ impl Cagents {
                                     } else {
                                         active
                                     };
-                                    self.select_worktree(scope, false)
+                                    self.unasked(|app| app.select_worktree(scope, false))
                                 }
                             };
                         self.persist();
@@ -2353,9 +2353,7 @@ impl Cagents {
                             &done.branch,
                         );
                         self.status = Some(self.offer_worktree_restore(notice, deleted));
-                        if kept {
-                            self.report_kept_chat_work();
-                        }
+                        self.report_kept_chat_work(kept);
                         let refresh = self.repository_load_task(
                             target.repository,
                             Some(target.project),
@@ -3681,9 +3679,12 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeleteBranchToo(..)
         | Action::Dismiss
         | Action::EditorsLoaded(_)
+        // An owner's picture is public, and comes from GitHub to this
+        // computer whichever computer the project is on.
+        | Action::AvatarLoaded { .. }
         | Action::Finished(_) => true,
         // Commands arrive through the sidebar.
-        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
+        Action::Command { .. } => false,
     }
 }
 

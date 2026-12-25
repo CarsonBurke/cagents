@@ -825,6 +825,33 @@ fn transcript_readers_are_not_conversation_survivors() {
             format!("node\0/pkg/@anthropic-ai/claude-code/cli.js\0-r\0{id}\0"),
             Some(SurvivorLink::Conversation),
         ),
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            format!("claude\0--resume\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        // An npm update moves the package aside before deleting it.
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/.claude-code-G1K15LAC/bin/claude.exe (deleted)",
+            format!("claude\0--resume\0{id}\0"),
+            Some(SurvivorLink::Conversation),
+        ),
+        // Another chat's Claude, one that names none, and other programs.
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "claude\0--resume\x0012345678-1234-4234-8234-123456789def\0".to_owned(),
+            None,
+        ),
+        (
+            "/home/user/npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "claude\0".to_owned(),
+            None,
+        ),
+        (
+            "/home/user/npm/lib/node_modules/@example/claude-code/bin/claude.exe",
+            format!("claude\0--resume\0{id}\0"),
+            None,
+        ),
     ] {
         symlink(executable, process.join("exe")).unwrap();
         fs::write(process.join("cmdline"), &argv).unwrap();
@@ -2689,7 +2716,7 @@ fn unattached_conversations_are_recorded_exactly_bounded_and_retired() {
 }
 
 #[test]
-fn abandoning_preserves_checkpoint_and_never_replaces_prior_evidence() {
+fn abandoning_again_keeps_both_checkpoints() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
     let first = checkpoint(directory.path());
@@ -2699,10 +2726,17 @@ fn abandoning_preserves_checkpoint_and_never_replaces_prior_evidence() {
     assert!(store.load().unwrap().is_none());
     let second = checkpoint(directory.path());
     store.save(&second).unwrap();
-    assert!(store.archive().is_err());
+    let later = store.archive().unwrap();
+    assert_ne!(later, archive);
     assert_eq!(fs::read(&archive).unwrap(), evidence);
+    assert!(store.load().unwrap().is_none());
     assert_eq!(
-        store.load().unwrap().unwrap().terminals[0].source.id,
-        second.terminals[0].source.id
+        store
+            .abandoned_checkpoints()
+            .unwrap()
+            .map(|saved| saved.unwrap().terminals[0].source.id)
+            .collect::<Vec<_>>(),
+        [first.terminals[0].source.id, second.terminals[0].source.id],
+        "the next daemon reads conversation IDs from both"
     );
 }

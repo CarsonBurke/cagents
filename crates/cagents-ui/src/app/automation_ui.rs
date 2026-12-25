@@ -304,6 +304,11 @@ impl Cagents {
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.automation_ui.leave_commands();
         let open = self.open_utility_card(CardKind::Automations);
+        // A read in flight, such as a restored pane's first, would drop the
+        // selection. A save or an open editor still keeps it back.
+        if self.automation_ui.can_open_run() {
+            self.automation_ui.make_way();
+        }
         self.automation_ui.read_list_later();
         Task::batch([open, self.update_automation_ui(Action::Select(id))])
     }
@@ -339,7 +344,7 @@ impl Cagents {
         }
         let (path, _) = crate::document_link::file_position(link);
         if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
-            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+            return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
             "Only web links and files can be opened from here.".to_owned()
@@ -369,7 +374,11 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let sends = matches!(action, Action::Save);
         let task = self.apply_automation_ui(action, None, None);
+        if sends {
+            self.save_unsent_text();
+        }
         // Decisions name the sessions open here that they answered.
         if self.automation_ui.shows_decisions() {
             let titles = self
@@ -386,7 +395,7 @@ impl Cagents {
                 .collect();
             self.automation_ui.set_session_titles(titles);
         }
-        Task::batch([task, answering])
+        Task::batch([task, answering, self.save_unsent_text_soon()])
     }
 
     /// Applies a daemon's reply. One that shows a run on an account added
@@ -398,6 +407,7 @@ impl Cagents {
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
         let task = self.apply_automation_ui(action, receipt_source, open_from);
+        self.save_unsent_text();
         if self.automation_ui.take_unlisted_account() {
             Task::batch([task, self.reload_registry()])
         } else {
@@ -653,10 +663,11 @@ impl Cagents {
         agent: &crate::agent_execution::Agent,
         remains: &str,
     ) -> Option<Task<Message>> {
-        if self
+        let shown = self
             .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_some_and(|card| !card.existence.is_open())
-        {
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+            .map(|card| card.existence.is_open());
+        if shown == Some(false) {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!("This agent's pane was closed in this window.{remains}"),
@@ -672,11 +683,7 @@ impl Cagents {
             ));
             return None;
         };
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_none()
-            && self.refuse_workspace_write()
-        {
+        if shown.is_none() && self.refuse_workspace_write() {
             return None;
         }
         let selected = match &placement {

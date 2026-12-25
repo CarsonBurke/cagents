@@ -422,13 +422,18 @@ fn a_picture_opened_in_the_box_closes_with_it() {
     let target = shown(&app).target;
     attach(&mut app, target.card, vec![staged_picture()]);
     let runtime = chat_runtime_mut(&mut app, target.card);
-    runtime.show_image(images::Gallery::attachment(
+    let gallery = images::Gallery::attachment(
         None,
         staged_picture(),
         iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
-    ));
+    );
+    runtime.show_image(gallery, None);
     // Another is still being read when the box closes.
-    runtime.opening_attachment = Some((uuid::Uuid::from_u128(7), staged_picture()));
+    runtime.opening_attachment = Some(OpeningAttachment {
+        request: uuid::Uuid::from_u128(7),
+        attachment: staged_picture(),
+        opener: None,
+    });
 
     drop(app.close_quick_chat());
     drop(app.open_quick_chat());
@@ -674,6 +679,13 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
     let (mut app, ..) = in_a_chat_with(Provider::Codex);
     let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    drop(app.open_quick_chat());
+    let target = shown(&app).target;
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        "readOnly".into(),
+    ))));
+    assert!(shown(&app).draft_mode_chosen);
     let (card, _) = send(&mut app);
     let target = chat_runtime(&app, card).target;
     let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
@@ -686,6 +698,10 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
         },
     ))));
     comes_back(&mut app, card, "No account has usage left.");
+    assert!(
+        shown(&app).draft_mode_chosen,
+        "with the permissions picked for it"
+    );
 }
 
 #[test]

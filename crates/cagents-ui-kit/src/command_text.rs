@@ -10,6 +10,7 @@ use crate::design::{self, space};
 use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
+use std::borrow::Cow;
 
 /// The command a message ends with, and the sentence that leads up to it.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ pub fn trailing_command(text: &str) -> Option<Trailing<'_>> {
 /// it. One too long for the line scrolls, its cut end faded into `surface`,
 /// the colour it sits on; the copy control takes it whole.
 pub fn command_row<'a, M: Clone + 'static>(
-    command: &'a str,
+    command: impl Into<Cow<'a, str>> + 'a,
     copy: Element<'a, M>,
     surface: impl Fn(&cosmic::Theme) -> iced::Color + 'a,
 ) -> Element<'a, M> {
