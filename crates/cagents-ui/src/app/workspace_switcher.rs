@@ -469,16 +469,18 @@ impl Cagents {
             .collect()
     }
 
-    /// The branch a channel works on: that of the worktree its focused pane
-    /// runs in.
+    /// The branch a channel works on: its pinned checkout first, else the
+    /// worktree its focused pane runs in.
     fn channel_branch(&self, channel: crate::model::ChannelId) -> Option<&str> {
         let channel = self
             .durable
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)?;
-        let card = channel.focused.or_else(|| channel.cards.first().copied())?;
-        let directory = worktree_ui::card_directory(self.card_state(card)?)?;
+        let directory = channel.checkout.as_deref().or_else(|| {
+            let card = channel.focused.or_else(|| channel.cards.first().copied())?;
+            worktree_ui::card_directory(self.card_state(card)?)
+        })?;
         let worktrees = || {
             self.sidebar_model
                 .projects
@@ -962,6 +964,7 @@ impl Cagents {
             crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
+        self.advance_start_line();
         self.trim_warm_chats();
         self.lifecycle_sweep()
     }
@@ -988,7 +991,7 @@ impl Cagents {
         let rows = crate::ui_controls::listbox::held_listbox(
             rows,
             crate::ui_controls::listbox::option_id("workspace-switcher.list"),
-            "Workspaces",
+            "Channels and worktrees",
             Some(row_id(selected)),
         );
         // Rows passing an edge fade into the panel. The rail stays clear of
@@ -1257,7 +1260,9 @@ impl Cagents {
             .height(Length::Fill)
             .clip(true)
             .into(),
-            _ => iced::widget::Space::new().into(),
+            _ => self
+                .workspace_switcher_static_preview(card)
+                .unwrap_or_else(|| iced::widget::Space::new().into()),
         };
         widget::column::with_children(vec![
             self.workspace_switcher_pane_heading(card),
@@ -1267,6 +1272,68 @@ impl Cagents {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+
+    /// Centered summary shown in the switcher detail area for panes that have
+    /// no live transcript or terminal preview (editor, browser, PRs, Work, etc.).
+    fn workspace_switcher_static_preview(&self, card: CardId) -> Option<Element<'_, Message>> {
+        let state = self.card_state(card)?;
+        if matches!(state.kind, CardKind::Chat(_) | CardKind::Terminal(_)) {
+            return None;
+        }
+        let icon = self.card_icon(card);
+        let (title, edge, detail): (String, crate::ui_controls::FadeEdge, Option<String>) =
+            match &state.kind {
+                CardKind::Repository(view) => {
+                    let selected = match self.cards.get(&card) {
+                        Some(CardRuntime::Repository(runtime)) => runtime
+                            .selected_path()
+                            .map(|path| path.display().to_string()),
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        view.selected_file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                    });
+                    let worktree = crate::ui_controls::display_path(&view.worktree).into_owned();
+                    match selected {
+                        Some(path) => (path, crate::ui_controls::FadeEdge::Start, Some(worktree)),
+                        None => (
+                            "No file selected".to_owned(),
+                            crate::ui_controls::FadeEdge::End,
+                            Some(worktree),
+                        ),
+                    }
+                }
+                CardKind::Browser(session) => (
+                    session.site().to_owned(),
+                    crate::ui_controls::FadeEdge::End,
+                    None,
+                ),
+                _ => (
+                    self.card_labels(Some(&state.kind)).type_label.to_owned(),
+                    crate::ui_controls::FadeEdge::End,
+                    None,
+                ),
+            };
+        let mut column = widget::column::with_capacity(3)
+            .spacing(space::XS)
+            .align_x(Alignment::Center)
+            .push(crate::ui_controls::passive_icon(icon, 24))
+            .push(crate::ui_controls::FadeText::heading(title).edge(edge));
+        if let Some(detail) = detail {
+            column = column.push(
+                crate::ui_controls::FadeText::caption(detail)
+                    .edge(crate::ui_controls::FadeEdge::Start),
+            );
+        }
+        Some(
+            widget::container(column)
+                .padding(space::M)
+                .center(Length::Fill)
+                .into(),
+        )
     }
 
     /// What pane `card` is doing, when that is known: an agent's activity, or

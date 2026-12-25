@@ -22,6 +22,9 @@ pub(super) struct State {
     under_way: Vec<Dialog>,
     /// The messages edited here and not merged with yet.
     unsent: Vec<crate::model::UnsentMerge>,
+    /// Older merge edits that gave way to a later save, offered as earlier
+    /// edits when the merge dialog opens.
+    aside: Vec<crate::model::UnsentMerge>,
     /// Counts what was asked, so a late answer finds its question or none.
     ticket: u64,
 }
@@ -180,19 +183,27 @@ impl Dialog {
     /// still makes a commit of the same kind, and so does the choice to merge
     /// anyway, unless something else stands against it by now. Otherwise what
     /// was `kept` of the person's is put back into the message GitHub gives.
-    fn take(&mut self, question: Question, kept: &[crate::model::UnsentMerge]) {
+    fn take(
+        &mut self,
+        question: Question,
+        kept: &[crate::model::UnsentMerge],
+        aside: &[crate::model::UnsentMerge],
+    ) {
         let earlier = self.question.as_ref().map(|earlier| &earlier.standing);
         let method = question.standing.methods.first();
         let keeps = self.edited && earlier.is_none_or(|earlier| earlier.methods.first() == method);
         self.anyway &= earlier
             .is_some_and(|earlier| unseen(&question.standing.against, &earlier.against).is_empty());
         if !keeps && let Some(message) = &question.message {
-            let (shown, earlier) = (kept.iter())
+            let (shown, mut earlier) = (kept.iter())
                 .find(|kept| unsent::is_same(&kept.pull_request, &self.key))
                 .map_or_else(
                     || (message.clone(), Vec::new()),
                     |kept| unsent::put_back_into(kept, message),
                 );
+            earlier.extend(unsent::aside_earlier_for(
+                aside, &self.key, message, &shown, &earlier,
+            ));
             self.edited = shown != *message;
             self.back = self.edited;
             self.suggested.clone_from(message);
@@ -521,7 +532,9 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let key = dialog.key.clone();
                 state.keep_message();
+                self.carried.forget_unsent_aside_merge(&key);
                 Task::batch([self.save_unsent_text_soon(), focus])
             }
         }
@@ -579,7 +592,7 @@ impl Cagents {
         let (found, read) = (question.pull_request.clone(), question.read);
         dialog.doing = Doing::Waiting;
         dialog.unclear = false;
-        dialog.take(question, &state.unsent);
+        dialog.take(question, &state.unsent, &state.aside);
         let focus = if dialog.opens_on_merging() {
             dialog.offered = Some(Instant::now());
             dialog_ui::Question::MergePullRequest
@@ -657,6 +670,7 @@ impl Cagents {
                 (self.merge_pull_request.under_way)
                     .retain(|dialog| !unsent::is_same(&dialog.key, key));
                 self.merge_pull_request.forget_message(key);
+                self.carried.forget_unsent_aside_merge(key);
                 let shown = self.say_merged(&pull_request, read);
                 let asked = &mut self.merge_pull_request.dialog;
                 // Asked again meanwhile, it has nothing left to ask.
@@ -825,6 +839,7 @@ impl Cagents {
             return self.save_unsent_text_soon();
         };
         self.merge_pull_request.forget_message(&key);
+        self.carried.forget_unsent_aside_merge(&key);
         let saved = self.save_unsent_text_soon();
         let read_again: Vec<_> = self
             .cards

@@ -240,7 +240,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame(content),
@@ -7753,7 +7753,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
@@ -7764,7 +7764,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
@@ -9468,6 +9468,7 @@ fn history_subagent_sidecar_keeps_mid_turn_peer_queued_command() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
     let home = root.path().join("claude-home");
     let project: String = cwd
         .to_str()
@@ -11171,6 +11172,84 @@ fn a_background_command_runs_until_its_notification_settles_its_call() {
             Event::Item(Item { content: ItemContent::Delivery { kind: DeliveryKind::Notice, summary, body, .. }, .. })
                 if summary == heading && body == "cargo test"
         )), "the delivery keeps the original command once behind its outcome heading");
+    }
+}
+
+/// The frames of Claude Code 2.1.354 as it stops a command, whose summary is
+/// the command's description and no word of what it printed.
+#[test]
+fn a_stopped_command_is_not_given_its_description_as_output() {
+    let session = "b9c4e4ae-bdb0-4fb6-8b21-cbdb90f00004";
+    let mut lead = Lead::default();
+    for frame in [
+        json!({"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"toolu_one","name":"Bash","input":{"command":"echo start-one; sleep 601 & wait","description":"Serve one","run_in_background":true}}],"stop_reason":null},"parent_tool_use_id":null,"session_id":session,"uuid":"3d2b6fd0-fdbc-4bb3-ae29-9992999b76d9"}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","task_type":"local_bash","description":"Serve one","start_time":1_798_161_778_805_i64}],"uuid":"77c66b6b-237f-414e-b6ec-58da6f12deda","session_id":session}),
+        json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1","session_id":session}),
+        json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_one","type":"tool_result","content":"Command running in background with ID: bkrmx9jxn. Output is being written to: /tmp/tasks/bkrmx9jxn.output. You will be notified when it completes. To check interim output, use Read on that file path.","is_error":false}]},"parent_tool_use_id":null,"session_id":session,"uuid":"76b78fdb-d7ba-4492-bb7e-1b5d846204f2","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"bkrmx9jxn"}}),
+        json!({"type":"system","subtype":"task_updated","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","patch":{"status":"killed","end_time":1_798_161_783_843_i64},"uuid":"b15addf5-6d11-4dfc-9740-9b66e30e463d","session_id":session}),
+        json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":"Serve one","duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490","session_id":session}),
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"95ec0962-0c46-4ae1-8666-c647b25c3b9e","session_id":session}),
+    ] {
+        lead.receive(frame);
+    }
+    let row = lead
+        .snapshot
+        .items
+        .iter()
+        .find(|item| item.id == "toolu_one");
+    assert!(
+        matches!(
+            &row.unwrap().content,
+            ItemContent::Command { status: ToolStatus::Stopped, exit_code: None, output, .. }
+                if output.is_empty()
+        ),
+        "{row:?}"
+    );
+}
+
+/// The task has a row of its own while the call that started it isn't known,
+/// whether or not that row's text is still held.
+#[test]
+fn a_stopped_tasks_own_row_is_not_given_its_description_as_output() {
+    let started = json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1"});
+    let stopped = |summary: &str| json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":summary,"duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490"});
+    let told = "Background command \"Serve one\" was stopped";
+    for (summary, shown) in [("Serve one", ""), (told, told)] {
+        let mut adapter = Claude::default();
+        adapter.receive(started.clone()).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let row = shown_command(&step, "claude-task:bkrmx9jxn");
+        assert!(
+            matches!(&row, Some((None, ItemContent::Command { status: ToolStatus::Stopped, output, .. })) if output == shown),
+            "{row:?}"
+        );
+
+        let mut adapter = Claude::default();
+        adapter.tool_bodies.exhaust_spill();
+        let mut long = started.clone();
+        long["description"] = json!(format!(
+            "npm run dev\n# {}",
+            "x".repeat(tool_bodies::RESIDENT_BYTES)
+        ));
+        adapter.receive(long).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let detail = step.events.iter().find_map(|event| match event {
+            Event::ToolSettlement {
+                id,
+                status: ToolStatus::Stopped,
+                detail,
+                ..
+            } if id == "claude-task:bkrmx9jxn" => Some(detail),
+            _ => None,
+        });
+        assert!(
+            match detail {
+                Some(Some(chat::ToolSettlementDetail::Output(output))) => output == shown,
+                Some(None) => shown.is_empty(),
+                _ => false,
+            },
+            "{step:?}"
+        );
     }
 }
 
@@ -13163,7 +13242,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame.clone(),
@@ -15824,6 +15903,10 @@ fn deleted_working_directory_keeps_exact_history_readable_without_a_provider() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "tests/fixtures/chat-composer-claude.sh requires bash 5+, which macOS does not ship by default"
+)]
 fn composer_fixture_persists_the_provider_history_used_after_restart() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join(".cagents-fixture-root"), "").unwrap();
@@ -18184,6 +18267,76 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     assert_eq!(says(&lead), (ActivityState::Idle, None));
 }
 
+/// Stopping one command names that task alone, and whoever asked hears what
+/// Claude Code says of it. The conversation reports no failure of its own.
+#[test]
+fn stopping_one_command_leaves_the_rest_running() {
+    let mut lead = Lead::default();
+    for (call, task, name) in [("serve", "bserve", "Serve"), ("log", "blog", "Follow")] {
+        lead.receive(json!({"type":"assistant","uuid":call,"message":{"id":call,"role":"assistant","content":[
+            {"type":"tool_use","id":call,"name":"Bash","input":{"command":name,"description":name,"run_in_background":true}}]}}));
+        lead.receive(json!({"type":"system","subtype":"task_started","uuid":task,"session_id":"00000000-0000-4000-8000-000000000001","task_id":task,
+            "tool_use_id":call,"task_type":"local_bash","description":name}));
+    }
+    lead.receive(background_level(json!([
+        {"task_id":"bserve","task_type":"local_bash","description":"Serve"},
+        {"task_id":"blog","task_type":"local_bash","description":"Follow"}
+    ])));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    let listed = |lead: &Lead| {
+        let tasks = &lead.snapshot.left_running.listed;
+        tasks
+            .iter()
+            .map(|task| task.label.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&lead), ["Serve", "Follow"]);
+
+    for (answer, heard) in [
+        (
+            json!({"subtype":"error","error":"No task found"}),
+            Err("No task found".to_owned()),
+        ),
+        (json!({"subtype":"success"}), Ok(())),
+    ] {
+        let step = lead.adapter.stop_task("serve").unwrap();
+        assert_eq!(step.writes.len(), 1);
+        assert_eq!(step.writes[0]["type"], "control_request");
+        assert_eq!(
+            step.writes[0]["request"],
+            json!({"subtype":"stop_task","task_id":"bserve"})
+        );
+        let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let mut response = answer;
+        response["request_id"] = json!(id);
+        let step = lead
+            .adapter
+            .receive(json!({"type":"control_response","response":response}))
+            .unwrap();
+        lead.snapshot.apply(step.events);
+        let Some(PromptAcknowledgement::Settled { request, result }) = step.prompt_acknowledgement
+        else {
+            panic!("whoever asked hears how it went");
+        };
+        assert_eq!((request, result), (id, heard));
+        assert_eq!(lead.snapshot.error, None);
+        assert_eq!(listed(&lead), ["Serve", "Follow"], "only the level says so");
+    }
+
+    lead.receive(background_level(
+        json!([{"task_id":"blog","task_type":"local_bash","description":"Follow"}]),
+    ));
+    assert_eq!(listed(&lead), ["Follow"]);
+    assert_eq!(
+        lead.adapter.stop_task("serve").err().as_deref(),
+        Some(chat::TASK_NOT_RUNNING)
+    );
+}
+
 /// A subagent that ended its turn while its command runs leaves the
 /// conversation waiting for that command, its own work still open.
 #[test]
@@ -19512,10 +19665,27 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
         ]
     );
 
+    // A reply noted as making way for a Send now says that instead, and only
+    // that one.
+    let made_way = StopReceipt {
+        id: "theirs-later".into(),
+        anchors: Vec::new(),
+        made_way: true,
+    };
+    assert_eq!(
+        stops(&frames, vec![made_way]),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
+            shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
+        ]
+    );
+
     // Nothing says when a stop only cagents recorded was made.
     let receipt = StopReceipt {
         id: "saved:stopped".into(),
         anchors: vec!["answer".into()],
+        made_way: false,
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
@@ -19561,6 +19731,7 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
             vec![StopReceipt {
                 id: "fallback:stopped".into(),
                 anchors: vec!["call-carrier".into()],
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19643,6 +19814,7 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
                 } else {
                     vec!["refusal-carrier".into(), "call-carrier".into()]
                 },
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19789,6 +19961,7 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["missing-live-refusal".into(), "call-carrier".into()],
+                    made_way: false,
                 }],
             )
             .unwrap();
@@ -19940,6 +20113,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         vec![StopReceipt {
             id: "saved:stopped".into(),
             anchors: vec!["stopped".into(), "timer".into()],
+            made_way: false,
         }],
     )
     .unwrap();
@@ -20005,6 +20179,7 @@ fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["call".into()],
+                    made_way: false,
                 }],
                 "call",
             )
@@ -20560,18 +20735,30 @@ fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
 }
 
 #[test]
-fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
-    use crate::chat::runtime::history_test::HistoryHarness;
+fn an_accepted_stop_cancels_the_turn_claude_goes_idle_in_without_a_result() {
+    use crate::{
+        agent_execution::ProviderEvent, chat::runtime::history_test::HistoryHarness, model::RunId,
+        notifications::Kind,
+    };
 
-    for accepted in [false, true] {
+    // The person's Stop refused and accepted, and one of the daemon's own.
+    for (reader, accepted) in [(true, false), (true, true), (false, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
             ..Default::default()
         };
         let mut live = HistoryHarness::default();
+        let run = RunId::new();
         let sent = adapter
-            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
             .unwrap();
         let id = sent.writes[0]["uuid"].clone();
         live.apply_step(sent);
@@ -20583,7 +20770,12 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 .unwrap(),
         );
 
-        let stop = adapter.interrupt_by_reader().unwrap();
+        let stop = if reader {
+            adapter.interrupt_by_reader()
+        } else {
+            adapter.command(Command::Interrupt)
+        }
+        .unwrap();
         let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
         live.apply_step(stop);
         let response = if accepted {
@@ -20601,14 +20793,46 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 }))
                 .unwrap(),
         );
-        live.apply_step(
-            adapter
-                .expire_outcome(adapter.outcome_deadline().unwrap())
-                .unwrap(),
+        let ended = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        let outcome = if accepted {
+            Kind::Cancelled
+        } else {
+            Kind::Interrupted
+        };
+        assert!(ended.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished { outcome },
+        }));
+        // A run cannot end before what it did is settled.
+        let settled = Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        };
+        assert_eq!(ended.events.contains(&settled), accepted);
+        assert!(
+            !accepted
+                || !ended
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
         );
+        live.apply_step(ended);
 
-        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
-        assert_eq!(live.unknown_turn_stopped_by_reader, accepted);
+        let detail = if accepted {
+            chat::TURN_INTERRUPTED
+        } else {
+            chat::TURN_OUTCOME_UNKNOWN
+        };
+        assert_eq!(live.detail, detail);
+        assert!(!live.unknown_turn_stopped_by_reader);
+        let notices = live
+            .items
+            .iter()
+            .filter(|item| item.id.ends_with(":stopped"))
+            .count();
+        assert_eq!(notices, usize::from(accepted));
     }
 }
 
@@ -22192,15 +22416,59 @@ fn native_attribution_uses_the_exact_spawn_environment() {
         unset_environment: Default::default(),
     };
     let spec = ProcessSpec::from(&recipe);
-    let captured = spawn_attribution_recipe(&spec);
+    let captured = spawned_launch(&spec);
     assert!(
         captured.unset_environment.contains("CLAUDE_CONFIG_DIR"),
         "an absent config directory cannot be inherited from the daemon"
     );
     assert!(!captured.unset_environment.contains("HOME"));
     recipe.environment.clear();
-    let captured = spawn_attribution_recipe(&ProcessSpec::from(&recipe));
+    let captured = spawned_launch(&ProcessSpec::from(&recipe));
     assert!(captured.unset_environment.contains("HOME"));
+}
+
+/// A project that is off starts Claude Code with the person's own settings
+/// alone, so what they chose there confines the chat, not what the project
+/// says.
+#[test]
+fn a_chats_sandbox_is_the_one_its_process_starts_in() {
+    use crate::agent_execution::permission::Restriction;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let account = directory.path().join("account");
+    let project = directory.path().join("project");
+    std::fs::create_dir(&account).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    for (settings, enabled) in [
+        (account.join("settings.json"), true),
+        (project.join(".claude/settings.local.json"), false),
+    ] {
+        let chosen = json!({"sandbox": {"enabled": enabled}});
+        std::fs::write(settings, chosen.to_string()).unwrap();
+    }
+    let restrictions = |arguments: &[&str]| {
+        let launch = Launch {
+            provider: Provider::Claude,
+            session_id: None,
+            draft_model: None,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+                working_directory: project.clone(),
+                environment: [
+                    ("HOME", directory.path()),
+                    ("CLAUDE_CONFIG_DIR", account.as_path()),
+                ]
+                .map(|(name, path)| (name.into(), path.display().to_string()))
+                .into(),
+                unset_environment: Default::default(),
+            },
+        };
+        let (process, adapter) = create(&launch).unwrap();
+        adapter.delegation_restrictions(&process)
+    };
+    assert_eq!(restrictions(&[]), []);
+    let off = ["--setting-sources", "user", "--settings", "{}"];
+    assert_eq!(restrictions(&off), [Restriction::Sandbox]);
 }
 
 #[test]
@@ -22633,7 +22901,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
         awaiting_courier: true,
         compaction_failed: true,
         trying_again: Some("Can't reach Claude".into()),
-        history_error: Some("unreadable".into()),
+        history_missing: Some(history_notice("unreadable", String::new())),
         refused_calls: vec![ScopedId::new(None, "call")],
         addressed_agents: HashSet::from(["agent-call".into()]),
         command_task_calls: VecDeque::from([("task".into(), "call".into())]),
@@ -22656,7 +22924,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
     assert!(!adapter.busy_only_for_courier());
     assert!(!adapter.compaction_failed);
     assert!(adapter.trying_again.is_none());
-    assert!(adapter.history_error.is_none());
+    assert!(adapter.history_missing.is_none());
     assert!(adapter.refused_calls.is_empty());
     assert!(adapter.addressed_agents.is_empty());
     assert!(adapter.command_task_calls.is_empty());
@@ -24716,6 +24984,7 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         vec![StopReceipt {
             id: "saved-stop".into(),
             anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+            made_way: false,
         }],
     )
     .unwrap();

@@ -391,12 +391,14 @@ impl Journal {
                 .map_err(|error| error.to_string())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| error.to_string())?;
-            for (session, event, acknowledged) in rows {
+            for (session_key, event, acknowledged) in rows {
                 if !acknowledged {
-                    let session = session
+                    let session = session_key
                         .parse::<TerminalId>()
                         .map_err(|error| error.to_string())?;
-                    let event = Event::from_journal(&event).map_err(|error| error.to_string())?;
+                    let Some(event) = readable_event(&session_key, &event)? else {
+                        continue;
+                    };
                     if event.target == Target::Session(session) {
                         visit(session, event);
                     }
@@ -798,10 +800,16 @@ impl Journal {
                 // worktree back in a state it was in before. Keep
                 // notice identity/dismissal/delivery; refresh routing
                 // metadata and words without publishing the backlog again.
+                let refreshed = event_over_stored(
+                    &tx,
+                    "SELECT event FROM attention_notices WHERE session = ?1",
+                    &session,
+                    &event,
+                )?;
                 tx.execute(
                     "UPDATE attention_notices SET event = ?1 \
                      WHERE session = ?2 AND event <> ?1",
-                    params![&serialized, &session],
+                    params![&refreshed, &session],
                 )
                 .map_err(|error| error.to_string())?;
                 if let Some(source) = event.source_session()
@@ -989,41 +997,50 @@ impl Journal {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
         rows.sort_unstable_by_key(|row| Reverse(row.5));
-        rows.into_iter()
-            .map(|(id, event, delivered, acknowledged, window, _)| {
-                Ok(Notice {
-                    id: id.parse().map_err(|error: uuid::Error| error.to_string())?,
-                    event: Event::from_journal(&event).map_err(|error| error.to_string())?,
-                    delivered,
-                    acknowledged,
-                    window,
-                })
-            })
-            .collect()
+        let mut notices = Vec::with_capacity(rows.len());
+        for (id_str, event, delivered, acknowledged, window, _) in rows {
+            let id = id_str
+                .parse()
+                .map_err(|error: uuid::Error| error.to_string())?;
+            let Some(event) = readable_event(&id_str, &event)? else {
+                continue;
+            };
+            notices.push(Notice {
+                id,
+                event,
+                delivered,
+                acknowledged,
+                window,
+            });
+        }
+        Ok(notices)
     }
 
     pub(super) fn merged_worktree_targets(&mut self) -> Result<Vec<Target>, String> {
         let mut stmt = self
             .0
             .prepare(
-                "SELECT event FROM attention_notices \
+                "SELECT session, event FROM attention_notices \
                  WHERE session LIKE 'merged-worktree:%'",
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        rows.into_iter()
-            .filter_map(|serialized| match Event::from_journal(&serialized) {
-                Ok(event) if matches!(event.target, Target::MergedWorktree(_)) => {
-                    Some(Ok(event.target))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error.to_string())),
-            })
-            .collect()
+        let mut targets = Vec::with_capacity(rows.len());
+        for (session, serialized) in rows {
+            let Some(event) = readable_event(&session, &serialized)? else {
+                continue;
+            };
+            if matches!(event.target, Target::MergedWorktree(_)) {
+                targets.push(event.target);
+            }
+        }
+        Ok(targets)
     }
 
     pub fn automation_notice(&mut self, automation: Uuid) -> Result<Option<(Uuid, u64)>, String> {
@@ -1036,18 +1053,19 @@ impl Journal {
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        serialized
-            .map(|(notice, serialized)| {
-                let event = Event::from_journal(&serialized).map_err(|error| error.to_string())?;
-                match event.target {
-                    Target::Automation { id, sequence } if id == automation => {
-                        let notice = notice.parse::<Uuid>().map_err(|error| error.to_string())?;
-                        Ok((notice, sequence))
-                    }
-                    _ => Err("Notification journal contains the wrong automation identity".into()),
-                }
-            })
-            .transpose()
+        let Some((notice, serialized)) = serialized else {
+            return Ok(None);
+        };
+        let Some(event) = readable_event(&notice, &serialized)? else {
+            return Ok(None);
+        };
+        match event.target {
+            Target::Automation { id, sequence } if id == automation => {
+                let notice = notice.parse::<Uuid>().map_err(|error| error.to_string())?;
+                Ok(Some((notice, sequence)))
+            }
+            _ => Err("Notification journal contains the wrong automation identity".into()),
+        }
     }
 
     pub fn remember_notice_withdrawal(&mut self, target: &Target, id: Uuid) -> Result<(), String> {
@@ -1230,7 +1248,7 @@ impl Journal {
         let tx = self.0.transaction().map_err(|error| format_error(&error))?;
         let mut after = String::new();
         let select_sql = format!(
-            "SELECT session, id, event FROM attention_notices \
+            "SELECT session, id FROM attention_notices \
              WHERE session > ?1 AND {HAS_PREVIEW} \
              ORDER BY session ASC LIMIT ?2"
         );
@@ -1240,33 +1258,23 @@ impl Journal {
                     .prepare(&select_sql)
                     .map_err(|error| format_error(&error))?;
                 stmt.query_map(params![&after, QUERY_BATCH as i64], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map_err(|error| format_error(&error))?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| format_error(&error))?
             };
-            let Some((last, _, _)) = rows.last() else {
+            let Some((last, _)) = rows.last() else {
                 break;
             };
             after.clone_from(last);
-            for (target, id, serialized) in rows {
-                let mut event =
-                    Event::from_journal(&serialized).map_err(|error| format_error(&error))?;
-                if event.content.take().is_none() {
-                    continue;
-                }
-                let serialized =
-                    serde_json::to_string(&event).map_err(|error| format_error(&error))?;
+            for (target, id) in rows {
                 remember_notice_withdrawal(&tx, &target, &id)
                     .map_err(|error| format_error(&error))?;
                 tx.execute(
-                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
-                    params![serialized, target],
+                    "UPDATE attention_notices SET event = json_remove(event, '$.content') \
+                     WHERE session = ?1",
+                    [&target],
                 )
                 .map_err(|error| format_error(&error))?;
             }
@@ -1277,9 +1285,14 @@ impl Journal {
     /// Replaces what `notice` says with its event as it is now, and durably
     /// withdraws the toast that said otherwise. It stays as read as it was.
     pub fn restate(&mut self, notice: &Notice) -> Result<(), String> {
-        let event = serde_json::to_string(&notice.event).map_err(|error| error.to_string())?;
         let id = notice.id.to_string();
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let event = event_over_stored(
+            &tx,
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            &id,
+            &notice.event,
+        )?;
         tx.execute(
             "UPDATE attention_notices SET event = ?1 WHERE id = ?2",
             params![event, id],
@@ -1320,7 +1333,9 @@ impl Journal {
         let Some((id, event)) = row else {
             return Ok(None);
         };
-        let event = Event::from_journal(&event).map_err(|error| error.to_string())?;
+        let Some(event) = readable_event(&id, &event)? else {
+            return Ok(None);
+        };
         if event.evidence.kind != crate::notifications::Kind::Waiting || !matches_source(&event) {
             return Ok(None);
         }
@@ -1829,6 +1844,50 @@ impl Reopening {
             }
         }
     }
+}
+
+/// Reads a saved notification event, skipping valid JSON whose variant or
+/// shape only a newer release knows while still failing on malformed JSON.
+fn readable_event(id: &str, raw: &str) -> Result<Option<Event>, String> {
+    match Event::from_journal(raw) {
+        Ok(event) => Ok(crate::host::model::records::readable(
+            "notices",
+            id,
+            Ok::<_, &str>(event),
+        )),
+        Err(error) if error.is_data() => Ok(crate::host::model::records::readable(
+            "notices",
+            id,
+            Err::<Event, _>(error),
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `new` as the JSON to write over the stored `event` selected by `query` for
+/// `key`, keeping any fields a newer release added.
+fn event_over_stored(
+    db: &Connection,
+    query: &str,
+    key: &str,
+    new: &Event,
+) -> Result<String, String> {
+    let stored: Option<String> = db
+        .prepare_cached(query)
+        .and_then(|mut statement| statement.query_row([key], |row| row.get(0)).optional())
+        .map_err(|error| error.to_string())?;
+    let Some(stored) = stored else {
+        return serde_json::to_string(new).map_err(|error| error.to_string());
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&stored)
+        .map_err(|error| format!("The saved notification can't be read: {error}"))?;
+    if parsed.get("target").is_none() {
+        // Legacy pre-target shape carries no future fields to preserve.
+        let _ = Event::from_journal(&stored)
+            .map_err(|error| format!("The saved notification can't be read: {error}"))?;
+        return serde_json::to_string(new).map_err(|error| error.to_string());
+    }
+    crate::host::model::records::keep_unknown(&stored, new)
 }
 
 #[cfg(test)]

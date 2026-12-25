@@ -4,6 +4,24 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Brings `window`, the application's main one, forward without a Wayland
+/// activation token.
+pub(super) fn raise_window_direct<M: Send + 'static>(window: window::Id) -> Task<M> {
+    #[cfg(target_os = "macos")]
+    {
+        // `winit-appkit`'s `focus_window` is a no-op while the application is
+        // hidden (`Cmd+H`). Present through AppKit so unhiding, deminiaturizing,
+        // ordering front, and activating all happen together.
+        macos_window::present(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        iced::window::minimize(window, false)
+            .chain(iced::window::gain_focus(window))
+            .map(cosmic::Action::App)
+    }
+}
+
 /// Brings `window`, the application's main one, forward.
 pub(super) fn raise_window<M: Send + 'static>(
     window: window::Id,
@@ -18,9 +36,7 @@ pub(super) fn raise_window<M: Send + 'static>(
             token.unwrap_or_default(),
         )))
     } else {
-        iced::window::minimize(window, false)
-            .chain(iced::window::gain_focus(window))
-            .map(cosmic::Action::App)
+        raise_window_direct(window)
     }
 }
 
@@ -444,6 +460,10 @@ impl WindowGeometry {
     }
 
     fn keep_free_size(&mut self) {
+        self.keep_free_size_with(cfg!(target_os = "macos"));
+    }
+
+    fn keep_free_size_with(&mut self, keep_position_while_filled: bool) {
         if !self.is_filled() {
             if let Some(size) = self.size_there {
                 self.free_size = Some(size);
@@ -453,11 +473,17 @@ impl WindowGeometry {
             {
                 self.position = Some(position);
             }
-        } else if let (Some(position), Some(size)) = (self.position_there, self.size_there) {
+        } else if let Some(position) = self.position_there {
             self.position_filled = true;
-            if self
-                .position
-                .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
+            // On macOS, native full screen places the window at (0, 0) behind
+            // the menu bar. Saving that origin would reopen the next normal
+            // window under the menu bar instead of its pre-fullscreen spot (or
+            // AppKit's default placement).
+            if !keep_position_while_filled
+                && let Some(size) = self.size_there
+                && self
+                    .position
+                    .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
             {
                 self.position = Some(position);
             }
@@ -601,6 +627,7 @@ impl Cagents {
     pub(super) fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
+        self.resolve_waits();
         if !self.slots_full() {
             self.notices.resolve(NoticeKey::SlotLimit);
         }
@@ -693,6 +720,62 @@ impl Cagents {
             }
         }) {
             self.resolve_close_kept_if(card, condition);
+        }
+    }
+
+    fn wait_holds(&self, wait: &Wait) -> bool {
+        match wait {
+            Wait::Save(card) => self.cards.get(card).is_some_and(|runtime| {
+                runtime.is_saving()
+                    || matches!(runtime, CardRuntime::Repository(runtime) if runtime.refactor_running())
+            }),
+            Wait::Line(card) => matches!(
+                self.cards.get(card),
+                Some(CardRuntime::Repository(runtime)) if runtime.jump_waits()
+            ),
+            Wait::TerminalStart(card) => self.pending_terminal_spawn(*card),
+            Wait::PaneChange(card) => self.pane_move_lifecycle_pending(*card),
+            Wait::ProjectOpening(repository) => self.project_ui.is_reopening(repository),
+            Wait::ProjectClosing(repository) => self.project_ui.is_closing(repository),
+            Wait::DeviceOperation => self.device_operation_pending(),
+            Wait::Resume => self.resume_ui.loading,
+            Wait::FileChange => self.operation_recovery_pending(),
+        }
+    }
+
+    /// Says that something asked for has to wait for `wait`, until that is
+    /// over. One that is over already leaves the notice as any other.
+    pub(super) fn report_wait(&mut self, wait: Wait, notice: TransientNotice) {
+        self.status = Some(if self.wait_holds(&wait) {
+            notice.with_key(NoticeKey::Wait(wait))
+        } else {
+            notice
+        });
+    }
+
+    /// Withdraws refusals whose wait is over, after every update: each wait
+    /// ends in several places, and a failure ends it as well as a success.
+    fn resolve_waits(&mut self) {
+        let over = self
+            .notices
+            .entries
+            .iter()
+            .map(|entry| &entry.notice)
+            .chain(&self.status)
+            .filter_map(|notice| match &notice.key {
+                Some(NoticeKey::Wait(wait)) if !self.wait_holds(wait) => Some(wait.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for wait in over {
+            self.resolve_notice(NoticeKey::Wait(wait));
+        }
+        // Said in a dialog as well, where it stays when the notice is closed.
+        if !self.wait_holds(&Wait::DeviceOperation) {
+            self.device_ui.withdraw_wait();
+        }
+        if !self.wait_holds(&Wait::Resume) {
+            self.resume_ui.withdraw_wait();
         }
     }
 
@@ -1055,8 +1138,7 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(diagnostic.copy_text()).map(cosmic::Action::App)
+                chat_ui::copy_saying(diagnostic.copy_text(), "Copied diagnostic")
             }
             action @ (InspectorAction::RestartLanguageServer(_)
             | InspectorAction::ToggleLanguageServerDetails(_)
@@ -1072,13 +1154,32 @@ impl Cagents {
         })
     }
 
+    /// Whether the focused pane is writing the files of a rename or a fix.
+    pub(super) fn focused_repository_writes_files(&self) -> bool {
+        self.workspace.focused().is_some_and(|card| {
+            matches!(self.cards.get(&card),
+                Some(CardRuntime::Repository(runtime)) if runtime.refactor_running())
+        })
+    }
+
     /// Says that a command was turned away because the focused file is being
-    /// written, which takes long enough to notice only on a slow disk.
+    /// written, which takes long enough to notice only on a slow disk, or
+    /// where a rename or a fix changes many files.
     pub(super) fn report_command_awaits_save(&mut self) {
-        self.status = Some(TransientNotice::warning(
-            Raised::Asked,
-            "Wait for the file to finish saving, then try again.",
-        ));
+        let Some(card) = self.workspace.focused() else {
+            return;
+        };
+        self.report_wait(
+            Wait::Save(card),
+            TransientNotice::warning(
+                Raised::Asked,
+                if self.focused_repository_writes_files() {
+                    "Wait for the files to be changed, then try again."
+                } else {
+                    "Wait for the file to finish saving, then try again."
+                },
+            ),
+        );
     }
 
     /// Whether a completion that moves the window, such as a repository open,
@@ -1118,10 +1219,13 @@ impl Cagents {
 
     pub(super) fn exit_after_language_servers(&mut self) -> Task<Message> {
         if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
-            self.status = Some(TransientNotice::error(
-                Raised::Asked,
-                "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
-            ));
+            self.report_wait(
+                Wait::FileChange,
+                TransientNotice::error(
+                    Raised::Asked,
+                    "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
+                ),
+            );
             return Task::none();
         }
         self.commit_application_exit(None)
@@ -2042,12 +2146,14 @@ impl Cagents {
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
         self.dialogs.pull_request = Some(*dialog);
+        // The branch may have moved, here or on GitHub, since it was read.
+        let read = self.read_pull_request_branch();
         if covered {
-            return close_chrome;
+            return Task::batch([close_chrome, read]);
         }
-        close_chrome.chain(
-            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App),
-        )
+        let focus =
+            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
+        Task::batch([close_chrome.chain(focus), read])
     }
 }
 
@@ -2117,6 +2223,69 @@ mod exit_state_tests {
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
         assert_eq!(geom.content_width(1.0), geom.width);
+    }
+
+    #[test]
+    fn macos_fullscreen_preserves_free_position_and_avoids_menu_bar_origin() {
+        use cosmic::iced::{Point, Size};
+
+        let fullscreen = super::WindowFill {
+            maximized: false,
+            fullscreen: true,
+        };
+
+        // Never dragged before entering native full screen: position stays
+        // `None` instead of being overwritten with the (0, 0) menu-bar origin.
+        let mut geom = super::WindowGeometry {
+            size_there: Some(Size::new(1_728.0, 1_117.0)),
+            position_there: Some(Point::new(0.0, 0.0)),
+            fill: fullscreen,
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        geom.keep_free_size_with(true);
+        assert_eq!(geom.frame().position(), None);
+        assert!(geom.position_filled);
+
+        // Leaving full screen before a restored move arrives still keeps `None`.
+        geom.fill = super::WindowFill::default();
+        geom.keep_free_size_with(true);
+        assert_eq!(geom.frame().position(), None);
+
+        // A pre-fullscreen position outside the fullscreen monitor is preserved
+        // rather than replaced with (0, 0).
+        let saved = Point::new(2_000.0, 120.0);
+        let mut moved = super::WindowGeometry {
+            size_there: Some(Size::new(1_200.0, 800.0)),
+            position_there: Some(saved),
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        moved.keep_free_size_with(true);
+        assert_eq!(moved.frame().position(), Some(saved));
+
+        moved.size_there = Some(Size::new(1_728.0, 1_117.0));
+        moved.position_there = Some(Point::new(0.0, 0.0));
+        moved.position_filled = false;
+        moved.fill = fullscreen;
+        moved.keep_free_size_with(true);
+        assert_eq!(moved.frame().position(), Some(saved));
+        assert!(moved.position_filled);
+
+        // Non-macOS still tracks moving a filled window onto another monitor.
+        let mut x11 = super::WindowGeometry {
+            size_there: Some(Size::new(1_200.0, 800.0)),
+            position_there: Some(Point::new(300.0, 80.0)),
+            fill_answered: true,
+            ..super::WindowGeometry::default()
+        };
+        x11.keep_free_size_with(false);
+        x11.size_there = Some(Size::new(1_920.0, 1_080.0));
+        x11.position_there = Some(Point::new(1_920.0, 0.0));
+        x11.position_filled = false;
+        x11.fill = fullscreen;
+        x11.keep_free_size_with(false);
+        assert_eq!(x11.frame().position(), Some(Point::new(1_920.0, 0.0)));
     }
 }
 
@@ -2193,5 +2362,30 @@ mod window_move_tests {
             step
         });
         assert_eq!(settled(moves.boxed()).collect::<Vec<_>>().await, [9, 19]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_raise_tests {
+    use super::*;
+    use iced::{
+        futures::StreamExt,
+        runtime::{Action, window::Action as WindowAction},
+    };
+
+    #[test]
+    fn raise_window_presents_through_appkit_on_macos() {
+        let window = window::Id::RESERVED;
+        for task in [
+            raise_window::<Message>(window, None, None),
+            raise_window_direct::<Message>(window),
+        ] {
+            let mut stream = iced::runtime::task::into_stream(task).expect("non-empty task");
+            let first = iced::futures::executor::block_on(stream.next());
+            assert!(matches!(
+                first,
+                Some(Action::Window(WindowAction::RunWithHandle(id, _))) if id == window
+            ));
+        }
     }
 }

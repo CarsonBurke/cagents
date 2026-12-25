@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
+use std::path::Path;
 
 mod detached_children;
 
@@ -6282,6 +6283,120 @@ fn muse_modes_are_offered_in_the_order_of_claude_s_equivalents() {
     );
 }
 
+/// Muse has running everything unasked as a mode of the session, so it is set
+/// like the others, in the process that runs.
+#[test]
+fn every_mode_muse_offers_can_be_chosen_in_an_open_conversation() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    assert_eq!(mode_choices(&acp), ["auto", "bypassPermissions"]);
+
+    for (mode, own) in [("bypassPermissions", "allowAll"), ("auto", "onRequest")] {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let request = only_write(&step).clone();
+        assert_eq!(request["method"], "session/set_config_option");
+        assert_eq!(
+            (&request["params"]["configId"], &request["params"]["value"]),
+            (&json!("mode"), &json!(own))
+        );
+        let mut options = muse_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!(own);
+        let step = acp
+            .receive(reply(&request, json!({"configOptions": options})))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::PermissionMode(Some(mode.into()))),
+            "{:?}",
+            step.events
+        );
+        assert!(acp.stage == Stage::Ready);
+    }
+
+    // One this session doesn't list is still refused.
+    let error = acp
+        .command(Command::SetPermissionMode {
+            mode: "dontAsk".into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("does not offer the mode"), "{error}");
+}
+
+/// A choice Muse refuses, or answers without making, is told as an error, and
+/// the conversation goes on in the mode it had.
+#[test]
+fn a_mode_muse_does_not_take_is_told_and_leaves_the_one_in_force() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+
+    let unchanged = json!({"configOptions": muse_new()["configOptions"]});
+    for (refuses, told) in [
+        (
+            true,
+            "Muse did not change its mode to \"allowAll\": Not allowed here",
+        ),
+        (false, "Muse did not confirm permission mode \"allowAll\"."),
+    ] {
+        let step = acp
+            .command(Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            })
+            .unwrap();
+        // Asked for is not in force.
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PermissionMode(_))),
+            "{:?}",
+            step.events
+        );
+        let request = only_write(&step);
+        let answer = if refuses {
+            refusal(request, -32602, "Not allowed here")
+        } else {
+            reply(request, unchanged.clone())
+        };
+        let step = acp.receive(answer).unwrap();
+        let errors: Vec<_> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Error { message, fatal } => Some((message.as_str(), *fatal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [(told, false)]);
+        assert!(
+            !step.events.iter().any(|event| matches!(
+                event,
+                Event::PermissionMode(Some(mode)) if mode == "bypassPermissions"
+            )),
+            "{:?}",
+            step.events
+        );
+        assert_eq!(acp.config.current_mode(), Some("onRequest"));
+        assert!(acp.stage == Stage::Ready);
+        assert!(acp.accepts_turn().is_ok());
+    }
+}
+
 // Antigravity 1.5.17's subagents, in the frames it sent for one started
 // alone, two started together and one stopped mid-command.
 const CHILD: &str = "8b1b5963-48e3-438e-8d6f-318ff25b3c04";
@@ -8972,6 +9087,336 @@ fn stopping_while_a_subagent_asks_stops_it() {
     );
 }
 
+/// The same with a turn whose subagent works.
+fn bypassed(home: &Path, arguments: &[&str]) -> (Acp, String) {
+    let (mut acp, session) = bypassed_at_rest(home, arguments);
+    has_a_subagent_work(&mut acp, &session, "call_1");
+    (acp, session)
+}
+
+/// A ready Antigravity conversation that approves everything, in a project
+/// under `home`.
+fn bypassed_at_rest(home: &Path, arguments: &[&str]) -> (Acp, String) {
+    let switch = crate::agent::antigravity::BYPASS_SWITCH;
+    let mut launch = antigravity_launch(home, &[&[switch], arguments].concat());
+    launch.session_id = None;
+    let startup = antigravity::startup_following_choice(&launch, None, false, false).unwrap();
+    let (spec, mut acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
+    acp.bypass_restrictions = antigravity::bypass_restrictions(&launch, &spec.arguments);
+    assert!(acp.bypass);
+    acp.project_is_on();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join("notes.md"), "a\n").unwrap();
+    acp.cwd = project.to_str().unwrap().to_owned();
+    let session = ready(&mut acp);
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "config_option_update", "configOptions": mode_options("accept-edits")}),
+    ))
+    .unwrap();
+    (acp, session)
+}
+
+/// Returns the prompt that began the turn.
+fn has_a_subagent_work(acp: &mut Acp, session: &str, call: &str) -> Value {
+    let asked = prompt(acp, "Have a subagent build it.");
+    acp.receive(update(
+        session,
+        invoke(call, "Builder", "Fix it.", "in_progress"),
+    ))
+    .unwrap();
+    asked
+}
+
+fn mode_options(mode: &str) -> Value {
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!(mode);
+    options
+}
+
+/// The subagent's call that edits the file `path`, from the project's folder.
+fn child_edit(acp: &Acp, call: &str, path: &str) -> Value {
+    let path = Path::new(&acp.cwd).join(path);
+    json!({"sessionUpdate": "tool_call", "toolCallId": format!("{CHILD}:{call}"),
+        "kind": "edit", "title": "File notes.md", "status": "pending",
+        "locations": [{"path": path}],
+        "content": [{"type": "diff", "path": path, "oldText": "a\n", "newText": "b\n"}]})
+}
+
+/// The answer to the request `id`, or `None` where the reader is asked.
+fn answered_unasked(step: &Step, id: &str) -> Option<Value> {
+    let shown = step
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::Request(_)));
+    let answer = step.writes.iter().find(|write| write["id"] == id);
+    assert_ne!(shown, answer.is_some(), "{step:?}");
+    answer.map(|answer| answer["result"]["outcome"].clone())
+}
+
+/// Antigravity doesn't hold the bypass its conversation was started with for
+/// the subagents it starts. Their edits are approved one at a time, each under
+/// its own request.
+#[test]
+fn a_subagents_edits_are_approved_where_the_conversation_approves_everything() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    // A command it asks for is one that the switch doesn't cover.
+    let command = child_command(CHILD, "call_2", "make all", "pending");
+    let step = acp.receive(asks(&session, "41", command)).unwrap();
+    assert_eq!(answered_unasked(&step, "41"), None);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::write(project.join("notes.md"), "# Notes\na\nc\n").unwrap();
+    for (id, path) in [("42", "notes.md"), ("43", ".worktrees/one/src/new.rs")] {
+        let mut edit = child_edit(&acp, id, path);
+        if !project.join(path).exists() {
+            edit["content"][0]["oldText"] = json!(null);
+        }
+        edit["rawInput"] = json!({"TargetFile": project.join(path), "Instruction": "Fix it."});
+        let step = acp.receive(asks(&session, id, edit)).unwrap();
+        assert_eq!(
+            answered_unasked(&step, id),
+            Some(json!({"outcome": "selected", "optionId": "allow"}))
+        );
+        assert_eq!(step.writes.len(), 1);
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Waiting(_)))
+        );
+    }
+    // The command still waits for its own answer.
+    assert_eq!(acp.permissions.len(), 1);
+    let request = acp.permissions.keys().next().unwrap().clone();
+    let step = acp
+        .command(Command::Answer {
+            request_id: request,
+            action: "deny".into(),
+            answers: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "41");
+    assert_eq!(only_write(&step)["result"]["outcome"]["optionId"], "deny");
+}
+
+/// Asserts that `acp` shows its reader the subagent's edit `edit`.
+fn asks_about(acp: &mut Acp, session: &str, edit: Value, why: &str) {
+    let step = acp.receive(asks(session, "9", edit)).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None, "{why}");
+}
+
+/// The reader is asked wherever the conversation doesn't approve edits by
+/// itself.
+#[test]
+fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
+    type Change = fn(&mut Acp, &str);
+    let changes: [(&str, Change); 6] = [
+        ("it couldn't be asked to ask", |acp, _| {
+            let refused = acp.command(Command::SetPermissionMode {
+                mode: "no such mode".into(),
+            });
+            assert!(refused.is_err());
+        }),
+        ("started to ask", |acp, _| acp.bypass = false),
+        ("its project may be off", |acp, _| {
+            acp.subagents_may_edit = false;
+        }),
+        ("it plans", |acp, session| {
+            acp.receive(update(
+                session,
+                json!({"sessionUpdate": "config_option_update",
+                    "configOptions": mode_options("plan")}),
+            ))
+            .unwrap();
+        }),
+        ("it is about to ask", |acp, _| {
+            acp.command(Command::SetPermissionMode {
+                mode: "default".into(),
+            })
+            .unwrap();
+        }),
+        ("its launch isn't known", |acp, _| {
+            acp.antigravity_launch = None;
+        }),
+    ];
+    for (why, change) in changes {
+        let home = tempfile::tempdir().unwrap();
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        change(&mut acp, &session);
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, why);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let asked = has_a_subagent_work(&mut acp, &session, "call_1");
+    acp.receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "its turn ended");
+    // It goes on in the mode it was started in, which nobody chose to keep.
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    let launch = acp.antigravity_launch.take();
+    acp.restart_to = Some("default".into());
+    assert!(acp.take_restart().is_some_and(|restart| restart.is_err()));
+    acp.antigravity_launch = launch;
+    has_a_subagent_work(&mut acp, &session, "call_1");
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "it couldn't leave the bypass");
+    // The account's settings, as it started and as they are now.
+    for settings in [
+        r#"{"enableTerminalSandbox": true}"#,
+        r#"{"permissions": {"ask": ["write_file(*)"]}}"#,
+        r#"{"permissions": {"deny": ["command(rm)"]}}"#,
+        "{",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        save_antigravity_settings(home.path(), settings);
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        std::fs::remove_file(crate::agent::antigravity::settings_path(None, home.path())).unwrap();
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, settings);
+
+        let (mut acp, session) = bypassed(home.path(), &[]);
+        save_antigravity_settings(home.path(), settings);
+        let edit = child_edit(&acp, "e", "notes.md");
+        asks_about(&mut acp, &session, edit, settings);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &["--sandbox"]);
+    let edit = child_edit(&acp, "e", "notes.md");
+    asks_about(&mut acp, &session, edit, "a sandbox");
+}
+
+/// Only an edit of the project's own files, with all it changes in sight, is
+/// one that the conversation makes without asking.
+#[test]
+fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("elsewhere")).unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::os::unix::fs::symlink(home.path().join("elsewhere"), project.join("out")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("missing"), project.join("nowhere")).unwrap();
+    for path in [
+        "../elsewhere/notes.md",
+        "new/../../elsewhere/notes.md",
+        "out/notes.md",
+        "nowhere",
+        ".git/hooks/pre-commit",
+        "crate/.gemini/settings.json",
+        ".Claude/settings.json",
+        "/etc/hosts",
+    ] {
+        let mut edit = child_edit(&acp, path, path);
+        edit["content"][0]["oldText"] = json!(null);
+        asks_about(&mut acp, &session, edit, path);
+    }
+    std::fs::write(home.path().join("elsewhere/shared.md"), "a\n").unwrap();
+    std::fs::hard_link(
+        home.path().join("elsewhere/shared.md"),
+        project.join("shared.md"),
+    )
+    .unwrap();
+    let edit = child_edit(&acp, "shared", "shared.md");
+    asks_about(&mut acp, &session, edit, "a file with another name");
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 18] = [
+        ("a file with text that it calls empty", |edit| {
+            edit["content"][0]["oldText"] = json!("");
+        }),
+        ("other text than the file has", |edit| {
+            edit["content"][0]["oldText"] = json!("z\n");
+        }),
+        ("a command that can't be read", |edit| {
+            edit["rawInput"] = json!({"command": "make", "args": {"target": "all"}});
+        }),
+        ("a file replaced", |edit| {
+            edit["content"][0]["oldText"] = json!(null);
+        }),
+        ("a change too long to show", |edit| {
+            edit["content"][0]["newText"] = json!("b".repeat(1024 * 1024 + 1));
+        }),
+        ("line breaks", |edit| {
+            edit["content"][0]["newText"] = json!("b\r\n");
+        }),
+        ("a place without a path", |edit| {
+            edit["locations"][0] = json!({"line": 3});
+        }),
+        ("arguments that name another file", |edit| {
+            edit["rawInput"] = json!({"TargetFile": "other.md"});
+        }),
+        ("arguments that name one far off", |edit| {
+            edit["rawInput"] = json!({"Edits": [{"Target": "file:///etc/hosts"}]});
+        }),
+        ("reviewed", |edit| {
+            edit["_meta"] = json!({"antigravity": {"autoReview": {"approved": false}}});
+        }),
+        ("a command", |edit| {
+            edit["rawInput"] = json!({"CommandLine": "make all"});
+        }),
+        ("another kind", |edit| edit["kind"] = json!("delete")),
+        ("no kind", |edit| {
+            edit.as_object_mut().unwrap().remove("kind");
+        }),
+        ("no change", |edit| edit["content"] = json!([])),
+        ("a file emptied", |edit| {
+            edit["content"][0]["newText"] = json!("");
+        }),
+        ("something unreadable", |edit| {
+            let content = edit["content"].as_array_mut().unwrap();
+            content.push(json!({"type": "terminal", "terminalId": "1"}));
+        }),
+        ("another place", |edit| {
+            let locations = edit["locations"].as_array_mut().unwrap();
+            locations.push(json!({"path": "/etc/hosts"}));
+        }),
+        // Its agent decides what the conversation itself asks about.
+        ("the conversation's own", |edit| {
+            edit["toolCallId"] = json!("call_7");
+        }),
+    ];
+    for (why, change) in changes {
+        let mut edit = child_edit(&acp, why, "notes.md");
+        change(&mut edit);
+        asks_about(&mut acp, &session, edit, why);
+    }
+    // What was shown of the call before doesn't speak for the request.
+    let shown = child_edit(&acp, "sparse", "notes.md");
+    acp.receive(update(&session, shown.clone())).unwrap();
+    let mut sparse = shown;
+    sparse.as_object_mut().unwrap().remove("content");
+    asks_about(&mut acp, &session, sparse, "a request that shows no change");
+    // Nor is what it leaves out unsaid.
+    let edit = child_edit(&acp, "ran", "notes.md");
+    let mut told = edit.clone();
+    told["rawInput"] = json!({"CommandLine": "make all"});
+    acp.receive(update(&session, told)).unwrap();
+    asks_about(&mut acp, &session, edit, "a command told of before");
+    // Antigravity's own review left the edit to a person, as it said before
+    // or says beside the call.
+    let review = json!({"antigravity": {"autoReview": {"approved": false}}});
+    let edit = child_edit(&acp, "before", "notes.md");
+    let mut told = edit.clone();
+    told["_meta"] = review.clone();
+    acp.receive(update(&session, told)).unwrap();
+    asks_about(&mut acp, &session, edit, "a call reviewed before");
+    let mut reviewed = asks(&session, "9", child_edit(&acp, "review", "notes.md"));
+    reviewed["params"]["_meta"] = review;
+    let step = acp.receive(reviewed).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None);
+    // The person is still asked about this very call.
+    let again = asks(&session, "10", child_edit(&acp, "review", "notes.md"));
+    let step = acp.receive(again).unwrap();
+    assert_eq!(answered_unasked(&step, "10"), None);
+    // Allowed for longer is more than was asked.
+    let mut lasting = asks(&session, "9", child_edit(&acp, "lasting", "notes.md"));
+    lasting["params"]["options"][0]["kind"] = json!("allow_always");
+    let step = acp.receive(lasting).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None);
+}
+
 /// Beyond the children and calls it keeps, the oldest are forgotten, and
 /// a forgotten child heard from again stays with its subagent.
 #[test]
@@ -9323,6 +9768,47 @@ fn the_actor_handle_observes_the_records_pin_when_it_becomes_available() {
     let replacement = antigravity_records(data.path(), home.path());
     assert_ne!(replacement.scope(id), Some(original.clone()));
     assert_eq!(roster_home.scope(id), Some(original));
+}
+
+/// What is chosen in cagents is compared with it, by the millisecond.
+#[test]
+fn a_saved_mode_is_told_with_when_it_was_saved() {
+    use crate::chat::protocol::RecordedMode;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const SAVED: Duration = Duration::from_millis(1_767_312_000_000);
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let records = antigravity_records(data.path(), home.path());
+    let id = "4590b66d-d8d1-47f1-87ce-9c3dad11817f";
+    assert_eq!(records.recorded_mode(id), None);
+
+    records
+        .save_permission_mode(id, "acceptEdits", true)
+        .unwrap();
+    let scope = data
+        .path()
+        .join("antigravity-permission-modes")
+        .join(records.scope(id).unwrap());
+    let record = std::fs::read_dir(scope)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    // Rounded up, so that it doesn't pass for earlier than it was.
+    for (after, told) in [(0, 0), (1, 1), (1_000_000, 1), (1_000_001, 2)] {
+        let file = std::fs::File::options().write(true).open(&record).unwrap();
+        file.set_modified(UNIX_EPOCH + SAVED + Duration::from_nanos(after))
+            .unwrap();
+        let recorded = RecordedMode {
+            mode: Some("acceptEdits".into()),
+            at: Some(u64::try_from(SAVED.as_millis()).unwrap() + told),
+        };
+        assert_eq!(records.recorded_mode(id), Some(recorded), "{after}");
+    }
 }
 
 #[test]
@@ -10077,10 +10563,11 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     use crate::chat::protocol::{self, create_for_start, create_prepared};
 
     let home = tempfile::tempdir().unwrap();
-    let launch = antigravity_launch(home.path(), &[]);
+    let home = home.path().canonicalize().unwrap();
+    let launch = antigravity_launch(&home, &[]);
     let account = |permission: &str| {
         save_antigravity_settings(
-            home.path(),
+            &home,
             &json!({"toolPermission": permission, "permissions": {"deny": ["command(example)"]}})
                 .to_string(),
         );
@@ -10098,13 +10585,13 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     account("always-proceed");
     let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
     assert_eq!(made.arguments, spec.arguments);
-    assert!(!adapter.delegation_restrictions().is_empty());
+    assert!(!adapter.delegation_restrictions(&spec).is_empty());
     assert_eq!(
-        helper.delegation_restrictions(),
-        adapter.delegation_restrictions()
+        helper.delegation_restrictions(&made),
+        adapter.delegation_restrictions(&spec)
     );
     helper.place_private_files(&mut made.arguments).unwrap();
-    let settings = crate::agent::antigravity::settings_path(None, home.path());
+    let settings = crate::agent::antigravity::settings_path(None, &home);
     let placed = settings
         .parent()
         .unwrap()
@@ -10502,6 +10989,141 @@ fn a_choice_to_ask_again_is_kept_while_the_turn_still_runs() {
         ))
         .unwrap();
     assert_eq!(reopened(), (false, Some("plan".into())));
+}
+
+/// An Antigravity conversation as its launch opens it, and what is saved of its
+/// permission mode.
+struct SavedMode {
+    data: tempfile::TempDir,
+    home: tempfile::TempDir,
+    launch: Launch,
+    records: antigravity_records::Records,
+}
+
+impl SavedMode {
+    fn launched(arguments: &[&str]) -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        Self {
+            launch: antigravity_launch(home.path(), arguments),
+            records: antigravity_records(data.path(), home.path()),
+            data,
+            home,
+        }
+    }
+
+    /// The conversation was opened before, and left this saved.
+    fn left_in(&mut self, mode: &str, chosen: bool) {
+        let session = agy_new()["sessionId"].as_str().unwrap().to_owned();
+        self.records
+            .save_permission_mode(&session, mode, chosen)
+            .unwrap();
+        self.launch.session_id = Some(session);
+    }
+
+    fn saved(&self) -> Option<(String, bool)> {
+        self.records
+            .permission_choice(agy_new()["sessionId"].as_str().unwrap())
+    }
+
+    /// Whether the next process approves everything, and the mode it opens in
+    /// where not. One that takes over a live terminal follows nothing saved.
+    fn opens(&self, follows_choice: bool) -> (bool, Option<String>) {
+        let records = Some(&self.records);
+        let startup =
+            antigravity::startup_following_choice(&self.launch, records, false, follows_choice)
+                .unwrap();
+        (startup.bypass, startup.settings.mode)
+    }
+
+    /// That process, and the request for its mode that it has yet to answer.
+    fn asked_for_its_mode(&self, follows_choice: bool) -> (Acp, Value) {
+        let records = antigravity_records(self.data.path(), self.home.path());
+        let startup = antigravity::startup_following_choice(
+            &self.launch,
+            Some(&records),
+            false,
+            follows_choice,
+        )
+        .unwrap();
+        let (_, mut acp) =
+            prepare_startup(&antigravity::PROFILE, &self.launch, startup, Some(records)).unwrap();
+        let initialize = acp.initialize().unwrap();
+        let opening = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        let mut step = acp.receive(reply(only_write(&opening), agy_new())).unwrap();
+        // A reopened conversation also asks for its saved title.
+        step.writes
+            .retain(|write| write["method"] != "session/list");
+        let setting = only_write(&step).clone();
+        assert_eq!(setting["params"]["configId"], "mode");
+        (acp, setting)
+    }
+}
+
+/// A conversation reopens in the mode it went on in since it was launched where
+/// that allows less, and in what its launch named where it allows more.
+#[test]
+fn a_narrower_mode_the_agent_moved_to_is_there_when_its_chat_reopens() {
+    let mut chat = SavedMode::launched(&["--mode", "accept-edits"]);
+    let (mut acp, setting) = chat.asked_for_its_mode(true);
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("accept-edits");
+    let opened = acp
+        .receive(reply(&setting, json!({"configOptions": options})))
+        .unwrap();
+    assert!(opened.events.contains(&Event::Ready(true)));
+    let session = acp.session.clone().unwrap();
+    chat.launch.session_id = Some(session.clone());
+    let mut moves_to = |mode: &str| {
+        let moved = json!({"sessionUpdate": "current_mode_update", "currentModeId": mode});
+        acp.receive(update(&session, moved)).unwrap();
+    };
+    let named = |mode: &str| (false, Some(mode.to_owned()));
+    assert_eq!(chat.opens(true), named("accept-edits"));
+
+    moves_to("plan");
+    assert_eq!(chat.saved(), Some(("plan".into(), false)));
+    assert_eq!(chat.opens(true), named("plan"));
+    assert_eq!(chat.opens(false), named("accept-edits"), "the terminal's");
+    moves_to("auto");
+    assert_eq!(chat.saved(), Some(("auto".into(), false)));
+    assert_eq!(chat.opens(true), named("accept-edits"));
+
+    // The agent went on from asking, which the reader chose, by itself. That
+    // doesn't bring back a launch that approved everything.
+    chat.launch.recipe.arguments = vec![crate::agent::antigravity::BYPASS_SWITCH.into()];
+    chat.left_in("acceptEdits", false);
+    assert_eq!(chat.opens(true), named("accept-edits"));
+    chat.left_in(BYPASS, false);
+    assert_eq!(chat.opens(true), (true, None));
+}
+
+/// A conversation whose process ends while it is given its mode again goes on in
+/// that, and asks where the agent no longer takes it.
+#[test]
+fn a_chat_keeps_its_mode_while_it_reopens() {
+    for (launched, chosen) in [("accept-edits", false), ("default", true)] {
+        let mut chat = SavedMode::launched(&["--mode", launched]);
+        chat.left_in("acceptEdits", chosen);
+        let (mut acp, setting) = chat.asked_for_its_mode(true);
+        assert_eq!(setting["params"]["value"], "accept-edits");
+        assert_eq!(chat.saved(), Some(("acceptEdits".into(), chosen)));
+
+        acp.receive(refusal(&setting, -32602, "Not allowed here"))
+            .unwrap();
+        assert!(acp.stage == Stage::Failed);
+        assert_eq!(chat.saved(), Some(("default".into(), chosen)));
+        assert_eq!(chat.opens(true), (false, Some("default".into())));
+    }
+
+    // One that opens in another mode than the one saved has none to go on in.
+    let mut chat = SavedMode::launched(&["--mode", "accept-edits"]);
+    chat.left_in("auto", true);
+    let (_, setting) = chat.asked_for_its_mode(false);
+    assert_eq!(setting["params"]["value"], "accept-edits");
+    assert_eq!(chat.saved(), Some(("default".into(), false)));
 }
 
 /// An Antigravity chat that asks, and the directories it keeps records in.
@@ -10908,4 +11530,370 @@ fn an_approval_says_how_many_answers_it_leaves_out() {
     // The refusal is among those left out, so none of the listed is it.
     assert!(subject.refuses.is_none());
     assert_eq!(some.main_answer().unwrap().id, "option-0");
+}
+
+fn ready_provider(provider: crate::agent::Provider) -> Acp {
+    let mut launch = launch(&[], None);
+    launch.provider = provider;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), "/nonexistent-home".into());
+    let (profile, init, opened_reply) = match provider {
+        crate::agent::Provider::Antigravity => (&antigravity::PROFILE, agy_initialize(), agy_new()),
+        crate::agent::Provider::Muse => (&muse::PROFILE, muse_initialize(), muse_new()),
+        _ => unreachable!(),
+    };
+    let mut acp = prepare(profile, &launch).unwrap().1;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp.receive(reply(only_write(&initialize), init)).unwrap();
+    let mut step = acp
+        .receive(reply(only_write(&opened), opened_reply.clone()))
+        .unwrap();
+    while let Some(setting) = step.writes.first().cloned() {
+        let options = opened_reply["configOptions"].clone();
+        step = acp
+            .receive(reply(&setting, json!({"configOptions": options})))
+            .unwrap();
+    }
+    assert_eq!(acp.stage, Stage::Ready);
+    acp
+}
+
+fn provider_error_items(provider: crate::agent::Provider, step: &Step) -> Vec<String> {
+    items(step)
+        .into_iter()
+        .filter_map(|item| chat::failure::provider_error_text(provider, item).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn usage_limit_holds_queue_and_records_provider_error_for_antigravity_and_muse() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        let mut acp = ready_provider(provider);
+        let mut snapshot = crate::chat::Snapshot::default();
+        let first_step = acp.command(send("first turn", PromptMode::Send)).unwrap();
+        let request = only_write(&first_step).clone();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+        let q1 = acp.command(send("queued one", PromptMode::Queue)).unwrap();
+        let first_id = queue_listing(&q1).unwrap()[0].0.to_owned();
+        let q2 = acp.command(send("queued two", PromptMode::Queue)).unwrap();
+        let second_id = queue_listing(&q2).unwrap()[1].0.to_owned();
+
+        let limit = "You've hit your usage limit. Resets at 3:00 PM.";
+        let failed = acp.receive(refusal(&request, -32603, limit)).unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?}");
+        assert_eq!(statuses(&failed), [(false, "Ready")], "{provider:?}");
+        assert!(
+            !acp.queued_turn_pending(),
+            "{provider:?}: usage limit must hold the queue"
+        );
+        assert!(
+            failed
+                .writes
+                .iter()
+                .all(|frame| frame["method"] != "session/prompt"),
+            "{provider:?}: queued prompt must not fire in the same tick"
+        );
+        assert_eq!(queue_texts(&acp), ["queued one", "queued two"]);
+        assert_eq!(recovery_texts(&acp), ["queued one", "queued two"]);
+        assert_eq!(
+            provider_error_items(provider, &failed),
+            vec![limit.to_owned()],
+            "{provider:?}"
+        );
+        assert!(failed.events.iter().any(|event| matches!(
+            event,
+            Event::Error {
+                message,
+                fatal: false
+            } if message == limit
+        )));
+        let Event::Capabilities(caps) = acp.capabilities() else {
+            unreachable!();
+        };
+        assert!(caps.queue_holds && caps.queue_start && caps.queue_remove);
+        crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+        // Login recovery never releases a usage-limit hold.
+        acp.login_recovered();
+        assert!(!acp.queued_turn_pending(), "{provider:?}");
+
+        // Removing one queued prompt works while held.
+        let removed = acp
+            .command(Command::RemoveQueued { id: second_id })
+            .unwrap();
+        assert!(removed.writes.is_empty());
+        assert_eq!(queue_texts(&acp), ["queued one"]);
+
+        // Starting the remaining held prompt sends it once and keeps turn 1's
+        // failure item visible above turn 2's prompt.
+        let started = acp.command(Command::StartQueued { id: first_id }).unwrap();
+        let second_prompt = only_write(&started).clone();
+        assert_eq!(prompt_texts(&second_prompt), ["queued one"]);
+        assert_eq!(queue_listing(&started), Some(Vec::new()));
+        assert!(acp.queued.is_empty());
+        crate::chat::runtime::project_events_for_test(&mut snapshot, started.events);
+
+        let error_index = snapshot
+            .items
+            .iter()
+            .position(|item| chat::failure::provider_error_text(provider, item) == Some(limit))
+            .expect("prior-turn failure item remains in transcript");
+        let second_index = snapshot
+            .items
+            .iter()
+            .position(|item| {
+                item.role == Role::User
+                    && matches!(
+                        &item.content,
+                        ItemContent::Text { text, .. } if text == "queued one"
+                    )
+            })
+            .expect("queued prompt starts turn 2");
+        assert!(
+            error_index < second_index,
+            "{provider:?}: prior failure must stay above turn 2"
+        );
+    }
+}
+
+#[test]
+fn sign_in_failure_holds_queue_for_structured_code_and_auth_error_text() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        for (code, message) in [
+            (rpc::AUTH_REQUIRED, "Authentication required"),
+            (-32603, "Authentication failed: please sign in again"),
+        ] {
+            let mut acp = ready_provider(provider);
+            let request = prompt(&mut acp, "first");
+            acp.command(send("waiting", PromptMode::Queue)).unwrap();
+            let failed = acp.receive(refusal(&request, code, message)).unwrap();
+            assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?} {code}");
+            assert!(
+                !acp.queued_turn_pending(),
+                "{provider:?} {code}: sign-in failure must hold the queue"
+            );
+            assert_eq!(queue_texts(&acp), ["waiting"]);
+            let error = failed
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Error {
+                        message,
+                        fatal: false,
+                    } => Some(message.clone()),
+                    _ => None,
+                })
+                .expect("turn reports sign-in failure");
+            assert_eq!(
+                provider_error_items(provider, &failed),
+                vec![error],
+                "{provider:?} {code}: transcript records marked provider error"
+            );
+        }
+    }
+}
+
+#[test]
+fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held() {
+    // Antigravity rereads its sign-in: verified recovery releases the queue once
+    // and keeps turn 1's failure item above turn 2.
+    let mut agy = ready_provider(crate::agent::Provider::Antigravity);
+    let mut snapshot = crate::chat::Snapshot::default();
+    let first_step = agy.command(send("first", PromptMode::Send)).unwrap();
+    let first = only_write(&first_step).clone();
+    crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+    agy.command(send("after login", PromptMode::Queue)).unwrap();
+    let failed = agy
+        .receive(refusal(
+            &first,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert!(!agy.queued_turn_pending());
+    let recorded_errors = provider_error_items(crate::agent::Provider::Antigravity, &failed);
+    assert_eq!(recorded_errors.len(), 1);
+    crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+    agy.login_recovered();
+    assert!(agy.queued_turn_pending());
+    // A second notification is a no-op; nothing is staged or sent twice.
+    agy.login_recovered();
+    let next = stage_queued_turn(&mut agy);
+    let prompt_writes: Vec<_> = next
+        .writes
+        .iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompt_writes.len(), 1);
+    assert_eq!(prompt_texts(prompt_writes[0]), ["after login"]);
+    assert!(!agy.queued_turn_pending());
+    assert!(agy.queued.is_empty());
+    crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
+    let error_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            chat::failure::provider_error_text(crate::agent::Provider::Antigravity, item)
+                == Some(recorded_errors[0].as_str())
+        })
+        .expect("turn 1 sign-in failure remains recorded");
+    let second_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            item.role == Role::User
+                && matches!(
+                    &item.content,
+                    ItemContent::Text { text, .. } if text == "after login"
+                )
+        })
+        .expect("turn 2 prompt appears after recovery");
+    assert!(error_index < second_index);
+
+    // Muse does not reread its sign-in: login_recovered leaves the queue held,
+    // and the reader can still send it explicitly with SendQueuedNow.
+    let mut muse = ready_provider(crate::agent::Provider::Muse);
+    let first = prompt(&mut muse, "first");
+    muse.command(send("after manual send", PromptMode::Queue))
+        .unwrap();
+    let failed = muse
+        .receive(refusal(
+            &first,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    let failure = failed
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        muse.command(Command::ResumeAfterLogin {
+            failure,
+            expected: None,
+        })
+        .is_err()
+    );
+    muse.login_recovered();
+    assert!(!muse.queued_turn_pending());
+    assert_eq!(queue_texts(&muse), ["after manual send"]);
+    let sent = muse.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(prompt_texts(only_write(&sent)), ["after manual send"]);
+    assert!(muse.queued.is_empty());
+}
+
+#[test]
+fn login_recovered_never_overrides_a_person_stop_hold() {
+    // Directly after Stop.
+    let mut acp = ready_provider(crate::agent::Provider::Antigravity);
+    let request = prompt(&mut acp, "work");
+    acp.command(send("held by stop", PromptMode::Queue))
+        .unwrap();
+    acp.command(Command::Interrupt).unwrap();
+    let stopped = acp
+        .receive(reply(&request, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&stopped), Some(Kind::Cancelled));
+    assert!(
+        provider_error_items(crate::agent::Provider::Antigravity, &stopped).is_empty(),
+        "a user Stop must not emit a provider error item"
+    );
+    assert!(!acp.queued_turn_pending());
+    acp.login_recovered();
+    assert!(!acp.queued_turn_pending());
+    assert_eq!(queue_texts(&acp), ["held by stop"]);
+
+    // Even if a slash command runs while Stop holds the queue and fails on sign-in,
+    // login recovery must keep the Stop hold intact.
+    let compact = only_write(
+        &acp.command(Command::Slash {
+            command: "/compact".into(),
+        })
+        .unwrap(),
+    )
+    .clone();
+    let failed = acp
+        .receive(refusal(
+            &compact,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&failed), Some(Kind::Failed));
+    assert!(!acp.queued_turn_pending());
+    acp.login_recovered();
+    assert!(
+        !acp.queued_turn_pending(),
+        "sign-in failure on /compact must not clear an earlier Stop hold"
+    );
+    assert_eq!(queue_texts(&acp), ["held by stop"]);
+}
+
+#[test]
+fn ordinary_failure_advances_queue_and_keeps_prior_error_above_turn_two() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        let mut acp = ready_provider(provider);
+        let mut snapshot = crate::chat::Snapshot::default();
+        let first_step = acp.command(send("first", PromptMode::Send)).unwrap();
+        let request = only_write(&first_step).clone();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+        acp.command(send("second", PromptMode::Queue)).unwrap();
+
+        let reason = "Internal error: model overloaded";
+        let failed = acp.receive(refusal(&request, -32603, reason)).unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?}");
+        assert!(
+            acp.queued_turn_pending(),
+            "{provider:?}: ordinary failure still advances the queue"
+        );
+        assert_eq!(
+            provider_error_items(provider, &failed),
+            vec![reason.to_owned()],
+            "{provider:?}"
+        );
+        crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+        let next = stage_queued_turn(&mut acp);
+        let second_prompt = next
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt_texts(second_prompt), ["second"]);
+        crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
+
+        let error_index = snapshot
+            .items
+            .iter()
+            .position(|item| chat::failure::provider_error_text(provider, item) == Some(reason))
+            .expect("turn 1 error item stays in transcript");
+        let second_index = snapshot
+            .items
+            .iter()
+            .position(|item| {
+                item.role == Role::User
+                    && matches!(
+                        &item.content,
+                        ItemContent::Text { text, .. } if text == "second"
+                    )
+            })
+            .expect("turn 2 prompt follows turn 1 error");
+        assert!(error_index < second_index, "{provider:?}");
+    }
 }

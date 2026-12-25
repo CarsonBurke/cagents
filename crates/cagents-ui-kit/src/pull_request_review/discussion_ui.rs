@@ -70,6 +70,10 @@ pub enum Action {
     /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
     /// or none of it is.
     HandedOver(Option<String>),
+    /// Quotes this discussion in an agent's chat, unsent.
+    AskAboutThread(String),
+    /// Quotes the checks that didn't pass in an agent's chat, unsent.
+    AskAboutChecks,
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -644,6 +648,14 @@ impl DiscussionState {
 }
 
 impl State {
+    /// Has the review offer to ask an agent about a discussion or failed
+    /// checks, for a shell that carries out [`Effect::AskAbout`].
+    #[must_use]
+    pub fn with_agents(mut self) -> Self {
+        self.agents = true;
+        self
+    }
+
     pub(super) fn discussion_is_busy(&self) -> bool {
         self.discussion.busy
     }
@@ -1646,12 +1658,32 @@ impl State {
                     }
                 }
             }
+            // These write nothing on GitHub, so nothing there holds them.
+            Action::AskAboutThread(id) => {
+                if let Some(target) = &self.target
+                    && let Some(thread) = self.thread(&id)
+                {
+                    let quote = quotation::discussion(thread, target);
+                    self.effects.push(Effect::AskAbout(quote));
+                }
+            }
+            Action::AskAboutChecks => {
+                if let Some(target) = &self.target
+                    && let Some(standing) = self.failed_checks()
+                {
+                    let quote = quotation::failed_checks(standing, target);
+                    self.effects.push(Effect::AskAbout(quote));
+                }
+            }
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
             Action::Cancel if self.can_discard_draft() => {
-                self.effects
-                    .push(Effect::ReturnKeyboard(self.writing_opener()));
+                let in_review_popover = self.discussion.review_open;
+                if !in_review_popover {
+                    self.effects
+                        .push(Effect::ReturnKeyboard(self.writing_opener()));
+                }
                 if let Some(composer) = self.discussion.composer.take() {
                     self.mark_draft_cache_dirty();
                     if self.is_written(&composer) {
@@ -1669,6 +1701,9 @@ impl State {
                             ..Cancelled::new(what, composer, place)
                         });
                     }
+                }
+                if in_review_popover {
+                    return crate::ui_controls::return_focus(self.question_ids.summary.clone());
                 }
             }
             // An answer still to come is about the comment that is open.
@@ -2217,11 +2252,12 @@ impl State {
         let target = self.target.as_ref()?;
         let ask = (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
             .then_some(Action::AskAgent);
+        let selected = self.discussion.comment.selection_span().selection.is_some();
         let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
             .id(id)
             .placeholder("Write a comment, or what an agent should do")
             .height(COMMENT_BOX_HEIGHT);
-        let mut editor = sends(editor, ask.clone());
+        let mut editor = sends(editor, ask.clone(), selected);
         if self.can_write_comment() {
             editor = editor.on_action(Action::CommentBox);
         }
@@ -2418,11 +2454,26 @@ impl State {
             );
             if !request.body.trim().is_empty() {
                 rows.push(
-                    widget::container(
-                        design::body(request.body.as_str())
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    )
-                    .padding([space::S, space::M])
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(
+                                design::body(request.body.as_str())
+                                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                            )
+                            .padding(design::with_vertical_rail(Padding::from([
+                                space::S,
+                                space::M,
+                            ])))
+                            .width(Length::Fill),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                        design::sunken,
+                    ))
                     .width(Length::Fill)
                     .max_height(160)
                     .class(cosmic::theme::Container::custom(|theme| {
@@ -2501,12 +2552,13 @@ impl State {
             let another = self.summary_of_another();
             let submit = (enabled && !drafting && !empty_comment && !reading && another.is_none())
                 .then_some(Action::PrepareSubmit);
+            let selected = self.discussion.summary.selection_span().selection.is_some();
             let editor =
                 crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
                     .id(self.question_ids.summary.clone())
                     .placeholder("Write a review summary (optional)")
                     .height(96);
-            let mut editor = sends(editor, submit.clone());
+            let mut editor = sends(editor, submit.clone(), selected);
             if !self.holds(cache::Sent::Summary) {
                 editor = editor.on_action(Action::Summary);
             }
@@ -2554,10 +2606,15 @@ impl State {
             );
             if drafting {
                 if let Some(composer) = &self.discussion.composer {
+                    let selected = composer.content.selection_span().selection.is_some();
                     let mut editor =
                         crate::ui_controls::field::editor("Review comment", &composer.content)
                             .placeholder("Leave a review comment…")
-                            .height(100);
+                            .height(100)
+                            .key_binding(move |press| {
+                                crate::repository_widget::text_editor::deletion(&press, selected)
+                                    .or_else(|| text_editor::Binding::from_key_press(press))
+                            });
                     if !self.holds(cache::Sent::Composer) {
                         editor = editor.on_action(Action::Composer);
                     }
@@ -3477,21 +3534,32 @@ const SEND_KEYS: &str = if cfg!(target_os = "macos") {
 fn sends<'a>(
     editor: crate::ui_controls::field::TextEditor<'a, Action>,
     action: Option<Action>,
+    selected: bool,
 ) -> crate::ui_controls::field::TextEditor<'a, Action> {
-    use iced::keyboard::{Key, key::Named};
     editor.key_binding(move |press| {
-        if matches!(press.key, Key::Named(Named::Enter))
-            && press.modifiers.command()
-            && !press.modifiers.shift()
-            && !press.modifiers.alt()
-        {
-            return Some(match &action {
-                Some(action) => text_editor::Binding::Custom(action.clone()),
-                None => text_editor::Binding::Sequence(Vec::new()),
-            });
-        }
-        text_editor::Binding::from_key_press(press)
+        comment_key_binding_for(press, action.as_ref(), selected, cfg!(target_os = "macos"))
     })
+}
+
+fn comment_key_binding_for(
+    press: text_editor::KeyPress,
+    action: Option<&Action>,
+    selected: bool,
+    macos: bool,
+) -> Option<text_editor::Binding<Action>> {
+    use iced::keyboard::{Key, key::Named};
+    if matches!(press.key, Key::Named(Named::Enter))
+        && press.modifiers.command()
+        && !press.modifiers.shift()
+        && !press.modifiers.alt()
+    {
+        return Some(match action {
+            Some(action) => text_editor::Binding::Custom(action.clone()),
+            None => text_editor::Binding::Sequence(Vec::new()),
+        });
+    }
+    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+        .or_else(|| text_editor::Binding::from_key_press(press))
 }
 
 /// A popover's dismissive and committing actions, the commit at the trailing
@@ -4063,7 +4131,16 @@ impl State {
                             })),
                     ),
                 ])
+                .push_maybe(self.agents.then(|| {
+                    crate::interaction::tooltip(
+                        crate::ui_controls::button::quiet("Ask about this")
+                            .on_press(Action::AskAboutThread(thread.id.clone())),
+                        "Puts this discussion in a chat, where you send it",
+                    )
+                }))
                 .spacing(space::S)
+                // Every one stays in reach in a narrow pane.
+                .wrap()
                 .into(),
             );
             if thread.truncated {
@@ -4170,11 +4247,12 @@ impl State {
                     .map(|uri| Action::OpenLink(uri.to_string())),
                 );
             } else {
+                let selected = composer.content.selection_span().selection.is_some();
                 let editor = crate::ui_controls::field::editor("Review comment", &composer.content)
                     .id(self.question_ids.composer.clone())
                     .placeholder("Leave a review comment…")
                     .height(140);
-                let mut editor = sends(editor, commit.clone());
+                let mut editor = sends(editor, commit.clone(), selected);
                 if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
@@ -4304,6 +4382,129 @@ pub mod test_support {
     pub fn unconfirm(state: &mut State) {
         state.discussion.sent = Some(cache::Sent::Comment);
         state.discussion.unknown = Some("The connection was lost.".into());
+    }
+}
+
+#[cfg(test)]
+mod key_binding_tests {
+    use super::*;
+    use iced::keyboard::{Key, Modifiers, key::Named};
+
+    fn focused(named: Named, modifiers: Modifiers) -> text_editor::KeyPress {
+        text_editor::KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn comment_boxes_wire_platform_word_and_line_deletions() {
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                Some(&Action::AskAgent),
+                false,
+                true,
+            ),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                        text_editor::Binding::Backspace
+                    ]
+                )
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Backspace, Modifiers::LOGO),
+                Some(&Action::AskAgent),
+                false,
+                true,
+            ),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::Home),
+                        text_editor::Binding::Backspace
+                    ]
+                )
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Delete, Modifiers::ALT),
+                Some(&Action::AskAgent),
+                false,
+                true,
+            ),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::WordRight),
+                        text_editor::Binding::Delete
+                    ]
+                )
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Delete, Modifiers::LOGO),
+                Some(&Action::AskAgent),
+                false,
+                true,
+            ),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::End),
+                        text_editor::Binding::Delete
+                    ]
+                )
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                Some(&Action::AskAgent),
+                true,
+                true,
+            ),
+            Some(text_editor::Binding::Backspace)
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Backspace, Modifiers::CTRL),
+                Some(&Action::AskAgent),
+                false,
+                false,
+            ),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                        text_editor::Binding::Backspace
+                    ]
+                )
+        ));
+        assert!(matches!(
+            comment_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                Some(&Action::AskAgent),
+                false,
+                cfg!(target_os = "macos"),
+            ),
+            Some(text_editor::Binding::Custom(Action::AskAgent))
+        ));
     }
 }
 

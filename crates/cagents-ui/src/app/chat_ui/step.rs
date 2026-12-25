@@ -335,6 +335,7 @@ fn code_frame_with<'a>(
     let also = also.map(|(also, _)| also);
     let Some(caption) = caption else {
         return widget::container(body)
+            .padding(design::BORDER_WIDTH)
             .class(design::surface(
                 Some(design::sunken),
                 [design::RADIUS_S; 4],
@@ -343,37 +344,45 @@ fn code_frame_with<'a>(
             .width(Length::Fill)
             .into();
     };
-    let mut header = vec![
-        design::caption(caption)
-            .font(design::heading_font())
-            .class(cosmic::theme::Text::Custom(design::timeline_text))
-            .into(),
-    ];
-    if copy.is_some()
-        && let Some(said) = state.said()
-    {
-        header.push(
-            widget::container(said)
-                .width(Length::Fill)
-                .align_x(Alignment::End)
-                .into(),
-        );
-    }
-    let header_bar = widget::container(
-        widget::row::with_children(header)
-            .spacing(GAP_S)
-            .align_y(Alignment::Center),
-    )
-    .padding(
-        iced::Padding::from([0.0, GAP_M])
-            .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
-    )
-    .width(Length::Fill)
-    .height(28)
-    .align_y(Alignment::Center);
+    let said = if copy.is_some() { state.said() } else { None };
+    let caption_widget = crate::ui_controls::FadeText::caption(caption)
+        .edge(super::edit_card::PATH_FADE_EDGE)
+        .font(design::heading_font())
+        .class(cosmic::theme::Text::Custom(design::timeline_text));
+    let header_content: Element<'a, Message> = match said {
+        Some(said) => crate::ui_controls::trailing_apart(
+            caption_widget.width(Length::Fill),
+            said,
+            GAP_S,
+            48.0,
+        ),
+        None => caption_widget.width(Length::Fill).into(),
+    };
+    let header_bar = widget::container(header_content)
+        .padding(
+            iced::Padding::from([0.0, GAP_M])
+                .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
+        )
+        .width(Length::Fill)
+        .height(28)
+        .align_y(Alignment::Center);
     let framed = widget::container(
-        widget::column::with_children(vec![header_bar.into(), hairline_divider(), body])
-            .width(Length::Fill),
+        widget::column::with_children(vec![
+            header_bar.into(),
+            hairline_divider(),
+            // Keep body content and overflow fades inside the frame's 1px
+            // left/right/bottom hairline borders.
+            widget::container(body)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: design::BORDER_WIDTH,
+                    bottom: design::BORDER_WIDTH,
+                    left: design::BORDER_WIDTH,
+                })
+                .width(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill),
     )
     .class(design::surface(
         Some(design::sunken),
@@ -452,7 +461,15 @@ pub(super) enum DrawnOutput {
     Elsewhere,
 }
 
-pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCall {
+/// Longest single-line shell command shown verbatim in a step's row header
+/// without needing a duplicate `Command` box when expanded.
+const HEADER_COMMAND_LIMIT: usize = 48;
+
+pub(super) fn drawn_call(
+    content: &ItemContent,
+    cached: &CachedItem,
+    conversation_directory: &std::path::Path,
+) -> DrawnCall {
     let returned = |output: &str| {
         if output.is_empty() {
             DrawnOutput::Nothing
@@ -466,9 +483,9 @@ pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCal
     };
     match content {
         // A command not yet known, as while the model writes it, has nothing
-        // to show in its box. A built-in file read whose command is only the
-        // file path already named in the row headline needs no redundant
-        // Command box either.
+        // to show in its box. When the row header already names the exact
+        // target or short single-line command verbatim in the conversation's
+        // own folder, skip the redundant Command box so Output takes focus.
         ItemContent::Command {
             label,
             command,
@@ -478,17 +495,86 @@ pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCal
             ..
         } => {
             let trimmed = command.trim();
-            let repeats_read_path =
-                *action == chat::CommandAction::Read && !label.trim().is_empty() && {
-                    let target = turn::step_label(content);
-                    let target = target.trim();
-                    let dir = std::path::Path::new(working_directory);
-                    trimmed == target
-                        || turn::full_path(trimmed, dir)
-                            .is_some_and(|cmd_path| turn::full_path(target, dir) == Some(cmd_path))
+            let same_directory =
+                turn::command_directory(working_directory, conversation_directory).is_none();
+            let has_output = returned(output) == DrawnOutput::Text;
+            let resolved_dir: std::borrow::Cow<'_, std::path::Path> =
+                if working_directory.is_empty() {
+                    std::borrow::Cow::Borrowed(conversation_directory)
+                } else {
+                    let raw = std::path::Path::new(working_directory);
+                    if raw.is_absolute() {
+                        std::borrow::Cow::Borrowed(raw)
+                    } else {
+                        std::borrow::Cow::Owned(conversation_directory.join(raw))
+                    }
+                };
+            let repeats_header = !trimmed.is_empty()
+                && cached.coordination.is_none()
+                && !trimmed.contains('\n')
+                && match action {
+                    chat::CommandAction::Read => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        let unlabeled = label.trim().is_empty();
+                        let dir_visible = same_directory
+                            || !unlabeled
+                            || std::path::Path::new(trimmed).is_absolute();
+                        let fits_header =
+                            !unlabeled || trimmed.chars().count() <= HEADER_COMMAND_LIMIT;
+                        dir_visible
+                            && fits_header
+                            && (trimmed == target
+                                || turn::full_path(trimmed, &resolved_dir).is_some_and(
+                                    |cmd_path| {
+                                        turn::full_path(target, &resolved_dir) == Some(cmd_path)
+                                    },
+                                ))
+                    }
+                    chat::CommandAction::Search => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        // When a built-in search targets a subfolder and has
+                        // output, raw_detail surfaces that folder on the Output
+                        // header instead of repeating the pattern in a second box.
+                        let dir_visible = same_directory || has_output;
+                        dir_visible
+                            && trimmed.chars().count() <= HEADER_COMMAND_LIMIT
+                            && trimmed == target
+                    }
+                    chat::CommandAction::List => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        let unlabeled = label.trim().is_empty();
+                        let dir_visible = same_directory || has_output;
+                        let fits_header = (!unlabeled && !target.contains(['*', '?']))
+                            || trimmed.chars().count() <= HEADER_COMMAND_LIMIT;
+                        dir_visible
+                            && fits_header
+                            && (trimmed == target
+                                || turn::full_path(trimmed, &resolved_dir).is_some_and(
+                                    |cmd_path| {
+                                        turn::full_path(target, &resolved_dir) == Some(cmd_path)
+                                    },
+                                ))
+                    }
+                    chat::CommandAction::Run => {
+                        let reading = cached
+                            .reading
+                            .as_deref()
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| {
+                                std::borrow::Cow::Owned(chat::command_reading::read(trimmed))
+                            });
+                        same_directory
+                            && trimmed.chars().count() <= HEADER_COMMAND_LIMIT
+                            && matches!(reading.kind, chat::command_reading::Kind::Run)
+                            && reading.directory.is_none()
+                            && reading.shown.trim() == trimmed
+                    }
                 };
             DrawnCall {
-                input: !trimmed.is_empty() && !repeats_read_path,
+                input: !trimmed.is_empty() && !repeats_header,
                 output: returned(output),
             }
         }
@@ -1282,6 +1368,8 @@ impl Runtime {
             (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
             (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
             (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            // The reply just above it, whatever has started since.
+            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE,
             (_, false) => chat::STOPPED_NOTICE,
             (_, true) => "You stopped an earlier turn",
         })
@@ -1595,7 +1683,94 @@ impl Runtime {
         )
     }
 
-    /// The summary line's toggle, without the actions placed beside it.
+    /// Copy button shown on an expanded command card's header when its
+    /// `Command` box is omitted because the header already shows the command,
+    /// search pattern, or file path verbatim.
+    fn header_copy(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        open: bool,
+    ) -> disclosure::HeaderAction {
+        let ItemContent::Command {
+            command,
+            action: command_action,
+            ..
+        } = &item.content
+        else {
+            return disclosure::HeaderAction::None;
+        };
+        let trimmed = command.trim();
+        if !open
+            || trimmed.is_empty()
+            || drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            )
+            .input
+        {
+            return disclosure::HeaderAction::Reserved;
+        }
+        let ready = match command_action {
+            chat::CommandAction::Run => "Copy command",
+            chat::CommandAction::Search => "Copy pattern",
+            chat::CommandAction::Read => "Copy path",
+            chat::CommandAction::List if trimmed.contains(['*', '?']) => "Copy pattern",
+            chat::CommandAction::List => "Copy path",
+        };
+        let state = self.row_copy_state(item, Some(&CopyPart::Input));
+        let row = self.row_target(item);
+        // Step headers already carry a trailing status checkmark or red exit
+        // badge, so replace the copy icon with a single compact `"Copied"`
+        // button while confirming rather than putting a second checkmark next
+        // to the row's status. Keep the same owned -> tooltip -> button spine
+        // as `small_icon` so keyboard focus survives Ready -> Copied -> Ready.
+        let (control, said, slot_width) = match &state {
+            super::text_copy::CopyState::Copied => {
+                let copy = Action::Copy(self.target, row.clone(), CopyPart::Input);
+                let caption = widget::container(
+                    design::caption("Copied")
+                        .class(cosmic::theme::Text::Custom(design::timeline_text))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .class(design::transparent())
+                .align_y(Alignment::Center)
+                .height(Length::Fill);
+                let button = widget::button::custom(caption)
+                    .name("Copied")
+                    .class(crate::ui_controls::control_style(false, None))
+                    .height(design::COMPACT_CONTROL_SIZE)
+                    .padding([0, space::XS as u16])
+                    .on_press(action(copy));
+                (
+                    crate::ui_controls::owned(
+                        (row, CopyPart::Input),
+                        crate::interaction::tipless_tooltip(button),
+                    ),
+                    None,
+                    disclosure::header_copied_slot(),
+                )
+            }
+            _ => {
+                let copy = Action::Copy(self.target, row, CopyPart::Input);
+                (
+                    small_icon(state.icon(), state.label(ready), copy),
+                    state.said(),
+                    disclosure::HEADER_ACTION_SLOT,
+                )
+            }
+        };
+        disclosure::HeaderAction::Active {
+            control,
+            said,
+            slot_width,
+            pinned: state.is_telling(),
+        }
+    }
+
+    /// The summary line's toggle, with an overlaid copy button on expanded
+    /// command cards whose `Command` box is omitted.
     fn step_button(
         &self,
         item: &chat::Item,
@@ -1635,20 +1810,29 @@ impl Runtime {
                 .then_some(disclosure::Status::Working)
         });
         let mut said = label;
-        if let ItemContent::Command {
+        let outcome = if let ItemContent::Command {
             exit_code: Some(code),
             ..
         } = item.content
             && code != 0
         {
-            said.push_str(&format!(" · exit {code}"));
-        } else if status.is_none()
-            && let Some(word) = item.content.status().and_then(unsettled_word)
-        {
-            // Where the row marks how it stands, its words do not say it
-            // again; only a row left without a mark does.
-            said.push_str(&format!(" · {word}"));
-        }
+            Some(disclosure::Outcome {
+                text: format!("exit {code}"),
+                error: matches!(
+                    item.content.status(),
+                    Some(ToolStatus::Failed | ToolStatus::Denied)
+                ),
+            })
+        } else {
+            if status.is_none()
+                && let Some(word) = item.content.status().and_then(unsettled_word)
+            {
+                // Where the row marks how it stands, its words do not say it
+                // again; only a row left without a mark does.
+                said.push_str(&format!(" · {word}"));
+            }
+            None
+        };
         let label = if verb.is_empty() {
             said.clone()
         } else {
@@ -1668,14 +1852,16 @@ impl Runtime {
         } else {
             disclosure::Headline::Text(turn::headline(label))
         };
-        disclosure::row(
+        disclosure::row_with_outcome(
             headline,
             name,
             glyph,
             status,
+            outcome,
             elapsed,
             Some(open),
             Some(Action::Toggle(target, self.row_target(item))),
+            self.header_copy(item, cached, open),
         )
     }
 
@@ -1770,7 +1956,11 @@ impl Runtime {
         match &item.content {
             ItemContent::Command { .. } => true,
             ItemContent::Tool { .. } => {
-                let drawn = drawn_call(&item.content, cached);
+                let drawn = drawn_call(
+                    &item.content,
+                    cached,
+                    &self.session.launch.recipe.working_directory,
+                );
                 drawn.input
                     || matches!(drawn.output, DrawnOutput::Text | DrawnOutput::Nothing)
                     || entered_plan_mode(&item.content)
@@ -1789,7 +1979,11 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        let drawn = drawn_call(&item.content, cached);
+        let drawn = drawn_call(
+            &item.content,
+            cached,
+            &self.session.launch.recipe.working_directory,
+        );
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -1803,11 +1997,12 @@ impl Runtime {
                 Some(Self::OUTPUT_HEIGHT),
             )),
             ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
-                rows.push(prose::view(
+                rows.push(prose::view_on(
                     cached,
                     settings,
                     self.target,
                     self.find.as_deref(),
+                    design::raised,
                 ));
             }
             ItemContent::Command {
@@ -1858,11 +2053,21 @@ impl Runtime {
                 } else if !printed {
                     rows.push(design::caption(no_output(item.content.status())).into());
                 } else {
+                    let output_dir = (!drawn.input).then(|| {
+                        turn::command_directory(
+                            working_directory,
+                            &self.session.launch.recipe.working_directory,
+                        )
+                    });
+                    let caption = match output_dir.flatten() {
+                        Some(dir) => format!("Output · {dir}"),
+                        None => "Output".to_owned(),
+                    };
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
                         CopyPart::Output,
-                        "Output",
+                        &caption,
                         Some(Self::OUTPUT_HEIGHT),
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Output));
@@ -2404,8 +2609,9 @@ mod tests {
             runtime.cache.edit().insert(item.id.clone(), opened);
         }
 
+        let root = std::path::Path::new("/project");
         let builtin_cached = &runtime.cache[&builtin_read.id];
-        let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached);
+        let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached, root);
         assert!(!builtin_drawn.input);
         assert!(builtin_drawn.output == DrawnOutput::Text);
         let builtin_texts = collect(runtime.raw_detail(&builtin_read, builtin_cached, settings));
@@ -2426,7 +2632,7 @@ mod tests {
         );
 
         let shell_cached = &runtime.cache[&shell_read.id];
-        let shell_drawn = drawn_call(&shell_read.content, shell_cached);
+        let shell_drawn = drawn_call(&shell_read.content, shell_cached, root);
         assert!(shell_drawn.input);
         assert!(shell_drawn.output == DrawnOutput::Text);
         let shell_texts = collect(runtime.raw_detail(&shell_read, shell_cached, settings));
@@ -2441,6 +2647,862 @@ mod tests {
             shell_texts.iter().any(|text| text == "Output")
                 && shell_texts.iter().any(|text| text.contains("fn main()")),
             "shell Read command must keep its Output box: {shell_texts:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_command_omits_box_when_header_already_shows_it_verbatim() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let make = |id: &str,
+                    action: chat::CommandAction,
+                    label: &str,
+                    command: &str,
+                    working_directory: &str,
+                    status: ToolStatus,
+                    exit_code: Option<i32>| chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: label.into(),
+                command: command.into(),
+                working_directory: working_directory.into(),
+                action,
+                status,
+                exit_code,
+                duration_ms: Some(2_000),
+                output: "14 passed".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(3_000),
+        };
+        let short_run = make(
+            "short-run",
+            chat::CommandAction::Run,
+            "Run the auth tests",
+            "cargo test auth::",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let long_run = make(
+            "long-run",
+            chat::CommandAction::Run,
+            "",
+            "cargo test --workspace --all-targets -- --nocapture auth::refresh::race",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let multiline_run = make(
+            "multiline-run",
+            chat::CommandAction::Run,
+            "Check status",
+            "git status\ngit diff --stat",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let other_dir_run = make(
+            "other-dir",
+            chat::CommandAction::Run,
+            "",
+            "cargo test",
+            "/project/crates/ui",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let builtin_search = make(
+            "builtin-search",
+            chat::CommandAction::Search,
+            "retry_policy",
+            "retry_policy",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let subdir_search = make(
+            "subdir-search",
+            chat::CommandAction::Search,
+            "retry_policy",
+            "retry_policy",
+            "/project/src/auth",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let long_search = make(
+            "long-search",
+            chat::CommandAction::Search,
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let omp_read = make(
+            "omp-read",
+            chat::CommandAction::Read,
+            "",
+            "/project/src/auth.rs",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let inherited_dir_read = make(
+            "inherited-dir-read",
+            chat::CommandAction::Read,
+            "src/auth.rs",
+            "/project/src/auth.rs",
+            "",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let failed_run = make(
+            "failed-run",
+            chat::CommandAction::Run,
+            "Run cargo test auth::",
+            "cargo test auth::",
+            "/project",
+            ToolStatus::Failed,
+            Some(101),
+        );
+        let mut empty_failed_run = make(
+            "empty-failed-run",
+            chat::CommandAction::Run,
+            "",
+            "false",
+            "/project",
+            ToolStatus::Failed,
+            Some(1),
+        );
+        if let ItemContent::Command { output, .. } = &mut empty_failed_run.content {
+            output.clear();
+        }
+        let stopped_run = make(
+            "stopped-run",
+            chat::CommandAction::Run,
+            "",
+            "cargo test",
+            "/project",
+            ToolStatus::Stopped,
+            Some(130),
+        );
+        let items = [
+            short_run.clone(),
+            long_run.clone(),
+            multiline_run.clone(),
+            other_dir_run.clone(),
+            builtin_search.clone(),
+            subdir_search.clone(),
+            long_search.clone(),
+            omp_read.clone(),
+            inherited_dir_read.clone(),
+            failed_run.clone(),
+            empty_failed_run.clone(),
+            stopped_run.clone(),
+        ];
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
+        runtime.session.launch.recipe.working_directory = std::path::PathBuf::from("/project");
+        for item in &items {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
+        let root = std::path::Path::new("/project");
+        assert!(!drawn_call(&short_run.content, &runtime.cache["short-run"], root).input);
+        assert!(drawn_call(&long_run.content, &runtime.cache["long-run"], root).input);
+        assert!(
+            drawn_call(
+                &multiline_run.content,
+                &runtime.cache["multiline-run"],
+                root
+            )
+            .input
+        );
+        assert!(drawn_call(&other_dir_run.content, &runtime.cache["other-dir"], root).input);
+        assert!(
+            !drawn_call(
+                &builtin_search.content,
+                &runtime.cache["builtin-search"],
+                root
+            )
+            .input
+        );
+        assert!(
+            !drawn_call(
+                &subdir_search.content,
+                &runtime.cache["subdir-search"],
+                root
+            )
+            .input
+        );
+        assert!(drawn_call(&long_search.content, &runtime.cache["long-search"], root).input);
+        assert!(!drawn_call(&omp_read.content, &runtime.cache["omp-read"], root).input);
+        assert!(
+            !drawn_call(
+                &inherited_dir_read.content,
+                &runtime.cache["inherited-dir-read"],
+                root
+            )
+            .input
+        );
+
+        // Empty-output failed command pins exit 1 in the header and shows plain
+        // "No output." below without repeating the exit code.
+        let mut empty_detail: Element<'_, Message> =
+            widget::column::with_children(runtime.raw_detail(
+                &empty_failed_run,
+                &runtime.cache["empty-failed-run"],
+                settings,
+            ))
+            .into();
+        let empty_texts =
+            super::super::test_support::texts(&mut empty_detail, iced::Size::new(500.0, 200.0));
+        assert!(
+            empty_texts.iter().any(|text| text == "No output.")
+                && !empty_texts.iter().any(|text| text.contains("exit 1")),
+            "empty failed command must not repeat exit code below header: {empty_texts:?}"
+        );
+
+        // Stopped command with non-zero exit still pins exit 130 in its header.
+        let mut stopped_header =
+            runtime.step_header(&stopped_run, &runtime.cache["stopped-run"], false);
+        let stopped_texts =
+            super::super::test_support::texts(&mut stopped_header, iced::Size::new(220.0, 80.0));
+        assert!(
+            stopped_texts.iter().any(|text| text == "exit 130"),
+            "stopped row header must keep exit code pinned: {stopped_texts:?}"
+        );
+
+        // A built-in subfolder search omits the duplicate pattern box and puts
+        // its folder on the Output header instead.
+        let mut search_detail: Element<'_, Message> = widget::column::with_children(
+            runtime.raw_detail(&subdir_search, &runtime.cache["subdir-search"], settings),
+        )
+        .into();
+        let search_texts =
+            super::super::test_support::texts(&mut search_detail, iced::Size::new(500.0, 300.0));
+        assert!(
+            search_texts.iter().any(|text| text == "Output · src/auth"),
+            "subfolder search must carry its directory on the Output header: {search_texts:?}"
+        );
+
+        // Failed short command keeps exit code visible in its row header (even
+        // narrow) without repeating it on the Output header or in a duplicate
+        // Command box or echo description.
+        let mut header = runtime.step_header(&failed_run, &runtime.cache["failed-run"], false);
+        let header_texts =
+            super::super::test_support::texts(&mut header, iced::Size::new(220.0, 80.0));
+        assert!(
+            header_texts.iter().any(|text| text == "exit 101"),
+            "failed row header must keep exit code pinned in narrow widths: {header_texts:?}"
+        );
+        let mut detail: Element<'_, Message> = widget::column::with_children(runtime.raw_detail(
+            &failed_run,
+            &runtime.cache["failed-run"],
+            settings,
+        ))
+        .into();
+        let detail_texts =
+            super::super::test_support::texts(&mut detail, iced::Size::new(500.0, 300.0));
+        assert!(
+            detail_texts.iter().any(|text| text == "Output"),
+            "expanded failed command must keep a clean Output header: {detail_texts:?}"
+        );
+        assert!(
+            !detail_texts.iter().any(|text| text == "Command"
+                || text == "Run cargo test auth::"
+                || text == "Output · exit 101"),
+            "expanded failed short command must omit redundant Command box, description, and repeated exit code: {detail_texts:?}"
+        );
+    }
+
+    /// Every expanded command card with a non-empty command can still copy
+    /// what it ran (its command, search pattern, or file path): cards that
+    /// omit their redundant Command box offer the same hover/focus copy button
+    /// with `"Copied"` feedback on the expanded header, without overlapping
+    /// trailing status pills or collapsing the card when clicked.
+    #[test]
+    fn every_expanded_command_card_can_copy_what_it_ran() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(540.0, 500.0));
+        let make = |id: &str,
+                    action: chat::CommandAction,
+                    label: &str,
+                    command: &str,
+                    working_directory: &str,
+                    status: ToolStatus,
+                    exit_code: Option<i32>| chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: label.into(),
+                command: command.into(),
+                working_directory: working_directory.into(),
+                action,
+                status,
+                exit_code,
+                duration_ms: Some(1_000),
+                output: "output line".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(2_000),
+        };
+        let cases: Vec<(chat::Item, &'static str, bool)> = vec![
+            (
+                make(
+                    "short-run",
+                    chat::CommandAction::Run,
+                    "Run auth tests",
+                    "cargo test auth::",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy command",
+                true,
+            ),
+            (
+                make(
+                    "failed-short-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test auth::",
+                    "/project",
+                    ToolStatus::Failed,
+                    Some(101),
+                ),
+                "Copy command",
+                true,
+            ),
+            (
+                make(
+                    "long-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test --workspace --all-targets -- --nocapture auth::refresh::race",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "multiline-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "git status\ngit diff --stat",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "other-dir-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test",
+                    "/project/crates/ui",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "builtin-search",
+                    chat::CommandAction::Search,
+                    "backoff_delay",
+                    "backoff_delay",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "subdir-search",
+                    chat::CommandAction::Search,
+                    "retry_policy",
+                    "retry_policy",
+                    "/project/src/auth",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "long-search",
+                    chat::CommandAction::Search,
+                    "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+                    "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "builtin-read",
+                    chat::CommandAction::Read,
+                    "/project/src/app.rs",
+                    "/project/src/app.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy path",
+                true,
+            ),
+            (
+                make(
+                    "shell-read",
+                    chat::CommandAction::Read,
+                    "src/app.rs",
+                    "sed -n '1,40p' src/app.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "glob-list",
+                    chat::CommandAction::List,
+                    "**/*.rs",
+                    "**/*.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "dir-list",
+                    chat::CommandAction::List,
+                    "src/auth",
+                    "src/auth",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy path",
+                true,
+            ),
+        ];
+        let items: Vec<chat::Item> = cases.iter().map(|(item, _, _)| item.clone()).collect();
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
+        runtime.session.launch.recipe.working_directory = std::path::PathBuf::from("/project");
+        for item in &items {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
+
+        for (index, (_, expected_label, expects_header_copy)) in cases.iter().enumerate() {
+            let item = runtime.snapshot.items[index].clone();
+            let expected_command = match &item.content {
+                ItemContent::Command { command, .. } => command.as_str(),
+                _ => unreachable!(),
+            };
+            // Collapsed cards never put a copy button on the header.
+            runtime.expanded.edit().remove(&item.id);
+            let mut collapsed = runtime.step_header(&item, &runtime.cache[&item.id], false);
+            let (collapsed_tree, collapsed_node) =
+                super::super::test_support::laid_out(&mut collapsed, &renderer, viewport.size());
+            let collapsed_a11y = collapsed.as_widget().a11y_nodes(
+                Layout::new(&collapsed_node),
+                &collapsed_tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            assert!(
+                super::super::test_support::button_bounds(&collapsed_a11y, expected_label)
+                    .is_none(),
+                "{}: collapsed header must not expose {expected_label}",
+                item.id
+            );
+
+            // Expanded card must expose an input copy button whose click copies
+            // the exact command/pattern/path without collapsing the card.
+            runtime.expanded.edit().insert(item.id.clone());
+            let mut header = runtime.step_header(&item, &runtime.cache[&item.id], true);
+            let (header_tree, header_node) =
+                super::super::test_support::laid_out(&mut header, &renderer, viewport.size());
+            let header_a11y = header.as_widget().a11y_nodes(
+                Layout::new(&header_node),
+                &header_tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let header_copy_bounds =
+                super::super::test_support::button_bounds(&header_a11y, expected_label);
+            assert_eq!(
+                header_copy_bounds.is_some(),
+                *expects_header_copy,
+                "{}: header copy button presence mismatch (expected {expects_header_copy})",
+                item.id
+            );
+
+            let mut row = runtime.step_view(&item, &runtime.cache[&item.id], settings);
+            let (mut tree, node) =
+                super::super::test_support::laid_out(&mut row, &renderer, viewport.size());
+            let a11y = row.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let copy_bounds = super::super::test_support::button_bounds(&a11y, expected_label)
+                .unwrap_or_else(|| {
+                    panic!("{}: expanded card must expose '{expected_label}'", item.id)
+                });
+            let copy_cursor =
+                iced::mouse::Cursor::Available(super::super::test_support::centre(copy_bounds));
+            let mut messages = Vec::new();
+            super::super::test_support::click(
+                &mut row,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                copy_cursor,
+                &viewport,
+                &mut messages,
+            );
+            assert_eq!(
+                messages.len(),
+                1,
+                "{}: clicking '{expected_label}' must emit only Copy, not Toggle: {messages:?}",
+                item.id
+            );
+            let Message::ChatUi(Action::Copy(target, row_target, part)) = &messages[0] else {
+                panic!("{}: expected Action::Copy, got {:?}", item.id, messages[0]);
+            };
+            assert_eq!(*target, runtime.target);
+            assert_eq!(*part, CopyPart::Input);
+            assert_eq!(
+                runtime
+                    .inline_copy_text(row_target, part.clone())
+                    .as_deref(),
+                Some(expected_command),
+                "{}: CopyPart::Input must copy exact command/pattern/path",
+                item.id
+            );
+        }
+
+        // On a failed short command, the header copy button sits strictly to
+        // the left of the pinned `exit 101` pill, clicking outside the copy
+        // button still toggles the card, and Copied feedback updates the
+        // button label and shows `"Copied"` on the header.
+        let failed = runtime.snapshot.items[1].clone();
+        runtime.expanded.edit().insert(failed.id.clone());
+        let mut header = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        let (mut tree, node) =
+            super::super::test_support::laid_out(&mut header, &renderer, viewport.size());
+        let a11y = header.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let copy_bounds = super::super::test_support::button_bounds(&a11y, "Copy command")
+            .expect("failed short command exposes header Copy command");
+        let placed = super::super::test_support::operated(
+            &mut header,
+            &mut tree,
+            &node,
+            &renderer,
+            super::super::test_support::PlacedTexts::default(),
+        )
+        .0;
+        let exit_bounds = placed
+            .iter()
+            .find_map(|(text, bounds)| (text == "exit 101").then_some(*bounds))
+            .expect("failed short command keeps exit 101 pinned");
+        assert!(
+            (copy_bounds.x1 as f32) <= exit_bounds.x,
+            "header copy button ({copy_bounds:?}) must sit strictly left of exit 101 ({exit_bounds:?})"
+        );
+        // Clicking the headline (left of copy button) still collapses the row.
+        let mut toggle_messages = Vec::new();
+        super::super::test_support::click(
+            &mut header,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            iced::mouse::Cursor::Available(iced::Point::new(40.0, node.bounds().center_y())),
+            &viewport,
+            &mut toggle_messages,
+        );
+        assert!(
+            matches!(
+                toggle_messages.as_slice(),
+                [Message::ChatUi(Action::Toggle(..))]
+            ),
+            "clicking header outside copy button must still toggle: {toggle_messages:?}"
+        );
+
+        // Focus the Copy button on `header` (focusable index 1, after the row
+        // toggle at index 0), then transition Ready -> Copied -> Ready on the
+        // SAME widget tree and verify keyboard focus stays on the Copy control
+        // throughout, `"Copied"` sits cleanly between the headline and
+        // `exit 101`, and no duplicate `"Copied"` text appears.
+        struct FocusNth {
+            target: usize,
+            seen: usize,
+            assign: bool,
+            focused: Option<bool>,
+        }
+        impl Operation for FocusNth {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if self.seen == self.target {
+                    if self.assign {
+                        state.focus();
+                    }
+                    self.focused = Some(state.is_focused());
+                }
+                self.seen += 1;
+            }
+        }
+        let mut focus_copy = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: true,
+            focused: None,
+        };
+        header
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus_copy);
+        assert_eq!(focus_copy.focused, Some(true));
+
+        let _ = runtime.tell_copy(
+            super::text_copy::CopyKey::Row(runtime.row_target(&failed), CopyPart::Input),
+            None,
+        );
+        let mut copied_header = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        tree.diff(copied_header.as_widget_mut());
+        let copied_node = copied_header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let mut check_copied_focus = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: false,
+            focused: None,
+        };
+        copied_header.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&copied_node),
+            &renderer,
+            &mut check_copied_focus,
+        );
+        assert_eq!(
+            check_copied_focus.focused,
+            Some(true),
+            "Copy control must keep keyboard focus across Ready -> Copied"
+        );
+        let copied_a11y = copied_header.as_widget().a11y_nodes(
+            Layout::new(&copied_node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let copied_btn_bounds = super::super::test_support::button_bounds(&copied_a11y, "Copied")
+            .expect("header copy button must relabel to Copied after copying");
+        let copied_placed = super::super::test_support::operated(
+            &mut copied_header,
+            &mut tree,
+            &copied_node,
+            &renderer,
+            super::super::test_support::PlacedTexts::default(),
+        )
+        .0;
+        let copied_exit_bounds = copied_placed
+            .iter()
+            .find_map(|(text, bounds)| (text == "exit 101").then_some(*bounds))
+            .expect("failed short command keeps exit 101 pinned while Copied");
+        assert!(
+            (copied_btn_bounds.x1 as f32) <= copied_exit_bounds.x,
+            "Copied button ({copied_btn_bounds:?}) must sit strictly left of exit 101 ({copied_exit_bounds:?})"
+        );
+        assert_eq!(
+            copied_placed
+                .iter()
+                .filter(|(text, _)| text == "Copied")
+                .count(),
+            1,
+            "expanded header must show a single compact Copied label: {copied_placed:?}"
+        );
+        // Clearing Copied returns to Ready on the same tree while keeping focus.
+        runtime.copy_feedback = None;
+        let mut ready_again = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        tree.diff(ready_again.as_widget_mut());
+        let ready_node = ready_again.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let mut check_ready_focus = FocusNth {
+            target: 1,
+            seen: 0,
+            assign: false,
+            focused: None,
+        };
+        ready_again.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&ready_node),
+            &renderer,
+            &mut check_ready_focus,
+        );
+        assert_eq!(
+            check_ready_focus.focused,
+            Some(true),
+            "Copy control must keep keyboard focus across Copied -> Ready"
+        );
+
+        // On an expanded built-in Read card, hovering the headline opens its
+        // full-path tooltip, sliding onto Copy path fades out the path tooltip
+        // over HOVER_DURATION and opens Copy path after dwell, and clicking
+        // Copy path does not resurrect the path tooltip.
+        use std::time::{Duration, Instant};
+        let read_item = runtime.snapshot.items[8].clone();
+        runtime.expanded.edit().insert(read_item.id.clone());
+        let mut read_header = runtime.step_header(&read_item, &runtime.cache[&read_item.id], true);
+        let (mut read_tree, read_node) =
+            super::super::test_support::laid_out(&mut read_header, &renderer, viewport.size());
+        let read_a11y = read_header.as_widget().a11y_nodes(
+            Layout::new(&read_node),
+            &read_tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let read_copy_bounds = super::super::test_support::button_bounds(&read_a11y, "Copy path")
+            .expect("expanded built-in Read exposes Copy path");
+        let text_cursor =
+            iced::mouse::Cursor::Available(iced::Point::new(48.0, read_node.bounds().center_y()));
+        let copy_cursor =
+            iced::mouse::Cursor::Available(super::super::test_support::centre(read_copy_bounds));
+        let t0 = Instant::now();
+        let redraw = |header: &mut Element<'static, Message>,
+                      tree: &mut Tree,
+                      cursor: iced::mouse::Cursor,
+                      at: Instant| {
+            let mut msgs = Vec::new();
+            header.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(at)),
+                Layout::new(&read_node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut msgs),
+                &viewport,
+            );
+        };
+        let has_overlay = |header: &mut Element<'static, Message>, tree: &mut Tree| {
+            header
+                .as_widget_mut()
+                .overlay(
+                    tree,
+                    Layout::new(&read_node),
+                    &renderer,
+                    &viewport,
+                    iced::Vector::ZERO,
+                )
+                .is_some()
+        };
+        // Hover over "Read src/app.rs" -> full-path tooltip opens.
+        redraw(&mut read_header, &mut read_tree, text_cursor, t0);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            text_cursor,
+            t0 + Duration::from_millis(600),
+        );
+        assert!(
+            has_overlay(&mut read_header, &mut read_tree),
+            "hovering expanded Read headline must open its full-path tooltip"
+        );
+        // Slide onto Copy path -> path tooltip fades out over HOVER_DURATION
+        // (120ms), closing completely before Copy path's 300ms dwell completes.
+        let t1 = t0 + Duration::from_millis(700);
+        redraw(&mut read_header, &mut read_tree, copy_cursor, t1);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(150),
+        );
+        assert!(
+            !has_overlay(&mut read_header, &mut read_tree),
+            "sliding onto Copy path must close the full-path tooltip before Copy dwell completes"
+        );
+        // Dwell over Copy path -> Copy path tooltip opens.
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(400),
+        );
+        assert!(
+            has_overlay(&mut read_header, &mut read_tree),
+            "dwelling on Copy path must open Copy path tooltip"
+        );
+        // Click Copy path -> neither tooltip remains open or resurrects.
+        let mut click_msgs = Vec::new();
+        super::super::test_support::click(
+            &mut read_header,
+            &mut read_tree,
+            Layout::new(&read_node),
+            &renderer,
+            copy_cursor,
+            &viewport,
+            &mut click_msgs,
+        );
+        assert_eq!(click_msgs.len(), 1);
+        redraw(
+            &mut read_header,
+            &mut read_tree,
+            copy_cursor,
+            t1 + Duration::from_millis(800),
+        );
+        assert!(
+            !has_overlay(&mut read_header, &mut read_tree),
+            "clicking Copy path must not leave or resurrect the Read path tooltip"
         );
     }
 }

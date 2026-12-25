@@ -1,6 +1,7 @@
 //! What becomes of a run a usage limit stopped.
-use super::super::tests::{
-    agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state,
+use super::super::{
+    UpdateSuspension,
+    tests::{agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state},
 };
 use super::*;
 use crate::agent_execution::{Accepted, Destination, Submit};
@@ -135,7 +136,7 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let chat = chat(&registry, run);
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(!registry.carry_on_held_run(run, chat, "Again").unwrap());
-    assert!(!registry.give_up_held_run(run, None, 7).unwrap());
+    assert!(!registry.give_up_held_run(run, None, None, 7).unwrap());
     assert_eq!(
         registry.held_run_prompt(run).unwrap().as_deref(),
         Some("Go on")
@@ -418,7 +419,7 @@ fn a_message_refused_before_it_was_read_still_arrives() {
     report(&mut registry, run, State::Failed, refused(), 7);
     assert!(registry.agent_run_is_held(run).unwrap());
     assert_eq!(message_state(&registry, &message), Mail::Delivered);
-    assert!(registry.give_up_held_run(run, None, 8).unwrap());
+    assert!(registry.give_up_held_run(run, None, None, 8).unwrap());
     let ended = registry.agent_run(run).unwrap();
     assert_eq!((ended.state, ended.result), (State::Failed, refused()));
     assert_eq!(message_state(&registry, &message), Mail::Pending);
@@ -457,13 +458,21 @@ fn a_message_refused_as_its_run_is_stopped_still_arrives() {
 fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
     let (mut registry, _directory, spawn) = fixture();
     let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
-    assert!(registry.give_up_held_run(head.run.id, None, 6).unwrap());
+    assert!(
+        registry
+            .give_up_held_run(head.run.id, None, None, 6)
+            .unwrap()
+    );
     let ended = registry.agent_run(head.run.id).unwrap();
     assert_eq!(ended.state, State::Failed);
     assert_eq!(ended.result, limited());
     assert!(!registry.agent_has_unverified_run(ended.agent).unwrap());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
-    assert!(!registry.give_up_held_run(head.run.id, None, 7).unwrap());
+    assert!(
+        !registry
+            .give_up_held_run(head.run.id, None, None, 7)
+            .unwrap()
+    );
 }
 
 /// One whose channel the person deleted meanwhile says that, not that its
@@ -476,7 +485,11 @@ fn a_waiting_run_whose_channel_is_deleted_says_so() {
     registry
         .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
         .unwrap();
-    assert!(registry.give_up_held_run(head.run.id, None, 6).unwrap());
+    assert!(
+        registry
+            .give_up_held_run(head.run.id, None, None, 6)
+            .unwrap()
+    );
     let ended = registry.agent_run(head.run.id).unwrap();
     assert_eq!(ended.state, State::Failed);
     assert_eq!(
@@ -502,7 +515,7 @@ fn a_waiting_run_that_can_not_go_on_says_why() {
                 .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
                 .unwrap();
         }
-        assert!(registry.end_held_run(head.run.id, WHY, 6).unwrap());
+        assert!(registry.end_held_run(head.run.id, WHY, None, 6).unwrap());
         let ended = registry.agent_run(head.run.id).unwrap();
         assert_eq!(ended.state, State::Failed);
         ended.result.diagnostic.unwrap()
@@ -520,7 +533,11 @@ fn a_run_given_up_says_what_kept_it_from_going_on() {
     let (mut registry, _directory, spawn) = fixture();
     let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
     let why = Some("its history could not be read");
-    assert!(registry.give_up_held_run(head.run.id, why, 6).unwrap());
+    assert!(
+        registry
+            .give_up_held_run(head.run.id, why, None, 6)
+            .unwrap()
+    );
     let ended = registry.agent_run(head.run.id).unwrap();
     assert_eq!(ended.state, State::Failed);
     assert_eq!(
@@ -601,21 +618,117 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_limit() {
     }
 }
 
-/// An update asks the provider to stop as well, for the run to go on.
+/// An update asks the provider to stop as well, for the run to go on. An
+/// earlier daemon recorded that as a stop someone asked for, and the update can
+/// ask again after this one took over.
 #[test]
 fn a_run_an_update_stops_goes_on_after_a_limit() {
-    let (mut registry, _directory, spawn) = fixture();
-    let (run, queued) = at_work(&mut registry, &spawn);
-    let agent = registry.agent_run(run).unwrap().agent;
-    let chat = chat(&registry, run);
-    assert_eq!(
-        registry.mark_update_suspension(agent, 4).unwrap(),
-        Some(run)
-    );
-    registry.ask_agent_to_stop(chat, true).unwrap();
-    report(&mut registry, run, State::Failed, limited(), 5);
-    assert!(registry.agent_run_is_held(run).unwrap());
-    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    for earlier_daemon in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        assert_eq!(
+            registry.mark_update_suspension(agent, 4).unwrap(),
+            Some(run)
+        );
+        if earlier_daemon {
+            registry
+                .db
+                .execute(
+                    "UPDATE agent_runs SET stop_asked = 1 WHERE id = ?1",
+                    [run.to_string()],
+                )
+                .unwrap();
+        }
+        registry.mark_update_suspension(agent, 4).unwrap();
+        report(&mut registry, run, State::Failed, limited(), 5);
+        assert!(registry.agent_run_is_held(run).unwrap());
+        assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    }
+}
+
+/// Someone's stop stands though an update stops the run as well, whichever
+/// comes first and however the run then ends.
+#[test]
+fn a_run_asked_to_stop_does_not_go_on_after_an_update() {
+    for order in ["stop first", "update first", "update ended it", "process"] {
+        for end in ["limit", "stopped", "daemon lost"] {
+            let case = format!("{order}, {end}");
+            let (mut registry, _directory, spawn) = fixture();
+            let (run, queued) = at_work(&mut registry, &spawn);
+            let agent = registry.agent_run(run).unwrap().agent;
+            let chat = chat(&registry, run);
+            let stopped = [(run, UpdateSuspension::Stopped)];
+            match order {
+                "stop first" => {
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    registry.mark_update_suspension(agent, 4).unwrap();
+                }
+                "process" => {
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    let marked = registry.mark_update_carried_runs(&stopped, 4).unwrap();
+                    assert_eq!(marked, [run], "{case}");
+                }
+                _ => {
+                    registry.mark_update_suspension(agent, 4).unwrap();
+                    registry.ask_agent_to_stop(chat, true).unwrap();
+                    if order == "update ended it" {
+                        // Its provider has no turn left to stop.
+                        registry.ask_agent_to_stop(chat, false).unwrap();
+                    }
+                }
+            }
+            match end {
+                "limit" => report(&mut registry, run, State::Failed, limited(), 5),
+                "stopped" => report(&mut registry, run, State::Cancelled, Default::default(), 5),
+                _ => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            }
+            let ended = registry.agent_run(run).unwrap();
+            assert_eq!(ended.state, State::Cancelled, "{case}");
+            if end == "limit" {
+                assert_eq!(ended.result, limited(), "{case}");
+            }
+            assert!(!registry.agent_run_is_held(run).unwrap(), "{case}");
+            assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+            assert!(!registry.agent_run_continuation_forgone(run).unwrap());
+            assert!(!registry.agent_has_unverified_run(agent).unwrap());
+            // What waits behind it, as a message sent since does, still goes.
+            assert!(registry.agent_run_is_queued(queued).unwrap(), "{case}");
+            assert_eq!(registry.run_ahead_of(queued).unwrap(), None, "{case}");
+        }
+    }
+}
+
+/// A stop its provider refused is none to an update that comes after it. An
+/// update whose own stop is refused leaves the run as it was: asked to stop
+/// where someone had, and free to go on where they are refused as well.
+#[test]
+fn an_update_keeps_no_stop_that_was_refused() {
+    for (withdrawn, refused) in [(false, true), (true, false), (true, true)] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, true).unwrap();
+        if withdrawn {
+            registry.mark_update_suspension(agent, 4).unwrap();
+            assert!(registry.agent_run_continuation_forgone(run).unwrap());
+            registry.clear_update_suspension(run).unwrap();
+            assert!(!registry.agent_run_continuation_forgone(run).unwrap());
+            assert!(stop_asked(&registry.db, run).unwrap());
+        }
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        registry.mark_update_suspension(agent, 5).unwrap();
+        report(&mut registry, run, State::Cancelled, Default::default(), 6);
+        let reported = registry.agent_run(run).unwrap();
+        if refused {
+            assert_carries_on(&registry, &reported, queued);
+        } else {
+            assert_eq!(reported.state, State::Cancelled);
+        }
+    }
 }
 
 /// 2 says that nobody knows whether a run was asked to stop. It goes on, as it
@@ -635,7 +748,6 @@ fn a_run_not_known_to_be_stopped_goes_on_after_a_limit() {
     assert!(registry.agent_run_is_held(run).unwrap());
     assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
 }
-
 /// Its provider had its prompt and may have changed files, so however it is
 /// stopped it never reads as one that was not sent, which would invite its
 /// owner to send the work again.
@@ -780,6 +892,7 @@ fn lost_connections_are_one_trouble_however_long_each_try_took() {
         counted: true,
         updated: false,
         prompt_key: None,
+        ended_turn: None,
     };
     let lost = last(Cause::Connection, 6);
     assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
@@ -939,11 +1052,11 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     registry.interrupt_unproven_agent_runs(5).unwrap();
     let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
     let answer = said("Done.", 0, 0);
-    let other = registry.finish_cut_turn(run, "another turn", answer.clone(), 6);
+    let other = registry.finish_cut_turn(run, "another turn", State::Succeeded, answer.clone(), 6);
     assert!(!other.unwrap());
     assert!(
         registry
-            .finish_cut_turn(run, &key, answer.clone(), 6)
+            .finish_cut_turn(run, &key, State::Succeeded, answer.clone(), 6)
             .unwrap()
     );
     let ended = registry.agent_run(run).unwrap();
@@ -951,7 +1064,33 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     assert_eq!(ended.result.text, "Done.");
     assert_eq!(ended.result.diagnostic, None);
     assert!(stopped(&registry.db, run).unwrap().is_none());
-    assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 7)
+            .unwrap()
+    );
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Somebody stopped the turn as its daemon went, so the run ends with what it
+/// had done until then.
+#[test]
+fn a_run_whose_cut_turn_was_stopped_ends_with_what_it_did() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let turn = said("Read the code.", 100, 10);
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, State::Cancelled, turn, 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Read the code.");
+    let used = &ended.result.usage;
+    assert_eq!((used.input_tokens, used.output_tokens), (100, 10));
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
@@ -965,7 +1104,11 @@ fn a_run_that_went_on_does_not_end_with_the_turn_before() {
     assert!(claim(&mut registry, run, 6));
     start(&mut registry, run, 7);
     let answer = said("Done.", 0, 0);
-    assert!(!registry.finish_cut_turn(run, &key, answer, 8).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 8)
+            .unwrap()
+    );
     assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
 }
 
@@ -1211,9 +1354,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
     {
         let (mut registry, _directory, spawn) = fixture();
         let (run, _queued) = at_work(&mut registry, &spawn);
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         registry.interrupt_unproven_agent_runs(5).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let cut = registry.agent_run_cut(run).unwrap().unwrap();
         assert!(cut.went_down && cut.is_pending());
         assert!(claim(&mut registry, run, 6));
@@ -1238,9 +1381,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
             }
         }
 
-        WENT_DOWN.set(down_again);
+        WENT_DOWN.set(Some(down_again));
         registry.interrupt_unproven_agent_runs(20).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let after = registry.agent_run(run).unwrap();
         if down_again {
             assert_eq!(after.state, State::Interrupted, "{between:?}");
@@ -1385,16 +1528,76 @@ fn a_power_cut_before_a_run_goes_on_puts_its_prompt_at_risk() {
     }
 }
 
+/// What is known to have been there for minutes was on disk, so a conversation
+/// that has nothing saved went some other way. How long the computer was down
+/// says nothing of that.
+#[test]
+fn only_a_young_conversation_can_be_lost_with_the_power() {
+    let long = 10 * WRITTEN_OUT_WITHIN_MS;
+    let now = crate::chat::now_ms().unwrap();
+    for (case, lost) in [
+        ("killed soon", true),
+        ("killed soon, from the history", false),
+        ("killed later", false),
+        ("power", true),
+        ("power, found later", true),
+        ("power in a later run", false),
+        ("shutdown", false),
+    ] {
+        let (mut registry, _directory, mut spawn) = fixture();
+        if case == "killed soon, from the history" {
+            let Destination::New(mut spec) = spawn.destination else {
+                unreachable!()
+            };
+            spec.account = Some(crate::account::Account::system(spec.provider).id());
+            let saved = crate::agent_execution::Saved {
+                conversation: "last-months".into(),
+                transcript: "/fixture/last-months.jsonl".into(),
+                title: None,
+            };
+            spawn.destination = Destination::Saved(spec, saved);
+        }
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        let at_risk = |registry: &Registry| registry.agent_conversation_at_risk(agent, now);
+        assert!(!at_risk(&registry).unwrap(), "{case}: it still runs");
+        match case {
+            "killed soon" | "killed soon, from the history" => {
+                registry.interrupt_unproven_agent_runs(5).unwrap()
+            }
+            "killed later" => {
+                WENT_DOWN.set(Some(false));
+                registry.interrupt_unproven_agent_runs(long).unwrap();
+                WENT_DOWN.set(None);
+            }
+            "power" => registry.lose_power(5).unwrap(),
+            "power, found later" => registry.lose_power(long).unwrap(),
+            "power in a later run" => {
+                report(&mut registry, run, State::Succeeded, said("Done.", 1, 1), 5);
+                assert!(claim(&mut registry, queued, long));
+                let revision = registry.agent_run(queued).unwrap().revision;
+                let provider_key = "a later turn".to_owned();
+                registry
+                    .report_agent_run(queued, revision, Update::Started { provider_key }, long)
+                    .unwrap();
+                registry.lose_power(long + 1).unwrap();
+            }
+            _ => assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1),
+        }
+        assert_eq!(at_risk(&registry).unwrap(), lost, "{case}");
+    }
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
     let (mut registry, _directory, spawn) = fixture();
     let (run, _queued) = at_work(&mut registry, &spawn);
-    WENT_DOWN.set(true);
+    WENT_DOWN.set(Some(true));
     registry.interrupt_unproven_agent_runs(5).unwrap();
     assert!(claim(&mut registry, run, 6));
     registry.interrupt_unproven_agent_runs(7).unwrap();
-    WENT_DOWN.set(false);
+    WENT_DOWN.set(None);
     assert_eq!(
         registry.agent_run_cut(run).unwrap(),
         Some(CutOff {
@@ -1597,6 +1800,64 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
     }
 }
 
+fn crashed() -> ResultSummary {
+    ResultSummary {
+        diagnostic: Some(crate::agent_execution::ProviderExit::Status(3).diagnostic()),
+        ..said("Half of it.", 1, 1)
+    }
+}
+
+/// A provider that ends with a failure instead of confirming a stop did what
+/// it was asked. One that refused to stop, or nobody asked to, failed.
+#[test]
+fn a_run_asked_to_stop_is_cancelled_when_its_provider_exits_instead() {
+    for (asked, refused, expected) in [
+        (true, false, State::Cancelled),
+        (true, true, State::Failed),
+        (false, false, State::Failed),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        if asked {
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        report(&mut registry, run, State::Failed, crashed(), 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, expected);
+        // How the process ended stays known either way.
+        assert_eq!(ended.result, crashed());
+    }
+
+    // A failure the provider reports itself is no exit.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry
+        .ask_agent_to_stop(chat(&registry, run), true)
+        .unwrap();
+    let result = ResultSummary {
+        diagnostic: Some("API Error: Connection error.".into()),
+        ..crashed()
+    };
+    report(&mut registry, run, State::Failed, result, 6);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
+/// Nor does a crash keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_an_update_stopped_goes_on_though_its_provider_exits() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.mark_update_suspension(agent, 5).unwrap();
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+}
+
 fn stop_kept(registry: &Registry, run: RunId) -> u8 {
     registry
         .db
@@ -1606,6 +1867,96 @@ fn stop_kept(registry: &Registry, run: RunId) -> u8 {
             |row| row.get(0),
         )
         .unwrap()
+}
+
+/// A run already dispatched to its provider before `Started` arrives is marked
+/// asked to stop, while a follow-up still queued unsent behind it is left alone.
+#[test]
+fn ask_agent_to_stop_marks_dispatched_accepted_run_without_touching_unsent_queue() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (first, source) = agent_in_a_turn(&mut registry, &spawn);
+    report(
+        &mut registry,
+        first.run.id,
+        State::Succeeded,
+        Default::default(),
+        3,
+    );
+    let chat = chat(&registry, first.run.id);
+    let dispatched = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "dispatched"), 4)
+        .unwrap()
+        .run
+        .id;
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "queued"), 5)
+        .unwrap()
+        .run
+        .id;
+    assert!(claim(&mut registry, dispatched, 6));
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Accepted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Refusing the stop clears it on the dispatched run too.
+    registry.ask_agent_to_stop(chat, false).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert_eq!(stop_kept(&registry, queued), 0);
+
+    // Returning a claimed run unsent to the queue clears stale `stop_asked`,
+    // both for unstaged and claim-fenced releases.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert!(registry.release_agent_dispatch(dispatched).unwrap());
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+
+    let proof = match &source {
+        HostedSession::Chat(session) => session.proof.as_ref().unwrap(),
+        HostedSession::Terminal(_) => unreachable!(),
+    };
+    let accepted = Accepted {
+        agent: registry.agent(first.agent.id).unwrap(),
+        run: registry.agent_run(dispatched).unwrap(),
+        created: true,
+    };
+    let staged = registry
+        .claim_agent_dispatch_staged(&accepted, proof, 7)
+        .unwrap()
+        .unwrap();
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    assert!(
+        registry
+            .release_agent_dispatch_for_claim(dispatched, Some(&staged))
+            .unwrap()
+    );
+    assert_eq!(stop_kept(&registry, dispatched), 0);
+    assert!(
+        !registry
+            .release_agent_dispatch_for_claim(dispatched, Some(&staged))
+            .unwrap()
+    );
+    assert!(claim(&mut registry, dispatched, 8));
+
+    // A stop kept before `Started` survives into the running turn and keeps it
+    // from auto-continuing if the daemon dies.
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    assert_eq!(stop_kept(&registry, dispatched), 1);
+    start(&mut registry, dispatched, 9);
+    registry.interrupt_unproven_agent_runs(10).unwrap();
+    assert!(!registry.agent_run_was_cut_off(dispatched).unwrap());
+    assert_eq!(
+        registry.agent_run(dispatched).unwrap().state,
+        State::Interrupted
+    );
+    assert_eq!(registry.agent_run(queued).unwrap().state, State::Accepted);
+    assert_eq!(stop_kept(&registry, queued), 0);
 }
 
 /// An older daemon kept no stop and no permission mode, so what was under way
@@ -1649,9 +2000,62 @@ fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
     }
 }
 
+/// Nobody is known to have stopped it, so it ends as its provider did.
+#[test]
+fn a_run_from_before_stops_were_kept_is_not_taken_for_a_stopped_one() {
+    for (stopping, state, result, said) in [
+        (
+            false,
+            State::Failed,
+            crashed(),
+            crashed().diagnostic.unwrap(),
+        ),
+        (
+            true,
+            State::Cancelled,
+            ResultSummary::default(),
+            super::super::STOPPED_WITH_DAEMON.to_owned(),
+        ),
+    ] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if stopping {
+            registry.set_stopping();
+        }
+        report(&mut registry, run, state, result, 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, state);
+        assert_eq!(ended.result.diagnostic, Some(said));
+    }
+}
+
+/// Nor does not knowing keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_from_before_stops_were_kept_goes_on_after_an_update_though_its_provider_exits() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(
+        registry.mark_update_suspension(agent, 5).unwrap(),
+        Some(run)
+    );
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+}
+
 /// Before it killed a daemon that keeps neither, an update noted that the run
 /// was at work, which nobody had asked it to stop, and in which mode.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
     let (mut registry, directory, spawn) = fixture();
@@ -1674,6 +2078,60 @@ fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
         registry.agent_chosen_mode(went_on.agent).unwrap(),
         Some("plan".into())
     );
+}
+
+/// It noted of a Codex agent that works on without that daemon that nobody was
+/// seen stopping it. Its turn is known by when it was asked for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
+    for noted in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        let key = "UPDATE agent_runs SET record =
+                       json_set(record, '$.provider_key', 'codex-request:cagents-10')
+                   WHERE id = ?1";
+        registry.db.execute(key, [run.to_string()]).unwrap();
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if noted {
+            for stayed in [TerminalId::new(), chat] {
+                registry
+                    .follow_codex_that_stayed(stayed, Some("plan"), 5)
+                    .unwrap();
+            }
+        }
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        let after = registry.agent_run(run).unwrap();
+        let turn = registry.uncounted_cut_turn(run).unwrap();
+        let mode = registry.agent_chosen_mode(after.agent).unwrap();
+        if noted {
+            let asked_ms = after.started_ms.unwrap();
+            assert_eq!(after.state, State::Accepted);
+            assert_eq!(turn, Some(format!("codex-asked:{asked_ms}:5")));
+            assert_eq!(mode.as_deref(), Some("plan"));
+        } else {
+            assert_eq!(after.state, State::Interrupted);
+            assert_eq!((turn, mode), (None, None));
+        }
+    }
+}
+
+/// A turn that Codex has a name for keeps it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_codex_turn_that_has_a_name_is_not_told_by_its_time() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    let before = registry.agent_run(run).unwrap();
+    registry
+        .follow_codex_that_stayed(chat, Some("plan"), 5)
+        .unwrap();
+    assert_eq!(registry.agent_run(run).unwrap(), before);
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.
@@ -1786,4 +2244,729 @@ fn downgrading_fails_a_held_run_with_its_limit() {
     assert_eq!(ended.revision, held.revision + 1);
     assert_eq!(ended.result, limited());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Older versions (both 0.2.19 and the release immediately preceding this one)
+/// decode records that carry `ended_turn`, and if an older version writes one
+/// back without the field this version reads it cleanly and behaves as before.
+#[test]
+fn older_and_newer_records_with_ended_turn_interoperate_cleanly() {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
+    struct SubmitBefore {
+        #[serde(default)]
+        name: Option<String>,
+        destination: Destination,
+        prompt: String,
+        idempotency_key: String,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LeftBefore {
+        #[serde(flatten)]
+        result: ResultSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trouble: Option<Trouble>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        went_on_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_key: Option<String>,
+    }
+
+    let (mut registry, directory, spawn) = fixture();
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let HostedSession::Chat(chat_session) = source else {
+        unreachable!()
+    };
+    let instance = uuid::Uuid::new_v4();
+    let turn = EndedTurn {
+        instance,
+        turn: 1,
+        finished_at: Some(500),
+    };
+    let failed = Update::Finished {
+        state: State::Failed,
+        result: limited(),
+    };
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &chat_session,
+                head.run.id,
+                &failed,
+                500,
+                false,
+                Some(turn),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+
+    // The prior release's `Left` reads `agent_run_limits.result` with
+    // `ended_turn` present, and writing it back without `ended_turn` leaves a
+    // valid record this version handles as today.
+    let raw_left: String = registry
+        .db
+        .query_row(
+            "SELECT result FROM agent_run_limits WHERE run = ?1",
+            [head.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw_left.contains("\"ended_turn\""), "{raw_left}");
+    let decoded_old_left: LeftBefore = decode(&raw_left).unwrap();
+    assert_eq!(decoded_old_left.result, limited());
+    assert_eq!(decoded_old_left.trouble, None);
+    assert_eq!(decoded_old_left.went_on_ms, None);
+    assert!(decoded_old_left.prompt_key.is_some());
+    let decoded_old_result: ResultSummary = decode(&raw_left).unwrap();
+    assert_eq!(decoded_old_result, limited());
+    let rewritten_old_left = encode(&decoded_old_left).unwrap();
+    assert!(
+        !rewritten_old_left.contains("ended_turn"),
+        "{rewritten_old_left}"
+    );
+    registry
+        .db
+        .execute(
+            "UPDATE agent_run_limits SET result = ?2 WHERE run = ?1",
+            params![head.run.id.to_string(), rewritten_old_left],
+        )
+        .unwrap();
+    let held = registry.held_agent_runs().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].ended_turn, None);
+    // Giving up a held row rewritten without `ended_turn` uses caller fallback
+    // when given, or behaves as before when None.
+    assert!(
+        registry
+            .give_up_held_run(head.run.id, None, Some(turn), 600)
+            .unwrap()
+    );
+
+    // Both 0.2.19 and the prior release decode `agent_runs.request` with
+    // `$.ended_turn` present.
+    let raw_request: String = registry
+        .db
+        .query_row(
+            "SELECT request FROM agent_runs WHERE id = ?1",
+            [head.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw_request.contains("\"ended_turn\""), "{raw_request}");
+    let decoded_old_submit: SubmitBefore = decode(&raw_request).unwrap();
+    assert_eq!(decoded_old_submit.name, spawn.name);
+    assert_eq!(decoded_old_submit.destination, spawn.destination);
+    assert_eq!(decoded_old_submit.prompt, spawn.prompt);
+    assert_eq!(decoded_old_submit.idempotency_key, spawn.idempotency_key);
+    let rewritten_old_request = encode(&decoded_old_submit).unwrap();
+    assert!(!rewritten_old_request.contains("ended_turn"));
+
+    // Also hold a second run with `ended_turn` and downgrade to schema 65
+    // (0.2.19): downgrade succeeds and 0.2.19's `ResultSummary` and `Submit`
+    // decode cleanly.
+    let second_submit = Submit {
+        idempotency_key: "second-held-downgrade".into(),
+        ..spawn.clone()
+    };
+    let (second, second_source) = agent_in_a_turn(&mut registry, &second_submit);
+    let HostedSession::Chat(second_chat) = second_source else {
+        unreachable!()
+    };
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &second_chat,
+                second.run.id,
+                &failed,
+                700,
+                false,
+                Some(EndedTurn {
+                    instance: uuid::Uuid::new_v4(),
+                    turn: 3,
+                    finished_at: Some(700),
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert_eq!(
+        crate::host::model::schema::downgrade(&path, 65).unwrap(),
+        Some(crate::host::model::SCHEMA_VERSION)
+    );
+    let registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_run(second.run.id).unwrap().result, limited());
+    let first_request: String = registry
+        .db
+        .query_row(
+            "SELECT request FROM agent_runs WHERE id = ?1",
+            [head.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let _: SubmitBefore = decode(&first_request).unwrap();
+    let _: Submit = decode(&first_request).unwrap();
+}
+
+/// A repeated submit with the same idempotency key still matches the original
+/// request after `$.ended_turn` is stamped on `agent_runs.request`.
+#[test]
+fn repeated_submit_matches_idempotency_key_with_ended_turn_present() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let HostedSession::Chat(chat_session) = source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(head.agent.id, None)
+        .unwrap();
+    let ended = EndedTurn {
+        instance: uuid::Uuid::new_v4(),
+        turn: 1,
+        finished_at: Some(420),
+    };
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &chat_session,
+                head.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                420,
+                false,
+                Some(ended),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    let stamped: Option<String> = registry
+        .db
+        .query_row(
+            "SELECT json_extract(request, '$.ended_turn') FROM agent_runs WHERE id = ?1",
+            [head.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(stamped.is_some(), "ended_turn should be stamped on request");
+
+    let previous = registry
+        .previous_agent_acceptance(&Origin::User, &spawn)
+        .unwrap()
+        .expect("repeated submit must find its original acceptance");
+    assert!(!previous.created);
+    assert_eq!(previous.run.id, head.run.id);
+
+    let replayed = registry.submit_agent(&Origin::User, &spawn, 500).unwrap();
+    assert!(!replayed.created);
+    assert_eq!(replayed.run.id, head.run.id);
+
+    let different = Submit {
+        prompt: "different task".into(),
+        ..spawn
+    };
+    assert!(
+        registry
+            .submit_agent(&Origin::User, &different, 501)
+            .is_err()
+    );
+}
+
+/// A legacy ended run without `$.ended_turn` behaves as before.
+#[test]
+fn legacy_ended_run_without_ended_turn_behaves_as_before() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let HostedSession::Chat(chat_session) = source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(head.agent.id, None)
+        .unwrap();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &chat_session,
+                head.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                500,
+                false,
+                None,
+            )
+            .unwrap(),
+        (true, false)
+    );
+    let stamped: Option<String> = registry
+        .db
+        .query_row(
+            "SELECT json_extract(request, '$.ended_turn') FROM agent_runs WHERE id = ?1",
+            [head.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamped, None);
+    assert!(
+        !registry
+            .agent_turn_ended(head.agent.id, uuid::Uuid::new_v4(), 1, 500, false)
+            .unwrap()
+    );
+}
+
+/// `agent_turn_ended` decides by `(instance, turn)`, ignores clock steps when
+/// turns differ or match on a counted turn, uses `finished_at` only for a
+/// refused-before-it-began turn with no newer turn number, skips stamping a
+/// person's own console run, and stamps `stop_asked` cancellations.
+#[test]
+fn agent_turn_ended_decides_by_instance_and_turn_and_respects_console_runs() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let HostedSession::Chat(chat_session) = source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(head.agent.id, None)
+        .unwrap();
+    let instance = uuid::Uuid::new_v4();
+    let other_instance = uuid::Uuid::new_v4();
+    let ended = EndedTurn {
+        instance,
+        turn: 2,
+        finished_at: Some(1_000_000),
+    };
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &chat_session,
+                head.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                1_000_000,
+                false,
+                Some(ended),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    // Different instance never matches.
+    assert!(
+        !registry
+            .agent_turn_ended(head.agent.id, other_instance, 2, 1_000_000, false)
+            .unwrap()
+    );
+    // Same or older turn stays ended regardless of forward or backward clock step.
+    assert!(
+        registry
+            .agent_turn_ended(head.agent.id, instance, 1, 9_999_999, false)
+            .unwrap()
+    );
+    assert!(
+        registry
+            .agent_turn_ended(head.agent.id, instance, 2, 9_999_999, false)
+            .unwrap()
+    );
+    assert!(
+        registry
+            .agent_turn_ended(head.agent.id, instance, 2, 1, false)
+            .unwrap()
+    );
+    // Newer turn goes on even after a huge backward clock step.
+    assert!(
+        !registry
+            .agent_turn_ended(head.agent.id, instance, 3, 1, false)
+            .unwrap()
+    );
+    // When refused before a turn began (same turn number), `finished_at` breaks the tie.
+    assert!(
+        registry
+            .agent_turn_ended(head.agent.id, instance, 2, 1_000_000, true)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .agent_turn_ended(head.agent.id, instance, 2, 1_000_001, true)
+            .unwrap()
+    );
+
+    // A person's own console run (`interactive_run = Some(run)`) is NOT stamped.
+    let console_submit = Submit {
+        idempotency_key: "console-submit".into(),
+        ..spawn.clone()
+    };
+    let (console_head, console_source) = agent_in_a_turn(&mut registry, &console_submit);
+    let HostedSession::Chat(console_chat) = console_source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(console_head.agent.id, Some(console_head.run.id))
+        .unwrap();
+    let console_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &console_chat,
+                console_head.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                2_000,
+                false,
+                Some(EndedTurn {
+                    instance: console_instance,
+                    turn: 1,
+                    finished_at: Some(2_000),
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert!(
+        !registry
+            .agent_turn_ended(console_head.agent.id, console_instance, 1, 2_000, false)
+            .unwrap()
+    );
+
+    // A stop_asked cancellation of a usage-limit failure stamps `$.ended_turn`
+    // in the same transaction.
+    let stopped_submit = Submit {
+        idempotency_key: "stop-asked-limit".into(),
+        ..spawn
+    };
+    let (stopped_head, stopped_source) = agent_in_a_turn(&mut registry, &stopped_submit);
+    let HostedSession::Chat(stopped_chat) = stopped_source else {
+        unreachable!()
+    };
+    registry.ask_agent_to_stop(stopped_chat.id, true).unwrap();
+    let stopped_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &stopped_chat,
+                stopped_head.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                3_000,
+                false,
+                Some(EndedTurn {
+                    instance: stopped_instance,
+                    turn: 1,
+                    finished_at: Some(3_000),
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert_eq!(
+        registry.agent_run(stopped_head.run.id).unwrap().state,
+        State::Cancelled
+    );
+    assert!(
+        registry
+            .agent_turn_ended(stopped_head.agent.id, stopped_instance, 1, 3_000, false)
+            .unwrap()
+    );
+}
+
+/// `apply_run_update` merges caller `finished_at` on matching `(instance, turn)`,
+/// prefers a new provider instance when a moved held run fails before starting,
+/// skips stamping ordinary non-limit failures, and `note_*_turn_finished_at`
+/// backfills `finished_at` once without overwriting an existing timestamp.
+#[test]
+fn ended_turn_backfill_moved_provider_failure_and_non_limit_exclusions() {
+    let (mut registry, _directory, spawn) = fixture();
+
+    // 1. Merging caller `finished_at` into a held run whose `Left.ended_turn`
+    // was recorded before `publish_activity` populated `finished_at`.
+    let (held, held_source) = agent_in_a_turn(&mut registry, &spawn);
+    let HostedSession::Chat(held_chat) = held_source else {
+        unreachable!()
+    };
+    let held_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &held_chat,
+                held.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                500,
+                false,
+                Some(EndedTurn {
+                    instance: held_instance,
+                    turn: 1,
+                    finished_at: None,
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert!(
+        registry
+            .give_up_held_run(
+                held.run.id,
+                None,
+                Some(EndedTurn {
+                    instance: held_instance,
+                    turn: 1,
+                    finished_at: Some(555),
+                }),
+                600,
+            )
+            .unwrap()
+    );
+    assert!(
+        registry
+            .agent_turn_ended(held.agent.id, held_instance, 1, 555, true)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .agent_turn_ended(held.agent.id, held_instance, 1, 556, true)
+            .unwrap()
+    );
+
+    // 2. Backfilling `finished_at` on an ended run and on a held run once,
+    // without overwriting an existing `finished_at`.
+    let backfill_submit = Submit {
+        idempotency_key: "backfill-ended".into(),
+        ..spawn.clone()
+    };
+    let (backfill, backfill_source) = agent_in_a_turn(&mut registry, &backfill_submit);
+    let HostedSession::Chat(backfill_chat) = backfill_source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(backfill.agent.id, None)
+        .unwrap();
+    let backfill_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &backfill_chat,
+                backfill.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                700,
+                false,
+                Some(EndedTurn {
+                    instance: backfill_instance,
+                    turn: 1,
+                    finished_at: None,
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    let initial_finished: Option<i64> = registry
+        .db
+        .query_row(
+            "SELECT json_extract(request, '$.ended_turn.finished_at') FROM agent_runs WHERE id = ?1",
+            [backfill.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(initial_finished, None);
+    registry
+        .note_ended_turn_finished_at(backfill.agent.id, backfill_instance, 1, 777)
+        .unwrap();
+    registry
+        .note_ended_turn_finished_at(backfill.agent.id, backfill_instance, 1, 888)
+        .unwrap();
+    let noted_finished: Option<i64> = registry
+        .db
+        .query_row(
+            "SELECT json_extract(request, '$.ended_turn.finished_at') FROM agent_runs WHERE id = ?1",
+            [backfill.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(noted_finished, Some(777));
+
+    let held_backfill_submit = Submit {
+        idempotency_key: "backfill-held".into(),
+        ..spawn.clone()
+    };
+    let (held_backfill, held_backfill_source) =
+        agent_in_a_turn(&mut registry, &held_backfill_submit);
+    let HostedSession::Chat(held_backfill_chat) = held_backfill_source else {
+        unreachable!()
+    };
+    let held_backfill_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &held_backfill_chat,
+                held_backfill.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                900,
+                false,
+                Some(EndedTurn {
+                    instance: held_backfill_instance,
+                    turn: 2,
+                    finished_at: None,
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    registry
+        .note_held_turn_finished_at(held_backfill.run.id, held_backfill_instance, 2, 999)
+        .unwrap();
+    registry
+        .note_held_turn_finished_at(held_backfill.run.id, held_backfill_instance, 2, 1111)
+        .unwrap();
+    assert_eq!(
+        registry
+            .held_agent_runs()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.run == held_backfill.run.id)
+            .and_then(|row| row.ended_turn),
+        Some(EndedTurn {
+            instance: held_backfill_instance,
+            turn: 2,
+            finished_at: Some(999),
+        })
+    );
+
+    // 3. A moved held run that fails from a new provider instance before
+    // `Update::Started` stamps the new instance rather than the retired one.
+    let moved_submit = Submit {
+        idempotency_key: "moved-held-provider-fail".into(),
+        ..spawn.clone()
+    };
+    let (moved, moved_source) = agent_in_a_turn(&mut registry, &moved_submit);
+    let HostedSession::Chat(moved_chat) = moved_source else {
+        unreachable!()
+    };
+    let old_instance = uuid::Uuid::new_v4();
+    let new_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &moved_chat,
+                moved.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                1000,
+                false,
+                Some(EndedTurn {
+                    instance: old_instance,
+                    turn: 1,
+                    finished_at: Some(1000),
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert!(
+        registry
+            .carry_on_held_run(moved.run.id, moved_chat.id, "Go on")
+            .unwrap()
+    );
+    assert!(claim(&mut registry, moved.run.id, 1001));
+    registry
+        .claim_agent_interaction(moved.agent.id, None)
+        .unwrap();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &moved_chat,
+                moved.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: limited(),
+                },
+                1100,
+                false,
+                Some(EndedTurn {
+                    instance: new_instance,
+                    turn: 0,
+                    finished_at: Some(1100),
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert!(
+        registry
+            .agent_turn_ended(moved.agent.id, new_instance, 0, 1100, true)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .agent_turn_ended(moved.agent.id, old_instance, 1, 1000, false)
+            .unwrap()
+    );
+
+    // 4. Ordinary non-limit failures do not stamp `$.ended_turn`.
+    let non_limit_submit = Submit {
+        idempotency_key: "ordinary-failure".into(),
+        ..spawn
+    };
+    let (non_limit, non_limit_source) = agent_in_a_turn(&mut registry, &non_limit_submit);
+    let HostedSession::Chat(non_limit_chat) = non_limit_source else {
+        unreachable!()
+    };
+    registry
+        .claim_agent_interaction(non_limit.agent.id, None)
+        .unwrap();
+    let non_limit_instance = uuid::Uuid::new_v4();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &non_limit_chat,
+                non_limit.run.id,
+                &Update::Finished {
+                    state: State::Failed,
+                    result: ResultSummary {
+                        diagnostic: Some("tool execution failed".into()),
+                        ..Default::default()
+                    },
+                },
+                1200,
+                false,
+                Some(EndedTurn {
+                    instance: non_limit_instance,
+                    turn: 1,
+                    finished_at: None,
+                }),
+            )
+            .unwrap(),
+        (true, false)
+    );
+    let stamped: Option<String> = registry
+        .db
+        .query_row(
+            "SELECT json_extract(request, '$.ended_turn') FROM agent_runs WHERE id = ?1",
+            [non_limit.run.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamped, None);
+    assert!(
+        !registry
+            .agent_turn_ended(non_limit.agent.id, non_limit_instance, 1, 1200, true)
+            .unwrap()
+    );
 }

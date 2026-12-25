@@ -144,6 +144,42 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertIn("install-macos.sh", refused.stderr)
         self.assertFalse((self.release / "release-metadata.json").exists())
 
+    def test_a_macos_only_release_writes_checks_and_builds_a_feed(self):
+        macos = self.root / "macos-only"
+        macos.mkdir()
+        darwin = f"cagents-{VERSION}-aarch64-apple-darwin.tar.gz"
+        for name in (darwin, "install-macos.sh", "SHA256SUMS-macos"):
+            (macos / name).write_bytes(b"payload")
+        written_hash = run("write", "--dir", str(macos), "--version", VERSION,
+                           "--source-commit", COMMIT, "--protocol", "332").stdout.strip()
+        written = json.loads((macos / "release-metadata.json").read_bytes())
+        self.assertEqual(written["targets"], [{
+            "target": "aarch64-apple-darwin", "os": "macos", "architecture": "aarch64",
+            "products": {"cagents": {"archive": darwin, "installer": "install-macos.sh",
+                                     "checksums": "SHA256SUMS-macos"}},
+        }])
+        self.assertEqual(run("check", "--dir", str(macos), "--version", VERSION,
+                             "--source-commit", COMMIT).stdout.strip(), written_hash)
+        # Strict Actions inventories still refuse macOS-only bundles.
+        for profile in ("linux", "desktop"):
+            refused = run("check", "--dir", str(macos), "--require-assets", profile, check=False)
+            self.assertEqual(refused.returncode, 1)
+        # A signed macOS-only bundle can lay out a file feed.
+        (macos / "release-metadata.json.sig").write_text("macos-signature")
+        feed = self.root / "macos-feed"
+        self.assertIn(f"now offers {VERSION}", run("feed", "--dir", str(macos), "--feed", str(feed)).stdout)
+        self.assertEqual((feed / f"download/v{VERSION}" / darwin).read_bytes(), b"payload")
+        self.assertEqual(json.loads((feed / "latest/download/release-metadata-2.json").read_bytes())["version"],
+                         VERSION)
+        # A stray partial Linux file alongside macOS files is still refused.
+        (macos / "release-metadata.json").unlink()
+        (macos / "release-metadata.json.sig").unlink()
+        (macos / "install.sh").write_bytes(b"#!/bin/sh\n")
+        refused = run("write", "--dir", str(macos), "--version", VERSION,
+                      "--source-commit", COMMIT, "--protocol", "332", check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("SHA256SUMS", refused.stderr)
+
     def test_android_assets_include_both_names_and_the_checksums(self):
         apk, alias = f"cagents-android-{VERSION}.apk", "cagents-android.apk"
         for name in (apk, alias):
@@ -247,6 +283,56 @@ class ReleaseMetadata(unittest.TestCase):
                 self.assertEqual(assets[names[1]], {"size": 6, "sha256": hashlib.sha256(b"pieces").hexdigest()})
                 # What an older updater looks up by name is as it was.
                 self.assertNotIn(names[0], (output / "SHA256SUMS").read_text())
+
+    def test_the_metadata_of_a_complete_bundle_gets_its_final_notes_without_the_bundle(self):
+        version = "0.2.20"
+        linux, macos, files = self.desktop_inputs(version)
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            for kind in ("files.json", "pieces"):
+                (files / f"cagents-{version}-{target}.{kind}").write_bytes(b"made of the archive")
+        bundle, alone = self.root / "complete", self.root / "release-metadata.json"
+        run("assemble", "--linux", str(linux), "--macos", str(macos), "--files", str(files), "--output", str(bundle),
+            "--version", version, "--source-commit", COMMIT)
+        original = (bundle / "release-metadata.json").read_bytes()
+        alone.write_bytes(original)
+        exact = ("--metadata", str(alone), "--version", version, "--source-commit", COMMIT)
+        self.assertEqual(run("check-listed", *exact).stdout.strip(), hashlib.sha256(original).hexdigest())
+        notes = self.root / "notes.md"
+        notes.write_text("- Final notes\n")
+        digest = run("renote", *exact, "--notes", str(notes)).stdout.strip()
+        self.assertEqual(digest, hashlib.sha256(alone.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(alone.read_bytes()), json.loads(original) | {"notes": "- Final notes\n"})
+        # Beside the bundle's own files it is their metadata, compared with each.
+        shutil.copyfile(alone, bundle / "release-metadata.json")
+        whole = ("check", "--dir", str(bundle), "--version", version, "--source-commit", COMMIT, "--require-assets", "desktop")
+        self.assertEqual(run(*whole).stdout.strip(), digest)
+        (bundle / "install.sh").write_bytes(b"another")
+        self.assertIn("does not match", run(*whole, check=False).stderr)
+
+        listed = json.loads(alone.read_bytes())
+        for change, message in (
+            (listed | {"version": "0.2.21"}, "0.2.21"),
+            (listed | {"source_commit": "b" * 40}, "another source commit"),
+            (listed | {"assets": {name: asset for name, asset in listed["assets"].items() if name != "install.sh"}},
+             "missing assets (install.sh)"),
+            (listed | {"assets": listed["assets"] | {"extra": {"size": 1, "sha256": "0" * 64}}}, "unexpected assets (extra)"),
+            (listed | {"assets": listed["assets"] | {"install.sh": {"size": 1, "sha256": "short"}}}, "install.sh without"),
+            (listed | {"assets": listed["assets"] | {"Cagents-arm64.dmg": {"size": 1, "sha256": "0" * 64}}},
+             "Cagents-arm64.dmg differs"),
+            (listed | {"protocol": 0}, "protocol must be"),
+            (listed | {"notes": "x" * (64 * 1024 + 1)}, "release notes exceed"),
+            (listed | {"targets": []}, "not the metadata of the files"),
+            (listed | {"repository": "somebody/else"}, "not the metadata of the files"),
+            (listed | {"extra": True}, "not the metadata of the files"),
+        ):
+            with self.subTest(message=message):
+                alone.write_bytes(metadata.encode(change))
+                for command in (("check-listed", *exact), ("renote", *exact, "--notes", str(notes))):
+                    refused = run(*command, check=False)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn(message, refused.stderr)
+        alone.write_text(json.dumps(listed, indent=7))
+        self.assertIn("not the metadata of the files it lists", run("check-listed", *exact, check=False).stderr)
 
     def test_check_refuses_a_changed_added_or_removed_file(self):
         self.write()
@@ -556,6 +642,30 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertIn("v0.2.17", metadata.ABANDONED_TAGS)
         printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "0.2.14").stdout
         self.assertEqual(printed, "### Changed\n- Show edits as cards (#2)\n- Attach any file to a chat (#1)\n")
+
+    def test_an_abandoned_version_is_listed_and_its_summary_goes_to_the_next(self):
+        entry = {"tag": "v0.9.1", "date": "2026-12-26", "headline": "One.", "new": ["A.", "B.", "C.", "D."]}
+        following = {"tag": "v0.9.2", "date": "2026-12-27", "headline": "Two.", "new": ["E.", "F."], "fixed": ["G."]}
+        for name, before, after in (
+            ("alone", [entry], [entry | {"tag": "v0.9.2"}]),
+            ("beside the next one's", [following, entry], [following | {"new": ["E.", "F.", "A.", "B.", "C."]}]),
+            ("without one", [], []),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                repository = Path(directory)
+                (repository / "scripts").mkdir()
+                (repository / "website").mkdir()
+                script = repository / "scripts/release-metadata"
+                shutil.copy2(SCRIPT, script)
+                releases = repository / "website/releases.json"
+                releases.write_text(json.dumps(before))
+                give_up = ("abandon", "--repository", str(repository), "--version", "0.9.1", "--next", "0.9.2",
+                           "--reason", "a canary could not update to it " * 5)
+                for _ in range(2):
+                    self.assertEqual(run(*give_up).returncode, 0)
+                    self.assertEqual(json.loads(releases.read_text()), after)
+                    listed = script_loader.load_script("abandoned_release_metadata", script).ABANDONED_TAGS
+                    self.assertEqual(listed, metadata.ABANDONED_TAGS | {"v0.9.1"})
 
     def summaries(self, entries) -> Path:
         path = self.root / "releases.json"

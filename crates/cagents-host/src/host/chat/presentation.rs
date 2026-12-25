@@ -40,14 +40,26 @@ use std::{
     },
 };
 
+/// What this daemon knows of the permission mode a chat's process started in.
+/// That can be another than the launch names, as an administrator's settings can
+/// have it. Unlike one the process goes to later, it isn't kept for the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) enum StartMode {
+    /// An earlier daemon opened the process, and can have kept nothing of a
+    /// mode it was given since.
+    Unknown,
+    /// This daemon opened it, and hasn't seen one yet.
+    Unseen,
+    /// It still had this one when it was looked at last.
+    Has(String),
+    /// It was given another, or went to one by itself.
+    Left,
+}
+
 pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
     pub(in crate::host) execution_instance: uuid::Uuid,
     pub(in crate::host) session: crate::chat::Session,
-    /// Launch-time Claude Code sandbox restriction, retained so post-launch
-    /// edits to `sandbox.enabled` cannot unsandbox a running native chat or
-    /// lift its delegation cap (#7865, #8594).
-    pub(in crate::host) launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
     pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
     pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
     // A failed terminal spawn must keep the closed actor's execution context
@@ -59,10 +71,8 @@ pub(in crate::host) struct ChatStream {
     /// Whether this attachment has already queued a `provider_ended` update
     /// for its confirmed provider exit or retirement.
     pub(in crate::host) provider_end_noted: bool,
-    /// Whether this daemon knows which permission mode the person last chose:
-    /// it opened the process, or has read the mode since. An earlier daemon
-    /// can have opened it and kept nothing of that.
-    pub(in crate::host) mode_known: bool,
+    /// The permission mode its process started in.
+    pub(in crate::host) start_mode: StartMode,
     /// Whether its process began the conversation, in a permission mode that
     /// is still to be noted.
     pub(in crate::host) starts_unnoted: bool,
@@ -77,31 +87,6 @@ pub(in crate::host) struct ChatStream {
 }
 
 impl ChatStream {
-    pub(in crate::host) fn with_launched_sandbox(
-        handle: Handle,
-        execution_instance: uuid::Uuid,
-        session: crate::chat::Session,
-        launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
-        subscribers: BTreeMap<ClientId, bool>,
-        observations: BTreeMap<ClientId, Observation>,
-    ) -> Self {
-        Self {
-            handle,
-            execution_instance,
-            session,
-            launched_sandbox,
-            subscribers,
-            observations,
-            returning_terminal: false,
-            returning_to: None,
-            provider_end_noted: false,
-            mode_known: false,
-            starts_unnoted: false,
-            attention_observed: false,
-            reconciled_waiting_generation: None,
-        }
-    }
-
     pub(in crate::host) fn shared(
         handle: Handle,
         execution_instance: uuid::Uuid,
@@ -109,35 +94,23 @@ impl ChatStream {
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Arc<LeafMutex<Self>> {
-        Self::shared_with_sandbox(
-            handle,
-            execution_instance,
-            session,
-            None,
-            subscribers,
-            observations,
-        )
-    }
-
-    pub(in crate::host) fn shared_with_sandbox(
-        handle: Handle,
-        execution_instance: uuid::Uuid,
-        session: &crate::chat::Session,
-        launched_sandbox: Option<crate::agent_execution::permission::Restriction>,
-        subscribers: BTreeMap<ClientId, bool>,
-        observations: BTreeMap<ClientId, Observation>,
-    ) -> Arc<LeafMutex<Self>> {
         Arc::new(LeafMutex::new(
             "chat_stream",
             rank::CHAT_STREAM,
-            Self::with_launched_sandbox(
+            Self {
                 handle,
                 execution_instance,
-                session.clone(),
-                launched_sandbox,
+                session: session.clone(),
                 subscribers,
                 observations,
-            ),
+                returning_terminal: false,
+                returning_to: None,
+                provider_end_noted: false,
+                start_mode: StartMode::Unknown,
+                starts_unnoted: false,
+                attention_observed: false,
+                reconciled_waiting_generation: None,
+            },
         ))
     }
 
@@ -413,17 +386,14 @@ impl SharedChatPresentation {
 
     /// Returns the actor handle for `source` when it matches the hosted chat's
     /// process identity, without acquiring `HostMutex<HostState>`.
-    pub(in crate::host) fn chat_ceiling_context_for_source(
+    pub(in crate::host) fn chat_handle_for_source(
         &self,
         source: &crate::chat::Session,
-    ) -> Option<(
-        Handle,
-        Option<crate::agent_execution::permission::Restriction>,
-    )> {
+    ) -> Option<Handle> {
         let stream = self.stream(source.id)?;
         let guard = stream.lock();
         crate::agent_execution::same_chat_process(&guard.session, source)
-            .then(|| (guard.handle.clone(), guard.launched_sandbox))
+            .then(|| guard.handle.clone())
     }
 
     /// Returns the actor handle for `source` when its provider is running and

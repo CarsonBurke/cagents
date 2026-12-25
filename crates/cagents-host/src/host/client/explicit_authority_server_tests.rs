@@ -584,6 +584,10 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
             .ok()
             .as_deref()
             == Some(expected.as_slice())
+            && server
+                .operations()
+                .iter()
+                .any(|event| event.operation == Operation::Input(child.id, SECOND.to_vec()))
     });
     assert!(server.worker(child.id).same_worker(&original));
     assert_eq!(

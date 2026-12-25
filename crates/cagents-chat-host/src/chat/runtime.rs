@@ -71,7 +71,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn, ProviderState};
+pub use handle::{Handle, InteractiveTurn, LocalInputStatus, ProviderState, RetainedLiveState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -87,8 +87,9 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
-    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
+    ActorIdentity, ActorInspection, RetirementInspection, RetirementUnconfirmed,
+    VerifiedRetirement, requires_uuid_session_id, retained_continuity,
+    supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -260,7 +261,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
+pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
 
 #[derive(Clone, Copy)]
 enum IdleClose {
@@ -328,6 +329,8 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// See [`super::protocol::Adapter::goal_stayed_behind`].
+    GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     /// See [`super::protocol::Adapter::mode_wait`].
     ModeWait(crossbeam_channel::Sender<Option<String>>),
@@ -354,6 +357,9 @@ enum ActorCommand {
     InterruptTurn {
         generation: u64,
     },
+    /// Stops one task left running, by its `item`; see
+    /// [`super::protocol::Adapter::stop_task`].
+    StopTask(String),
 }
 
 impl ActorCommand {
@@ -409,8 +415,148 @@ struct IdleCloseRequest {
     acknowledgement: Arc<Mutex<()>>,
 }
 
+const MAX_LOCAL_NAMES: usize = 4096;
+
+struct LocalNamed {
+    sequence: u64,
+    taken: bool,
+}
+
+#[derive(Default)]
+struct LocalNames {
+    next_sequence: u64,
+    entries: std::collections::HashMap<String, LocalNamed>,
+}
+
+impl LocalNames {
+    fn reserve(&mut self, names: Vec<String>) -> Result<u64, Rejection> {
+        if names.iter().any(|name| self.entries.contains_key(name)) {
+            return Err(Rejection::Refused(ALREADY_TAKEN.into()));
+        }
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let sequence = self.next_sequence;
+        for name in names {
+            self.entries.insert(
+                name,
+                LocalNamed {
+                    sequence,
+                    taken: false,
+                },
+            );
+        }
+        while self.entries.len() > MAX_LOCAL_NAMES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, named)| named.sequence)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        Ok(sequence)
+    }
+
+    fn rollback(&mut self, sequence: u64) {
+        self.entries.retain(|_, named| named.sequence != sequence);
+    }
+
+    fn finish(&mut self, sequence: u64, outcome: &Result<(), Rejection>) {
+        if matches!(outcome, Err(Rejection::Refused(_))) {
+            self.rollback(sequence);
+        } else {
+            self.finish_unknown(sequence);
+        }
+    }
+
+    fn finish_unknown(&mut self, sequence: u64) {
+        for named in self.entries.values_mut() {
+            named.taken |= named.sequence == sequence;
+        }
+    }
+
+    fn taken(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| named.taken))
+            .cloned()
+            .collect()
+    }
+
+    fn pending(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| !named.taken))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Where the actor answers a command: taken, or why not.
-type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
+struct CommandReply {
+    sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+    names: Option<(Arc<Mutex<LocalNames>>, u64, AtomicBool)>,
+}
+
+impl CommandReply {
+    fn plain(sender: crossbeam_channel::Sender<Result<(), Rejection>>) -> Self {
+        Self {
+            sender,
+            names: None,
+        }
+    }
+
+    fn named(
+        sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+        names: Arc<Mutex<LocalNames>>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            sender,
+            names: Some((names, sequence, AtomicBool::new(false))),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rollback(*sequence);
+        }
+    }
+
+    fn send(
+        &self,
+        outcome: Result<(), Rejection>,
+    ) -> Result<(), crossbeam_channel::SendError<Result<(), Rejection>>> {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(*sequence, &outcome);
+        }
+        self.sender.send(outcome)
+    }
+}
+
+impl Drop for CommandReply {
+    fn drop(&mut self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_unknown(*sequence);
+        }
+    }
+}
 
 /// How the courier gives a conversation messages from other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +609,7 @@ impl Rejection {
 /// A conversation's answer to the courier's prompt. A steer's provider can
 /// give it after the courier has stopped waiting, so the courier may take it
 /// later instead.
+#[derive(Debug)]
 pub struct CourierAnswer {
     reply: delivery::Reply,
     admitted: bool,
@@ -830,6 +977,7 @@ struct Inner {
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
     courier_steering: Arc<CourierSteering>,
+    courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
@@ -934,10 +1082,11 @@ pub(super) struct ProviderPolicy {
 }
 
 impl ProviderPolicy {
-    fn of(adapter: &dyn Adapter) -> Self {
+    /// Of the process `spec` is about to start.
+    fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(),
+            delegation_restrictions: adapter.delegation_restrictions(spec),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }
@@ -1247,6 +1396,9 @@ struct Actor {
     /// The interactive callers waiting for the provider's exact reply to
     /// their prompt, by its request, oldest first.
     prompt_replies: VecDeque<(String, CommandReply)>,
+    /// Those waiting to hear whether one task stopped, by the request, each
+    /// until it has waited [`COMMAND_ACKNOWLEDGEMENT`].
+    task_stops: Vec<(String, Instant, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -1621,7 +1773,8 @@ fn accepts_prompt(state: &Snapshot) -> bool {
 /// The person's `command` as it goes now. A message written for an idle
 /// conversation asks for a turn of its own. When another turn began before it
 /// arrived, by itself or for another window, it waits for the next one. A
-/// slash command may only mean something between turns, so it is refused.
+/// command the conversation has may only mean something between turns, so it
+/// is refused. Other words that begin with `/`, such as a path, are a message.
 /// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
 /// turn being stopped waits too.
 fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
@@ -1633,7 +1786,8 @@ fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
         } if state.capabilities.queue
             && match mode {
                 super::PromptMode::Send => {
-                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                    (state.busy || stopping)
+                        && crate::chat::compose::slash_invocation(&text, state).is_none()
                 }
                 super::PromptMode::Steer => stopping,
                 super::PromptMode::Queue => false,

@@ -189,6 +189,10 @@ pub enum ControlError {
     /// simply be asked: see [`ControlClient::outlasting`].
     #[error("The background service went away before it answered")]
     Unacknowledged(#[source] Box<ControlError>),
+    /// An automation request was approved or declined, and only the read of
+    /// its receipt failed.
+    #[error("Your decision was saved, but its receipt couldn't be read.")]
+    ReceiptUnread(#[source] Box<ControlError>),
     #[error("daemon protocol version {actual} is unsupported; expected {PROTOCOL_VERSION}")]
     UnsupportedVersion { actual: u16 },
     #[error("the daemon returned an incomplete session proof")]
@@ -3323,6 +3327,22 @@ impl ControlClient {
         }
     }
 
+    /// Like [`Self::daemon_status`], bounded by `deadline`.
+    pub fn daemon_status_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<terminal::ipc::DaemonStatus, ControlError> {
+        if self.protocol() < terminal::ipc::DAEMON_STATUS_PROTOCOL {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        match self.request_with_deadline(ClientRequest::DaemonStatus, deadline)? {
+            ServerResponse::DaemonStatus(status) => Ok(status),
+            response => Err(unexpected_response("daemon status", &response)),
+        }
+    }
+
     pub fn candidates(
         &mut self,
         authority: Authority,
@@ -3366,6 +3386,33 @@ impl ControlClient {
             },
             Instant::now() + AGENT_SUBMIT_TIMEOUT,
         )
+    }
+
+    /// The open candidates of every project, newest first; `None` from a peer
+    /// that can't filter its list. One filed from a submodule or a repository
+    /// nested in a worktree belongs to a project of its own, so whoever asks
+    /// about a worktree compares paths.
+    pub fn open_candidates(
+        &mut self,
+    ) -> Result<Option<Vec<crate::candidates::Candidate>>, ControlError> {
+        let filter = crate::candidates::ListFilter {
+            project: None,
+            state: Some(crate::candidates::ListState::Active),
+            has_pull_request: None,
+        };
+        let mut open = Vec::new();
+        let mut before = None;
+        loop {
+            let limit = crate::candidates::MAX_LIMIT;
+            let Some(page) = self.list_candidates(filter.clone(), before, limit)? else {
+                return Ok(None);
+            };
+            open.extend(page.rows.into_iter().map(|row| row.candidate));
+            before = page.earlier;
+            if before.is_none() {
+                return Ok(Some(open));
+            }
+        }
     }
 
     pub fn shutdown_with_policy(

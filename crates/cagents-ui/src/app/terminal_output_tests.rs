@@ -908,7 +908,7 @@ fn apply_clipboard_effects(effects: Vec<iced::runtime::clipboard::Action>) -> Ve
         .collect()
 }
 
-fn clipboard_writes(task: Task<Message>) -> Vec<String> {
+pub(super) fn clipboard_writes(task: Task<Message>) -> Vec<String> {
     apply_clipboard_effects(clipboard_effects(task))
 }
 
@@ -3029,8 +3029,7 @@ fn passive_folder_loads_rebind_cached_attention_without_navigation_or_losing_exp
             None,
             CancellationToken::default(),
             true,
-            None,
-            |_| Some(ProjectKind::Folder),
+            Some(ProjectKind::Folder),
         )
         .unwrap();
         assert!(loaded.worktrees.is_empty());

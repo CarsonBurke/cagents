@@ -1,6 +1,6 @@
 use super::{
-    Adapter, EmbeddedFrame, ExecutionCapture, MetadataWake, ProcessSpec, PromptAcknowledgement,
-    Step,
+    Adapter, EmbeddedFrame, ExecutionCapture, HeldPrompt, MetadataWake, ProcessSpec,
+    PromptAcknowledgement, QueuedInput, Step,
 };
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
@@ -12,7 +12,7 @@ use crate::chat::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -33,10 +33,20 @@ const MAX_READER_ABORTS: usize = 128;
 const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
-const MAX_FOLLOW_UPS: usize = 64;
+const MAX_STEERS: usize = 64;
+const MAX_QUEUED: usize = 32;
+const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
 const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile.";
 const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a stopped prompt that never started keeps the conversation.
+/// 18.2.9 answers an abort without proving that the prompt is gone, and
+/// reports nothing further of one it dropped.
+const STOPPED_PROMPT_GRACE: Duration = Duration::from_secs(5);
+/// The same for a prompt that OMP prepares first. 18.2.9 describes images for
+/// a model that can't see them, and runs a slash command, without noticing an
+/// abort; it then starts the loop as though nobody had stopped it.
+const STOPPED_PREPARATION_GRACE: Duration = Duration::from_secs(30);
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_reading(launch, true)
@@ -230,13 +240,27 @@ struct Omp {
     approval_mode: Option<&'static str>,
     sequence: u64,
     process_tag: ProcessTag,
-    /// Each message the reader queued for after the turn, until OMP takes it
-    /// in: OMP may give no other way to tell it from a steer when it reports
-    /// the reader's message in the same run.
-    follow_ups: VecDeque<Handed>,
     /// Each message the reader steered with, until OMP reads it. A Stop
     /// leaves it queued, and OMP starts again on it by itself.
     steers: VecDeque<Handed>,
+    /// Follow-ups OMP itself reported in `get_state` (`queuedMessages.followUp`),
+    /// separate from prompts buffered by this adapter.
+    external_follow_ups: Vec<String>,
+    /// Adapter-buffered `PromptMode::Queue` prompts, dispatched FIFO one per turn.
+    queued: VecDeque<QueuedOmpPrompt>,
+    /// Buffered prompts whose `"prompt"` wire frame has been staged for the
+    /// actor but not yet fully written to OMP's stdin pipe.
+    staged_queue: BTreeMap<u64, QueuedOmpPrompt>,
+    /// Unique per-adapter tag for `omp-queued:{tag}:{n}` identifiers.
+    queue_tag: ProcessTag,
+    /// Monotonic sequence for `omp-queued:{tag}:{n}` identifiers.
+    next_queued: u64,
+    /// Whether buffered `queued` prompts are held (after a Stop or a blocking
+    /// sign-in/usage failure) until the reader releases or removes them.
+    queue_held: bool,
+    /// Whether the last turn boundary reserved the next buffered queued turn
+    /// for the actor to dispatch.
+    queued_turn_reserved: bool,
     /// Whether OMP may still read a message that nothing follows any more: its
     /// state couldn't tell what a Stop did to it, or too many were waiting.
     lost_track: bool,
@@ -271,12 +295,17 @@ struct Omp {
     history_retry: Option<HistoryRetry>,
     history_recovery_deadline: Option<Instant>,
     history_messages: MessageOccurrences,
+    /// The steps of the history being loaded whose result hasn't come yet.
+    history_steps: BTreeSet<String>,
     messages: MessageKeys,
     saved_outcome: Option<saved_outcome::SavedOutcome>,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
     /// turn's error.
     history_error: Option<Option<String>>,
+    /// Failed assistant reply tracked across history pages for persistent
+    /// `mark_provider_error` items, mirroring `Child::history`.
+    history_turn_error: Option<AssistantError>,
     /// The opening found while replaying OMP's oldest-first history. A
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
@@ -353,6 +382,30 @@ struct DirectPrompt {
     start: DirectStart,
     abort_request: Option<String>,
     reader_aborts: VecDeque<String>,
+    /// OMP works on the prompt before its loop can start.
+    prepared: bool,
+    /// Set once OMP has answered an abort of this accepted prompt.
+    stopped: Option<StoppedPrompt>,
+    /// Requests of messages sent after the latest Stop.
+    later: Vec<String>,
+    /// OMP accepted one of them, so a loop that starts now answers it.
+    followed: bool,
+}
+
+impl DirectPrompt {
+    /// Whether a loop that starts now is one the Stop was for.
+    fn stopping(&self) -> bool {
+        self.stopped.is_some() && !self.followed
+    }
+}
+
+/// A stopped prompt whose loop can still start. It keeps the conversation
+/// until OMP reports its end, or nothing has started by the deadline. A loop
+/// that does start is stopped as well, unless a later message was accepted.
+struct StoppedPrompt {
+    deadline: Instant,
+    /// The person pressed Stop in the conversation.
+    reader: bool,
 }
 
 struct InteractivePrompt {
@@ -381,6 +434,25 @@ enum OfferedFrom {
     Suggestion,
 }
 
+/// A `PromptMode::Queue` prompt buffered on the adapter side until OMP is ready
+/// to take it as the next turn's `"prompt"`.
+struct QueuedOmpPrompt {
+    input: QueuedInput,
+    sequence: u64,
+    wire_message: String,
+    images: Vec<Value>,
+    bytes: usize,
+}
+
+/// A message returned to the reader when OMP changes conversations before
+/// reading it.
+struct ReturnedDraft {
+    sequence: u64,
+    typed: String,
+    has_attachments: bool,
+    unsure: bool,
+}
+
 /// A message sent for the turn under way, which OMP holds until it reads it.
 struct Handed {
     request: String,
@@ -401,13 +473,8 @@ struct Handed {
     stop: Option<OvertakingStop>,
     /// Whether OMP read a message since that may have been this one.
     unclear: bool,
-    /// Whether OMP has read it if the messages queued with it all still wait.
-    /// A count of both together can't tell.
-    counted_out: bool,
     /// Whether OMP may have read it since a state last listed what waits.
     doubted: bool,
-    /// Whether OMP has started on it and not yet reported all of it.
-    reading: bool,
     /// Whether a Stop has told the reader that OMP will still read it.
     told: bool,
 }
@@ -426,7 +493,7 @@ enum Fate {
 }
 
 /// What the reader wrote in `messages`, one after the other.
-fn typed_words<'a>(messages: impl Iterator<Item = &'a Handed>) -> String {
+fn typed_words<'a>(messages: impl Iterator<Item = &'a ReturnedDraft>) -> String {
     messages
         .map(|message| message.typed.trim_end())
         .filter(|words| !words.is_empty())
@@ -454,9 +521,7 @@ impl Handed {
 
     /// Whether OMP certainly held it before the request `sequence` went.
     fn held_before(&self, sequence: u64) -> bool {
-        !self.reading
-            && self.stop.is_none()
-            && self.answered.is_some_and(|answered| answered < sequence)
+        self.stop.is_none() && self.answered.is_some_and(|answered| answered < sequence)
     }
 
     /// Whether a Stop sent now may make OMP drop it unread and unsaid.
@@ -474,13 +539,12 @@ impl Handed {
         })
     }
 
-    /// What `state` says of it, being `at` in its `queue`, which is `handed`.
-    /// `tracked` messages in both queues went before the state was asked for.
+    /// What `state` says of it, being `at` in `handed`.
+    /// `tracked` steers went before the state was asked for.
     fn fate(
         &self,
         at: usize,
         handed: &VecDeque<Self>,
-        queue: &str,
         tracked: usize,
         requested: u64,
         state: &Value,
@@ -488,7 +552,7 @@ impl Handed {
         // Otherwise it may be on its way into the model, and in no queue.
         let whole =
             state["queuedMessages"]["liveSteered"].is_u64() || state["isStreaming"] == false;
-        let Some(listed) = state["queuedMessages"][queue].as_array() else {
+        let Some(listed) = state["queuedMessages"]["steering"].as_array() else {
             return match state["queuedMessageCount"].as_u64() {
                 Some(0) if whole && !self.unclear => Fate::Dropped,
                 Some(count) if count > 0 && count >= tracked as u64 => Fate::Queued,
@@ -507,7 +571,7 @@ impl Handed {
                 held += usize::from(index < at);
             } else if other.held_before(requested) {
                 held += 1;
-            } else if !other.reading {
+            } else {
                 perhaps += 1;
             }
         }
@@ -579,6 +643,7 @@ enum ParentAbort {
 #[derive(Default)]
 struct TurnError {
     reply: Option<String>,
+    key: Option<String>,
     reported: bool,
     stale: bool,
 }
@@ -587,6 +652,7 @@ impl TurnError {
         &mut self,
         outcome: crate::notifications::Kind,
         fallback: Option<&str>,
+        fallback_request: Option<&str>,
         step: &mut Step,
     ) -> bool {
         if self.reported {
@@ -603,6 +669,15 @@ impl TurnError {
                 message: message.into(),
                 fatal: false,
             });
+            if outcome == crate::notifications::Kind::Failed && has_diagnostic(message) {
+                let key = self.key.clone().unwrap_or_else(|| match fallback_request {
+                    Some(request) => format!("omp-error:{request}"),
+                    None => format!("omp-error:{}", uuid::Uuid::new_v4()),
+                });
+                step.events.push(Event::Item(
+                    AssistantError::with_key(key, message.into()).into_item(),
+                ));
+            }
             return true;
         }
         false
@@ -629,6 +704,7 @@ enum AsyncSlashCommand {
 struct FailedPrompt {
     request: String,
     reason: String,
+    key: Option<String>,
 }
 
 struct UnresolvedSlash {
@@ -814,14 +890,21 @@ impl Execution {
         &mut self,
         turn_error: &mut TurnError,
         outcome: Option<crate::notifications::Kind>,
+        stop_requested: bool,
         step: &mut Step,
     ) {
         match &mut self.phase {
             ExecutionPhase::Observing { start, result } => {
                 let captured =
                     self.slash_receipt_pending || matches!(start, ObservedStart::Acknowledged);
-                // A late ACK can support the legacy outcome without giving
-                // the run custody of output from before its acceptance.
+                // A loop already running at the ACK can be another's, such as
+                // an extension's. Its end lets the run finish, though how it
+                // ended says nothing of this prompt, except that a Stop
+                // reaches both.
+                let outcome = outcome.filter(|outcome| {
+                    captured
+                        || (stop_requested && *outcome == crate::notifications::Kind::Cancelled)
+                });
                 let legacy = ((self.slash_receipt_pending
                     || !matches!(start, ObservedStart::Unacknowledged))
                     && result.is_none())
@@ -1011,9 +1094,371 @@ impl Omp {
         resolved
     }
 
+    /// OMP answered an abort of the direct prompt. Where that prompt was
+    /// accepted and its loop hasn't started, it can still start.
+    fn stop_direct_prompt(&mut self, reader: bool, step: &mut Step) {
+        let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
+            matches!(
+                prompt.start,
+                DirectStart::Accepted | DirectStart::AwaitingLegacyIdle
+            )
+        }) else {
+            return;
+        };
+        let grace = if prompt.prepared {
+            STOPPED_PREPARATION_GRACE
+        } else {
+            STOPPED_PROMPT_GRACE
+        };
+        // Another press doesn't prolong the wait.
+        prompt
+            .stopped
+            .get_or_insert_with(|| StoppedPrompt {
+                deadline: Instant::now() + grace,
+                reader: false,
+            })
+            .reader |= reader;
+        if prompt.followed {
+            self.cancel_stopped_execution(step);
+        }
+    }
+
+    /// Notes a message sent while a Stop of the direct prompt is settling.
+    fn send_after_stop(&mut self, request: &Value) {
+        if let Some(prompt) = &mut self.direct_prompt
+            && (prompt.abort_request.is_some() || prompt.stopped.is_some())
+        {
+            prompt.later.push(text(request, "id").into());
+        }
+    }
+
+    /// OMP accepted a message. One sent after the Stop is work the person
+    /// wants, so the stopped run ends here and the next loop goes on.
+    fn follow_stopped_prompt(&mut self, id: &str, step: &mut Step) {
+        let Some(prompt) = self
+            .direct_prompt
+            .as_mut()
+            .filter(|prompt| prompt.later.iter().any(|later| later == id))
+        else {
+            return;
+        };
+        prompt.followed = true;
+        if prompt.stopped.is_some() {
+            self.cancel_stopped_execution(step);
+            step.events.push(self.activity_status());
+        }
+    }
+
+    /// Ends a stopped prompt that never started, and frees the conversation.
+    fn end_stopped_prompt(&mut self) -> Step {
+        let mut step = Step::default();
+        self.cancel_stopped_execution(&mut step);
+        self.release_direct_prompt();
+        if !self.queued.is_empty() {
+            self.queue_held = true;
+        }
+        step.events.push(self.activity_status());
+        step
+    }
+
+    /// Stops the loop that a stopped prompt started all the same.
+    fn stop_late_loop(&mut self, stopped: &StoppedPrompt, step: &mut Step) {
+        // It leaves what was sent since the Stop in OMP's queue, to be read.
+        let abort = self.request("abort");
+        self.overtake_unsettled();
+        let id = text(&abort, "id").to_owned();
+        self.stop_requested = true;
+        if stopped.reader {
+            self.reader_aborts.push_back(id.clone());
+        }
+        self.parent_abort = Some(ParentAbort::Requested(id));
+        step.writes.push(abort);
+    }
+
+    /// Ends the run of a stopped prompt that never started.
+    fn cancel_stopped_execution(&mut self, step: &mut Step) {
+        let Some(prompt) = self
+            .direct_prompt
+            .as_ref()
+            .filter(|prompt| prompt.stopped.is_some())
+        else {
+            return;
+        };
+        if let Some(execution) = self
+            .execution
+            .take_if(|execution| execution.request == prompt.id)
+        {
+            step.execution_without_usage = Some(execution.run);
+            if execution.slash_receipt_pending {
+                // Stop doesn't prove the slash command's handler ended. Keep
+                // an unrelated loop's reply out of this run and hold managed
+                // sends for its receipt.
+                execution.discard_capture(None, step);
+                self.unresolved_legacy_slash = Some(UnresolvedSlash {
+                    request: execution.request.clone(),
+                    chat: self.session_title.clone(),
+                });
+            }
+            execution.finish(
+                crate::notifications::Kind::Cancelled,
+                false,
+                &mut step.events,
+            );
+        }
+    }
+
     fn release_direct_prompt(&mut self) {
         self.direct_prompt = None;
         self.activity.set_reserved(false);
+    }
+
+    fn direct_prompt_stopped(&self, request: &str) -> bool {
+        self.direct_prompt.as_ref().is_some_and(|prompt| {
+            prompt.id == request && (prompt.stopped.is_some() || prompt.abort_request.is_some())
+        })
+    }
+
+    fn has_pending_legacy_execution(&self) -> bool {
+        !self.supports_prompt_results
+            && self
+                .session_id
+                .as_deref()
+                .zip(self.execution.as_ref())
+                .is_some_and(|(session, execution)| execution.legacy_outcome(session).is_some())
+    }
+
+    fn prepare_prompt_payload(
+        message: &str,
+        attachments: &[chat::Attachment],
+    ) -> Result<(String, Vec<Value>, usize), String> {
+        let ordered = super::image_references::ordered(message, attachments)?;
+        let mut prepared = Vec::with_capacity(ordered.len());
+        for attachment in ordered {
+            // ordered() already checked the managed extension schema.
+            // Counting does not resolve/read a managed receipt or blob.
+            let (path, ext) = if let Some(reference) = &attachment.reference {
+                (None, reference.extension.clone())
+            } else {
+                let path = attachment
+                    .path
+                    .canonicalize()
+                    .map_err(|e| format!("Cannot attach {}: {e}", attachment.path.display()))?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                (Some(path), ext)
+            };
+            let mime = super::file_references::image_extension_mime(&ext);
+            prepared.push((attachment, path, mime));
+        }
+        let mut wire_message = message.to_owned();
+        let mut images = Vec::new();
+        let mut room = super::file_references::MAX_INLINE_IMAGES;
+        let mut listed = Vec::new();
+        for (attachment, path, mime) in prepared {
+            let path = match path {
+                Some(path) => path,
+                None => {
+                    let owned = crate::chat::attachment_assets::resolve(attachment)?;
+                    owned
+                        .path
+                        .canonicalize()
+                        .map_err(|e| format!("Cannot attach {}: {e}", owned.path.display()))?
+                }
+            };
+            // An image within OMP's inline limit goes as pixels; any
+            // other file, a larger image, or one past those the image
+            // list captions or the frame has room for, goes by its
+            // path, unread.
+            let inline = if mime.is_some() && listed.len() < super::image_references::MAX_IMAGE_LIST
+            {
+                super::file_references::read_inline_image(
+                    &path,
+                    MAX_IMAGE.min(super::file_references::encodes_within(room)),
+                    u32::MAX,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            match inline {
+                Some((mime, bytes)) => {
+                    listed.push((attachment.reference.as_ref(), path));
+                    let data = STANDARD.encode(bytes);
+                    room -= data.len();
+                    images.push(json!({"type":"image","mimeType":mime,"data":data}));
+                }
+                // A stored image keeps the label the message names
+                // it by, so the agent knows which numbered image the
+                // path is, and a replay restores it.
+                _ => {
+                    wire_message.push('\n');
+                    wire_message.push_str(&super::file_references::labeled_caption(
+                        attachment.reference.as_ref(),
+                        &path,
+                    )?);
+                }
+            }
+        }
+        if listed.iter().any(|(reference, _)| reference.is_some()) {
+            let listed = listed
+                .iter()
+                .map(|(reference, path)| (*reference, path.as_path()))
+                .collect::<Vec<_>>();
+            wire_message.push_str(&super::image_references::image_list(&listed)?);
+        }
+        let bytes = wire_message.len()
+            + images
+                .iter()
+                .map(|img| {
+                    img["data"].as_str().map_or(0, str::len)
+                        + img["mimeType"].as_str().map_or(0, str::len)
+                })
+                .sum::<usize>();
+        Ok((wire_message, images, bytes))
+    }
+
+    fn held_queue_counts(&self) -> (usize, usize) {
+        let count = self.queued.len() + self.staged_queue.len();
+        let bytes = self
+            .queued
+            .iter()
+            .chain(self.staged_queue.values())
+            .map(|queued| queued.bytes)
+            .sum();
+        (count, bytes)
+    }
+
+    fn build_queued_prompt(
+        &mut self,
+        typed: String,
+        attachments: Vec<chat::Attachment>,
+    ) -> Result<QueuedOmpPrompt, String> {
+        let (wire_message, images, bytes) = Self::prepare_prompt_payload(&typed, &attachments)?;
+        let (count, held) = self.held_queue_counts();
+        if count >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
+            return Err(
+                "Oh My Pi has as many messages waiting as it can hold. Send the queued ones first, or remove one."
+                    .into(),
+            );
+        }
+        for attachment in &attachments {
+            crate::chat::attachment_assets::retain(attachment)?;
+        }
+        self.next_queued += 1;
+        self.sequence = self.sequence.wrapping_add(1);
+        let id = format!("omp-queued:{}:{}", self.queue_tag.0, self.next_queued);
+        let input = QueuedInput::new(id, typed, attachments, chat::QueueDelivery::NextTurn);
+        Ok(QueuedOmpPrompt {
+            input,
+            sequence: self.sequence,
+            wire_message,
+            images,
+            bytes,
+        })
+    }
+
+    fn queued_here(&self, id: &str) -> bool {
+        id.strip_prefix("omp-queued:")
+            .and_then(|rest| rest.strip_prefix(self.queue_tag.0.as_str()))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|number| number.parse::<u64>().ok())
+            .is_some_and(|number| (1..=self.next_queued).contains(&number))
+    }
+
+    fn queue_listing(&self) -> Event {
+        let external = self
+            .external_follow_ups
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let mut message =
+                    chat::QueuedMessage::new(format!("omp-followup-{index}"), text.clone());
+                message.editable = false;
+                message.delivery = chat::QueueDelivery::WithAgent;
+                message
+            });
+        let buffered = self
+            .queued
+            .iter()
+            .map(|queued| queued.input.preview.clone());
+        Event::QueueChanged(
+            external
+                .chain(buffered)
+                .take(chat::QueuedMessage::LIMIT)
+                .collect(),
+        )
+    }
+
+    fn queue_changed(&self, step: &mut Step) {
+        step.events.push(self.queue_listing());
+    }
+
+    fn capabilities(&self) -> chat::Capabilities {
+        chat::Capabilities {
+            steer: true,
+            queue: true,
+            queue_remove: true,
+            queue_start: true,
+            queue_holds: true,
+            attachments: true,
+            compact: true,
+            model_selection: true,
+            reasoning_selection: true,
+            permission_modes: Vec::new(),
+            skill_reach: chat::SkillReach::First,
+            interrupt_modes: vec!["immediate".into(), "wait".into()],
+            branch: true,
+            ..chat::Capabilities::default()
+        }
+    }
+
+    fn reserve_queued_turn(&mut self) {
+        self.queued_turn_reserved = true;
+        self.activity.set_reserved(true);
+    }
+
+    fn track_acknowledged_prompt(&mut self, request: &Value) {
+        if self.interactive_prompts.len() == MAX_INTERACTIVE_PROMPTS {
+            self.interactive_prompts.pop_front();
+        }
+        self.interactive_prompts.push_back(InteractivePrompt {
+            id: text(request, "id").into(),
+            acknowledged: true,
+            said: String::new(),
+        });
+    }
+
+    fn begin_held_queued_turn(&mut self, queued: QueuedOmpPrompt, step: &mut Step) {
+        let mut request = self.request("prompt");
+        let sequence = self.sequence;
+        request["message"] = queued.wire_message.clone().into();
+        if !queued.images.is_empty() {
+            request["images"] = queued.images.clone().into();
+        }
+        let id = text(&request, "id").to_owned();
+        self.direct_prompt = Some(DirectPrompt {
+            id,
+            session: self.session_id.clone(),
+            start: DirectStart::Submitted,
+            abort_request: None,
+            reader_aborts: VecDeque::new(),
+            prepared: request["images"].is_array()
+                || slash_name(text(&request, "message")).is_some(),
+            stopped: None,
+            later: Vec::new(),
+            followed: false,
+        });
+        self.activity.set_reserved(true);
+        self.track_acknowledged_prompt(&request);
+        // QueueChanged must come first for store.apply_queued_turn.
+        self.queue_changed(step);
+        step.events.push(self.activity_status());
+        self.staged_queue.insert(sequence, queued);
+        step.held_prompt = Some(HeldPrompt::Turn(sequence));
+        step.writes.push(request);
     }
 
     fn track_interactive_prompt(&mut self, request: &Value) {
@@ -1042,11 +1487,11 @@ impl Omp {
 
     /// Each message is an offer of its own, as the reader may send one at a
     /// time. With each comes whether OMP may have read it.
-    fn return_drafts(&mut self, messages: &[(Handed, bool)], step: &mut Step) {
+    fn return_drafts(&mut self, messages: &[ReturnedDraft], step: &mut Step) {
         let offered = self.draft_offers.len();
         let returned = messages
             .iter()
-            .map(|(message, unsure)| (message.typed.trim_end(), *unsure))
+            .map(|message| (message.typed.trim_end(), message.unsure))
             .filter(|(words, _)| !words.is_empty())
             .map(|(words, unsure)| DraftOffer {
                 text: words.into(),
@@ -1115,10 +1560,14 @@ impl Omp {
     }
 
     fn report_prompt_failure(&mut self, request: &str, reason: &str, step: &mut Step) {
+        let direct_stopped = self.direct_prompt_stopped(request);
         let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request));
         let interactive = self.take_interactive_prompt(request);
-        let execution = self.execution.as_ref().filter(|run| run.request == request);
-        if !direct && interactive.is_none() && execution.is_none() {
+        let has_execution = self
+            .execution
+            .as_ref()
+            .is_some_and(|run| run.request == request);
+        if !direct && interactive.is_none() && !has_execution {
             return;
         }
         let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
@@ -1128,7 +1577,7 @@ impl Omp {
 
         // Judge the activity after releasing the refused prompt's local reservation.
         let busy = self.activity.is_busy();
-        if busy && execution.is_none() {
+        if busy && !has_execution {
             step.suppress_current_notification = true;
             step.events
                 .push(Event::Item(prompt_failure_notice(reason, refused)));
@@ -1138,7 +1587,13 @@ impl Omp {
             message: reason.into(),
             fatal: false,
         });
-        if let Some(execution) = execution {
+        if !refused && has_diagnostic(reason) {
+            step.events.push(Event::Item(
+                AssistantError::with_key(format!("omp-prompt-error:{request}"), reason.into())
+                    .into_item(),
+            ));
+        }
+        if let Some(execution) = self.execution.as_ref().filter(|run| run.request == request) {
             // A newer local submission can own admission before its first
             // agent_start marks this execution's capture as stale.
             step.suppress_current_notification = self.direct_prompt.is_some();
@@ -1165,6 +1620,13 @@ impl Omp {
                     Some(reason),
                     step,
                 );
+            }
+        }
+        if !busy && !self.queued.is_empty() {
+            if direct_stopped || blocks_omp_queue(reason) {
+                self.queue_held = true;
+            } else if !self.queue_held && !refused && !has_execution {
+                self.reserve_queued_turn();
             }
         }
         if direct && !busy && step.suppress_current_notification {
@@ -1196,13 +1658,12 @@ impl Omp {
         }
     }
 
-    /// OMP answered that it took a steer or a queued message.
+    /// OMP answered that it took a steer.
     fn accept_handed(&mut self, request: &str, step: &mut Step) {
         let sequence = self.sequence;
         if let Some(message) = self
             .steers
             .iter_mut()
-            .chain(&mut self.follow_ups)
             .find(|message| message.request == request)
         {
             message.answered = Some(sequence);
@@ -1227,7 +1688,8 @@ impl Omp {
     }
 
     /// Lets go of what OMP read under other words, or dealt with unread. It
-    /// reads each queue in order, and what `state` lists is still to come.
+    /// reads its steering queue in order, and what `state` lists is still to
+    /// come.
     fn forget_read(&mut self, requested: u64, state: &Value) {
         let count = state["queuedMessageCount"]
             .as_u64()
@@ -1237,45 +1699,20 @@ impl Omp {
         // exchange once OMP reports it.
         let whole =
             state["queuedMessages"]["liveSteered"].is_u64() || state["isStreaming"] == false;
-        let follow_ups = listed("followUp").or(count).filter(|_| whole);
-        // Older releases count both queues together.
-        for (handed, waiting) in [
-            (&mut self.steers, listed("steering").or(count)),
-            (&mut self.follow_ups, follow_ups),
-        ] {
-            let Some(waiting) = waiting else {
-                continue;
-            };
-            let held = handed
+        if let Some(waiting) = listed("steering").or(count) {
+            let held = self
+                .steers
                 .iter()
                 .filter(|message| message.held_before(requested))
                 .count();
             let mut read = held.saturating_sub(waiting);
-            handed.retain_mut(|message| {
+            self.steers.retain_mut(|message| {
                 let held = message.held_before(requested);
                 let gone = read > 0 && held;
                 read -= usize::from(gone);
                 message.doubted &= !held;
                 !gone
             });
-        }
-        if listed("steering").is_none()
-            && let Some(count) = count
-        {
-            // One queued may be read already, in words OMP made of it. So
-            // these may still wait, though a Stop can't say that they do.
-            let queued = self
-                .follow_ups
-                .iter()
-                .filter(|message| !message.reading && message.sequence < requested)
-                .count();
-            let held = self.steers.iter_mut();
-            let held = held.filter(|steer| steer.held_before(requested));
-            let held = held.collect::<Vec<_>>();
-            let read = held.len().saturating_sub(count.saturating_sub(queued));
-            for steer in held.into_iter().take(read) {
-                steer.counted_out = true;
-            }
         }
         let waiting = match (listed("steering"), listed("followUp")) {
             (Some(steers), Some(follow_ups)) => Some(steers + follow_ups),
@@ -1304,6 +1741,20 @@ impl Omp {
         }
     }
 
+    /// Notes the Stop just requested on each message that OMP may drop for it
+    /// unread and unsaid.
+    fn overtake_unsettled(&mut self) {
+        let sequence = self.sequence;
+        for message in &mut self.steers {
+            if message.unsettled() {
+                message.stop = Some(OvertakingStop {
+                    sequence,
+                    answered: None,
+                });
+            }
+        }
+    }
+
     /// OMP started on the steer that says `words`.
     fn read_steer(&mut self, words: &str, step: &mut Step) {
         let steers = &self.steers;
@@ -1328,62 +1779,20 @@ impl Omp {
             return;
         };
         let steer = self.steers.remove(read);
-        self.forget_ahead(PromptMode::Steer, read);
+        self.forget_ahead(read);
         if let Some(steer) = steer.filter(|steer| steer.stop.is_some()) {
             self.settle_handed(&steer.request, Ok(()), step);
         }
     }
 
-    /// OMP reads each queue in order, so none before the one `at` is still to
+    /// OMP reads steers in order, so none before the one `at` is still to
     /// come. What a Stop overtook has its sender still to answer.
-    fn forget_ahead(&mut self, mode: PromptMode, at: usize) {
-        let handed = if mode == PromptMode::Queue {
-            &mut self.follow_ups
-        } else {
-            &mut self.steers
-        };
+    fn forget_ahead(&mut self, at: usize) {
         let mut index = 0;
-        handed.retain(|message| {
+        self.steers.retain(|message| {
             index += 1;
             index > at || message.stop.is_some()
         });
-    }
-
-    /// OMP started on, or finished reporting, a message of the reader's that
-    /// is no steer. Returns whether it was one they queued.
-    fn read_follow_up(&mut self, words: &str, ended: bool, step: &mut Step) -> bool {
-        let queued = &self.follow_ups;
-        let Some(at) = queued
-            .iter()
-            .position(|queued| queued.reading && queued.says(words))
-            .or_else(|| {
-                queued
-                    .iter()
-                    .position(|queued| queued.stop.is_none() && queued.says(words))
-            })
-            .or_else(|| queued.iter().position(|queued| queued.says(words)))
-        else {
-            // It may be one of them, in words OMP made of it.
-            for queued in &mut self.follow_ups {
-                queued.unclear |= !ended && queued.stop.is_some();
-                queued.doubted |= !ended;
-            }
-            return false;
-        };
-        let Some(mut message) = self.follow_ups.remove(at) else {
-            return false;
-        };
-        if message.stop.take().is_some() {
-            self.settle_handed(&message.request, Ok(()), step);
-        }
-        // None queued before it is still to come: a stop or a new
-        // conversation dropped it.
-        self.forget_ahead(PromptMode::Queue, at);
-        if !ended {
-            message.reading = true;
-            self.follow_ups.push_front(message);
-        }
-        true
     }
 
     /// OMP starts again on a steer it hadn't read when it stopped. Its abort
@@ -1392,7 +1801,7 @@ impl Omp {
     fn tell_unread_steers(&mut self, stop: u64, step: &mut Step) {
         let mut unread = 0;
         for steer in &mut self.steers {
-            if steer.sequence < stop && !steer.unsettled() && !steer.told && !steer.counted_out {
+            if steer.sequence < stop && !steer.unsettled() && !steer.told {
                 steer.told = true;
                 unread += 1;
             }
@@ -1415,7 +1824,7 @@ impl Omp {
     fn answer_overtaking_stop(&mut self, stop: u64, step: &mut Step) {
         let sequence = self.sequence;
         let mut settles = false;
-        for message in self.steers.iter_mut().chain(&mut self.follow_ups) {
+        for message in &mut self.steers {
             if let Some(overtaking) = &mut message.stop
                 && overtaking.sequence == stop
             {
@@ -1428,46 +1837,39 @@ impl Omp {
         }
     }
 
-    /// How many messages went before the request `sequence` and have yet to be
+    /// How many steers went before the request `sequence` and have yet to be
     /// read.
     fn handed_before(&self, sequence: u64) -> usize {
         self.steers
             .iter()
-            .chain(&self.follow_ups)
-            .filter(|message| {
-                !message.reading && !message.counted_out && message.sequence < sequence
-            })
+            .filter(|message| message.sequence < sequence)
             .count()
     }
 
-    /// Answers for the messages a Stop overtook, from a `state` asked for
+    /// Answers for the steers a Stop overtook, from a `state` asked for
     /// after OMP answered both, or from none if OMP couldn't give it.
     fn settle_overtaken(&mut self, requested: u64, state: &Value, step: &mut Step) {
         let tracked = self.handed_before(requested);
         let mut settled = Vec::new();
-        for (queue, handed) in [
-            ("steering", &mut self.steers),
-            ("followUp", &mut self.follow_ups),
-        ] {
-            let mut fates = handed
-                .iter()
-                .enumerate()
-                .map(|(at, message)| {
-                    message
-                        .settled_by(requested)
-                        .then(|| message.fate(at, handed, queue, tracked, requested, state))
-                })
-                .collect::<VecDeque<_>>();
-            handed.retain_mut(|message| {
-                let Some(fate) = fates.pop_front().flatten() else {
-                    return true;
-                };
-                let stop = message.stop.take().map(|stop| stop.sequence);
-                let queued = matches!(fate, Fate::Queued);
-                settled.push((message.request.clone(), fate, stop));
-                queued
-            });
-        }
+        let mut fates = self
+            .steers
+            .iter()
+            .enumerate()
+            .map(|(at, message)| {
+                message
+                    .settled_by(requested)
+                    .then(|| message.fate(at, &self.steers, tracked, requested, state))
+            })
+            .collect::<VecDeque<_>>();
+        self.steers.retain_mut(|message| {
+            let Some(fate) = fates.pop_front().flatten() else {
+                return true;
+            };
+            let stop = message.stop.take().map(|stop| stop.sequence);
+            let queued = matches!(fate, Fate::Queued);
+            settled.push((message.request.clone(), fate, stop));
+            queued
+        });
         let mut last_stop = None;
         for (request, fate, stop) in settled {
             self.lost_track |= matches!(fate, Fate::Unclear);
@@ -1486,38 +1888,51 @@ impl Omp {
         }
     }
 
-    /// Gives back what OMP dropped unread as it left a conversation, going by
-    /// the `state` that names the next one. It says so nowhere, and whoever
-    /// sent it was told that OMP took it.
-    fn leave_handed(&mut self, requested: u64, state: &Value, step: &mut Step) {
+    /// Gives back what OMP dropped unread and what this adapter buffered when
+    /// OMP leaves a conversation, going by the `state` that names the next one.
+    /// Returns whether any adapter-buffered prompts were cleared.
+    fn leave_handed(&mut self, requested: u64, state: &Value, step: &mut Step) -> bool {
         self.lost_track = false;
+        self.queued_turn_reserved = false;
+        self.queue_held = false;
+        self.external_follow_ups.clear();
         let tracked = self.handed_before(requested);
         let mut lost = Vec::new();
         let mut returned = Vec::new();
-        for (queue, handed) in [
-            ("steering", &mut self.steers),
-            ("followUp", &mut self.follow_ups),
-        ] {
-            let fates = handed
-                .iter()
-                .enumerate()
-                .map(|(at, message)| message.fate(at, handed, queue, tracked, requested, state))
-                .collect::<Vec<_>>();
-            for (message, fate) in std::mem::take(handed).into_iter().zip(fates) {
-                if message.stop.is_some() {
-                    // OMP no longer says what became of it there.
-                    lost.push(message.request);
-                } else if message.reading || message.answered.is_none() {
-                    // Read, or its sender still has OMP's answer to come.
-                } else if message.sequence > requested || matches!(fate, Fate::Queued) {
-                    // A fork takes its queue along, and still reads it.
-                    handed.push_back(message);
-                } else {
-                    let unsure =
-                        message.doubted || message.counted_out || matches!(fate, Fate::Unclear);
-                    returned.push((message, unsure));
-                }
+        let fates = self
+            .steers
+            .iter()
+            .enumerate()
+            .map(|(at, message)| message.fate(at, &self.steers, tracked, requested, state))
+            .collect::<Vec<_>>();
+        for (message, fate) in std::mem::take(&mut self.steers).into_iter().zip(fates) {
+            if message.stop.is_some() {
+                // OMP no longer says what became of it there.
+                lost.push(message.request);
+            } else if message.answered.is_none() {
+                // Its sender still has OMP's answer to come.
+            } else if message.sequence > requested || matches!(fate, Fate::Queued) {
+                // A fork takes its queue along, and still reads it.
+                self.steers.push_back(message);
+            } else {
+                let unsure = message.doubted || matches!(fate, Fate::Unclear);
+                returned.push(ReturnedDraft {
+                    sequence: message.sequence,
+                    typed: message.typed,
+                    has_attachments: !message.attachments.is_empty(),
+                    unsure,
+                });
             }
+        }
+        let had_queued = !self.queued.is_empty();
+        for queued in std::mem::take(&mut self.queued) {
+            let recovery = queued.input.recovery();
+            returned.push(ReturnedDraft {
+                sequence: queued.sequence,
+                typed: recovery.text,
+                has_attachments: !recovery.attachments.is_empty(),
+                unsure: false,
+            });
         }
         for request in lost {
             self.settle_handed(
@@ -1527,12 +1942,11 @@ impl Omp {
             );
         }
         // As they were written, whichever queue each went to.
-        returned.sort_by_key(|(message, _)| message.sequence);
+        returned.sort_by_key(|message| message.sequence);
         for unsure in [false, true] {
             let messages = returned
                 .iter()
-                .filter(|(_, doubt)| *doubt == unsure)
-                .map(|(message, _)| message)
+                .filter(|message| message.unsure == unsure)
                 .collect::<Vec<_>>();
             let summary = match (messages.len(), unsure) {
                 (0, _) => continue,
@@ -1551,10 +1965,7 @@ impl Omp {
             };
             // The message box may hold a draft, which the words don't replace.
             let mut body = typed_words(messages.iter().copied());
-            if messages
-                .iter()
-                .any(|message| !message.attachments.is_empty())
-            {
+            if messages.iter().any(|message| message.has_attachments) {
                 if !body.is_empty() {
                     body.push_str("\n\n");
                 }
@@ -1568,6 +1979,7 @@ impl Omp {
             )));
         }
         self.return_drafts(&returned, step);
+        had_queued
     }
 
     /// Returns to the reader what the Stop `stop` took back from OMP's queue.
@@ -1585,22 +1997,18 @@ impl Omp {
         let mut returned = Vec::new();
         let mut unknown = Vec::new();
         let mut unanswered = Vec::new();
-        for (queue, handed) in [
-            ("steering", &mut self.steers),
-            ("followUp", &mut self.follow_ups),
-        ] {
-            let entries = entries(queue);
+        {
+            let entries = entries("steering");
             // Without room for all of it, the reply leaves the newest out.
-            let cut =
-                data["truncated"] == true && (queue == "followUp" || data["followUp"][0].is_null());
-            let held = (0..handed.len())
-                .filter(|at| handed[*at].held_before(stop))
+            let cut = data["truncated"] == true && data["followUp"][0].is_null();
+            let held = (0..self.steers.len())
+                .filter(|at| self.steers[*at].held_before(stop))
                 .collect::<Vec<_>>();
-            let matched = match_returned(entries, handed, &held, cut, stop);
+            let matched = match_returned(entries, &self.steers, &held, cut, stop);
             for (entry, at) in entries.iter().zip(&matched) {
                 // An extension may have worded it, so it isn't shown as the
                 // reader's.
-                let Some(message) = at.map(|at| &handed[at]) else {
+                let Some(message) = at.map(|at| &self.steers[at]) else {
                     let words = text(entry, "text").trim();
                     let images = entry["images"][0].is_object();
                     if images || !words.is_empty() {
@@ -1625,25 +2033,37 @@ impl Omp {
             {
                 // With none of them listed, OMP may have read it before.
                 unsure |= last.is_none();
-                images_lost |= handed[*at].images;
-                returned.push(vec![json!({"type":"text","text":handed[*at].said})]);
+                images_lost |= self.steers[*at].images;
+                returned.push(vec![json!({"type":"text","text":self.steers[*at].said})]);
             }
             // One of these may be a message the Stop overtook.
             let reworded = matched.contains(&None);
             let words = held
                 .iter()
                 .filter(|at| matched.contains(&Some(**at)))
-                .map(|at| handed[*at].said.clone())
+                .map(|at| self.steers[*at].said.clone())
                 .collect::<Vec<_>>();
-            for message in handed.iter_mut().filter(|message| message.stop.is_some()) {
+            for message in self
+                .steers
+                .iter_mut()
+                .filter(|message| message.stop.is_some())
+            {
                 message.unclear |= reworded || words.iter().any(|words| message.says(words));
             }
             // What it held and doesn't list, it had read.
             let mut at = 0..;
-            handed.retain(|_| {
+            self.steers.retain(|_| {
                 let at = at.next();
                 !matched.contains(&at) && !at.is_some_and(|at| held.contains(&at))
             });
+        }
+        for entry in entries("followUp") {
+            let words = text(entry, "text").trim();
+            let images = entry["images"][0].is_object();
+            if images || !words.is_empty() {
+                unknown.push(words);
+            }
+            unknown_images |= images;
         }
         for request in unanswered {
             self.settle_handed(
@@ -1769,6 +2189,7 @@ impl Omp {
         self.legacy_pause = false;
         self.confirm_session_settled = false;
         let stop_requested = std::mem::take(&mut self.stop_requested);
+        let reader_abort_accepted = self.reader_abort_accepted;
         if !self.retire_parent_turn() {
             return;
         }
@@ -1786,14 +2207,24 @@ impl Omp {
         } else {
             exact_outcome.or(loop_outcome)
         };
+        let fallback_reason = exact
+            .and_then(|result| result.reason.as_deref())
+            .or(failed_prompt.as_ref().map(|failed| failed.reason.as_str()));
+        let fallback_request = exact
+            .and_then(|_| self.execution.as_ref().map(|run| run.request.as_str()))
+            .or(failed_prompt.as_ref().map(|failed| failed.request.as_str()));
+        let failure_reason = (outcome == Some(Kind::Failed))
+            .then(|| self.turn_error.reply.as_deref().or(fallback_reason))
+            .flatten()
+            .map(str::to_owned);
+        if self.turn_error.key.is_none()
+            && let Some(failed) = &failed_prompt
+        {
+            self.turn_error.key.clone_from(&failed.key);
+        }
         if let Some(outcome) = outcome.filter(|kind| *kind == Kind::Failed || exact.is_some()) {
-            self.turn_error.report(
-                outcome,
-                exact
-                    .and_then(|result| result.reason.as_deref())
-                    .or(failed_prompt.as_ref().map(|failed| failed.reason.as_str())),
-                step,
-            );
+            self.turn_error
+                .report(outcome, fallback_reason, fallback_request, step);
         }
         if let Some(messages) = messages {
             self.record_run_boundary_usage(messages, step);
@@ -1825,12 +2256,24 @@ impl Omp {
             TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
         }
         if let Some(execution) = &mut self.execution {
-            execution.observe_end(&mut self.turn_error, outcome, step);
+            execution.observe_end(&mut self.turn_error, outcome, stop_requested, step);
         }
         if let Some(outcome) = exact_outcome
             && let Some(execution) = self.execution.take()
         {
             execution.finish(outcome, true, &mut step.events);
+        }
+        let stopped = outcome == Some(Kind::Cancelled) || stop_requested || reader_abort_accepted;
+        let blocking_failure = outcome == Some(Kind::Failed)
+            && failure_reason.as_deref().is_some_and(blocks_omp_queue);
+        let held = self.queue_held || stopped || blocking_failure;
+        if !self.queued.is_empty() {
+            self.queue_held = held;
+            if !held && !self.activity.is_busy() && !self.has_pending_legacy_execution() {
+                self.reserve_queued_turn();
+            }
+        } else {
+            self.queue_held = false;
         }
     }
 
@@ -1936,6 +2379,7 @@ impl Omp {
                     self.failed_prompt = Some(FailedPrompt {
                         request: execution.request.clone(),
                         reason: reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].into(),
+                        key: error.key.clone(),
                     });
                 }
                 if !error.stale {
@@ -1984,8 +2428,12 @@ impl Omp {
         };
         let exact = result.take();
         if let Some(receipt) = &exact {
-            self.turn_error
-                .report(receipt.outcome, receipt.reason.as_deref(), step);
+            self.turn_error.report(
+                receipt.outcome,
+                receipt.reason.as_deref(),
+                Some(execution.request.as_str()),
+                step,
+            );
         }
         execution.phase = ExecutionPhase::Settled {
             captured: true,
@@ -2052,13 +2500,14 @@ impl Omp {
                 legacy:
                     Some(LegacyOutcome {
                         outcome: Some(outcome),
-                        ..
+                        awaiting_idle: true,
                     }),
                 ..
             } = &execution.phase
         {
-            // The probe's stamp fences new activity. Switching conversations
-            // does not change the outcome already observed in the old one.
+            // Switching conversations does not change the outcome already
+            // observed in the old one. A loop that has started there since
+            // may still be this prompt's, which leaves its outcome unknown.
             let outcome = *outcome;
             execution.finish(outcome, false, &mut step.events);
             return;
@@ -2149,10 +2598,17 @@ impl Omp {
         let busy = self.activity.is_busy();
         let detail = if self.activity.is_compacting() {
             "Compacting"
-        } else if busy {
-            "Working"
-        } else {
+        } else if !busy {
             "Ready"
+        } else if self.parent_abort.is_some()
+            || self
+                .direct_prompt
+                .as_ref()
+                .is_some_and(DirectPrompt::stopping)
+        {
+            chat::TURN_STOPPING
+        } else {
+            "Working"
         };
         self.activity.status(detail)
     }
@@ -2408,8 +2864,10 @@ impl Omp {
     fn history_page(&mut self, cursor: Option<&str>) -> Value {
         if cursor.is_none() {
             self.history_error = Some(None);
+            self.history_turn_error = None;
             self.history_opening = Some(None);
             self.history_messages = MessageOccurrences::default();
+            self.history_steps.clear();
             self.compacted_at = None;
             self.earlier = None;
             if let Some(saved) = &mut self.saved_outcome {
@@ -2433,8 +2891,10 @@ impl Omp {
         self.history_retry = None;
         self.history_recovery_deadline = None;
         self.history_error = None;
+        self.history_turn_error = None;
         self.history_opening = None;
         self.history_messages = MessageOccurrences::default();
+        self.history_steps.clear();
         self.compacted_at = None;
         if self
             .earlier
@@ -2502,6 +2962,38 @@ impl Omp {
             writes: vec![self.request("get_state")],
             ..Step::default()
         })
+    }
+
+    /// Notes which of `items`, read from the history, still wait for a result.
+    fn observe_history_steps(&mut self, items: &[Item]) {
+        for item in items {
+            match item.content.status() {
+                Some(ToolStatus::Running) => {
+                    self.history_steps.insert(item.id.clone());
+                }
+                Some(_) => {
+                    self.history_steps.remove(&item.id);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Ends the steps the loaded history has no result for: the process that
+    /// ran them ended first. A turn that began meanwhile may own the last.
+    fn stop_history_steps(&mut self, step: &mut Step) {
+        let steps = std::mem::take(&mut self.history_steps);
+        if self.activity.is_busy() {
+            return;
+        }
+        step.events
+            .extend(steps.into_iter().map(|id| Event::ToolSettlement {
+                parent: None,
+                id,
+                status: ToolStatus::Stopped,
+                exit_code: None,
+                detail: None,
+            }));
     }
 
     /// Offers what came before the compaction the loaded history starts from,

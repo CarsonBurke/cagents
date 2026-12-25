@@ -20,6 +20,8 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Why a device isn't asked for something else.
+const WAIT_FOR_OPERATION: &str = "Wait for the current device operation to finish, then try again.";
 /// Over unsaved edits a window that is gone left, for as long as the file is
 /// another version than what they were made to. It can be the older one: a
 /// power cut takes back a save the device's disk didn't confirm.
@@ -268,6 +270,13 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Takes back what the dialog said about waiting for a device, which is
+    /// done.
+    pub(super) fn withdraw_wait(&mut self) {
+        self.notice
+            .take_if(|notice| notice.as_str() == WAIT_FOR_OPERATION);
+    }
+
     /// The commit messages typed in this window and not committed.
     pub(super) fn unsent_commits(&self) -> Vec<crate::model::UnsentDeviceCommit> {
         let typed = (!self.commit_message.is_empty()).then(|| crate::model::UnsentDeviceCommit {
@@ -907,31 +916,55 @@ async fn read_device_project(
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<crate::device_service::Navigation, ReadFailure> {
-    read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || {
-        read_device_checkouts(
+    read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || async {
+        let read = read_device_checkouts(
             &repository,
             checkout_hint.as_deref(),
             &saved_checkouts,
-            |directory| async move {
-                let operation = Operation::ProjectNavigation {
-                    repository: directory,
-                    kind,
-                };
-                match tokio::task::spawn_blocking(move || {
-                    crate::device_service::request_read(operation)
-                })
-                .await
-                .map_err(|error| ReadFailure::Failed(error.to_string()))??
-                {
-                    Reply::ProjectNavigation(navigation) => Ok(navigation),
-                    _ => Err(ReadFailure::Failed(
-                        "Unexpected project navigation reply".into(),
-                    )),
-                }
-            },
+            |directory| request_navigation(directory, kind),
         )
+        .await;
+        if kind == ProjectKind::Git && lost_own_repository(&repository, &read) {
+            request_navigation(repository.clone(), ProjectKind::Folder).await
+        } else {
+            read
+        }
     })
     .await
+}
+
+async fn request_navigation(
+    directory: PathBuf,
+    kind: ProjectKind,
+) -> Result<crate::device_service::Navigation, ReadFailure> {
+    let operation = Operation::ProjectNavigation {
+        repository: directory,
+        kind,
+    };
+    match tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+        .await
+        .map_err(|error| ReadFailure::Failed(error.to_string()))??
+    {
+        Reply::ProjectNavigation(navigation) => Ok(navigation),
+        _ => Err(ReadFailure::Failed(
+            "Unexpected project navigation reply".into(),
+        )),
+    }
+}
+
+/// Whether a device's answer means that the folder a Git project is kept under
+/// has no repository of its own any more: Git found none there, or one that
+/// isn't this project's.
+fn lost_own_repository(
+    key: &Path,
+    read: &Result<crate::device_service::Navigation, ReadFailure>,
+) -> bool {
+    crate::project_location::main_checkout_of(key).is_none()
+        && match read {
+            Ok(navigation) => navigation.repository != key && !navigation.is_of_checkout(key),
+            Err(ReadFailure::Failed(reason)) => reason.contains("not a git repository"),
+            Err(ReadFailure::Disconnected { .. }) => false,
+        }
 }
 
 async fn read_device_checkouts<
@@ -1285,8 +1318,10 @@ impl Cagents {
             }
             return Task::none();
         }
-        let navigation = match result.and_then(|navigation| {
-            if navigation.repository == project.repository {
+        let mut navigation = match result.and_then(|navigation| {
+            if navigation.repository == project.repository
+                || navigation.is_of_checkout(&project.repository)
+            {
                 Ok(navigation)
             } else {
                 Err(ReadFailure::Failed(
@@ -1361,6 +1396,22 @@ impl Cagents {
                 };
             }
         };
+        let own_git = navigation.is_of_checkout(&project.repository);
+        let becomes_git = own_git
+            && project.kind == ProjectKind::Folder
+            && self
+                .workspace_model
+                .project(&navigation.repository)
+                .is_none();
+        let becomes_folder = project.kind == ProjectKind::Git && navigation.is_folder();
+        if becomes_git {
+            project.kind = ProjectKind::Git;
+        } else if becomes_folder {
+            project.kind = ProjectKind::Folder;
+        } else if project.kind == ProjectKind::Folder {
+            // Its repository is open as a project of its own, which lists them.
+            navigation.worktrees.truncate(1);
+        }
         project.primary = navigation.worktrees.first().map(|row| row.path.clone());
         // An unresolved read must leave a previously learned name in place.
         let name = navigation
@@ -1383,7 +1434,10 @@ impl Cagents {
             // Git had no checkout location to report. Keep its place in
             // `primary` so a linked row cannot take over as main.
             .filter(|row| {
-                project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
+                project.kind == ProjectKind::Folder
+                    || own_git
+                    || row.bare
+                    || row.path != project.repository
             })
             .map(|record| WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&record.path),
@@ -1419,6 +1473,7 @@ impl Cagents {
         // are read again.
         let mut shown = std::mem::take(&mut project.worktrees)
             .into_iter()
+            .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
         // One that appeared or changed branch is read without a rest.
@@ -1438,8 +1493,10 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
-        if let Some(name) = name {
-            project.set_name(name);
+        if name.is_some() || becomes_git || becomes_folder {
+            if let Some(name) = name {
+                project.set_name(name);
+            }
             if let Some(session) = &self.session {
                 session.save_project(ProjectState {
                     id: project_id,
@@ -1452,9 +1509,10 @@ impl Cagents {
             }
             let shared = &self.workspace_model;
             if !shared.closed_projects.contains(&project.repository)
-                && shared
-                    .project(&project.repository)
-                    .is_none_or(|held| held.name != project.name)
+                && shared.project(&project.repository).is_none_or(|held| {
+                    held.name != project.name
+                        || held.kind == ProjectKind::Folder && project.kind == ProjectKind::Git
+                })
             {
                 self.publish_loaded_workspace_project(project_id);
             }
@@ -1466,12 +1524,19 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
-        for row in gone {
-            if let Some(branch) = row.branch {
-                let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-                self.channel_ui
-                    .known_branches
-                    .insert(row.path, branch.to_owned());
+        let left_github = if becomes_folder {
+            self.leave_device_github(project_id)
+        } else {
+            Task::none()
+        };
+        if !becomes_folder {
+            for row in gone {
+                if let Some(branch) = row.branch {
+                    let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+                    self.channel_ui
+                        .known_branches
+                        .insert(row.path, branch.to_owned());
+                }
             }
         }
         let github = self.device_checkouts_listed(project_id, records, asked);
@@ -1498,6 +1563,7 @@ impl Cagents {
         Task::batch([
             reconciled,
             creations,
+            left_github,
             github,
             statuses,
             pull_requests,
@@ -1805,17 +1871,11 @@ impl Cagents {
         &mut self,
         missing: channel_ui::missing_checkout::Missing,
     ) -> Task<Message> {
-        // One made a moment ago is still being read back.
-        let reading_back = self
-            .device_ui
-            .recreating
-            .as_ref()
-            .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path));
-        if self.device_ui.busy || reading_back {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Wait for the current device operation to finish, then try again.",
-            ));
+        if self.device_operation_pending() {
+            self.report_wait(
+                Wait::DeviceOperation,
+                TransientNotice::warning(Raised::Asked, WAIT_FOR_OPERATION),
+            );
             return Task::none();
         }
         let Some(project) = self
@@ -1845,6 +1905,17 @@ impl Cagents {
         self.resolve_notice(NoticeKey::DeviceRecreate(recreating.path.clone()));
         self.device_ui.recreating = Some(recreating);
         self.start_device_operation(operation, DirectoryRead::default())
+    }
+
+    /// Whether a device is at work for this window. A worktree it made a
+    /// moment ago is still being read back.
+    pub(super) fn device_operation_pending(&self) -> bool {
+        self.device_ui.busy
+            || self
+                .device_ui
+                .recreating
+                .as_ref()
+                .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path))
     }
 
     /// Whether the device is recreating the worktree at `path`: asked to, or
@@ -2707,12 +2778,11 @@ impl Cagents {
                     | Action::SwitchAnyway
             )
         {
-            let reason = "Wait for the current device operation to finish, then try again.";
             if self.device_ui.open {
-                self.device_ui.notice = Some(reason.into());
+                self.device_ui.notice = Some(WAIT_FOR_OPERATION.into());
             }
             self.report_switch_refusal(
-                TransientNotice::warning(Raised::Asked, reason),
+                TransientNotice::warning(Raised::Asked, WAIT_FOR_OPERATION),
                 SwitchRefusal::Busy,
             );
             // An open dialog says it itself.
@@ -3797,6 +3867,14 @@ impl Cagents {
                         );
                     }
                     Ok(Reply::Project { path, key, kind }) => {
+                        // The project may be open under its checkout's path. A
+                        // folder there becomes a Git project once it is read.
+                        let standing = crate::project_location::main_checkout_of(&key)
+                            .filter(|_| self.workspace_model.project(&key).is_none())
+                            .and_then(|folder| self.workspace_model.project(folder))
+                            .filter(|open| open.kind == ProjectKind::Git || open.repository == path)
+                            .map(|open| (open.repository.clone(), open.kind));
+                        let (key, kind) = standing.unwrap_or((key, kind));
                         // A name learned from the device's checkout listing
                         // outlives the metadata folder's name the key yields.
                         let fallback = crate::workspace_model::repository_display_name(

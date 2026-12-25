@@ -1,0 +1,30 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::EndCodexForChat"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::EndCodexForChatReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::EndCodexForChat": {
+      "Struct": [
+        [
+          "terminal",
+          "Bytes"
+        ],
+        [
+          "end_turn",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::EndCodexForChatReply": {
+      "Struct": [
+        [
+          "resume_hint",
+          "Str"
+        ]
+      ]
+    }
+  }
+}

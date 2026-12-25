@@ -233,27 +233,36 @@ impl State {
                 .max_width(design::READABLE_MEASURE + 2.0 * space::S)
                 .padding([space::S, space::S + space::XS])
         });
-        let page = widget::scrollable(
-            widget::container(
-                widget::column::with_capacity(2)
-                    .push_maybe(above)
-                    .push(text)
-                    .width(Length::Fill),
+        let page = crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::container(
+                    widget::column::with_capacity(2)
+                        .push_maybe(above)
+                        .push(text)
+                        .width(Length::Fill),
+                )
+                .padding(design::with_vertical_rail(Padding::ZERO)),
             )
-            .padding(design::with_vertical_rail(Padding::ZERO)),
-        )
-        .id(description.scroll.clone())
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill);
+            .id(description.scroll.clone())
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            design::base,
+        );
         let page = crate::ui_controls::keyboard_scroll::keyboard_page(
             page,
             description.page.clone(),
             "Description",
         );
+        let answer_section = answer.map(|answer| {
+            widget::column::with_capacity(2)
+                .push(design::horizontal_rule())
+                .push(answer)
+                .width(Length::Fill)
+        });
         widget::column::with_capacity(2)
             .push(page)
-            .push_maybe(answer)
+            .push_maybe(answer_section)
             .height(Length::Fill)
             .into()
     }

@@ -15,7 +15,6 @@ pub use crate::pinned_process::PinnedProcess;
 pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
-#[cfg(target_os = "linux")]
 pub mod for_good;
 pub mod holder_registry;
 #[cfg(feature = "host")]
@@ -47,13 +46,10 @@ use std::{
     io::{self, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
-
-#[cfg(any(feature = "host", feature = "test-support"))]
-use std::os::unix::fs::PermissionsExt;
 
 #[cfg(feature = "host")]
 use std::{
@@ -401,6 +397,7 @@ pub struct HostLease {
     shared_handoff: bool,
     /// `None` for a lease no daemon serves under.
     turn: Option<DaemonTurn>,
+    first_this_boot: bool,
     _store_maintenance: Option<crate::instance::OwnedLock>,
 }
 
@@ -408,6 +405,12 @@ impl HostLease {
     /// Which daemon of this boot holds this lease.
     pub fn turn(&self) -> Option<DaemonTurn> {
         self.turn
+    }
+
+    /// Whether no daemon of this instance had settled a lineage epoch on this
+    /// boot before this lease was acquired.
+    pub fn first_this_boot(&self) -> bool {
+        self.first_this_boot
     }
 
     #[cfg(any(feature = "host", feature = "test-support"))]
@@ -497,26 +500,35 @@ impl HostLease {
                 && recorded_owner_exited(lock)
         };
         let mut shared_probe_since = None;
-        let (lock, _maintenance) = loop {
+        let (lock, maintenance, lock_created) = loop {
             // Sharing the inventory description must not let startup publish
             // its PID while the updater is reading or converting the stopped
             // store. A wait releases it, so maintenance is not held off.
             let maintenance = store_maintenance_guard(paths)?;
-            let lock = if let Some(lock) = inherited.take() {
+            let (lock, lock_created) = if let Some(lock) = inherited.take() {
                 lease_handoff::validate_inherited(&lock, paths)?;
-                lock
+                (lock, false)
             } else {
-                OpenOptions::new()
+                let missing = match fs::symlink_metadata(&paths.lock) {
+                    Ok(_) => false,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) => return Err(error.into()),
+                };
+                if missing {
+                    let _ = record_boot_epoch_pending(&paths.directory, &proof.boot_id);
+                }
+                let lock = OpenOptions::new()
                     .create(true)
                     .read(true)
                     .write(true)
                     // Do not erase a live daemon's metadata before the lock is
-                    // acquired. The writer truncates after exclusive ownership
-                    // is proven.
+                    // acquired. The writer overwrites in place after exclusive
+                    // ownership is proven.
                     .truncate(false)
                     .mode(PRIVATE_FILE_MODE)
                     .custom_flags(LOCK_OPEN_FLAGS)
-                    .open(&paths.lock)?
+                    .open(&paths.lock)?;
+                (lock, missing)
             };
             validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
             // Adoption must not let the inventory lease escape into providers
@@ -529,7 +541,9 @@ impl HostLease {
             let waiting = match try_inventory_lease(&lock, || {
                 giver.is_none() && copies_closing(&lock, false)
             })? {
-                InventoryLeaseAttempt::Acquired => break (lock, maintenance),
+                InventoryLeaseAttempt::Acquired => {
+                    break (lock, maintenance, lock_created);
+                }
                 InventoryLeaseAttempt::WaitForCopies => LeaseWait::InheritedLock,
                 InventoryLeaseAttempt::SharedProbe
                     if shared_probe_since
@@ -570,12 +584,41 @@ impl HostLease {
         {
             holder_registry::retire_previous_boot(&runtime, &proof.boot_id);
         }
+        let pending_boot = if lock_created {
+            None
+        } else {
+            boot_epoch_pending_contents(&paths.directory)
+        };
+        let pending_for_this_boot = pending_boot
+            .as_deref()
+            .is_some_and(|pending| pending == proof.boot_id.as_str());
+        let first_this_boot = match giver {
+            Some(LeaseGiver::Supervisor | LeaseGiver::Updater) => pending_for_this_boot,
+            None => {
+                let previous_boot_differs =
+                    !lock_created && lock_recorded_different_boot(&lock, &proof.boot_id);
+                let empty_lock_with_earlier_pending = !lock_created
+                    && !previous_boot_differs
+                    && !pending_for_this_boot
+                    && pending_boot.is_some()
+                    && lock.metadata().is_ok_and(|metadata| metadata.len() == 0);
+                if previous_boot_differs || empty_lock_with_earlier_pending {
+                    let _ = record_boot_epoch_pending(&paths.directory, &proof.boot_id);
+                }
+                pending_for_this_boot
+                    || lock_created
+                    || previous_boot_differs
+                    || empty_lock_with_earlier_pending
+            }
+        };
         write_lock_owner_bytes(&lock, &record)?;
+        drop(maintenance);
         Ok(Self {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff: giver == Some(LeaseGiver::Updater),
             turn: Some(turn),
+            first_this_boot,
             _store_maintenance: None,
         })
     }
@@ -632,6 +675,13 @@ impl HostLease {
         prepare_runtime_directory(&paths.directory)?;
         #[cfg(not(feature = "host"))]
         crate::secure_file::prepare_private_directory(&paths.directory)?;
+        let _maintenance = store_maintenance_guard(paths)?;
+        if fs::symlink_metadata(&paths.lock)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && let Ok(boot_id) = read_boot_id()
+        {
+            let _ = record_boot_epoch_pending(&paths.directory, &boot_id);
+        }
         let lock = OpenOptions::new()
             .create(true)
             .read(true)
@@ -652,6 +702,7 @@ impl HostLease {
             lock,
             shared_handoff: false,
             turn: None,
+            first_this_boot: false,
             _store_maintenance: None,
         })
     }
@@ -664,6 +715,17 @@ impl HostLease {
     /// metadata, so a status check still sees no daemon.
     pub(crate) fn acquire_for_maintenance(paths: &RuntimePaths) -> Result<Self, PlatformError> {
         prepare_runtime_directory(&paths.directory)?;
+        let _maintenance = store_maintenance_guard(paths)?;
+        Self::acquire_for_maintenance_under_guard(paths)
+    }
+
+    fn acquire_for_maintenance_under_guard(paths: &RuntimePaths) -> Result<Self, PlatformError> {
+        if fs::symlink_metadata(&paths.lock)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && let Ok(boot_id) = read_boot_id()
+        {
+            let _ = record_boot_epoch_pending(&paths.directory, &boot_id);
+        }
         let lock = OpenOptions::new()
             .create(true)
             .read(true)
@@ -684,6 +746,7 @@ impl HostLease {
             lock,
             shared_handoff: false,
             turn: None,
+            first_this_boot: false,
             _store_maintenance: None,
         })
     }
@@ -714,19 +777,20 @@ impl HostLease {
                 lock,
                 shared_handoff: true,
                 turn: None,
+                first_this_boot: false,
                 _store_maintenance: Some(maintenance),
             });
         }
-        let mut lease = Self::acquire_for_maintenance(paths)?;
+        let mut lease = Self::acquire_for_maintenance_under_guard(paths)?;
         lease._store_maintenance = Some(maintenance);
         Ok(lease)
     }
 }
 
-/// Independent open descriptions serialize store work with inherited lease
-/// adoption. Startup holds this only until its live PID has been published;
-/// maintenance holds it until the store operation has finished.
-#[cfg(any(feature = "host", feature = "test-support"))]
+/// Independent open descriptions serialize store work and initial lock
+/// creation with inherited lease adoption. Startup holds this only until its
+/// live PID has been published; maintenance holds it until the store operation
+/// has finished.
 fn store_maintenance_guard(
     paths: &RuntimePaths,
 ) -> Result<crate::instance::OwnedLock, PlatformError> {
@@ -749,6 +813,115 @@ fn store_maintenance_guard(
             error.into()
         }
     })
+}
+
+const LOCK_METADATA_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
+const LOCK_METADATA_RETRY_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF and JSON
+/// syntax errors while `lock` remains held (covering older versions that
+/// truncate before rewriting and transient in-place rewrite tearing, while
+/// still failing with `LockMetadata` on a permanently empty or damaged held
+/// lock).
+fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
+    lock: &mut File,
+) -> Result<T, PlatformError> {
+    read_lock_metadata_while_held_with(lock, LOCK_METADATA_RETRY_TIMEOUT, std::thread::sleep)
+}
+
+fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
+    lock: &mut File,
+    timeout: std::time::Duration,
+    mut on_retry: impl FnMut(std::time::Duration),
+) -> Result<T, PlatformError> {
+    use std::os::unix::fs::FileExt;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let parsed = match lock.read_at(&mut buffer, 0) {
+            Ok(length) if length < buffer.len() => {
+                serde_json::from_slice::<T>(&buffer[..length]).map_err(PlatformError::from)
+            }
+            Ok(_) => {
+                lock.seek(SeekFrom::Start(0))?;
+                read_lock_metadata::<T>(&mut *lock)
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match parsed {
+            Ok(metadata) => return Ok(metadata),
+            Err(PlatformError::LockMetadata(error)) if error.is_eof() || error.is_syntax() => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() || !instance::exclusive_lock_is_held(lock)? {
+                    return Err(PlatformError::LockMetadata(error));
+                }
+                on_retry(LOCK_METADATA_RETRY_POLL.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+const BOOT_EPOCH_PENDING_FILE: &str = "lineage-epoch-pending";
+
+fn boot_epoch_pending_path(directory: &Path) -> PathBuf {
+    directory.join(BOOT_EPOCH_PENDING_FILE)
+}
+
+fn record_boot_epoch_pending(directory: &Path, boot_id: &BootId) -> io::Result<()> {
+    let path = boot_epoch_pending_path(directory);
+    let mut file = tempfile::Builder::new()
+        .prefix(".lineage-epoch-pending-")
+        .permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+        .tempfile_in(directory)?;
+    io::Write::write_all(file.as_file_mut(), boot_id.as_str().as_bytes())?;
+    file.as_file().sync_data()?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn boot_epoch_pending_contents(directory: &Path) -> Option<String> {
+    let path = boot_epoch_pending_path(directory);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if validate_lock_file(&path, &metadata, current_uid()).is_err() || metadata.len() > 256 {
+        return None;
+    }
+    let mut contents = String::new();
+    io::Read::read_to_string(&mut file, &mut contents).ok()?;
+    let trimmed = contents.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn lock_recorded_different_boot(lock: &File, current_boot: &BootId) -> bool {
+    #[derive(Deserialize)]
+    struct Previous {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+    lease_handoff::read_owner_bytes(lock)
+        .ok()
+        .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
+        .is_some_and(|previous| {
+            previous.pid > 1
+                && previous.proof.is_complete()
+                && previous.proof.boot_id != *current_boot
+        })
+}
+
+/// Clears the pending first-boot marker once `lineage_birth::open_instance_epoch`
+/// has run for this boot.
+#[cfg(any(feature = "host", feature = "test-support"))]
+pub fn settle_boot_epoch(runtime_directory: &Path) {
+    let _ = fs::remove_file(boot_epoch_pending_path(runtime_directory));
 }
 
 /// How long a starting daemon waits for a crashed predecessor's forked
@@ -1017,14 +1190,28 @@ pub fn stand_in_for_daemon(lock: &File) -> io::Result<()> {
     write_lock_owner_bytes(lock, &lock_owner_bytes(std::process::id(), &proof, turn)?)
 }
 
-/// Keep the inode and the single JSON record legacy readers expect. If the
-/// writer dies after truncation, the file contains a prefix of these bytes.
+/// Keep the inode and the single JSON record legacy readers expect. Overwrite
+/// in place in one write (padding with ASCII spaces when shrinking) before
+/// trimming with `set_len`, so concurrent readers observe either the old
+/// record or the new record (possibly with trailing spaces) rather than a
+/// 0-byte truncated file or trailing bytes from the prior record.
 #[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 pub(crate) fn write_lock_owner_bytes(lock: &File, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
 
-    lock.set_len(0)?;
-    lock.write_all_at(bytes, 0)?;
+    const MAX_IN_PLACE_PAD: usize = 16 * 1024;
+    let old_len = usize::try_from(lock.metadata()?.len())
+        .unwrap_or(usize::MAX)
+        .min(MAX_IN_PLACE_PAD);
+    if old_len > bytes.len() {
+        let mut padded = Vec::with_capacity(old_len);
+        padded.extend_from_slice(bytes);
+        padded.resize(old_len, b' ');
+        lock.write_all_at(&padded, 0)?;
+    } else {
+        lock.write_all_at(bytes, 0)?;
+    }
+    lock.set_len(bytes.len() as u64)?;
     lock.sync_data()
 }
 
@@ -1033,14 +1220,44 @@ struct StoredLockMetadata {
     pid: u32,
 }
 
+/// Reads the PID currently recorded in the held daemon lock beside `socket`,
+/// riding out transient truncation or partial writes from older versions.
+/// Returns `Ok(None)` when the lock is absent or unheld.
+pub(crate) fn locked_owner_pid_at(socket: &Path) -> Result<Option<u32>, PlatformError> {
+    let lock_path = socket.with_file_name("cagentsd.lock");
+    let mut lock = match OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&lock_path)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    validate_lock_file(&lock_path, &lock.metadata()?, current_uid())?;
+    if !instance::exclusive_lock_is_held(&lock)? {
+        return Ok(None);
+    }
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(&mut lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            if !instance::exclusive_lock_is_held(&lock)? {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
+    if stored.pid <= 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon PID").into());
+    }
+    Ok(Some(stored.pid))
+}
+
 /// Distinguish a live daemon process from an updater's retained reservation.
 /// A successful handshake establishes serving readiness separately; a live
 /// process still holding the recorded descriptor can be starting or stopping.
 pub fn daemon_process_alive_at(paths: &RuntimePaths) -> Result<bool, PlatformError> {
-    if !HostLease::is_held(paths)? {
-        return Ok(false);
-    }
-    let lock = match OpenOptions::new()
+    let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
         .open(&paths.lock)
@@ -1050,7 +1267,18 @@ pub fn daemon_process_alive_at(paths: &RuntimePaths) -> Result<bool, PlatformErr
         Err(error) => return Err(error.into()),
     };
     validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
-    let stored: StoredLockMetadata = read_lock_metadata(&lock)?;
+    if !instance::exclusive_lock_is_held(&lock)? {
+        return Ok(false);
+    }
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(&mut lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            if !instance::exclusive_lock_is_held(&lock)? {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+    };
     if stored.pid <= 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon PID").into());
     }
@@ -1143,12 +1371,12 @@ pub(crate) fn serving_pid(paths: &RuntimePaths) -> Result<u32, PlatformError> {
     struct Metadata {
         pid: u32,
     }
-    let lock = OpenOptions::new()
+    let mut lock = OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
         .open(&paths.lock)?;
     validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
-    let metadata: Metadata = read_lock_metadata(&lock)?;
+    let metadata: Metadata = read_lock_metadata_while_held(&mut lock)?;
     open_validated_pidfd(&lock, metadata.pid)?;
     Ok(metadata.pid)
 }
@@ -1209,7 +1437,7 @@ pub fn lease_owner_process(
         proof: HostSessionProof,
     }
 
-    let lock = OpenOptions::new()
+    let mut lock = OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
         .open(lock_path)?;
@@ -1224,7 +1452,15 @@ pub fn lease_owner_process(
     if error.kind() != io::ErrorKind::WouldBlock {
         return Err(error.into());
     }
-    let metadata: RecoveryMetadata = read_lock_metadata(&lock)?;
+    let metadata: RecoveryMetadata = match read_lock_metadata_while_held(&mut lock) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if !instance::exclusive_lock_is_held(&lock)? {
+                return Err(io::Error::other("daemon ownership is not held").into());
+            }
+            return Err(error);
+        }
+    };
     if !proof.is_complete() || metadata.proof != *proof || read_boot_id()? != proof.boot_id {
         return Err(io::Error::other("daemon lease does not match its discovery proof").into());
     }
@@ -1343,8 +1579,7 @@ fn restart_target_at(paths: &RuntimePaths) -> Result<Option<RestartTarget>, Plat
     let Some(_discovered) = daemon_pidfd_from_lock(&mut lock, paths)? else {
         return Ok(None);
     };
-    lock.seek(SeekFrom::Start(0))?;
-    let metadata: Metadata = read_lock_metadata(&mut lock)?;
+    let metadata: Metadata = read_lock_metadata_while_held(&mut lock)?;
     let process = open_validated_pidfd(&lock, metadata.pid)?;
     if lease_owner(&paths.lock, &metadata.proof)? != metadata.pid {
         return Err(io::Error::other("daemon ownership changed while opening confirmation").into());
@@ -1467,8 +1702,24 @@ fn daemon_pidfd_from_lock(
     if lock_error.kind() != io::ErrorKind::WouldBlock {
         return Err(lock_error.into());
     }
-    lock.seek(SeekFrom::Start(0))?;
-    let stored: StoredLockMetadata = read_lock_metadata(&mut *lock)?;
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            // SAFETY: lock owns a live descriptor and flock takes scalar values.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                let recovery = recover_stale_socket_under_current_lock(lock, paths);
+                // SAFETY: this descriptor owns the lock acquired above.
+                let _ = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+                recovery?;
+                return Ok(None);
+            }
+            let retry_error = io::Error::last_os_error();
+            if retry_error.kind() != io::ErrorKind::WouldBlock {
+                return Err(retry_error.into());
+            }
+            return Err(error);
+        }
+    };
     open_daemon_pidfd_or_recover(lock, paths, stored.pid)
 }
 
@@ -1933,5 +2184,7 @@ pub(crate) fn isolated_handoff_coordinator() -> bool {
     false
 }
 
+#[cfg(all(test, target_os = "macos", feature = "host"))]
+mod darwin_trial_admission;
 #[cfg(test)]
 mod tests;

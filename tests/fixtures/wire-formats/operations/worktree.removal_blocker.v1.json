@@ -1,0 +1,38 @@
+{
+  "client": {
+    "Container": "cagents::work::RemovalBlocker"
+  },
+  "server": {
+    "Option": "Str"
+  },
+  "containers": {
+    "cagents::work::RemovalBlocker": {
+      "Struct": [
+        [
+          "scope",
+          {
+            "Container": "cagents::work::Scope"
+          }
+        ],
+        [
+          "item",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::work::Scope": {
+      "Enum": [
+        [
+          "All",
+          "Unit"
+        ],
+        [
+          "Project",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

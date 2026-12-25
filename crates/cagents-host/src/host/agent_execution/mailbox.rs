@@ -60,8 +60,8 @@ use crate::{
     host::{
         chat::Availability,
         model::{
-            ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff,
-            OrphanedConversationClaim,
+            ClaimOutcome, ConversationClaim, DeliveredFrames, DispatchTarget, LiveRetainedClaim,
+            MessageHandoff, OrphanedConversationClaim, PendingRetainedSend, RetainedSendVerdict,
         },
         parting, torture_fault,
         unfinished::Who,
@@ -171,14 +171,17 @@ pub(in crate::host) fn recognizer(
 
 /// A managed message can wait for the agent to reopen under a different
 /// session ID. Record its evidence only once the dispatcher has that owner.
-/// `late` is what [`given_late`] says of the message.
-pub(super) fn deliver_run(
+/// `late` is what [`given_late`] says of the message. When `once_name` is
+/// supplied for a `takes_once` retained helper, the helper deduplicates the
+/// delivery under that name.
+pub(super) fn deliver_run_once(
     host: &SharedHost,
     session: TerminalId,
     run: RunId,
     handle: &chat::runtime::Handle,
     text: String,
     late: &str,
+    once_name: Option<String>,
 ) -> Result<(), Rejection> {
     let seal = host.services().mailbox_seal();
     let frames = host.services().delivered_frames();
@@ -189,20 +192,31 @@ pub(super) fn deliver_run(
             Rejection::Refused("The queued mailbox prompt could not be verified".into())
         })?;
         let prompt = prompt.given_late(late);
-        return deliver_recorded(Some(host), &frames, &seal, session, handle, run, prompt);
+        return deliver_recorded(
+            Some(host),
+            &frames,
+            &seal,
+            session,
+            handle,
+            run,
+            prompt,
+            once_name,
+        );
     }
     super::submit_work(Some(host), session, handle, || {
-        handle.command_for_run(
+        handle.command_for_run_once(
             run,
             chat::Command::Prompt {
                 text,
                 attachments: Vec::new(),
                 mode: chat::PromptMode::Send,
             },
+            once_name,
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_recorded(
     host: Option<&SharedHost>,
     frames: &DeliveredFrames,
@@ -211,6 +225,7 @@ fn deliver_recorded(
     handle: &chat::runtime::Handle,
     run: RunId,
     prompt: FramedPrompt,
+    once_name: Option<String>,
 ) -> Result<(), Rejection> {
     let evidence = prompt.evidence(seal, session);
     let digest = evidence.digest;
@@ -218,11 +233,14 @@ fn deliver_recorded(
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
     let result = super::submit_work(host, session, handle, || {
-        handle.deliver_mailbox(run, prompt.text, evidence)
+        handle.deliver_mailbox_once(run, prompt.text, evidence, once_name)
     });
-    // An ambiguous submission can already be in provider history.
-    if matches!(result, Err(Rejection::Refused(_)))
-        && inserted
+    // An ambiguous submission or ALREADY_TAKEN duplicate can already be in
+    // provider history; keep its frame evidence.
+    if matches!(
+        &result,
+        Err(Rejection::Refused(reason)) if reason != chat::runtime::ALREADY_TAKEN
+    ) && inserted
         && let Err(error) = frames.forget(session, digest)
     {
         tracing::warn!(%session, %error, "cannot retire evidence of a refused mailbox prompt");
@@ -622,80 +640,37 @@ fn withdraw_own(
     Ok(())
 }
 
-/// Tells the sender of the message `id` that the person removed it from the
-/// queue of `agent`'s chat. As a reply, that also ends a wait for an answer.
-/// The person already knows, so at a CLI hears of it only while one waits
-/// there.
-pub(super) fn tell_removed(
-    registry: &SharedRegistry,
-    agent: &crate::agent_execution::Agent,
-    id: MessageId,
-) -> Result<(), String> {
-    let (message, device) = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        (registry.message(id)?, registry.carried_from(id)?)
-    };
-    let Some(message) = message else {
-        return Ok(());
-    };
-    let now = super::now();
-    let awaited = message.wait_until_ms.is_some_and(|until| until > now);
-    if message.from.is_cagents() || (message.from.is_user() && !awaited) {
-        return Ok(());
-    }
-    // Named, since a reply passed on to another computer loses which message
-    // it answers.
-    let body = format!(
-        "The person removed your message {} from the queue of {}'s chat before it was sent, so the agent won't get it.",
-        crate::agent_execution::mailbox::short(id),
-        agent
-            .name
-            .clone()
-            .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id)),
-    );
-    let Some(device) = device else {
-        return registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .post_message(&Message {
-                id: MessageId::new(),
-                from: Party::cagents(),
-                to: message.from,
-                reply_to: Some(id),
-                body,
-                wait_until_ms: None,
-                state: State::Pending,
-                created_ms: now,
-            })
-            .map_err(|error| error.to_string());
-    };
-    // A device takes an answer only from the session it wrote to.
-    let Some(lineage) = message.to.lineage else {
-        return Ok(());
-    };
-    let reply = DeviceReply {
-        registry: registry.clone(),
-        device,
-        replier: devices::Replier {
-            lineage,
-            session: agent
-                .session
-                .as_ref()
-                .map(crate::agent_execution::HostedSession::id),
-            title: agent.name.clone(),
-        },
-        original: message,
-        body,
-        wait_ms: None,
-        id: MessageId::new(),
-    };
-    // Reaching the device can take a while, which the person doesn't wait for.
-    std::thread::spawn(move || {
-        if let Err(error) = reply.send() {
-            tracing::warn!(%error, %id, "the sender of a removed message could not be told");
+/// Wakes the relay watcher for `device` so it immediately drains a durable
+/// removal reply stored on a carried message row.
+pub(super) fn wake_device_reply(host: &SharedHost, device: &str) {
+    devices::wake_reply(host, device);
+}
+
+/// Settles a terminal hook's delivery claim once its wire reply has flushed
+/// (or failed to flush) to the hook's socket. Falls back to the courier's
+/// claim-retry queue if storage is busy.
+pub(in crate::host) fn settle_hook_claim(
+    host: &SharedHost,
+    claim: ConversationClaim,
+    outcome: ClaimOutcome,
+) {
+    let session = claim.session;
+    let returned = matches!(outcome, ClaimOutcome::ReturnPending);
+    let settlement = ClaimSettlement { claim, outcome };
+    if let Some(courier) = courier_handle(host) {
+        let written = courier.settle_claim(settlement);
+        if written && returned {
+            courier.wake();
         }
-    });
-    Ok(())
+        return;
+    }
+    let Ok(registry) = registry(host) else {
+        tracing::warn!(%session, "cannot settle a hook claim without an execution registry");
+        return;
+    };
+    if let Err(error) = settlement.write(&mut registry.lock().unwrap_or_else(|p| p.into_inner())) {
+        tracing::warn!(%error, %session, "cannot settle a hook claim without a running courier");
+    }
 }
 
 /// Tells whoever can do something about it that the parked conversation of
@@ -2232,23 +2207,29 @@ impl Courier {
         Self::start_in(host, None)
     }
 
+    /// Installs a courier handle on `host` without spawning its background
+    /// loop, so tests can step continuations deterministically.
+    #[cfg(test)]
+    pub(in crate::host) fn paused_for_test(host: &SharedHost) -> Result<Handle, String> {
+        let handle = Self::build_handle(host, None)?;
+        host.services().set_mailbox(Some(handle.clone()));
+        Ok(handle)
+    }
+
     pub(in crate::host) fn start_with_update_fence(host: &SharedHost) -> Result<Self, String> {
         let runtime = crate::instance::runtime_directory().map_err(|error| error.to_string())?;
         Self::start_in(host, Some(runtime))
     }
 
-    pub(in crate::host) fn start_in(
-        host: &SharedHost,
-        update_runtime: Option<PathBuf>,
-    ) -> Result<Self, String> {
+    fn build_handle(host: &SharedHost, update_runtime: Option<PathBuf>) -> Result<Handle, String> {
         let registry = registry(host)?;
         let seal = host
             .services()
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let frames = host.services().delivered_frames();
-        let handle = Handle(Arc::new(Inner {
-            claim_epoch: uuid::Uuid::new_v4(),
+        Ok(Handle(Arc::new(Inner {
+            claim_epoch: host.claim_epoch(),
             started_ms: super::now(),
             update_runtime,
             host: Arc::downgrade(host),
@@ -2269,7 +2250,14 @@ impl Courier {
             scanned: Condvar::new(),
             #[cfg(test)]
             answering: Default::default(),
-        }));
+        })))
+    }
+
+    pub(in crate::host) fn start_in(
+        host: &SharedHost,
+        update_runtime: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let handle = Self::build_handle(host, update_runtime)?;
         let owner = handle.clone();
         // Publish the handle before the first pass reads HostState, so no
         // edge raised in between goes to a courier that is not there yet,
@@ -2326,11 +2314,15 @@ impl Handle {
     fn run(&self) {
         let mut accounts = account_watch::AccountWatch::new();
         let mut recover_at = Some(0);
+        let mut deferred_taking_up: Option<BTreeSet<TerminalId>> = None;
         self.run_with(
             || self.prune(),
             |host| {
-                if recover_at.is_some_and(|at| at <= super::now()) {
-                    recover_at = self.recover_claims(host);
+                let taking_up_settled = deferred_taking_up
+                    .as_ref()
+                    .is_some_and(|prev| !prev.is_subset(&returning_native_chats(host)));
+                if taking_up_settled || recover_at.is_some_and(|at| at <= super::now()) {
+                    (recover_at, deferred_taking_up) = self.recover_claims_step(host);
                 }
                 let due = self.deliver(host, accounts.refresh(self))?;
                 Ok(due.into_iter().chain(recover_at).min())
@@ -2338,7 +2330,37 @@ impl Handle {
         );
     }
 
+    #[cfg(test)]
     fn recover_claims(&self, host: &SharedHost) -> Option<u64> {
+        self.recover_claims_step(host).0
+    }
+
+    fn recover_claims_step(
+        &self,
+        host: &SharedHost,
+    ) -> (Option<u64>, Option<BTreeSet<TerminalId>>) {
+        // Sample `still_taking_up` BEFORE reading `active_handles`: if
+        // `taking_up::again` finishes adopting a session in between, it appears
+        // in `still_taking_up` and is safely deferred rather than falsely
+        // treated as dead.
+        let still_taking_up = returning_native_chats(host);
+        let mut live_handles: BTreeMap<TerminalId, (uuid::Uuid, chat::runtime::Handle)> =
+            BTreeMap::new();
+        for (id, _, handle) in host.chat_presentation().active_handles() {
+            if Self::live_retained_for_taken(&handle)
+                && let Some(instance) = handle.surviving_once_actor()
+            {
+                live_handles.insert(id, (instance, handle));
+            }
+        }
+        let live_takes_once_actors: BTreeMap<TerminalId, uuid::Uuid> = live_handles
+            .iter()
+            .map(|(&id, (instance, _))| (id, *instance))
+            .collect();
+
+        // Pass 1: recover 32-byte ordinary claims via retained-helper
+        // `already_taken` and `delivered_frames` before Pass 2 sweeps any
+        // remaining exact-recipient 32-byte, 33-byte, and 49-byte claims.
         let orphaned = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             registry.orphaned_conversation_claims(self.0.claim_epoch)
@@ -2349,33 +2371,375 @@ impl Handle {
                 if self.allow_claim_warning() {
                     tracing::warn!(%error, "cannot read unfinished courier claims");
                 }
-                return Some(super::now().saturating_add(RETRY.as_millis() as u64));
+                return (
+                    Some(super::now().saturating_add(RETRY.as_millis() as u64)),
+                    None,
+                );
             }
         };
 
-        let mut incomplete = false;
+        let mut deferred_sessions = still_taking_up.clone();
+        let mut deferred_taking_up_any = false;
+        let mut incomplete_32b = false;
+        let mut returned_pending = false;
         for entry in orphaned {
-            incomplete |= !self.recover_orphaned_claim(host, entry);
-        }
-        if incomplete {
-            return Some(super::now().saturating_add(RETRY.as_millis() as u64));
+            let session = entry.claim.session;
+            if !self.recover_orphaned_claim(host, entry, &mut returned_pending) {
+                incomplete_32b = true;
+                deferred_sessions.insert(session);
+                if host
+                    .lifecycle()
+                    .taking_up()
+                    .may_return(crate::daemon::holder_registry::Kind::Native, session)
+                {
+                    deferred_taking_up_any = true;
+                }
+            }
         }
 
-        let result = self
+        // Pass 2: recover 32-byte exact-recipient claims, degenerate 32-byte
+        // claims, 33-byte `DispatchedLocal` claims, and 49-byte
+        // `DispatchedRetained` claims while leaving Pass-1 deferred sessions
+        // untouched.
+        let first_pass = self
             .0
             .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .recover_conversation_claims(self.0.claim_epoch);
-        match result {
-            Ok(()) => None,
+            .recover_conversation_claims(
+                self.0.claim_epoch,
+                &live_takes_once_actors,
+                &deferred_sessions,
+            );
+        let first_pass = match first_pass {
+            Ok(outcome) => outcome,
             Err(error) => {
                 if self.allow_claim_warning() {
                     tracing::warn!(%error, "cannot recover unfinished courier claims");
                 }
-                Some(super::now().saturating_add(RETRY.as_millis() as u64))
+                if returned_pending {
+                    self.wake();
+                }
+                return (
+                    Some(super::now().saturating_add(RETRY.as_millis() as u64)),
+                    (deferred_taking_up_any && !still_taking_up.is_empty())
+                        .then_some(still_taking_up),
+                );
+            }
+        };
+        let (query_deferred, phase2_returned_pending) = match resolve_live_retained_claims(
+            &self.0.registry,
+            first_pass.live_retained,
+            |session, instance, names| match live_handles.get(&session) {
+                Some((live_instance, handle)) if *live_instance == instance => {
+                    handle.taken_and_pending(names)
+                }
+                _ => Err("surviving retained helper changed during recovery".into()),
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if self.allow_claim_warning() {
+                    tracing::warn!(%error, "cannot settle surviving retained courier claims");
+                }
+                if returned_pending {
+                    self.wake();
+                }
+                return (
+                    Some(super::now().saturating_add(RETRY.as_millis() as u64)),
+                    ((deferred_taking_up_any || first_pass.deferred)
+                        && !still_taking_up.is_empty())
+                    .then_some(still_taking_up),
+                );
+            }
+        };
+        let sending_recovery = self.recover_sending_retained_claims(host, &still_taking_up);
+        if sending_recovery.announced {
+            super::announce(host, &self.0.registry);
+        }
+        returned_pending |= phase2_returned_pending || sending_recovery.returned_unsent;
+        if returned_pending {
+            self.wake();
+        }
+        if incomplete_32b || first_pass.deferred || query_deferred || sending_recovery.deferred {
+            (
+                Some(super::now().saturating_add(RETRY.as_millis() as u64)),
+                ((deferred_taking_up_any
+                    || first_pass.deferred
+                    || sending_recovery.deferred_taking_up)
+                    && !still_taking_up.is_empty())
+                .then_some(still_taking_up),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    fn recover_sending_retained_claims(
+        &self,
+        host: &SharedHost,
+        still_taking_up: &BTreeSet<TerminalId>,
+    ) -> RetainedSendRecovery {
+        let mut recovery = RetainedSendRecovery::default();
+        let proof = host.proof().clone();
+        if !proof.is_complete() {
+            return recovery;
+        }
+        let pending_sends = {
+            let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.pending_retained_sends(&proof)
+        };
+        let pending_sends = match pending_sends {
+            Ok(sends) if sends.is_empty() => return recovery,
+            Ok(sends) => sends,
+            Err(error) => {
+                if self.allow_claim_warning() {
+                    tracing::warn!(%error, "cannot read deferred sending_retained claims");
+                }
+                recovery.deferred = true;
+                return recovery;
+            }
+        };
+        let floor = match crate::upgrade::floor::load() {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                if self.allow_claim_warning() {
+                    tracing::warn!(%error, "deferring sending_retained recovery until upgrade floor loads");
+                }
+                recovery.deferred = true;
+                return recovery;
+            }
+        };
+        let prepared_upgrade = match crate::upgrade::handoff::Store::existing() {
+            Ok(Some(store)) => match store.load() {
+                Ok(Some(checkpoint)) => {
+                    checkpoint.phase == crate::upgrade::handoff::Phase::Prepared
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            },
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if prepared_upgrade {
+            recovery.deferred = true;
+            return recovery;
+        }
+        let mut by_actor: BTreeMap<(TerminalId, uuid::Uuid), Vec<PendingRetainedSend>> =
+            BTreeMap::new();
+        for send in pending_sends {
+            if still_taking_up.contains(&send.session) {
+                recovery.deferred = true;
+                recovery.deferred_taking_up = true;
+                continue;
+            }
+            by_actor
+                .entry((send.session, send.actor_instance))
+                .or_default()
+                .push(send);
+        }
+        if by_actor.is_empty() {
+            return recovery;
+        }
+        let session_states: BTreeMap<TerminalId, (bool, Option<chat::runtime::Handle>)> = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.startup_recovery().is_some() {
+                recovery.deferred = true;
+                return recovery;
+            }
+            let mut snapshot = BTreeMap::new();
+            for &(session, _) in by_actor.keys() {
+                if snapshot.contains_key(&session) {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                let deferred_native = state.workspace_deferred_native.contains_key(&session);
+                #[cfg(not(target_os = "linux"))]
+                let deferred_native = false;
+                let record = state.chats.get(&session);
+                let handle = record.map(crate::host::chat::Record::handle);
+                let instance_mismatch =
+                    record.zip(handle.as_ref()).is_some_and(|(record, handle)| {
+                        handle.actor_identity().is_some_and(|identity| {
+                            identity.instance != record.execution_instance()
+                        })
+                    });
+                let defer_session = deferred_native
+                    || state.held_agent(session).is_some()
+                    || floor.blocks_id(session)
+                    || instance_mismatch;
+                snapshot.insert(session, (defer_session, handle));
+            }
+            snapshot
+        };
+        let is_healthy = |handle: &chat::runtime::Handle| {
+            !handle.is_close_only()
+                && !handle.is_read_only_history()
+                && handle.owns_work()
+                && !handle.is_completed()
+                && !handle.lost_helper()
+                && !handle.is_out_of_reach()
+                && handle.failure().is_none()
+                && handle.continuity_loss().is_none()
+        };
+        for ((session, actor_instance), group) in by_actor {
+            let (defer_session, handle) = session_states
+                .get(&session)
+                .cloned()
+                .unwrap_or((false, None));
+            if defer_session {
+                recovery.deferred = true;
+                continue;
+            }
+            if let Some(handle) = handle.as_ref().filter(|handle| {
+                is_healthy(handle) && handle.surviving_once_actor() == Some(actor_instance)
+            }) {
+                let names: Vec<String> = group.iter().map(|send| send.once_name.clone()).collect();
+                let (taken_names, pending_names) = match handle.taken_and_pending(&names) {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        if self.allow_claim_warning() {
+                            tracing::warn!(
+                                %error,
+                                %session,
+                                %actor_instance,
+                                "deferring sending_retained recovery until helper responds"
+                            );
+                        }
+                        recovery.deferred = true;
+                        continue;
+                    }
+                };
+                if let Err(error) = handle.refresh_retained_state() {
+                    if self.allow_claim_warning() {
+                        tracing::warn!(
+                            %error,
+                            %session,
+                            %actor_instance,
+                            "deferring sending_retained recovery until helper state refreshes"
+                        );
+                    }
+                    recovery.deferred = true;
+                    continue;
+                }
+                let taken_set: BTreeSet<String> = taken_names.into_iter().collect();
+                let pending_set: BTreeSet<String> = pending_names.into_iter().collect();
+                let retained_runs = handle.retained_runs();
+                let still_healthy = is_healthy(handle);
+                for send in group {
+                    let is_retained = retained_runs.contains(&send.run);
+                    if taken_set.contains(&send.once_name) {
+                        let settled = self
+                            .0
+                            .registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .settle_sending_retained(
+                                send.run,
+                                &send.claim,
+                                RetainedSendVerdict::Taken,
+                                &proof,
+                                is_retained,
+                            );
+                        match settled {
+                            Ok(_) => {
+                                crate::host::chat::retained_actor::wake(host, session);
+                            }
+                            Err(error) => {
+                                if self.allow_claim_warning() {
+                                    tracing::warn!(
+                                        %error,
+                                        run = %send.run,
+                                        "cannot clear taken sending_retained claim"
+                                    );
+                                }
+                                recovery.deferred = true;
+                            }
+                        }
+                    } else if pending_set.contains(&send.once_name) || is_retained {
+                        recovery.deferred = true;
+                    } else if still_healthy {
+                        match self
+                            .0
+                            .registry
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .settle_sending_retained(
+                                send.run,
+                                &send.claim,
+                                RetainedSendVerdict::Untaken,
+                                &proof,
+                                false,
+                            ) {
+                            Ok(true) => {
+                                recovery.returned_unsent = true;
+                                recovery.announced = true;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                if self.allow_claim_warning() {
+                                    tracing::warn!(
+                                        %error,
+                                        run = %send.run,
+                                        "cannot retract untaken sending_retained claim"
+                                    );
+                                }
+                                recovery.deferred = true;
+                            }
+                        }
+                    } else {
+                        recovery.deferred = true;
+                    }
+                }
+                continue;
+            }
+            let same_actor = handle.as_ref().filter(|handle| {
+                handle
+                    .actor_identity()
+                    .is_some_and(|identity| identity.instance == actor_instance)
+            });
+            if let Some(handle) = same_actor
+                && (handle.continuity_loss().is_some()
+                    || (!handle.is_completed()
+                        && !handle.lost_helper()
+                        && handle.is_out_of_reach()))
+            {
+                recovery.deferred = true;
+                continue;
+            }
+            let retained_runs = same_actor
+                .filter(|handle| !handle.lost_helper())
+                .map(chat::runtime::Handle::retained_runs)
+                .unwrap_or_default();
+            let now = super::now();
+            for send in group {
+                if retained_runs.contains(&send.run) {
+                    recovery.deferred = true;
+                    continue;
+                }
+                match self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .interrupt_lost_sending_retained(send.run, &send.claim, now)
+                {
+                    Ok(true) => recovery.announced = true,
+                    Ok(false) => {}
+                    Err(error) => {
+                        if self.allow_claim_warning() {
+                            tracing::warn!(
+                                %error,
+                                run = %send.run,
+                                "cannot interrupt lost sending_retained claim"
+                            );
+                        }
+                        recovery.deferred = true;
+                    }
+                }
             }
         }
+        recovery
     }
 
     fn live_retained_for_taken(handle: &chat::runtime::Handle) -> bool {
@@ -2387,7 +2751,12 @@ impl Handle {
             && handle.takes_once()
     }
 
-    fn recover_orphaned_claim(&self, host: &SharedHost, entry: OrphanedConversationClaim) -> bool {
+    fn recover_orphaned_claim(
+        &self,
+        host: &SharedHost,
+        entry: OrphanedConversationClaim,
+        returned_pending: &mut bool,
+    ) -> bool {
         let OrphanedConversationClaim {
             mut claim,
             settled_ms,
@@ -2427,7 +2796,11 @@ impl Handle {
                             "recovered claimed messages already taken by retained conversation"
                         );
                     }
-                    kept_taken = self.settle_recovered_claim(had, ClaimOutcome::KeepDelivered);
+                    kept_taken = self.settle_recovered_claim(
+                        had,
+                        ClaimOutcome::KeepDelivered,
+                        returned_pending,
+                    );
                     if others.ids.is_empty() {
                         return kept_taken;
                     }
@@ -2464,7 +2837,12 @@ impl Handle {
             .as_ref()
             .is_some_and(|handle| !handle.accepts_mailbox_evidence())
         {
-            return kept_taken && self.settle_recovered_claim(claim, ClaimOutcome::KeepDelivered);
+            return kept_taken
+                && self.settle_recovered_claim(
+                    claim,
+                    ClaimOutcome::KeepDelivered,
+                    returned_pending,
+                );
         }
 
         let recorded = self.recorded_in_frames(session, settled_ms, &messages, &settled_batch);
@@ -2475,9 +2853,11 @@ impl Handle {
                     %session,
                     "keeping claimed messages recorded in delivered frames"
                 );
-                self.settle_recovered_claim(claim, ClaimOutcome::KeepDelivered)
+                self.settle_recovered_claim(claim, ClaimOutcome::KeepDelivered, returned_pending)
             }
-            Ok(Some(false)) => self.settle_recovered_claim(claim, ClaimOutcome::ReturnPending),
+            Ok(Some(false)) => {
+                self.settle_recovered_claim(claim, ClaimOutcome::ReturnPending, returned_pending)
+            }
             Ok(None) => {
                 let retained = handle
                     .as_ref()
@@ -2487,7 +2867,7 @@ impl Handle {
                 } else {
                     ClaimOutcome::ReturnPending
                 };
-                self.settle_recovered_claim(claim, outcome)
+                self.settle_recovered_claim(claim, outcome, returned_pending)
             }
             Err(error) => {
                 if self.allow_claim_warning() {
@@ -2532,7 +2912,12 @@ impl Handle {
         Ok(Some(false))
     }
 
-    fn settle_recovered_claim(&self, claim: ConversationClaim, outcome: ClaimOutcome) -> bool {
+    fn settle_recovered_claim(
+        &self,
+        claim: ConversationClaim,
+        outcome: ClaimOutcome,
+        returned_pending: &mut bool,
+    ) -> bool {
         if claim.ids.is_empty() {
             return true;
         }
@@ -2551,6 +2936,9 @@ impl Handle {
                 );
             }
             return false;
+        }
+        if matches!(outcome, ClaimOutcome::ReturnPending) {
+            *returned_pending = true;
         }
         true
     }
@@ -3678,13 +4066,16 @@ impl Handle {
         Ok(together)
     }
 
-    /// Claims `messages` for `session` before prompting, so that an inbox
-    /// read racing the prompt cannot return them too, and releases the claim
-    /// if the conversation refuses the prompt. A prompt the conversation took
-    /// but did not acknowledge in time may still run, so its messages stay
-    /// delivered while the courier waits for an answer. A restart can replay
-    /// an unsettled ordinary message. Exact-session feedback stays settled
-    /// when its outcome is unknown because its raw text carries no frame.
+    /// Claims `messages` for `session` as `PreDispatch` (32B) before
+    /// promoting to `DispatchedLocal` (33B) or `DispatchedRetained` (49B)
+    /// right before prompting, so that an inbox read racing the prompt cannot
+    /// return them too, and releases the claim if the conversation refuses the
+    /// prompt. A prompt the conversation took but did not acknowledge in time
+    /// may still run, so its messages stay delivered while the courier waits
+    /// for an answer. On daemon restart, any 32B `PreDispatch` claim (both
+    /// ordinary and exact-recipient) is replayed, a 49B `DispatchedRetained`
+    /// claim is replayed only while that exact `takes_once` helper instance is
+    /// alive, and a 33B `DispatchedLocal` or dead-helper claim stays settled.
     ///
     /// A provider says whether it took a steer only once it has it, which a
     /// stalled one can take long to do. Past what `waits` allows, the messages stay delivered,
@@ -3710,7 +4101,7 @@ impl Handle {
         let registry = &self.0.registry;
         let now = super::now();
         let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
-        let (claimed, work) = {
+        let (mut claimed, work) = {
             let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             // Routing and actor selection happened before this claim. An
             // interruption recorded meanwhile also holds returned mail and
@@ -3742,6 +4133,35 @@ impl Handle {
             work.finish(false);
             return Ok((HandOver::Taken, false));
         }
+        torture_fault::hit(torture_fault::MAILBOX_AFTER_CLAIM_BEFORE_PROVIDER);
+        let target = match handle.surviving_once_actor() {
+            Some(actor_instance) => DispatchTarget::Retained(actor_instance),
+            None => DispatchTarget::Irrevocable,
+        };
+        let dispatched = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mark_claim_dispatched(&mut claimed, target);
+        match dispatched {
+            Ok(still_claimed) if still_claimed.is_empty() => {
+                work.finish(false);
+                return Ok((HandOver::Taken, false));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    %session,
+                    "cannot mark courier claim dispatched before prompting"
+                );
+                work.finish(false);
+                self.settle_claim(ClaimSettlement {
+                    claim: claimed,
+                    outcome: ClaimOutcome::ReturnPending,
+                });
+                return Ok((HandOver::Retry, false));
+            }
+        }
         let subject = claimed.ids.contains(&subject);
         let given = messages
             .iter()
@@ -3749,7 +4169,6 @@ impl Handle {
         let names = claimed.ids.iter().map(name).collect();
         let wait = waits.of(entry);
         let began = Instant::now();
-        torture_fault::hit(torture_fault::MAILBOX_AFTER_CLAIM_BEFORE_PROVIDER);
         let begun = match &self.0.frames {
             _ if raw_user_message => handle
                 .begin_courier_prompt(messages[0].body.clone(), entry, None, names, wait)
@@ -3931,6 +4350,95 @@ impl Handle {
             self.0.wait.wake();
         }
     }
+}
+
+#[derive(Default)]
+struct RetainedSendRecovery {
+    deferred: bool,
+    deferred_taking_up: bool,
+    returned_unsent: bool,
+    announced: bool,
+}
+
+/// Native chats whose retained helper is still being adopted by
+/// `taking_up::again`.
+fn returning_native_chats(host: &SharedHost) -> BTreeSet<TerminalId> {
+    host.lifecycle()
+        .taking_up()
+        .still_returning(host)
+        .into_iter()
+        .filter(|(kind, _)| *kind == crate::daemon::holder_registry::Kind::Native)
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Phase 2 of surviving 49-byte `DispatchedRetained` recovery: queries each
+/// live `(session, actor_instance)` via `query_names` (returning
+/// `(taken, pending)`) outside `registry.lock()` and atomically settles taken
+/// rows as `delivered` (`delivery_claim = NULL`, never bouncing through
+/// `pending`), defers in-flight `pending` rows untouched in SQLite until they
+/// settle, and resets untaken rows to `pending`.
+///
+/// Transient query failures leave those rows untouched in SQLite and report
+/// `deferred = true` so `recover_at` reschedules at `RETRY`.
+fn resolve_live_retained_claims(
+    registry: &SharedRegistry,
+    candidates: Vec<LiveRetainedClaim>,
+    mut query_names: impl FnMut(
+        TerminalId,
+        uuid::Uuid,
+        &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String>,
+) -> Result<(bool, bool), AcceptanceError> {
+    if candidates.is_empty() {
+        return Ok((false, false));
+    }
+    let mut by_actor: BTreeMap<(TerminalId, uuid::Uuid), Vec<LiveRetainedClaim>> = BTreeMap::new();
+    for entry in candidates {
+        by_actor
+            .entry((entry.session, entry.actor_instance))
+            .or_default()
+            .push(entry);
+    }
+    let mut taken = Vec::new();
+    let mut untaken = Vec::new();
+    let mut deferred = false;
+    for ((session, instance), group) in by_actor {
+        let names: Vec<String> = group.iter().map(|entry| name(&entry.id)).collect();
+        match query_names(session, instance, &names) {
+            Ok((taken_names, pending_names)) => {
+                let taken_set: BTreeSet<String> = taken_names.into_iter().collect();
+                let pending_set: BTreeSet<String> = pending_names.into_iter().collect();
+                for entry in group {
+                    let key = name(&entry.id);
+                    if taken_set.contains(&key) {
+                        taken.push(entry);
+                    } else if pending_set.contains(&key) {
+                        deferred = true;
+                    } else {
+                        untaken.push(entry);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    %session,
+                    %instance,
+                    "deferring surviving retained claim recovery until helper responds"
+                );
+                deferred = true;
+            }
+        }
+    }
+    if taken.is_empty() && untaken.is_empty() {
+        return Ok((deferred, false));
+    }
+    let returned_pending = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_live_retained_claims(&taken, &untaken)?;
+    Ok((deferred, returned_pending))
 }
 
 /// What a conversation remembers a message by, which another daemon gives it

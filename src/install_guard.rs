@@ -152,6 +152,7 @@ pub fn sanitize_child_environment(command: &mut Command) {
         crate::update::recovery::CENSUS_ENV,
         crate::update::recovery::OUTCOME_ENV,
         OWNER_CLI_ENV,
+        crate::install::REPLACED_CURRENT_ENV,
         "CAGENTS_ARCHIVE",
         "CAGENTS_CHECKSUMS",
         "CAGENTS_REPOSITORY",
@@ -261,12 +262,38 @@ pub fn admit_darwin_inherited_state_access() -> io::Result<crate::instance::Owne
     )
 }
 
-/// Serialize ordinary access to production state with offline publication.
-/// Installed processes also prove they are running the selected executable.
-/// The caller retains admission until it acquires its own state claim.
-#[doc(hidden)]
+/// Check whether `version_root` matches one of the admitted links beneath
+/// `prefix`. Cold starts admit only `current`; authenticated trials and
+/// rollbacks also admit `next` and `previous` while `current` still points to
+/// the prior version.
+#[cfg(any(target_os = "macos", test))]
+fn installed_version_matches(
+    prefix: &Path,
+    version_root: &Path,
+    allow_trial_links: bool,
+) -> io::Result<bool> {
+    let selected = std::fs::canonicalize(prefix.join("current"))?;
+    if selected == version_root {
+        return Ok(true);
+    }
+    if !allow_trial_links {
+        return Ok(false);
+    }
+    for link in ["next", "previous"] {
+        match std::fs::canonicalize(prefix.join(link)) {
+            Ok(target) if target == version_root => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
-pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+fn admit_darwin_installed_access(
+    allow_trial_links: bool,
+) -> io::Result<Option<crate::instance::OwnedLock>> {
     let executable = crate::process::current_executable()?;
     let installed = installed_version_root(&executable).is_some()
         || std::env::current_exe().is_ok_and(|path| installed_version_root(&path).is_some());
@@ -281,18 +308,37 @@ pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLo
         return Ok(Some(lock));
     }
     let layout = crate::update::locate(&executable).map_err(io::Error::other)?;
-    let selected = std::fs::canonicalize(layout.prefix.join("current"))?;
     let named = std::fs::metadata(&executable)?;
     let mapped = crate::process::mapped_region_identity(
         std::process::id(),
-        admit_darwin_state_access as *const () as usize as u64,
+        admit_darwin_installed_access as *const () as usize as u64,
     )?;
-    if selected != layout.version_root || (named.dev(), named.ino()) != mapped {
+    if !installed_version_matches(&layout.prefix, &layout.version_root, allow_trial_links)?
+        || (named.dev(), named.ino()) != mapped
+    {
         return Err(io::Error::other(
             "The installed build changed before startup. Open cagents again to start the selected build.",
         ));
     }
     Ok(Some(lock))
+}
+
+/// Serialize ordinary access to production state with offline publication.
+/// Installed processes also prove they are running the selected executable.
+/// The caller retains admission until it acquires its own state claim.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+    admit_darwin_installed_access(false)
+}
+
+/// Serialize an authenticated supervised trial or window takeover with offline
+/// publication. Enforces saved-state admission, mapped binary identity, and
+/// that the binary belongs to `current`, `next`, or `previous`.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn admit_darwin_trial_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+    admit_darwin_installed_access(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -1207,6 +1253,18 @@ pub(crate) fn has_staged_owner_marker(version_root: &Path) -> bool {
     !matches!(read_staged_owner(version_root), Ok(None))
 }
 
+/// Removes the deferred-owner routing marker once `version_root` itself is
+/// selected and serving. Leaving it behind makes [`staged_owner_bin`] reject
+/// CLI calls during a later update's trial minute while `current` still names
+/// this tree, and keeps [`waits_for_older_windows`] true.
+pub fn retire_staged_owner(version_root: &Path) -> io::Result<()> {
+    match std::fs::remove_file(version_root.join(STAGED_OWNER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether the version in `version_root` was staged while windows of another
 /// one were open that it can't share a daemon with. Those start their own
 /// until they close. A marker that can't be read counts as one that says so.
@@ -1922,6 +1980,29 @@ IFS= read -r released <&3
         ));
     }
 
+    #[test]
+    fn retiring_a_staged_owner_clears_waiting_for_older_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("versions/0.2.20");
+        std::fs::create_dir_all(&version).unwrap();
+        let marker = version.join(STAGED_OWNER);
+        std::fs::write(
+            &marker,
+            r#"{"version":1,"owner_version":"0.2.19","daemon_compatible":false,"candidate_protocol":332}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(waits_for_older_windows(&version));
+        retire_staged_owner(&version).unwrap();
+        assert!(!marker.exists());
+        assert!(!waits_for_older_windows(&version));
+        // Idempotent once the marker is gone.
+        retire_staged_owner(&version).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn fifo_staged_owner_marker_refuses_without_waiting_for_a_writer() {
@@ -2097,5 +2178,31 @@ IFS= read -r released <&3
         );
         let unrelated = tempfile::tempdir().unwrap();
         assert!(running_owner_bin(unrelated.path(), &staged.join("cagentsd")).is_err());
+    }
+
+    #[test]
+    fn installed_version_matches_admits_trial_links_only_when_allowed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = std::fs::canonicalize(temporary.path()).unwrap();
+        let current = prefix.join("versions/0.2.20");
+        let next = prefix.join("versions/0.2.21-deadbeef");
+        let previous = prefix.join("versions/0.2.19");
+        let unselected = prefix.join("versions/0.2.18");
+        for root in [&current, &next, &previous, &unselected] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::os::unix::fs::symlink("versions/0.2.20", prefix.join("current")).unwrap();
+        std::os::unix::fs::symlink("versions/0.2.21-deadbeef", prefix.join("next")).unwrap();
+        std::os::unix::fs::symlink("versions/0.2.19", prefix.join("previous")).unwrap();
+
+        assert!(installed_version_matches(&prefix, &current, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &next, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &previous, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &unselected, false).unwrap());
+
+        assert!(installed_version_matches(&prefix, &current, true).unwrap());
+        assert!(installed_version_matches(&prefix, &next, true).unwrap());
+        assert!(installed_version_matches(&prefix, &previous, true).unwrap());
+        assert!(!installed_version_matches(&prefix, &unselected, true).unwrap());
     }
 }

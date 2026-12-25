@@ -39,7 +39,10 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -93,10 +96,24 @@ struct Watcher {
 
 /// What ends a watcher's pause or connection: being stopped, or asked to
 /// connect again at once.
-#[derive(Default)]
 struct Control {
     state: Mutex<ControlState>,
     changed: Condvar,
+    /// Monotonic generation bumped whenever a durable cross-device removal
+    /// reply is queued for this device. Initialized to `1` (dirty) so a fresh
+    /// watcher drains any crash-left rows on its first tick, then skips
+    /// scanning SQLite on steady-state ticks once caught up.
+    removed_replies_gen: AtomicU64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            removed_replies_gen: AtomicU64::new(1),
+        }
+    }
 }
 
 /// Why [`Control::pause_in_state`] returned.
@@ -184,6 +201,17 @@ impl Control {
             hangup.hang_up();
         }
         self.changed.notify_all();
+    }
+
+    fn removed_replies_gen(&self) -> u64 {
+        self.removed_replies_gen.load(Ordering::Acquire)
+    }
+
+    /// Marks durable cross-device removal replies dirty and kicks the watcher
+    /// so it immediately drains them.
+    fn wake_for_removed_reply(&self) {
+        self.removed_replies_gen.fetch_add(1, Ordering::AcqRel);
+        self.kick();
     }
 
     fn set_relay_state(&self, relay_state: RelayState) {
@@ -380,6 +408,14 @@ impl Relays {
     pub(super) fn kick(&self, device: &str) {
         if let Some(watcher) = self.state().watchers.get(device) {
             watcher.control.kick();
+        }
+    }
+
+    /// Marks cross-device removal replies dirty for `device` and kicks its
+    /// watcher so it drains them immediately.
+    pub(super) fn wake_for_removed_reply(&self, device: &str) {
+        if let Some(watcher) = self.state().watchers.get(device) {
+            watcher.control.wake_for_removed_reply();
         }
     }
 
@@ -734,6 +770,7 @@ fn watch_over(
     let mut backoff = Backoff::default();
     let mut said = None::<String>;
     let mut strayed = false;
+    let mut clean_removed_replies_gen = 0u64;
     loop {
         let connected = open(Instant::now() + REQUEST, control, &mut backoff);
         let mut entered_connected = false;
@@ -746,6 +783,17 @@ fn watch_over(
             let mut refused = BTreeSet::new();
             let mut pace = Pace::default();
             while !control.stopped() {
+                drain_removed_replies(
+                    device,
+                    proved,
+                    &mut client,
+                    control,
+                    registry,
+                    &mut clean_removed_replies_gen,
+                )?;
+                if control.stopped() {
+                    break;
+                }
                 let answered = carry(
                     device,
                     proved,
@@ -807,6 +855,125 @@ fn watch_over(
             return;
         }
     }
+}
+
+/// Sends any durable cross-device removal replies stored on `state = 'read'`
+/// messages carried from `device`, clearing each row's `delivery_claim` once
+/// the remote device accepts (idempotent under its deterministic `reply_id`)
+/// or permanently refuses it, while keeping it intact on transient failures.
+///
+/// Gated by `control.removed_replies_gen()` against `clean_gen` so steady-state
+/// relay ticks perform zero SQLite scans when no new cross-device removal
+/// replies have been written.
+fn drain_removed_replies(
+    device: &str,
+    proved: Proved,
+    client: &mut ControlClient,
+    control: &Control,
+    registry: &SharedRegistry,
+    clean_gen: &mut u64,
+) -> Result<(), Failure> {
+    let seen_gen = control.removed_replies_gen();
+    if seen_gen == *clean_gen {
+        return Ok(());
+    }
+    let pending = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .pending_device_removal_replies(device)
+            .map_err(Failure::Failed)?
+    };
+    if pending.is_empty() {
+        *clean_gen = seen_gen;
+        return Ok(());
+    }
+    if trust::allowed_links().map_err(Failure::Failed)?.get(device) != Some(&proved.link) {
+        return Err(Failure::Failed("its link changed".into()));
+    }
+    let mut all_cleared = true;
+    for reply in pending {
+        if control.stopped() {
+            return Ok(());
+        }
+        let request = Relay::Reply {
+            id: reply.reply_id,
+            lineage: reply.lineage,
+            title: reply.title,
+            reply_to: reply.original_id,
+            body: reply.body,
+            wait_ms: None,
+        };
+        match client
+            .relay(request, Instant::now() + REQUEST)
+            .map_err(answered)
+        {
+            Ok(Some(RelayReply::Replied { .. })) => {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_device_removal_reply(reply.original_id, &reply.claim_blob)
+                    .map_err(Failure::Failed)?;
+            }
+            Ok(Some(_)) => {
+                return Err(Failure::Failed("the device answered out of turn".into()));
+            }
+            Ok(None) => return Err(Failure::Unsupported),
+            Err(Failure::Refused(ControlError::Remote {
+                code: ProtocolErrorCode::StoreBusy | ProtocolErrorCode::QueueFull,
+                message,
+                ..
+            })) => {
+                all_cleared = false;
+                tracing::debug!(
+                    %device,
+                    original = %reply.original_id,
+                    error = %message,
+                    "deferring cross-device removal reply due to transient remote pressure"
+                );
+            }
+            Err(Failure::Refused(ControlError::Remote {
+                code,
+                message,
+                retryable: true,
+            })) => {
+                all_cleared = false;
+                tracing::debug!(
+                    %device,
+                    original = %reply.original_id,
+                    ?code,
+                    error = %message,
+                    "deferring cross-device removal reply due to retryable remote refusal"
+                );
+            }
+            Err(Failure::Refused(
+                error @ ControlError::Remote {
+                    code:
+                        ProtocolErrorCode::InvalidRequest
+                        | ProtocolErrorCode::PermissionDenied
+                        | ProtocolErrorCode::NotAdmitted,
+                    retryable: false,
+                    ..
+                },
+            )) => {
+                tracing::warn!(
+                    %device,
+                    original = %reply.original_id,
+                    %error,
+                    "clearing permanently refused cross-device removal reply"
+                );
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear_device_removal_reply(reply.original_id, &reply.claim_blob)
+                    .map_err(Failure::Failed)?;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    if all_cleared {
+        *clean_gen = seen_gen;
+    }
+    Ok(())
 }
 
 /// Waits for the mail `device` gives over `client`, keeps it here, and only
@@ -1323,6 +1490,14 @@ pub(in crate::host) fn links_changed(host: &SharedHost) {
             .0
             .devices
             .follow_links(&courier.0.host, &courier.0.registry);
+    }
+}
+
+/// Wakes the relay watcher for `device` so it immediately drains any newly
+/// queued cross-device removal reply.
+pub(super) fn wake_reply(host: &SharedHost, device: &str) {
+    if let Some(courier) = super::courier_handle(host) {
+        courier.0.devices.wake_for_removed_reply(device);
     }
 }
 
@@ -3225,5 +3400,306 @@ mod tests {
         let bounded = sanitize_reason(&huge);
         assert!(bounded.ends_with('…'));
         assert_eq!(bounded.chars().count(), REASON_CHARS + 1);
+    }
+
+    #[test]
+    fn drain_removed_replies_delivers_idempotently_and_preserves_on_transient_failure() {
+        use crate::{
+            agent_execution::{Destination, HostedSession, Submit, Update, mailbox::Inbox},
+            host::model::{MESSAGE_RUN_KEY, MessageHandoff, removal_reply_id},
+            model::ProjectKind,
+        };
+
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::drain_removed_replies_delivers_idempotently_and_preserves_on_transient_failure";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, request, device_registry_path) = fixture();
+        let peer = link_desktop();
+        let local: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&device_registry_path.with_file_name("here-drain.sqlite3")).unwrap(),
+        ));
+        let device_registry = super::super::registry(&device).unwrap();
+
+        let (here, there) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+        let linked = peer_lineage(peer, here);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, here, linked, now())
+            .unwrap();
+        local
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", here)
+            .unwrap();
+
+        // Record the original message on the remote device AND carry it locally.
+        let orig = mail(there, linked, None, "Check the failing job");
+        device_registry.lock().unwrap().post_message(&orig).unwrap();
+        let mut carried = orig.clone();
+        carried.from.lineage = Some(peer_lineage(peer, there));
+        carried.from.device = Some("desktop".into());
+        carried.to.lineage = Some(here);
+
+        // Bind a local agent at `here` in a running turn, queue `carried`, and
+        // drop its waiting run so `drop_waiting_run` persists the durable blob.
+        let agent = {
+            let mut reg = local.lock().unwrap();
+            let project = device_registry_path.with_file_name("project");
+            reg.apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Service fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+            let accepted = reg.submit_agent(&Origin::User, &request, now()).unwrap();
+            let recipe = crate::model::LaunchRecipe::shell(project).unwrap();
+            let hosted = HostedSession::Chat(crate::chat::Session {
+                id: here.0,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: accepted.agent.spec.provider,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+            });
+            reg.bind_agent(accepted.agent.id, None, hosted.clone())
+                .unwrap();
+            reg.register_agent_authority(&hosted).unwrap();
+            reg.update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+            reg.keep_carried_message(&carried, "desktop").unwrap();
+            let handoff = reg
+                .hand_message_to_agent(
+                    carried.id,
+                    here.0,
+                    &accepted.agent.origin,
+                    &Submit {
+                        name: None,
+                        destination: Destination::Existing(accepted.agent.id),
+                        prompt: carried.body.clone(),
+                        idempotency_key: format!("{MESSAGE_RUN_KEY}{}", carried.id),
+                    },
+                    false,
+                    now(),
+                )
+                .unwrap();
+            let MessageHandoff::Accepted(queued) = handoff else {
+                panic!("expected queued run");
+            };
+            let outcome = reg
+                .drop_waiting_run(
+                    accepted.agent.id,
+                    queued.run.id,
+                    false,
+                    "Removed",
+                    "Worker",
+                    Some("Worker"),
+                    Some(here.0),
+                    now(),
+                )
+                .unwrap()
+                .expect("removed waiting run");
+            assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+            accepted.agent
+        };
+
+        let control = Control::default();
+        let mut clean_gen = 0u64;
+        // 1. Transient transport disconnect preserves the durable reply blob
+        // and leaves the dirty generation unclean so the next tick retries.
+        let (mut broken_client, proved) = relay(&device, 81);
+        broken_client.hangup().unwrap().hang_up();
+        assert!(matches!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut broken_client,
+                &control,
+                &local,
+                &mut clean_gen,
+            ),
+            Err(Failure::Failed(_))
+        ));
+        assert_eq!(clean_gen, 0);
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Fresh connection delivers the reply under its deterministic ID,
+        // clears the local blob, and advances `clean_gen` so steady-state ticks
+        // skip SQLite scans until another removal reply is queued.
+        let (mut client, proved) = relay(&device, 82);
+        let pending_before = local
+            .lock()
+            .unwrap()
+            .pending_device_removal_replies("desktop")
+            .unwrap();
+        assert_eq!(pending_before.len(), 1);
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(clean_gen, control.removed_replies_gen());
+        assert!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .is_empty()
+        );
+        let duplicate = client
+            .relay(
+                Relay::Reply {
+                    id: pending_before[0].reply_id,
+                    lineage: pending_before[0].lineage,
+                    title: pending_before[0].title.clone(),
+                    reply_to: pending_before[0].original_id,
+                    body: pending_before[0].body.clone(),
+                    wait_ms: None,
+                },
+                Instant::now() + REQUEST,
+            )
+            .unwrap();
+        assert!(matches!(duplicate, Some(RelayReply::Replied { .. })));
+        let remote_replies = device_registry
+            .lock()
+            .unwrap()
+            .peek_messages(
+                Some(there),
+                &Inbox {
+                    all: false,
+                    replies_to: Some(orig.id),
+                },
+            )
+            .unwrap();
+        assert_eq!(remote_replies.len(), 1);
+        let delivered = &remote_replies[0];
+        assert_eq!(delivered.id, removal_reply_id(orig.id));
+        assert_eq!(delivered.reply_to, Some(orig.id));
+        assert_eq!(delivered.to.lineage, Some(there));
+        assert!(
+            delivered.body.contains("Worker's chat"),
+            "{}",
+            delivered.body
+        );
+
+        // 3. A permanently refused reply (original unknown on remote) is cleared
+        // once `wake_for_removed_reply` bumps the dirty generation so the
+        // watcher does not retry it forever.
+        let unknown = Message {
+            id: MessageId::new(),
+            from: carried.from.clone(),
+            to: carried.to.clone(),
+            reply_to: None,
+            body: "never existed on remote".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: now(),
+        };
+        {
+            let mut reg = local.lock().unwrap();
+            reg.keep_carried_message(&unknown, "desktop").unwrap();
+            let handoff = reg
+                .hand_message_to_agent(
+                    unknown.id,
+                    here.0,
+                    &agent.origin,
+                    &Submit {
+                        name: None,
+                        destination: Destination::Existing(agent.id),
+                        prompt: unknown.body.clone(),
+                        idempotency_key: format!("{MESSAGE_RUN_KEY}{}", unknown.id),
+                    },
+                    false,
+                    now(),
+                )
+                .unwrap();
+            let MessageHandoff::Accepted(queued) = handoff else {
+                panic!("expected queued run");
+            };
+            reg.drop_waiting_run(
+                agent.id,
+                queued.run.id,
+                false,
+                "Removed",
+                "Worker",
+                Some("Worker"),
+                Some(here.0),
+                now(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        // Without a dirty bump, steady-state ticks skip scanning SQLite.
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .len(),
+            1
+        );
+        // Waking for the new removal reply bumps the generation and drains it.
+        control.wake_for_removed_reply();
+        assert!(
+            drain_removed_replies(
+                "desktop",
+                proved,
+                &mut client,
+                &control,
+                &local,
+                &mut clean_gen,
+            )
+            .is_ok()
+        );
+        assert_eq!(clean_gen, control.removed_replies_gen());
+        assert!(
+            local
+                .lock()
+                .unwrap()
+                .pending_device_removal_replies("desktop")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

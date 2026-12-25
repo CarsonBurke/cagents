@@ -324,16 +324,19 @@ impl Runtime {
         }
     }
 
-    /// The model a child runs on, as its provider reports it. An unreported
+    /// The model a child runs on, by its human name where known. An unreported
     /// model is left out rather than said to be missing; the provider is the
     /// conversation's own, so it goes unsaid.
-    pub(super) fn child_model(agent: &chat::Subagent) -> Option<String> {
+    pub(super) fn child_model(&self, agent: &chat::Subagent) -> Option<String> {
         agent
             .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-            .map(|model| format!("Model: {}", Self::short_description(model, 80)))
+            .map(|model| {
+                let named = self.model_display_name(self.session.launch.provider, model);
+                format!("Model: {}", Self::short_description(&named, 80))
+            })
     }
 
     /// What a child's tab says beyond its name, as its tooltip and its
@@ -347,7 +350,7 @@ impl Runtime {
         label: &str,
     ) -> String {
         let mut identity = format!("{label} · {}", self.native_child_status(agent));
-        if let Some(model) = Self::child_model(agent) {
+        if let Some(model) = self.child_model(agent) {
             identity.push_str(" · ");
             identity.push_str(&model);
         }
@@ -1015,8 +1018,6 @@ impl Runtime {
             None,
             again.map(|words| self.closing_schedule_control(words)),
         );
-        let mut controls = Vec::new();
-        let mut telling = false;
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
                 .items
@@ -1024,6 +1025,7 @@ impl Runtime {
                 .rev()
                 .find(|item| item.id == answer_id)
         }) {
+            let mut controls = Vec::new();
             let state = self.row_copy_state(item, None);
             let copy_action = if item.logical_copy_body().is_some()
                 && !self
@@ -1040,7 +1042,13 @@ impl Runtime {
             } else {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             };
-            if let Some(said) = state.said() {
+            // The answer's own copy footer directly above already shows
+            // "Copied", so omit the duplicate "Copied" word here while keeping
+            // the check icon pinned and always surfacing refusal explanations
+            // in case the answer itself is scrolled out of view.
+            if matches!(state, super::super::text_copy::CopyState::Refused(_))
+                && let Some(said) = state.said()
+            {
                 controls.push(said);
             }
             controls.push(small_icon(
@@ -1048,22 +1056,20 @@ impl Runtime {
                 state.label("Copy this message"),
                 copy_action,
             ));
-            telling = state.is_telling();
+            let telling = state.is_telling();
+            let trailing = widget::container(
+                widget::row::with_children(controls)
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center);
+            return super::super::hover::over_pinned(base, trailing, telling);
         }
-        if controls.is_empty() {
-            return base;
-        }
-        let trailing = widget::container(
-            widget::row::with_children(controls)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
-        .align_x(Alignment::End)
-        .align_y(Alignment::Center);
-        super::super::hover::over_pinned(base, trailing, telling)
+        base
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
@@ -1242,6 +1248,7 @@ impl Runtime {
             None
         } else {
             self.followups_wait_for_access(&self.snapshot)
+                .filter(|&kind| self.access_wait_recovers_automatically(kind))
         };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
@@ -1255,6 +1262,9 @@ impl Runtime {
                 if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
             {
                 queued("waiting for compaction")
+            }
+            Some(_) if send_now > 0 && self.send_now_overdue() => {
+                ("Queued", Some(self.overdue_words()))
             }
             Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
@@ -1348,6 +1358,7 @@ impl Runtime {
                  once the queue changes."
             )
             .into(),
+            Some(_) if self.send_now_overdue() => self.overdue_reason(one).into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
@@ -2338,7 +2349,11 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            let drawn = step::drawn_call(&item.content, cached);
+            let drawn = step::drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            );
             if drawn.input
                 && let Some(input) = &cached.tool_input
             {
@@ -2440,6 +2455,7 @@ impl Runtime {
             unfolded.sort_unstable();
             unfolded.hash(&mut revision);
             self.card_disclosure(item, coordinated).hash(&mut revision);
+            self.model_catalogs.borrow().version().hash(&mut revision);
         }
         revision.finish()
     }
@@ -2611,6 +2627,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -2630,11 +2647,15 @@ impl Runtime {
         // Overscan can still build a pane after its transcript was hidden.
         let show_transcript = self.is_visible();
         // Whether the transcript's own place says that the conversation is
-        // opening.
+        // opening or starting.
         let mut says_opening = show_transcript
             && selected.is_none()
             && self.nothing_said()
             && self.empty_page() == super::super::saved_view::EmptyPage::OpeningSaved;
+        let says_starting = show_transcript
+            && selected.is_none()
+            && self.nothing_said()
+            && self.empty_page() == super::super::saved_view::EmptyPage::Starting;
         let transcript_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "transcript");
         let unloaded = if selected.is_none() {
             self.unloaded_history()
@@ -2903,7 +2924,7 @@ impl Runtime {
         // entry in the transcript rather than a line pinned above the
         // composer: it scrolls away with what it was about instead of
         // staying on screen until the next command happens to clear it.
-        content.extend(self.plan_view());
+        content.extend(self.plan_view(pane_height));
         if let Some(error) = self.preparation.error() {
             content.push(
                 widget::row::with_children(vec![
@@ -3311,6 +3332,7 @@ impl Runtime {
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
                 && (says_opening || self.says_reconnecting()))
+            && !(matches!(transition, ViewTransition::FirstStart) && says_starting)
         {
             content.push(transition_status(transition, target.card));
         }
@@ -3482,6 +3504,7 @@ impl Runtime {
         let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
             self.completion()
         {
+            let show_skill_badge = token.sigil == completion::COMMAND_SIGIL && token.leading;
             let source = (!transitioning).then(|| {
                 Arc::new(completion::Source {
                     revision: self.revision,
@@ -3517,7 +3540,7 @@ impl Runtime {
                     let message = source
                         .as_ref()
                         .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, id, index == highlighted, message)
+                    completion_row(row, id, index == highlighted, show_skill_badge, message)
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
@@ -3699,13 +3722,16 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping(),
+                snapshot.stopping() || self.stop_on_return,
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
-            _ => "Ask about these lines",
+            quotes if quotes.iter().all(|quote| quote.subject() == Quoted::Lines) => {
+                "Ask about these lines"
+            }
+            _ => "Ask about this, or say what to do",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
@@ -3914,6 +3940,7 @@ impl Runtime {
                 !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let side_question = self.side_question.is_some();
+            let finding = self.find.is_some();
             let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
@@ -4082,6 +4109,16 @@ impl Runtime {
                             Action::DismissSideQuestion(target),
                         )));
                     }
+                    // An open Find bar sits over the conversation too, and
+                    // closes before a running turn is interrupted.
+                    if finding
+                        && !picking
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(Action::CloseFind(
+                            target,
+                        ))));
+                    }
                     // A subagent's transcript is shown in the conversation's
                     // place, and goes back to it before the turn is
                     // interrupted, as its bar's way back does.
@@ -4094,7 +4131,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4202,7 +4239,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping(),
+                        snapshot.stopping() || self.stop_on_return,
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4222,7 +4259,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

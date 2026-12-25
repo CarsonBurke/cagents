@@ -225,6 +225,17 @@ fn a_press_lasts_as_long_as_its_version_is_wanted() {
     let status = asked.status();
     assert_eq!(status.wanted.as_deref(), Some("0.2.21"));
     assert_eq!(status.failed[0].reason, "no room");
+    // Once a temporary pause expires, it is no longer reported as failed.
+    asked
+        .install()
+        .refuse(
+            &asked.fixture.lock(),
+            tree,
+            "took too long",
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+    assert!(asked.status().failed.is_empty());
 }
 
 /// Somebody who goes back from a version has the last word over the press that
@@ -255,10 +266,12 @@ fn a_press_for_what_is_there_already_counts_too() {
     assert_eq!(asked.status().wanted, None);
 }
 
-/// The same if the press never arrived before: the other computer was off, or
-/// this one, while somebody here got that version by themselves and went back.
+/// Another computer's press does not pull this one back onto a version that
+/// failed here or that somebody explicitly went back from, whether that press
+/// happened before or after. A newer release, a local press here, or retrying
+/// a temporary try-out pause still goes through.
 #[test]
-fn a_press_from_before_somebody_went_back_changes_nothing() {
+fn a_remote_press_does_not_undo_a_permanent_refusal() {
     let asked = Asked::new();
     let went_back = |ago: u64| {
         let lock = asked.fixture.lock();
@@ -274,19 +287,67 @@ fn a_press_from_before_somebody_went_back_changes_nothing() {
         ..go("0.2.21", press)
     };
     went_back(60);
-    let earlier = asked.answer(&pressed("one", 3600));
-    assert_eq!(outcome(&earlier), Refused::FAILED);
-    let status = asked.status();
-    assert_eq!(status.wanted, None);
-    // Whoever asks reads there that this press is over.
-    assert_eq!(status.presses, ["one"]);
-    assert_eq!(outcome(&asked.answer(&pressed("two", 5))), "accepted");
+    // An earlier press, a brand-new press (as from running `cagents update`
+    // on another computer), and a skewed clock all stay refused.
+    for (press, ago, skew) in [("one", 3600, 0), ("two", 5, 0), ("three", 0, 1_000_000)] {
+        if skew > 0 {
+            asked.change(|state| state.failed[0].at += skew);
+        }
+        let refused = asked.answer(&pressed(press, ago));
+        assert_eq!(outcome(&refused), Refused::FAILED);
+        assert_eq!(refused.refused.unwrap().why, "somebody went back");
+        let status = asked.status();
+        assert_eq!(status.wanted, None);
+        assert!(status.presses.iter().any(|it| it == press));
+        assert_eq!(status.failed.len(), 1);
+    }
+    // A newer release is unaffected.
+    assert_eq!(outcome(&asked.answer(&go("0.2.22", "four"))), "accepted");
+    assert_eq!(asked.status().wanted.as_deref(), Some("0.2.22"));
+
+    // A temporary refusal (such as a try-out pause) can still be retried by a
+    // new press once whatever was in the way is resolved.
+    asked.change(|state| *state = State::default());
+    let lock = asked.fixture.lock();
+    asked
+        .install()
+        .refuse(
+            &lock,
+            &asked.trees[1],
+            "needs a library",
+            Some(Duration::from_secs(3600)),
+        )
+        .unwrap();
+    drop(lock);
+    assert_eq!(outcome(&asked.answer(&pressed("five", 0))), "accepted");
     assert_eq!(asked.status().wanted.as_deref(), Some("0.2.21"));
 
-    // The clock was wrong, so nobody knows when that was.
+    // A local press on this computer still clears its own permanent refusal.
     went_back(0);
-    asked.change(|state| state.failed[0].at += 1_000_000);
-    assert_eq!(outcome(&asked.answer(&pressed("three", 3600))), "accepted");
+    let lock = asked.fixture.lock();
+    let local = super::press(
+        asked.install(),
+        &lock,
+        &asked.trees[0],
+        "0.2.21",
+        "local",
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(local.wanted.unwrap().version, "0.2.21");
+    assert!(local.failed.is_empty());
+}
+
+#[test]
+fn a_remote_press_for_the_same_wanted_version_keeps_its_try_count() {
+    let asked = Asked::new();
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
+    asked.change(|state| {
+        state.wanted.as_mut().unwrap().tries = 2;
+    });
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "two"))), "accepted");
+    assert_eq!(asked.install().state().wanted.unwrap().tries, 2);
 }
 
 #[test]

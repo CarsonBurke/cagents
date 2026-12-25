@@ -5,7 +5,7 @@ use super::{
         mailbox::Courier,
         process,
         tests::{
-            fixture, fixture_after_a_reboot, fixture_served, install_console, isolated,
+            acp_mode, fixture, fixture_after_a_reboot, fixture_served, install_console, isolated,
             isolated_retained, isolated_with_console_cli, settled as run_ended, when_reopening,
         },
     },
@@ -42,6 +42,8 @@ use std::{
 };
 
 const WINDOW: u64 = 1;
+/// The connection of a window that was closed and is open again.
+const REOPENED: u64 = 2;
 /// A command that ran, and its result, as Claude keeps them.
 const TOOL_RAN: &str = concat!(
     r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"make release"}}]}}"#,
@@ -109,6 +111,37 @@ struct Limited {
     courier: Option<Courier>,
     /// Keeps the modes somebody picked, where the daemon does.
     picks: Option<unfinished::Writer>,
+    daemon: Option<Daemon>,
+}
+
+/// What a daemon has while it runs, which must outlast the conversations it
+/// runs in helpers: its lease, and through what their runs learn how a turn
+/// ended.
+struct Daemon {
+    _notifications: crate::host::notifications::Broker,
+    _lease: crate::daemon::HostLease,
+}
+
+impl Daemon {
+    /// That of `host`, where a test runs conversations [as
+    /// installed](isolated_retained).
+    fn of(host: &SharedHost) -> Option<Self> {
+        std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE")?;
+        let proof = host.lock().unwrap().proof().clone();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let notifications = crate::host::notifications::Broker::start(
+            host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
+        Some(Self {
+            _notifications: notifications,
+            _lease: lease,
+        })
+    }
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -272,6 +305,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         }
     }
 
@@ -457,6 +491,30 @@ impl Limited {
         waits.pop().map(|wait| wait.state)
     }
 
+    /// Another window shows the conversation. Returns when each limit it is
+    /// told of ends.
+    fn another_window(&self) -> std::sync::mpsc::Receiver<Option<i64>> {
+        let subscriber = 9_001;
+        let queue = {
+            let mut state = self.host.lock().unwrap();
+            let queue = state.register_client(subscriber);
+            let record = state.chats.get_mut(&self.chat.id).unwrap();
+            record.stream().subscribers.insert(subscriber, false);
+            queue
+        };
+        let (limits, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(outbound) = queue.pop() {
+                if let crate::terminal_ipc::ServerMessage::ChatLimit { limit, .. } =
+                    outbound.into_message()
+                {
+                    let _ = limits.send(limit.and_then(|limit| limit.resets_at));
+                }
+            }
+        });
+        heard
+    }
+
     /// Its first turn has ended well, on an account with room.
     fn worked() -> Self {
         Self::worked_as(&[])
@@ -543,6 +601,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier: None,
             picks: None,
+            daemon: None,
         };
         chat.save_pane(chat.chat.clone());
         let wait = LimitWait::new(
@@ -624,8 +683,11 @@ impl Limited {
     /// from here on. No look has found this one where it is now.
     fn hold_unseen(&self) {
         let courier = self.continuations();
+        courier.continuations().state().moving = Some(moving_to(TerminalId::new()));
+        // Let any pass that checked `moving` before it was set finish first,
+        // so its `at_the_stop` cannot record a turn after `unseen` clears it.
+        self.scan();
         let mut state = courier.continuations().state();
-        state.moving = Some(moving_to(TerminalId::new()));
         for followed in state.waits.values_mut() {
             followed.unseen();
         }
@@ -794,6 +856,16 @@ impl Limited {
         std::fs::write(path, rows).unwrap();
     }
 
+    /// Claude's history has an older message where the stopped one was.
+    fn lose_stopped_message(&self) {
+        let stopped = self.wait().unwrap().point.unwrap();
+        let path = self.history(&self.accounts.default);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(stopped.turn()));
+        let older = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    }
+
     /// The daemon keeps the modes somebody picks from now on, as an installed
     /// one does.
     fn keep_picks(&mut self) {
@@ -819,9 +891,12 @@ impl Limited {
     fn reboot_after(&mut self, boot: &str, between: impl FnOnce()) {
         self.courier = None;
         crate::host::finish_chat_shutdown(&self.host).unwrap();
+        self.daemon = None;
         between();
         let (next, _, path) = match self.chat.launch.provider {
             Provider::Codex => fixture(),
+            // So does Claude's, where a test runs it with one.
+            _ if std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some() => fixture(),
             _ => fixture_served("execution-fixture", boot.into()),
         };
         crate::host::model::Registry::at(&path)
@@ -829,6 +904,7 @@ impl Limited {
             .interrupt_unproven_agent_runs(now())
             .unwrap();
         next.lock().unwrap().register_client(WINDOW);
+        self.daemon = Daemon::of(&next);
         self.host = next;
         if self.picks.take().is_some() {
             self.keep_picks();
@@ -890,6 +966,41 @@ impl Limited {
         let handle = self.handle(opened);
         eventually("it taking a prompt", || handle.takes_courier());
         assert_eq!(handle.failure(), None);
+    }
+
+    /// Whether a limit stops the conversation, as both its standing and a
+    /// listing say, and what the listing says of it.
+    fn listed_limit(&self) -> Option<UsageLimit> {
+        let id = self.running_chat();
+        let standing = super::super::standings(&self.host)
+            .into_iter()
+            .find_map(|(chat, standing)| (chat == id).then_some(standing))
+            .expect("it is hosted");
+        let listing = super::super::directory::sessions(
+            &self.host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        );
+        let member = listing
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|member| member.session.id == id)
+            .expect("it is listed");
+        assert_eq!(
+            member.limit.is_some(),
+            standing == Standing::Limited,
+            "{standing:?}"
+        );
+        member.limit
+    }
+
+    fn running_chat(&self) -> TerminalId {
+        let running = self.running();
+        let [(chat, _)] = running.as_slice() else {
+            panic!("one process runs the conversation: {running:?}");
+        };
+        *chat
     }
 
     /// Another session's message for the conversation.
@@ -1022,6 +1133,43 @@ impl Limited {
             ClientRequest::ChatHoldsFollowups { chat_id, held },
         )
         .unwrap();
+    }
+
+    /// The window closes, with whatever it holds, and what it sent last has
+    /// long arrived.
+    fn close_window(&self) {
+        self.host.lock().unwrap().unregister_client(WINDOW);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    /// It is open again and shows the conversation in `chat`.
+    fn open_window(&self, chat: TerminalId) {
+        self.host.lock().unwrap().register_client(REOPENED);
+        self.show_in(REOPENED, chat);
+    }
+
+    /// What the person lines up there, or lets go.
+    fn reopened_window_holds(&self, chat_id: TerminalId, held: bool) {
+        let request = ClientRequest::ChatHoldsFollowups { chat_id, held };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    /// What the person sends there.
+    fn reopened_window_sends(&self, chat_id: TerminalId, text: &str) {
+        let command = Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        };
+        let request = ClientRequest::ChatCommand { chat_id, command };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    fn assert_wait_ends(&self) {
+        eventually("the wait ending", || {
+            self.scan();
+            self.wait().is_none()
+        });
     }
 
     /// The conversation waits for its own account, and a window holds what the
@@ -1211,9 +1359,13 @@ impl Limited {
     /// does once that names it. A test can learn the name before the process
     /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
+        self.show_in(WINDOW, successor);
+    }
+
+    fn show_in(&self, window: u64, successor: TerminalId) {
         eventually("the pane showing the conversation", || {
             let session = self.session(successor);
-            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+            match process_request(&self.host, window, ClientRequest::ChatAttach { session }) {
                 Ok(_) => true,
                 Err(error) => {
                     assert!(error.retryable, "{error:?}");
@@ -1502,24 +1654,7 @@ fn a_window_is_told_when_the_conversation_goes_on() {
     });
     chat.run_out();
     chat.settled();
-    let subscriber = 9_001;
-    let queue = {
-        let mut state = chat.host.lock().unwrap();
-        let queue = state.register_client(subscriber);
-        let record = state.chats.get_mut(&chat.chat.id).unwrap();
-        record.stream().subscribers.insert(subscriber, false);
-        queue
-    };
-    let (limits, heard) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while let Some(outbound) = queue.pop() {
-            if let crate::terminal_ipc::ServerMessage::ChatLimit { limit, .. } =
-                outbound.into_message()
-            {
-                let _ = limits.send(limit.and_then(|limit| limit.resets_at));
-            }
-        }
-    });
+    let heard = chat.another_window();
     let mut last = None;
     let mut told = |wanted: &dyn Fn(Option<i64>) -> bool| {
         eventually("the window being told", || {
@@ -1839,6 +1974,108 @@ fn a_conversation_that_may_have_been_asked_is_left_to_the_person() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A later daemon seeing the same or an earlier stop must not overwrite
+/// `WaitPhase::Asking` back to `WaitPhase::Waiting` even when `point` does not
+/// match or is absent.
+#[test]
+fn follow_stop_preserves_asking_phase() {
+    if isolated("host::agent_execution::continuation::tests::follow_stop_preserves_asking_phase")
+        .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    chat.courier = None;
+    chat.change_wait(|wait| {
+        wait.phase = WaitPhase::Asking;
+        wait.point = None;
+    });
+    let before = chat.wait().unwrap();
+    assert_eq!(before.phase, WaitPhase::Asking);
+    let turn = Turn::of(&chat.host, chat.chat.id).unwrap();
+    let fresh = Continuations::default();
+    let earlier = before.stopped_ms.saturating_sub(1);
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, earlier),
+            None,
+            now(),
+        )
+        .unwrap();
+    let after = chat.wait().unwrap();
+    assert_eq!(after.phase, WaitPhase::Asking);
+    assert_eq!(after.stopped_ms, before.stopped_ms);
+
+    // A genuinely newer stop still replaces the wait as Waiting.
+    let later = before.stopped_ms + 1;
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, later),
+            None,
+            now(),
+        )
+        .unwrap();
+    let replaced = chat.wait().unwrap();
+    assert_eq!(replaced.phase, WaitPhase::Waiting);
+    assert_eq!(replaced.stopped_ms, later);
+}
+
+#[test]
+fn ask_outcome_treats_already_taken_as_asked_without_reverting() {
+    let chat = TerminalId::new();
+    let lineage = Lineage(chat);
+    assert_eq!(
+        limit_wait_prompt_name(lineage, 12_345),
+        format!("limit-wait:{lineage}:12345")
+    );
+
+    let mut reverted = false;
+    let taken = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused(runtime::ALREADY_TAKEN.into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(taken, Ok(Some(After::Asked)));
+    assert!(!reverted);
+
+    let refused = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused("busy".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(refused, Err("busy".into()));
+    assert!(reverted);
+
+    reverted = false;
+    let unsure = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Unacknowledged("timed out".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(unsure, Ok(Some(After::Unsure)));
+    assert!(!reverted);
+
+    let sent = ask_outcome(chat, Ok(()), || {
+        reverted = true;
+        Ok(())
+    });
+    assert_eq!(sent, Ok(None));
+    assert!(!reverted);
+}
+
 /// An account that refuses the work again just after it was back is waited for
 /// until its new reset, not asked over and over.
 #[test]
@@ -2133,6 +2370,72 @@ fn a_message_from_another_session_waits_for_no_wait_long_over() {
     chat.assert_given(&mail);
 }
 
+/// The process it has since the reboot reports no limit, and the saved wait
+/// says when it goes on.
+#[test]
+fn a_conversation_opened_after_a_reboot_is_limited_until_it_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_opened_after_a_reboot_is_limited_until_it_goes_on").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let until = now() / 1000 * 1000 + 7_200_000;
+    chat.change_wait(|wait| wait.waits_for.as_mut().unwrap().until_ms = Some(until));
+    let limit = chat.listed_limit().expect("it waits for usage");
+    assert_eq!(limit.summary, "Claude usage limit reached");
+    assert_eq!(limit.resets_at, Some(until as i64 / 1000));
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// The person's own turn ends that before the daemon looks at the wait again.
+#[test]
+fn a_conversation_the_person_went_on_with_is_limited_no_more() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_the_person_went_on_with_is_limited_no_more").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.show(chat.chat.id);
+    assert!(chat.listed_limit().is_some());
+    // Nothing looks at the wait from here on.
+    chat.courier = None;
+    chat.prompt(chat.chat.id, "something else");
+    let handle = chat.handle(chat.chat.id);
+    eventually("the turn ending", || handle.finished_at().is_some());
+    assert!(chat.wait().is_some());
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// Nor is one that nothing starts by itself any more.
+#[test]
+fn a_conversation_that_stays_stopped_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_stays_stopped_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(chat.listed_limit(), None);
+    chat.plan(Some(LimitWaitChange::Again));
+    assert!(chat.listed_limit().is_some());
+    chat.assert_rests();
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Overdue));
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// It only waits for its turn, under an account that has usage.
+#[test]
+fn a_conversation_that_moved_and_waits_for_a_follow_up_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_moved_and_waits_for_a_follow_up_is_not_limited").is_some() {
+        return;
+    }
+    let (chat, _) = Limited::moved_with_a_follow_up();
+    assert_eq!(chat.listed_limit(), None);
+}
+
 /// The entry that was kept has the same login, so a conversation that waits
 /// for its own account goes on under it.
 #[test]
@@ -2313,24 +2616,11 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     assert_eq!(chat.starts(&chat.accounts.default), starts);
 }
 
-/// What a daemon has while it runs, which must outlast its conversations.
-type Daemon = (crate::host::notifications::Broker, crate::daemon::HostLease);
-
-/// A paused agent whose account was removed, and its daemon.
-fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
+/// A paused agent whose account was removed.
+fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
     let (host, request, root, accounts) = Limited::installation();
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    // How a helper's turn ended reaches its run through this.
-    let notifications = crate::host::notifications::Broker::start(
-        &host,
-        crate::notifications::Application::Cagents,
-    )
-    .unwrap();
-    host.services()
-        .set_notifications(Some(notifications.handle()));
+    let daemon = Daemon::of(&host);
     let run = submitted(&host, request);
     assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
     let id = session(&host, run.agent);
@@ -2344,6 +2634,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         conversation: OnceLock::new(),
         courier,
         picks: None,
+        daemon,
     };
     let history = chat.history(&chat.accounts.default);
     std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -2370,7 +2661,82 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         pick: None,
         saved: true,
     };
-    ((notifications, lease), chat, begin, run.agent)
+    (chat, begin, run.agent)
+}
+
+/// A helper can be killed once its conversation went to a mode that allows less,
+/// before the daemon keeps that of its agent. The conversation's own record
+/// tells, and counts then.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_mode_that_a_killed_helper_saved_counts_before_the_one_kept() {
+    if isolated_retained() {
+        return;
+    }
+    chat::protocol::save_facts_in_this_test();
+    let (host, mut request, path) = fixture();
+    let _daemon = Daemon::of(&host);
+    let root = path.parent().unwrap();
+    acp_mode::install_fixture_scripts(root);
+    acp_mode::install_fixture_provider(root, "agy", "agy");
+    let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+    std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("acceptEdits".into());
+    let run = submitted(&host, request);
+    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let handle = host.chat_presentation().handle(id).unwrap();
+    let is_in = |mode: &str| handle.permission_mode().as_deref() == Some(mode);
+    eventually("its mode", || is_in("acceptEdits"));
+    // As the courier does whenever a turn has ended.
+    keep_agent_mode(&host, id, &handle);
+    let kept = || with_registry(&host, |registry| registry.agent_chosen_mode(run.agent)).unwrap();
+    assert_eq!(kept().as_deref(), Some("acceptEdits"));
+
+    // What it goes to by itself, nobody tells the daemon to keep.
+    let mode = "default".into();
+    handle.command(Command::SetPermissionMode { mode }).unwrap();
+    eventually("the mode it goes to", || is_in("default"));
+    let helper = handle.actor_identity().unwrap().record;
+    // SAFETY: the PID names this chat's own helper, which still runs until this
+    // signal ends it.
+    assert_eq!(unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) }, 0);
+    eventually("the end of the helper and its provider", || {
+        !helper.holder.is_current() && !helper.root.is_current()
+    });
+    eventually("the loss being noticed", || handle.lost_helper());
+    // A last look at one that was lost tells nothing of its mode.
+    last_look(&host, id);
+    assert_eq!(kept().as_deref(), Some("acceptEdits"));
+    drop(handle);
+    assert!(!crate::host::chat::retained_actor::settle_lost_helpers(
+        &host
+    ));
+
+    let next = submitted(&host, follow_up(run.agent, "Continue as before"));
+    assert_eq!(run_ended(&host, next.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let handle = host.chat_presentation().handle(id).unwrap();
+    assert_eq!(handle.permission_mode().as_deref(), Some("default"));
+    assert_eq!(kept().as_deref(), Some("default"));
+    let place = place(&host, id).unwrap();
+    assert_eq!(
+        goes_on_with_less(&host, &place, &handle),
+        Some(chat::failure::mode_used_last(
+            Provider::Antigravity,
+            Some("default"),
+            "acceptEdits"
+        ))
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// A process with a helper of its own leaves that when it is paused, which
@@ -2380,7 +2746,7 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, begin, agent) = paused_on_a_removed_account();
+    let (chat, begin, agent) = paused_on_a_removed_account();
     let courier = chat.continuations();
     let source = &begin.wait.session;
     let replacement = replacement(&chat, source);
@@ -2401,7 +2767,7 @@ fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, mut begin, agent) = paused_on_a_removed_account();
+    let (chat, mut begin, agent) = paused_on_a_removed_account();
     // Whether what stopped it was carried on isn't what this is about.
     begin.pressed = true;
     begin.saved = false;
@@ -2505,17 +2871,50 @@ fn a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told() {
         return;
     }
     let chat = Limited::waiting_over_a_reboot(&[]);
-    let stopped = chat.wait().unwrap().point.unwrap();
-    let path = chat.history(&chat.accounts.default);
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains(stopped.turn()));
-    let older = uuid::Uuid::new_v4().to_string();
-    std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    chat.lose_stopped_message();
     chat.account_is_back();
     chat.assert_rests();
     assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
     chat.plan(Some(LimitWaitChange::Start));
     chat.assert_goes_on_where_it_is();
+}
+
+/// The person opens that conversation before its account is back. Its windows
+/// learn that it no longer goes on by itself.
+#[test]
+fn a_window_is_told_when_the_person_has_to_decide() {
+    if isolated("host::agent_execution::continuation::tests::a_window_is_told_when_the_person_has_to_decide").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.lose_stopped_message();
+    let session = chat.wait().unwrap().session;
+    // Its history tells nothing until its provider is ready.
+    std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    std::thread::scope(|scope| {
+        let opened =
+            scope.spawn(|| resume::reopen(&chat.host, &session, resume::Basis::Prompt).map(drop));
+        eventually("the conversation being opened", || {
+            let state = chat.host.lock().unwrap();
+            state.chats.contains_key(&chat.chat.id)
+        });
+        chat.scan();
+        let heard = chat.another_window();
+        // One that has just begun to show it is told once in any case.
+        eventually("the window knowing of no limit", || {
+            chat.scan();
+            heard.try_recv().is_ok()
+        });
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat.arrive();
+        opened.join().unwrap().unwrap();
+        eventually("the window being told again", || {
+            chat.scan();
+            heard.try_recv().is_ok()
+        });
+    });
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    assert_eq!(chat.prompts().len(), 1);
 }
 
 /// Nothing starts for a conversation whose worktree was deleted meanwhile.
@@ -3365,6 +3764,201 @@ fn a_follow_up_a_window_never_sends_stops_holding_the_old_task_back() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A window that closed still has the message, and sends it once it is open
+/// again. Whatever it holds then comes instead of the old turn.
+#[test]
+fn a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again() {
+    if isolated("host::agent_execution::continuation::tests::a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.open_window(id);
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.assert_stays(1);
+    chat.reopened_window_holds(id, false);
+    chat.reopened_window_sends(id, "the lined up message");
+    let handle = chat.handle(id);
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    chat.assert_stays(2);
+    assert!(chat.prompts()[1].contains("the lined up message"));
+}
+
+/// What a window held as it closed can be an ordinary draft once it is open
+/// again. Sent by hand, it leaves nothing behind that a later message, written
+/// at the next limit, could be taken for.
+#[test]
+fn a_message_written_after_coming_back_goes_ahead_at_the_next_limit() {
+    if isolated("host::agent_execution::continuation::tests::a_message_written_after_coming_back_goes_ahead_at_the_next_limit").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.close_window();
+    chat.open_window(id);
+    chat.reopened_window_sends(id, "the draft");
+    assert_eq!(chat.host.held_followups().lined_up(id), LinedUp::No);
+    chat.assert_wait_ends();
+    eventually("the draft's turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    chat.scan();
+
+    chat.reopened_window_sends(id, "USAGE_LIMIT");
+    eventually("the account running out again", || {
+        chat.prompts().len() == 3 && ran_out(&handle)
+    });
+    eventually("the conversation waiting again", || {
+        chat.scan();
+        chat.wait().is_some_and(|wait| wait.waits_for.is_some())
+    });
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.account_is_back();
+    chat.assert_stays(3);
+}
+
+/// The time a window has to come back starts with the usage, also where the
+/// process shows no limit that would tell.
+#[test]
+fn a_window_has_its_time_only_once_usage_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_only_once_usage_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let id = chat.chat.id;
+    // As one held it before the limit.
+    chat.host.held_followups().set_held(id, WINDOW, true);
+    chat.close_window();
+    let gives_way = || {
+        let courier = chat.continuations();
+        courier.continuations().giving_way(Lineage(id), now())
+    };
+    chat.assert_rests();
+    assert_eq!(gives_way(), None, "usage isn't back");
+    chat.account_is_back();
+    chat.assert_rests();
+    assert!(gives_way().is_some());
+    chat.continuations()
+        .continuations()
+        .gave_way_for(FOLLOW_UP_FIRST);
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// A window can send nothing without a network, so that takes none of the time
+/// it has.
+#[test]
+fn a_window_has_its_time_again_once_the_network_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_again_once_the_network_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let offline = |offline| network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
+    let its_time_passes = || {
+        chat.continuations()
+            .continuations()
+            .gave_way_for(FOLLOW_UP_FIRST);
+    };
+    chat.account_is_back();
+    chat.assert_rests();
+    offline(true);
+    its_time_passes();
+    chat.assert_rests();
+
+    offline(false);
+    chat.assert_rests();
+    its_time_passes();
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// Where no window comes back, the old turn is finished all the same.
+#[test]
+fn a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    let gave_way = |ago: Duration| {
+        chat.continuations().continuations().gave_way_for(ago);
+        chat.look_now();
+    };
+    gave_way(FOLLOW_UP_FIRST - Duration::from_secs(30));
+    chat.assert_rests();
+    gave_way(FOLLOW_UP_FIRST);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The same under another account, where the conversation has a new process.
+#[test]
+fn a_message_in_a_closed_window_goes_first_across_a_move() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_closed_window_goes_first_across_a_move").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.keep_here(true);
+    chat.window_holds(true);
+    chat.run_out();
+    chat.close_window();
+    chat.keep_here(false);
+    let successor = chat.assert_moved();
+    chat.assert_rests();
+    chat.open_window(successor);
+    chat.reopened_window_holds(successor, true);
+    chat.assert_wait_ends();
+    assert_eq!(chat.prompts().len(), 1);
+    chat.reopened_window_holds(successor, false);
+    chat.reopened_window_sends(successor, "the lined up message");
+    let handle = chat.handle(successor);
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    let prompts = chat.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("the lined up message"), "{prompts:?}");
+}
+
+/// Start, pressed after the window closed, doesn't wait for it.
+#[test]
+fn start_goes_ahead_of_what_a_closed_window_has() {
+    if isolated(
+        "host::agent_execution::continuation::tests::start_goes_ahead_of_what_a_closed_window_has",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
+}
+
 /// The person's Start is their latest word, so it neither waits for what they
 /// had lined up nor for what they line up while it is carried out.
 #[test]
@@ -3614,17 +4208,7 @@ fn a_window_goes_first_only_where_it_would_send() {
     let id = chat.chat.id;
     chat.window_holds(true);
     let courier = chat.continuations();
-    let handle = chat.handle(id);
-    let wait = LimitWait::new(
-        Lineage(id),
-        chat.session(id),
-        None,
-        now(),
-        None,
-        Kept::default(),
-        None,
-    );
-    let ready = |summary: Option<&str>| {
+    let first = |summary: Option<&str>| {
         let limit = summary.map(|summary| UsageLimit {
             summary: summary.into(),
             reset: None,
@@ -3632,16 +4216,11 @@ fn a_window_goes_first_only_where_it_would_send() {
         });
         courier
             .continuations()
-            .ready(&chat.host, &wait, id, &handle, limit.as_ref(), now())
+            .window_first(&chat.host, Lineage(id), id, limit.as_ref(), now())
     };
-    eventually("the conversation being idle", || {
-        ready(Some("Claude weekly limit reached")).is_ok()
-    });
-    assert!(matches!(
-        ready(Some("Claude Opus limit reached")),
-        Err(Some(_))
-    ));
-    assert!(matches!(ready(None), Err(Some(_))));
+    assert_eq!(first(Some("Claude weekly limit reached")), None);
+    assert!(first(Some("Claude Opus limit reached")).is_some());
+    assert!(first(None).is_some());
 }
 
 /// The courier reads the limits before it looks at the turns they stopped. A
@@ -4830,7 +5409,7 @@ fn answered_after_a_failed_move(pressed: bool) -> (Limited, TerminalId) {
     let handle = chat.handle(reopened);
     chat.prompt(reopened, "a message of my own");
     eventually("its turn ending", || {
-        chat.prompts().len() == 2 && handle.finished_at().is_some()
+        chat.prompts().len() == 2 && handle.finished_at().is_some() && handle.is_idle()
     });
     assert_eq!(handle.turn_generation(), 1);
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
@@ -5287,9 +5866,11 @@ impl LimitedAgent {
         // Out only once the agent is under way there.
         accounts.keep(&accounts.default, UsageStatus::Ok, 0.9);
         prepare(&accounts, &mut request);
+        let daemon = Daemon::of(&host);
         let courier = Some(Courier::start(&host).unwrap());
         let run = submitted(&host, request);
-        assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+        let ended = run_ended(&host, run.id);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
         let agent = run.agent;
         let id = session(&host, agent);
         let chat = {
@@ -5308,6 +5889,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -5623,6 +6205,8 @@ struct Loses {
     to: Goes,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
+    /// Whether Claude has a file of the conversation at all afterwards.
+    keeps_conversation: bool,
     /// Whether the file that came with the prompt is still there.
     keeps_file: bool,
 }
@@ -5671,7 +6255,10 @@ impl LimitedAgent {
             "message": {"role": "user", "content": "HOLD_UNTIL_INTERRUPT"},
         });
         let kept = std::fs::read_to_string(&path).unwrap() + &(loses.saved)(format!("{row}\n"));
-        std::fs::write(path, kept).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        if !loses.keeps_conversation {
+            std::fs::remove_file(path).unwrap();
+        }
         // What names the conversation once its process is gone.
         self.chat.save_pane(self.chat.session(self.chat.chat.id));
         self.chat.courier = None;
@@ -5740,6 +6327,7 @@ fn goes_again(name: &str, to: Goes, saved: fn(String) -> String, keeps_file: boo
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file,
     });
     let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -5797,6 +6385,66 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     );
 }
 
+/// A young conversation can be gone altogether, as Claude Code doesn't flush
+/// its file either. It begins anew under the ID it had, says what was lost, and
+/// the agent gets its prompt there.
+fn begins_anew(to: Goes) {
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        to,
+        saved: |_| String::new(),
+        keeps_conversation: false,
+        keeps_file: true,
+    });
+    assert!(prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
+    assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
+    let conversation = agent.chat.history(&agent.chat.accounts.default);
+    let conversation = conversation.file_stem().unwrap().to_str().unwrap();
+    let arguments = std::fs::read_to_string(agent.chat.root.join("claude-arguments")).unwrap();
+    assert!(
+        arguments.contains(&format!("--session-id={conversation}")),
+        "{arguments}"
+    );
+    assert!(!arguments.contains("--resume"), "{arguments}");
+    let handle = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    assert_eq!(handle.confirmed_session_id().as_deref(), Some(conversation));
+    let shown = handle.snapshot(None).unwrap().items;
+    assert!(
+        shown.iter().any(|item| matches!(
+            &item.content,
+            chat::ItemContent::Delivery { summary, .. } if summary.contains("were lost")
+        )),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::ProcessThenPower);
+}
+
+/// As installed, where whoever opens it waits for its name before the prompt.
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
+    if isolated_retained() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
 /// It stays the message of whoever sent it.
 #[test]
 fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
@@ -5809,6 +6457,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         key: crate::agent_execution::owner_run_key(sender, "next"),
         to: Goes::Power,
         saved: |_| String::new(),
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(
@@ -5837,6 +6486,7 @@ fn goes_on_alone(name: &str, to: Goes, saved: fn(String) -> String) {
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
@@ -5904,6 +6554,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         };
         chat.choose_mode_unadmitted("workspaceWrite");
         let mut opens: serde_json::Value = serde_json::from_str(CODEX_FULL_ACCESS_CONFIG).unwrap();
@@ -6161,7 +6812,7 @@ fn a_mode_picked_during_a_long_turn_stays_picked() {
     assert!(shown.is_some_and(|mode| mode != "bypassPermissions"));
     assert!(handle.turn_state().running);
     let chats = host.services().unfinished().unwrap();
-    chats.pick_mode(&conversation_of(&session), "bypassPermissions");
+    chats.pick_mode(session.id, &conversation_of(&session), "bypassPermissions");
     for _ in 0..3 {
         see_picked_modes(host);
     }
@@ -6312,9 +6963,8 @@ fn codex_finished() -> String {
     codex_event(serde_json::json!({"type": "task_complete", "last_agent_message": "Done."}))
 }
 
-/// A Codex agent's run that was cut off after it said "Done.", and the file
-/// its conversation is saved in, which doesn't have the turn's end yet.
-fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+/// A Codex agent and its run under way, whose turn its provider knows by `key`.
+fn codex_run(key: &str) -> (SharedHost, chat::Session, RunId) {
     let (host, mut request, path) = fixture();
     host.lock().unwrap().register_client(WINDOW);
     let Destination::New(spec) = &mut request.destination else {
@@ -6338,32 +6988,45 @@ fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
         let bound = HostedSession::Chat(session.clone());
         registry.bind_agent(accepted.agent.id, None, bound)?;
         let started = Update::Started {
-            provider_key: "codex:run".into(),
+            provider_key: key.into(),
         };
         let run = accepted.run;
         registry.update_agent_run(run.id, run.revision, started, now())?;
         Ok(run.id)
     })
     .unwrap();
-    cut_off_at_exit(&host);
+    (host, session, run)
+}
 
+/// Has Codex save the conversation of `session` as `rows`. Returns the file.
+fn save_rollout(session: &chat::Session, rows: &[String]) -> PathBuf {
     let home = Provider::Codex.session_root(&session.launch.recipe);
     let day = home.unwrap().join("sessions/2026/11/06");
     std::fs::create_dir_all(&day).unwrap();
-    let said = serde_json::json!({"type": "response_item", "payload": {
-        "type": "message", "id": "a", "role": "assistant",
-        "content": [{"type": "output_text", "text": "Done."}],
-    }});
-    let saved = [
-        codex_event(serde_json::json!({"type": "task_started"})),
-        codex_event(serde_json::json!({"type": "item_completed", "item": {
-            "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
-        }})),
-        format!("{said}\n"),
-    ]
-    .concat();
+    let conversation = session.launch.session_id.as_ref().unwrap();
     let rollout = day.join(format!("rollout-2026-11-06T12-00-00-{conversation}.jsonl"));
-    std::fs::write(&rollout, saved).unwrap();
+    std::fs::write(&rollout, rows.concat()).unwrap();
+    rollout
+}
+
+fn codex_says(text: &str) -> String {
+    let said = serde_json::json!({"type": "response_item", "payload": {
+        "type": "message", "id": text, "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }});
+    format!("{said}\n")
+}
+
+/// A Codex agent's run that was cut off after it said "Done.", and the file
+/// its conversation is saved in, which doesn't have the turn's end yet.
+fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+    let (host, session, run) = codex_run("codex:run");
+    cut_off_at_exit(&host);
+    let asked = codex_event(serde_json::json!({"type": "item_completed", "item": {
+        "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
+    }}));
+    let started = codex_event(serde_json::json!({"type": "task_started"}));
+    let rollout = save_rollout(&session, &[started, asked, codex_says("Done.")]);
     (host, session, run, rollout)
 }
 
@@ -6417,6 +7080,146 @@ fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");
+}
+
+/// Version 0.2.19 told Codex nothing to know a turn by, and is killed while its
+/// agent works. How Codex ends that turn without it, `ending`, ends the run,
+/// not the turn before it or one that Codex began by itself since.
+#[cfg(target_os = "linux")]
+fn codex_run_through_an_update(ending: serde_json::Value) -> Run {
+    let (host, session, run) = codex_run("codex-request:cagents-10");
+    let event = |at_ms: u64, payload: serde_json::Value| {
+        let at = crate::moment::timestamp_ms(at_ms).unwrap().to_string();
+        let row = serde_json::json!({"timestamp": at, "type": "event_msg", "payload": payload});
+        format!("{row}\n")
+    };
+    let started = |at_ms| event(at_ms, serde_json::json!({"type": "task_started"}));
+    let finished = |at_ms, answer: &str| {
+        let payload = serde_json::json!({"type": "task_complete", "last_agent_message": answer});
+        event(at_ms, payload)
+    };
+    let asked_ms = with_registry(&host, |registry| registry.agent_run(run))
+        .unwrap()
+        .started_ms
+        .unwrap();
+    let ended_ms = asked_ms + 2;
+    let saved = [
+        started(asked_ms - 9_000),
+        codex_says("Before."),
+        finished(asked_ms - 1_000, "Before."),
+        started(asked_ms + 1),
+        codex_says("Done."),
+    ];
+    let rollout = save_rollout(&session, &saved);
+
+    let mut noted = crate::update::Hosted::default();
+    noted.ended_ms = ended_ms;
+    noted.stayed.push(crate::update::StayedChat {
+        chat: session.id,
+        permission_mode: None,
+    });
+    let root = PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let next = replaced(&host, &root, None, &noted);
+    let read = || with_registry(&next, |registry| registry.agent_run(run)).unwrap();
+    assert_eq!(read().state, RunState::Accepted);
+
+    let since = [
+        event(ended_ms + 1, ending),
+        started(ended_ms + 2),
+        codex_says("Later."),
+        finished(ended_ms + 3, "Later."),
+    ];
+    append(&rollout, &since.concat());
+    super::super::start_queued(&next, |_| false).unwrap();
+    read()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_that_works_on_through_an_update_has_its_answer() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_that_works_on_through_an_update_has_its_answer").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "task_complete", "last_agent_message": "Done."});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// Somebody had asked it to stop just before the update, which only Codex knows.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_stopped_as_an_update_began_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_stopped_as_an_update_began_does_not_go_on").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "turn_aborted", "reason": "interrupted"});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// When a cut-off Codex run's rollout cannot be read, settling returns an error
+/// without marking the turn counted so the run retries and finishes with its
+/// saved answer once the rollout is readable instead of repeating the turn.
+#[test]
+fn codex_rollout_read_error_retries_cut_turn() {
+    if isolated(
+        "host::agent_execution::continuation::tests::codex_rollout_read_error_retries_cut_turn",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, session, run, rollout) = cut_off_codex_run();
+    append(&rollout, &codex_finished());
+    let away = rollout.with_extension("away");
+    std::fs::rename(&rollout, &away).unwrap();
+
+    let registry = registry(&host).unwrap();
+    let settled =
+        super::super::settle_cut_turn(&host, &registry, run, &session, super::super::CutTurn::Over);
+    assert!(settled.is_err(), "{settled:?}");
+    let uncounted = registry.lock().unwrap().uncounted_cut_turn(run).unwrap();
+    assert_eq!(uncounted.as_deref(), Some("codex:run"));
+
+    let accepted = {
+        let store = registry.lock().unwrap();
+        let run = store.agent_run(run).unwrap();
+        Accepted {
+            agent: store.agent(run.agent).unwrap(),
+            run,
+            created: true,
+        }
+    };
+    let before = now();
+    let started = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(started, Start::Queued { behind: None });
+    let execution = host.execution();
+    assert!(execution.reopening_waits(accepted.agent.id, run, before));
+    {
+        let store = registry.lock().unwrap();
+        assert!(store.agent_run_is_queued(run).unwrap());
+        assert_eq!(
+            store.uncounted_cut_turn(run).unwrap().as_deref(),
+            Some("codex:run")
+        );
+        assert_eq!(store.agent_run(run).unwrap().state, RunState::Accepted);
+    }
+
+    // Once the rollout is readable again, the next retry finishes with its
+    // saved answer without reopening Codex or sending a duplicate prompt.
+    std::fs::rename(&away, &rollout).unwrap();
+    host.execution().reopening_ended(accepted.agent.id);
+    let retried = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(retried, Start::Sent { resumed: false });
+    let ended = registry.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+    assert_eq!(
+        registry.lock().unwrap().uncounted_cut_turn(run).unwrap(),
+        None
+    );
 }
 
 /// Whatever a person chose about the update that was interrupted, nothing goes
@@ -8011,7 +8814,7 @@ fn the_reason_a_run_ended_for_does_not_change_when_its_limit_resets() {
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
     let gave_up = with_registry(&agent.chat.host, |registry| {
-        registry.give_up_held_run(run, Some(WHY), now())
+        registry.give_up_held_run(run, Some(WHY), None, now())
     });
     assert_eq!(gave_up, Ok(true));
     let said = run_ended(&agent.chat.host, run).result.diagnostic.unwrap();
@@ -8154,6 +8957,355 @@ fn a_run_that_ran_out_after_a_takeover_leaves_its_conversation_where_it_is() {
     agent.assert_failed_at_the_limit(run);
     agent.chat.settled();
     assert!(matches!(judged(courier.continuations()), Verdict::Leave));
+    agent.chat.assert_stays(2);
+}
+
+/// If the daemon is killed right after a failed run commits (before
+/// `continuation::reported` populates RAM) or again within `RECENT`, a freshly
+/// started daemon still leaves the ended run alone and creates no limit wait.
+#[test]
+fn a_taken_over_run_stays_ended_when_killed_before_reported_and_within_recent() {
+    if isolated("host::agent_execution::continuation::tests::a_taken_over_run_stays_ended_when_killed_before_reported_and_within_recent").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT LIMIT_ONCE_RELEASED");
+    eventually("the run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    // Drop the courier and clear its handle before the failure commits so
+    // `continuation::reported` never populates in-memory `state.ended`.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    eventually("the turn running out", || ran_out(&agent.chat.handle(chat)));
+
+    // Window A: a freshly started daemon (empty `Continuations`) still refuses
+    // to carry the ended run on, even with a forward clock step.
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(
+                &agent.chat.host,
+                chat,
+                Stop::new(turn, at.saturating_add(60_000)),
+                None,
+                at.saturating_add(60_000),
+            )
+            .unwrap(),
+        Verdict::Leave
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+
+    // Window B (Path 1): another kill within `RECENT` still leaves it ended.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+}
+
+/// If a held run is given up by `settle_held` after a person takes the agent
+/// over and the daemon is killed within `RECENT`, a freshly started daemon
+/// still leaves that ended run alone and creates no limit wait.
+#[test]
+fn a_held_run_given_up_after_takeover_stays_ended_across_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_held_run_given_up_after_takeover_stays_ended_across_kill").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.stopped_and_undecided();
+    eventually("the held turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    agent.chat.hold(false);
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let finished_at = agent.chat.handle(chat).finished_at().unwrap();
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, finished_at, true)
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                turn.instance,
+                turn.number,
+                finished_at + 1,
+                true,
+            )
+            .unwrap()
+    }));
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(turn, at), None, at)
+            .unwrap(),
+        Verdict::Leave
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+    agent.chat.assert_stays(2);
+}
+
+/// A person's own console run (`interactive_run = Some(run)`) is not stamped
+/// with `$.ended_turn` and still goes on after a kill.
+#[test]
+fn a_persons_console_run_still_goes_on_across_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_console_run_still_goes_on_across_kill").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT LIMIT_ONCE_RELEASED");
+    eventually("the console run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, Some(run))
+    })
+    .unwrap();
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    eventually("the console turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let at = now();
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(turn, at), None, at)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    eventually("the console run going on", || {
+        agent.chat.scan();
+        agent.chat.prompts().len() == 3
+    });
+    agent.chat.assert_moved();
+    assert!(agent.chat.prompts()[2].contains(chat::CARRY_ON));
+}
+
+/// Even when the daemon is killed between a held run stopping and `settle_held`
+/// failing it — and killed again right after `settle_held` — the person's own
+/// later turn still goes on, including across a backward clock step.
+#[test]
+fn a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.stopped_and_undecided();
+    eventually("the held turn running out", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    agent.chat.scan();
+    let held_turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let held_ended = agent
+        .registry(|registry| {
+            registry
+                .held_agent_runs()
+                .unwrap()
+                .into_iter()
+                .find(|held| held.run == run)
+                .and_then(|held| held.ended_turn)
+        })
+        .expect("held run carries ended_turn");
+    assert_eq!(
+        (held_ended.instance, held_ended.turn),
+        (held_turn.instance, held_turn.number)
+    );
+    let held_finished_at = held_ended
+        .finished_at
+        .expect("held run records finished_at once the turn finishes");
+
+    // Kill #1 before the person's turn and before `settle_held`: wipes both
+    // `state.written` and `state.ended`. Forget any `LimitWait` saved for the
+    // held run so the post-kill daemon settles the held run itself.
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    with_registry(&agent.chat.host, |registry| {
+        let wait = registry.limit_waits()?.pop();
+        wait.map_or(Ok(false), |wait| registry.forget_limit_wait(&wait))
+    })
+    .unwrap();
+    agent.chat.prompt(chat, "USAGE_LIMIT again");
+    eventually("the person's own turn running out", || {
+        agent.chat.prompts().len() == 3
+            && Turn::of(&agent.chat.host, chat).is_some_and(|turn| turn.number > held_turn.number)
+            && ran_out(&agent.chat.handle(chat))
+    });
+    let person_turn = Turn::of(&agent.chat.host, chat).unwrap();
+    assert!(person_turn.number > held_turn.number);
+
+    // A fresh daemon settles the held run using `Left.ended_turn` (the run's
+    // own turn), never the person's newer turn currently on the handle.
+    let mut held = held_runs(&agent.chat.host).unwrap();
+    Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &BTreeMap::new(), now());
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    assert!(held_runs(&agent.chat.host).unwrap().is_empty());
+    assert!(agent.chat.wait().is_none());
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                held_turn.instance,
+                held_turn.number,
+                held_finished_at,
+                true,
+            )
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                held_turn.instance,
+                held_turn.number,
+                held_finished_at + 1,
+                true,
+            )
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(
+                agent.agent,
+                person_turn.instance,
+                person_turn.number,
+                1,
+                false,
+            )
+            .unwrap()
+    }));
+
+    // Kill #2 after `settle_held`: even with empty RAM and a huge backward
+    // clock step, the person's own newer turn still goes on.
+    assert!(matches!(
+        Continuations::default()
+            .judge(&agent.chat.host, chat, Stop::new(person_turn, 1), None, 1)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+    agent.chat.window_holds(false);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    eventually("the person's turn going on after kill", || {
+        agent.chat.scan();
+        agent.chat.prompts().len() == 4
+    });
+    agent.chat.assert_moved();
+    let prompts = agent.chat.prompts();
+    assert!(prompts[3].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// After a taken-over run fails with a refused-before-turn limit, `note_finished`
+/// backfills `$.ended_turn.finished_at` so after a kill the original refused
+/// stop at `t1` stays ended while a person's subsequent refused-before-turn
+/// prompt on the same turn number at `t2 > t1` still goes on.
+#[test]
+fn a_persons_refused_before_turn_prompt_goes_on_across_kill_while_taken_over_run_stays_ended() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_refused_before_turn_prompt_goes_on_across_kill_while_taken_over_run_stays_ended").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN LIMIT_ONCE_RELEASED");
+    eventually("the refused run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    let said = ended.result.diagnostic.unwrap();
+    assert!(said.contains("usage limit"), "{said}");
+    eventually("the refused turn finishing", || {
+        ran_out(&agent.chat.handle(chat))
+    });
+    // Let `note_finished()` observe `handle.finished_at()` and backfill
+    // `$.ended_turn.finished_at` on disk.
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
+
+    // Simulate a daemon kill (empty RAM `Continuations`).
+    agent.chat.courier = None;
+    agent.chat.host.services().set_mailbox(None);
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let t1 = agent.chat.handle(chat).finished_at().unwrap();
+    let t2 = t1.saturating_add(1_000);
+    let lineage = lineage_of(&agent.chat.host, chat).unwrap();
+
+    assert!(agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, t1, true)
+            .unwrap()
+    }));
+    assert!(!agent.registry(|registry| {
+        registry
+            .agent_turn_ended(agent.agent, turn.instance, turn.number, t2, true)
+            .unwrap()
+    }));
+
+    let fresh = Continuations::default();
+    fresh
+        .state()
+        .asked
+        .insert(lineage, Asked { at: t1, again: 1 });
+    assert!(matches!(
+        fresh
+            .judge(&agent.chat.host, chat, Stop::new(turn, t1), None, t1)
+            .unwrap(),
+        Verdict::Leave
+    ));
+    assert!(matches!(
+        fresh
+            .judge(&agent.chat.host, chat, Stop::new(turn, t2), None, t2)
+            .unwrap(),
+        Verdict::GoesOn
+    ));
+
+    // A freshly started courier still leaves the original refused run alone.
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    agent.chat.settled();
+    assert!(agent.chat.wait().is_none());
     agent.chat.assert_stays(2);
 }
 
@@ -9213,6 +10365,54 @@ fn a_wider_mode_that_was_refused_does_not_outlive_its_process() {
     assert_eq!(agent.chat.prompts().len(), 1);
 }
 
+/// Nor is one saved before the process has it, wherever the mode is kept: a
+/// daemon that ends in between leaves the next process the narrower one.
+#[test]
+fn a_wider_mode_is_saved_only_once_the_process_has_it() {
+    if isolated("host::agent_execution::continuation::tests::a_wider_mode_is_saved_only_once_the_process_has_it").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, request| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+        // The conversation's own is kept only where its launch allows more.
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("bypassPermissions".into());
+    });
+    agent.waiting_run();
+    let chat = &agent.chat;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let saved = || {
+        [
+            agent.registry(|registry| registry.agent_chosen_mode(agent.agent).unwrap()),
+            chat.wait().unwrap().kept.permission_mode,
+            chat.mode_kept(&conversation),
+        ]
+    };
+    let everywhere = |mode: &str| [(); 3].map(|()| Some(mode.to_owned()));
+    chat.choose_mode_unadmitted("plan");
+    assert_eq!(saved(), everywhere("plan"));
+
+    let handle = chat.handle(id);
+    let mode = "acceptEdits".to_owned();
+    let choosing = choosing_mode(&chat.host, id, &mode).unwrap();
+    assert_eq!(
+        saved(),
+        everywhere("plan"),
+        "its process has yet to be told"
+    );
+    handle
+        .try_command(Command::SetPermissionMode { mode: mode.clone() })
+        .map_err(String::from)
+        .unwrap();
+    drop(choosing);
+    mode_chosen(&chat.host, id, &handle, mode.clone());
+    eventually("the mode counting", || saved() == everywhere(&mode));
+    assert_eq!(handle.permission_mode(), Some(mode));
+}
+
 /// The turn a mode is chosen in goes on while the provider takes it up. Nothing
 /// begins another one there without it, whatever would.
 #[test]
@@ -9497,7 +10697,7 @@ impl Limited {
         self.courier = None;
         let id = self.chat.id;
         owed_modes::owe(&self.host, &self.named(id), None).unwrap();
-        self.host.lock().unwrap().chats[&id].set_mode_known(false);
+        self.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
         id
     }
 
@@ -9623,7 +10823,6 @@ fn a_chat_launched_in_the_narrowest_mode_is_not_looked_at_for_another() {
     let mut chat = Limited::worked_as(&["--permission-mode", "plan"]);
     let id = chat.found_after_an_update();
     assert_eq!(Continuations::default().find_modes(&chat.host, now()), None);
-    assert!(chat.host.lock().unwrap().chats[&id].mode_known());
     assert_eq!(chat.mode_kept(&chat.named(id)), None);
 }
 
@@ -9666,6 +10865,35 @@ fn a_mode_still_on_its_way_at_an_update_is_kept_once_it_arrives() {
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
+/// Its process ends with this daemon, and the next one opens it again.
+#[test]
+fn a_mode_changed_just_before_an_update_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_changed_just_before_an_update_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.choose_mode(id, "plan");
+    eventually("the chosen mode being kept", || {
+        last_look(&chat.host, id);
+        chat.mode_kept(&conversation).as_deref() == Some("plan")
+    });
+    chat.takes_mode_unseen("acceptEdits");
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    let gone = parting::let_go(&chat.host);
+    assert!(matches!(gone, crate::supervisor::LetGo::Done(..)));
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+}
+
 /// Its provider can start in another mode than its launch names, which nobody
 /// chose.
 #[test]
@@ -9673,13 +10901,206 @@ fn a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept() {
     if isolated("host::agent_execution::continuation::tests::a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept").is_some() {
         return;
     }
-    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let mut chat = Limited::launched(&FULL_ACCESS, "0", |accounts, root| {
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        std::fs::write(root.join("starts-in-mode"), "plan").unwrap();
+    });
     chat.courier = None;
-    chat.takes_mode_unseen("plan");
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("the provider becoming ready in another mode", || {
+        handle.is_ready() && handle.permission_mode().as_deref() == Some("plan")
+    });
     let next = Continuations::default().keep_modes(&chat.host, now());
     assert_eq!(next, None);
-    last_look(&chat.host, chat.chat.id);
-    assert_eq!(chat.mode_kept(&chat.named(chat.chat.id)), None);
+
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&chat.named(id)), None);
+}
+
+/// Its agent plans, and the computer goes down in the middle of the turn.
+#[test]
+fn a_mode_a_chat_went_to_by_itself_is_there_after_a_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_a_chat_went_to_by_itself_is_there_after_a_kill").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let continuations = Continuations::default();
+    let begun = now();
+    assert_eq!(continuations.keep_modes(&chat.host, begun), None);
+    chat.prompt(id, "HOLD_UNTIL_INTERRUPT");
+    eventually("the turn beginning", || {
+        chat.root.join("turn-open").exists()
+    });
+    let later = after(begun, MODES);
+    assert_eq!(continuations.keep_modes(&chat.host, begun), Some(later));
+    chat.takes_mode_unseen("plan");
+    assert_eq!(chat.mode_kept(&conversation), None);
+    continuations.keep_modes(&chat.host, later);
+    // Whatever ends the daemon leaves that.
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "plan");
+}
+
+/// The person approves the plan, and the chat goes on as it was launched.
+#[test]
+fn a_mode_a_chat_went_to_by_itself_is_not_left_behind() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_a_chat_went_to_by_itself_is_not_left_behind").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let handle = chat.handle(id);
+    // What it started in was seen before that.
+    chat.scan();
+    for (mode, kept) in [("plan", Some("plan")), ("bypassPermissions", None)] {
+        chat.takes_mode_unseen(mode);
+        let before = handle.finished_at();
+        chat.prompt(id, "Hello");
+        eventually("the turn ending", || {
+            handle.finished_at() > before && handle.is_idle()
+        });
+        // The turn alone has it looked at.
+        eventually("what is kept following it", || {
+            chat.mode_kept(&conversation).as_deref() == kept
+        });
+    }
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "bypassPermissions");
+}
+
+/// The daemon ends before it hears that the agent plans. The next one finds the
+/// chat's process, which has less than what was saved before that.
+#[test]
+fn a_chat_that_went_to_plan_just_before_a_kill_goes_on_in_it() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_went_to_plan_just_before_a_kill_goes_on_in_it").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let modes = chat.host.services().owed_modes();
+    chat.takes_mode_unseen("plan");
+    let next_daemon = || {
+        owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+        with_registry(&chat.host, |registry| {
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
+    };
+    next_daemon();
+    Continuations::default().keep_modes(&chat.host, now());
+    // At once, since the same step can move the chat.
+    assert_eq!(modes.get(&conversation), None);
+    assert_eq!(chat.handle(id).permission_mode().as_deref(), Some("plan"));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+
+    // Also where the chat is closed before anything else looked.
+    next_daemon();
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+}
+
+/// What is kept can be from before the chat went on to the mode it had at the
+/// update, or a choice that was still on its way to its process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_chat_that_an_update_ended_opens_in_the_narrower_of_two_modes() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_an_update_ended_opens_in_the_narrower_of_two_modes").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let unnamed = id.to_string();
+    for (name, kept, had) in [
+        (&conversation, "acceptEdits", "plan"),
+        (&unnamed, "acceptEdits", "plan"),
+        (&conversation, "plan", "acceptEdits"),
+        (&conversation, "plan", "bypassPermissions"),
+    ] {
+        owed_modes::owe(&chat.host, &conversation, None).unwrap();
+        owed_modes::owe(&chat.host, name, Some(kept)).unwrap();
+        let ended = crate::update::EndedMode {
+            chat: id,
+            provider: Provider::Claude,
+            conversation: Some(conversation.clone()),
+            mode: had.into(),
+            as_launched: FULL_ACCESS.contains(&had),
+            known_until: None,
+        };
+        owe_modes_had(&chat.host, &[ended]).unwrap();
+        let saved = chat.mode_kept(&conversation);
+        assert_eq!(saved.as_deref(), Some("plan"), "{kept} kept, {had} had");
+        assert_eq!(chat.mode_kept(&unnamed), None);
+    }
+}
+
+/// The first message can be `/plan`. The chat then plans before anything looked
+/// at what its process started in.
+#[test]
+fn a_plan_begun_with_the_first_message_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_plan_begun_with_the_first_message_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unseen);
+    chat.takes_mode_unseen("plan");
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&chat.named(id)).as_deref(), Some("plan"));
+}
+
+/// Nothing looked at the chat since its agent went to another mode by itself,
+/// and what the person chooses then allows more than that. The launch allows
+/// more still.
+#[test]
+fn a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.takes_mode_unseen("plan");
+    assert_eq!(chat.mode_kept(&conversation), None);
+    chat.choose_mode(id, "acceptEdits");
+    eventually("the choice being kept", || {
+        chat.mode_kept(&conversation).as_deref() == Some("acceptEdits")
+    });
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "acceptEdits");
 }
 
 impl Limited {
@@ -9753,38 +11174,11 @@ impl Limited {
         hosted
     }
 
-    /// An update kills the daemon, and the chat's provider ends with it. The
-    /// next one is given what was `noted`.
-    /// Nothing looks for work there until a courier starts.
+    /// An update kills the daemon, and the chat's provider ends with it; see
+    /// [`replaced`].
     fn replaced_at_once(&mut self, noted: &crate::update::Hosted) {
-        use crate::host::model::Registry;
-        let note = self.root.join("hosted.json");
-        std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
         self.save_pane(self.session(self.chat.id));
-
-        // A killed daemon writes nothing more to its store, unlike this one.
-        let store = self.root.join("registry.sqlite3");
-        let left = self.root.join("left.sqlite3");
-        rusqlite::Connection::open(&store)
-            .unwrap()
-            .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
-            .unwrap();
-        self.courier = None;
-        crate::host::finish_chat_shutdown(&self.host).unwrap();
-        for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
-            let _ = std::fs::remove_file(self.root.join(file));
-        }
-        std::fs::rename(&left, &store).unwrap();
-        Registry::downgrade_at(&store, 65).unwrap();
-
-        let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
-        crate::host::update_recovery::continue_ended(&next, &note).unwrap();
-        Registry::at(&store)
-            .unwrap()
-            .interrupt_unproven_agent_runs(now())
-            .unwrap();
-        next.lock().unwrap().register_client(WINDOW);
-        self.host = next;
+        self.host = replaced(&self.host, &self.root, self.courier.take(), noted);
     }
 
     /// Opens the conversation of `session` again. Its last message was sent in
@@ -9798,6 +11192,44 @@ impl Limited {
         let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
         self.goes_on_in(opened.session.id)
     }
+}
+
+/// An update kills the daemon `host`, as version 0.2.19 was. The next one is
+/// given what was `noted`. Nothing looks for work there until a courier starts.
+#[cfg(target_os = "linux")]
+fn replaced(
+    host: &SharedHost,
+    root: &Path,
+    courier: Option<Courier>,
+    noted: &crate::update::Hosted,
+) -> SharedHost {
+    use crate::host::model::Registry;
+    let note = root.join("hosted.json");
+    std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
+
+    // A killed daemon writes nothing more to its store, unlike this one.
+    let store = root.join("registry.sqlite3");
+    let left = root.join("left.sqlite3");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
+        .unwrap();
+    drop(courier);
+    crate::host::finish_chat_shutdown(host).unwrap();
+    for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
+        let _ = std::fs::remove_file(root.join(file));
+    }
+    std::fs::rename(&left, &store).unwrap();
+    Registry::downgrade_at(&store, 65).unwrap();
+
+    let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
+    crate::host::update_recovery::continue_ended(&next, &note).unwrap();
+    Registry::at(&store)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    next.lock().unwrap().register_client(WINDOW);
+    next
 }
 
 /// The update notes the mode each chat had, also at rest.
@@ -9981,6 +11413,28 @@ fn a_chat_from_before_an_update_goes_on_as_launched_where_its_record_names_nothi
     assert!(!chat.is_from_before(&session));
     let mail = chat.mail();
     chat.assert_given(&mail);
+}
+
+/// A launch that names no mode leaves it to the account, whose settings can
+/// allow more than the record says.
+#[test]
+fn a_chat_from_before_an_update_goes_on_in_less_than_its_account_starts_chats_in() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_from_before_an_update_goes_on_in_less_than_its_account_starts_chats_in").is_some() {
+        return;
+    }
+    let settings = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/settings.json");
+    let chosen = r#"{"permissions": {"defaultMode": "bypassPermissions"}}"#;
+    std::fs::write(settings, chosen).unwrap();
+    let mut chat = Limited::worked_as(&[]);
+    let handle = chat.handle(chat.chat.id);
+    assert_eq!(
+        handle.permission_mode().as_deref(),
+        Some("bypassPermissions")
+    );
+    let session = chat.session(chat.chat.id);
+    chat.updated(&session);
+    let mode = chat.opened_after(&session, "after-the-update", "acceptEdits");
+    assert_eq!(mode, "acceptEdits");
 }
 
 /// Claude's record has a name for asking before edits that Claude doesn't take.
@@ -10304,6 +11758,52 @@ fn a_mode_that_cannot_be_compared_with_the_launch_is_not_known_to_allow_less() {
     assert!(!less("a-mode-of-its-own", PermissionPreview::ReadConfig));
 }
 
+/// Settings that a launch names, or leaves out, can say otherwise than its
+/// account's.
+#[test]
+fn an_accounts_mode_says_nothing_of_a_launch_with_settings_of_its_own() {
+    let account = tempfile::tempdir().unwrap();
+    let account = account.path();
+    let goes_on_in = |mode: &str, arguments: &[&str]| {
+        let recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: account.join("project"),
+            environment: [(
+                "CLAUDE_CONFIG_DIR".into(),
+                account.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            unset_environment: ["HOME", "CLAUDE_CODE_PERMISSION_MODE"]
+                .map(String::from)
+                .into(),
+        };
+        let launched = starts_in(&recipe, Provider::Claude);
+        allows_less(Provider::Claude, mode, &launched)
+    };
+    let account_starts_in = |mode: &str| {
+        let chosen = serde_json::json!({"permissions": {"defaultMode": mode}});
+        std::fs::write(account.join("settings.json"), chosen.to_string()).unwrap();
+    };
+    let with_settings: [&[&str]; 4] = [
+        &["--settings", "own.json"],
+        &["--settings=own.json"],
+        &["--setting-sources", "project"],
+        &["--setting-sources="],
+    ];
+
+    account_starts_in("bypassPermissions");
+    assert!(goes_on_in("acceptEdits", &[]));
+    for launch in with_settings {
+        assert!(!goes_on_in("acceptEdits", launch), "{launch:?}");
+    }
+    account_starts_in("manual");
+    assert!(!goes_on_in("manual", &[]));
+    for launch in with_settings {
+        assert!(goes_on_in("manual", launch), "{launch:?}");
+    }
+}
+
 /// A terminal starts in the mode the person chose, also where the chat's
 /// process never took it. Nothing is kept of it here from then on, since the
 /// person can change it there unseen.
@@ -10398,6 +11898,44 @@ fn a_mode_changed_just_before_a_process_goes_is_there_in_the_next() {
     assert_eq!(chat.modes_given()[given..], ["acceptEdits"]);
 }
 
+/// So is one it changes to while the one chosen before is still being saved.
+#[test]
+fn a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked();
+    let id = chat.chat.id;
+    chat.choose_mode(id, "plan");
+    let handle = chat.handle(id);
+    let conversation = place(&chat.host, id).unwrap().name;
+    let modes = chat.host.services().owed_modes();
+    eventually("the mode being noted", || {
+        owed_mode(&chat.host, id, &handle).is_none() && modes.get(&conversation).is_none()
+    });
+    chat.courier = None;
+    // Its process goes on through an update, and ends when cagents stops.
+    for (mode, stops) in [("acceptEdits", false), ("plan", true)] {
+        let saving = modes.hold(&conversation, CONFIRM).unwrap();
+        chat.takes_mode_unseen(mode);
+        std::thread::scope(|scope| {
+            let ending = scope.spawn(|| {
+                if stops {
+                    crate::host::finish_chat_shutdown(&chat.host)
+                } else {
+                    last_looks(&chat.host, &[id], CONFIRM)
+                }
+            });
+            std::thread::sleep(POLL);
+            drop(saving);
+            ending.join().unwrap().unwrap();
+        });
+        let registry = Registry::at(&chat.root.join("registry.sqlite3")).unwrap();
+        let saved = registry.owed_modes().unwrap();
+        assert_eq!(saved.get(&conversation).map(String::as_str), Some(mode));
+    }
+}
+
 /// So is what is saved of an agent, which its next run starts in.
 #[test]
 fn an_agent_keeps_the_mode_its_process_changed_to_last() {
@@ -10445,7 +11983,7 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
     let chat = Limited::worked();
     let id = chat.chat.id;
     let handle = chat.handle(id);
-    chat.prompt(id, "ASK_PERMISSION");
+    chat.prompt(id, "ASK_PLAN");
     eventually("the request", || !handle.requests().is_empty());
     let request_id = handle.requests()[0].id.clone();
     let _refusal = refuse_modes(&chat.accounts.default);
@@ -10466,9 +12004,56 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
         let error = answer(wider).unwrap_err();
         assert!(error.message.contains(&not_in_plan()), "{wider}: {error:?}");
     }
+    // As from `cagents agent answer`, by a person or an agent that may.
+    let command = Control::Answer {
+        request_id: request_id.clone(),
+        action: "approve:acceptEdits".into(),
+        answers: Vec::new(),
+    };
+    let named = AgentId::from_uuid(id.as_uuid());
+    let error =
+        super::super::control(&chat.host, &Authority::default(), named, command).unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
     answer("deny").unwrap();
     eventually("the answer arriving", || {
         std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "deny\n")
+    });
+}
+
+/// An answer from `cagents agent answer` that lasts past its request waits for
+/// the mode chosen last, as the person's does. One for the request alone doesn't.
+#[test]
+fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
+    if isolated(
+        "host::agent_execution::continuation::tests::an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.prompt(id, "ASK_LASTING");
+    eventually("the request", || !handle.requests().is_empty());
+    let request_id = handle.requests()[0].id.clone();
+    let _refusal = refuse_modes(&chat.accounts.default);
+    let conversation = place(&chat.host, id).unwrap().name;
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    let answer = |action: &str| {
+        let command = Control::Answer {
+            request_id: request_id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        let named = AgentId::from_uuid(id.as_uuid());
+        super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
+    };
+    let error = answer("allow_session").unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
+    answer("allow").unwrap();
+    eventually("the answer arriving", || {
+        std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "allow\n")
     });
 }
 
@@ -10648,7 +12233,7 @@ fn full_access_chosen_before_an_update_goes_along_to_another_account() {
     })
     .unwrap();
     assert_eq!(modes.kept(&conversation), None, "nobody is owed it");
-    chat.host.lock().unwrap().chats[&id].set_mode_known(false);
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
     chat.courier = Some(Courier::start(&chat.host).unwrap());
 
     let home = chat.accounts.default.resolved_home().unwrap();
@@ -11200,6 +12785,52 @@ fn a_mode_narrowed_outside_cagents_while_a_chat_waits_counts_when_it_goes_on() {
             "workspaceWrite"
         ))
     );
+}
+
+/// An update notes until when the service knew the mode of each chat. One whose
+/// process had ended before can have gone on elsewhere in a narrower one since.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_narrowed_outside_cagents_before_an_update_counts_after_it() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_narrowed_outside_cagents_before_an_update_counts_after_it").is_some() {
+        return;
+    }
+    let (mut chat, session, _) = Limited::kept_in_workspace_write(CODEX_FULL_ACCESS_CONFIG);
+    let conversation = session.launch.session_id.clone().unwrap();
+    let home = chat.accounts.default.resolved_home().unwrap();
+    record_read_only(&home, &conversation, "2021-01-01T00:00:00.000Z");
+    let narrowed = 1_609_459_200_000;
+    for (boot, known_until, mode) in [
+        ("narrowed-since", Some(narrowed - 1), "readOnly"),
+        ("narrowed-before", Some(narrowed), "workspaceWrite"),
+        ("nobody-knows", None, "readOnly"),
+    ] {
+        chat.reboot_into(boot);
+        let modes = chat.host.services().owed_modes();
+        with_registry(&chat.host, |registry| {
+            registry.save_owed_modes(&Default::default())?;
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        let had = crate::update::EndedMode {
+            chat: session.id,
+            provider: Provider::Codex,
+            conversation: Some(conversation.clone()),
+            mode: "workspaceWrite".into(),
+            as_launched: false,
+            known_until,
+        };
+        owe_modes_had(&chat.host, &[had]).unwrap();
+        assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
+        let kept = Kept {
+            permission_mode: Some("workspaceWrite".into()),
+            ..Kept::default()
+        };
+        let narrower = narrowed_meanwhile(&chat.host, &session, &kept);
+        assert_eq!(narrower, mode == "readOnly", "{boot}");
+        assert_eq!(modes.kept(&conversation).as_deref(), Some(mode), "{boot}");
+    }
 }
 
 /// The record names a narrower mode dated later, which shows whether it was
@@ -11786,6 +13417,30 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
 }
 
+/// Codex confirms the thread before it answers to the mode, so its refusal can
+/// come once the chat is open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_that_refuses_full_access_late_does_not_take_the_chat_over() {
+    if isolated("host::agent_execution::continuation::tests::an_account_that_refuses_full_access_late_does_not_take_the_chat_over").is_some() {
+        return;
+    }
+    let chat = Limited::codex_launched(&[], CODEX_FULL_ACCESS_CONFIG);
+    let refuses = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(refuses.join("fixture-mode-updates"), "refused late").unwrap();
+    ignore_resumes(&refuses);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    let refused = chat.switch_to(id, &chat.accounts.other).unwrap_err();
+    let why = &refused.message;
+    assert!(why.contains("refuses this permission mode"), "{refused:?}");
+}
+
 #[cfg(target_os = "linux")]
 impl Limited {
     /// How often the chat says that it lost its permission mode.
@@ -11904,7 +13559,7 @@ fn a_chat_launched_in_full_access_keeps_it_over_an_update_and_two_moves() {
         Ok(())
     })
     .unwrap();
-    chat.host.lock().unwrap().chats[&id].set_mode_known(false);
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
     chat.courier = Some(Courier::start(&chat.host).unwrap());
 
     let second = chat.works_then_moves(id, &chat.accounts.other);
@@ -12062,4 +13717,1537 @@ fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
     // It asks before more, but may write.
     assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
     assert_eq!(keeps(Some("unheard/of"), narrow), None);
+}
+
+fn snapshot_sqlite(from: &Path, to: &Path) {
+    let _ = std::fs::remove_file(to);
+    let db = rusqlite::Connection::open(from).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+}
+
+/// Fixture backing a hosted Claude conversation with a surviving `takes_once`
+/// [`runtime::ScriptedHelper`] so tests can stop `Attempt::ask` at the exact
+/// commit-before-send or post-admission instant and boot a fresh daemon on the
+/// exact SQLite crash snapshot.
+struct ScriptedAsking {
+    host: SharedHost,
+    db_path: PathBuf,
+    root: PathBuf,
+    accounts: Accounts,
+    session: chat::Session,
+    helper: runtime::ScriptedHelper,
+    actor: uuid::Uuid,
+}
+
+impl ScriptedAsking {
+    fn new() -> Self {
+        let (host, _, db_path) = fixture();
+        let root = db_path.parent().unwrap().to_owned();
+        let accounts = Accounts::of(Provider::Claude);
+        accounts.edit(|registry| {
+            registry.set_label(&accounts.default, Some("Personal".into()));
+            registry.set_label(&accounts.other, Some("Work".into()));
+        });
+        accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
+        accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+        host.lock().unwrap().register_client(WINDOW);
+
+        let mut recipe = LaunchRecipe {
+            program: root.join("bin/claude").to_str().unwrap().into(),
+            arguments: Vec::new(),
+            working_directory: root.join("project").canonicalize().unwrap(),
+            environment: [
+                ("HOME", std::env::var("HOME").unwrap()),
+                ("PATH", std::env::var("PATH").unwrap()),
+                (AUTOMATIC_MARKER, "1".into()),
+            ]
+            .map(|(name, value)| (name.to_owned(), value))
+            .into(),
+            unset_environment: Default::default(),
+        };
+        accounts.other.bind_launch(&mut recipe).unwrap();
+
+        let id = TerminalId::new();
+        let proof = host.lock().unwrap().proof().clone();
+        let session = chat::Session {
+            id,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+                protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            },
+            proof: Some(proof),
+            terminal: None,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                recipe,
+                draft_model: None,
+            },
+        };
+        let (handle, helper) =
+            runtime::Handle::fixture_scripted(&session, Err("fixture has no account".into()));
+        let actor = handle.surviving_once_actor().expect("takes_once helper");
+        let snapshot = Self::ready_snapshot(&session);
+        helper.script.lock().unwrap().snapshot = Some(snapshot);
+
+        Self::seed_pane(&host, &root, session.clone());
+        Self::attach(&host, &session, handle, actor);
+        Self {
+            host,
+            db_path,
+            root,
+            accounts,
+            session,
+            helper,
+            actor,
+        }
+    }
+
+    fn ready_snapshot(session: &chat::Session) -> chat::Snapshot {
+        chat::Snapshot {
+            ready: true,
+            session_id: session.launch.session_id.clone(),
+            selected_model: Some("opus".into()),
+            permission_mode: Some("plan".into()),
+            native_continuity: session.native_continuity.clone(),
+            items: vec![Arc::new(chat::Item {
+                started_at: None,
+                id: "11111111-1111-4111-8111-111111111111:0".into(),
+                role: chat::Role::User,
+                content: chat::ItemContent::Text {
+                    text: "Finish the task.".into(),
+                    thinking: false,
+                    phase: chat::Phase::default(),
+                },
+                at: None,
+            })],
+            ..Default::default()
+        }
+    }
+
+    fn seed_pane(host: &SharedHost, root: &Path, session: chat::Session) {
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        };
+        with_registry(host, |registry| {
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: Scope::Worktree {
+                        repository: root.join("project"),
+                        path: root.join("project"),
+                    },
+                    closed: Vec::new(),
+                    panes: vec![Pane {
+                        id: crate::model::CardId::new(),
+                        title: "Limited".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: crate::model::CardKind::Chat(session),
+                        scope: None,
+                    }],
+                })
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    }
+
+    fn attach(
+        host: &SharedHost,
+        session: &chat::Session,
+        handle: runtime::Handle,
+        instance: uuid::Uuid,
+    ) {
+        let mut state = host.lock().unwrap();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            instance,
+            session,
+            Default::default(),
+            Default::default(),
+        );
+        state.chats.insert(
+            session.id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    fn lineage(&self) -> Lineage {
+        Lineage(self.session.id)
+    }
+
+    fn point(&self) -> ResumePoint {
+        ResumePoint::last_sent(Provider::Claude, &Self::ready_snapshot(&self.session))
+            .expect("ready snapshot has a Claude resume point")
+    }
+
+    fn unsaid(&self) -> Unsaid {
+        Unsaid {
+            account: self.accounts.other.id(),
+            moved: Moved {
+                to: Some("Work".into()),
+                from: Some("Personal".into()),
+                left: Cause::Usage,
+                back_ms: None,
+                archived: false,
+            },
+            why: chat::CONTINUE_ON_ACCOUNT.into(),
+            ended: 0,
+        }
+    }
+
+    fn make_wait(&self, stopped_ms: u64, unsaid: Option<Unsaid>) -> LimitWait {
+        let mut wait = LimitWait::new(
+            self.lineage(),
+            self.session.clone(),
+            Some(self.accounts.other.id()),
+            stopped_ms,
+            Some(self.point()),
+            Kept {
+                model: Some("opus".into()),
+                reasoning: None,
+                permission_mode: Some("plan".into()),
+            },
+            None,
+        );
+        wait.mode_chosen = true;
+        wait.unsaid = unsaid;
+        wait
+    }
+
+    fn open_daemon(&self, db_path: &Path, adopt: bool) -> (SharedHost, Option<runtime::Handle>) {
+        let registry = crate::host::model::Registry::at(db_path).unwrap();
+        let mut state = crate::host::state::HostState::new(crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new(format!(
+                "restart-{}",
+                uuid::Uuid::new_v4()
+            )),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation-next"),
+        });
+        state.install_model(registry);
+        state.register_client(WINDOW);
+        let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
+        if adopt {
+            let mut session = self.session.clone();
+            session.proof = Some(host.lock().unwrap().proof().clone());
+            let handle = runtime::Handle::fixture_scripted_reattach(
+                &self.helper,
+                &session,
+                Err("fixture has no account".into()),
+            );
+            handle.refresh_retained_state().unwrap();
+            Self::attach(&host, &session, handle.clone(), self.actor);
+            (host, Some(handle))
+        } else {
+            (host, None)
+        }
+    }
+
+    fn save_asking(host: &SharedHost, wait: LimitWait, actor: Option<uuid::Uuid>) -> LimitWait {
+        with_registry(host, |registry| {
+            let mut saved = registry.follow_limit_stop(wait)?;
+            saved.begin_asking(actor);
+            assert!(registry.change_limit_wait(&mut saved)?);
+            Ok(saved)
+        })
+        .unwrap()
+    }
+
+    fn manual_courier(host: &SharedHost) -> mailbox::Handle {
+        Courier::paused_for_test(host).unwrap()
+    }
+
+    fn wait_in(host: &SharedHost) -> Option<LimitWait> {
+        with_registry(host, |registry| registry.limit_waits())
+            .unwrap()
+            .pop()
+    }
+
+    fn plan_in(host: &SharedHost, chat: TerminalId) -> Option<LimitWaitState> {
+        plan(
+            host,
+            &LimitWaits {
+                chats: vec![chat],
+                change: None,
+            },
+        )
+        .unwrap()
+        .waits
+        .pop()
+        .map(|view| view.state)
+    }
+}
+
+/// Real stop-at-the-instant crash before helper admission: Daemon #1 runs real
+/// `Attempt::ask`, commits `WaitPhase::Asking` + `asking_actor` + `unsaid` to
+/// SQLite, and stops before the surviving helper admits `"input"`. Fresh
+/// Daemon #2 queries `taken_and_pending`, gets `([], [])`, resets
+/// `Asking -> Waiting`, and sends the continuation prompt once with the
+/// preserved `unsaid` move explanation and deterministic `Once` name.
+#[test]
+fn asking_crash_before_send_on_surviving_helper_recovers_and_preserves_unsaid() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_crash_before_send_on_surviving_helper_recovers_and_preserves_unsaid",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    let expected_name = limit_wait_prompt_name(fixture.lineage(), stopped_ms);
+    with_registry(&fixture.host, |registry| {
+        registry.follow_limit_stop(fixture.make_wait(stopped_ms, Some(fixture.unsaid())))
+    })
+    .unwrap();
+
+    // Pause Daemon #1 at the exact commit-before-send instant inside `Attempt::ask`.
+    let held_input = fixture.helper.hold_next_input();
+    let courier1 = ScriptedAsking::manual_courier(&fixture.host);
+    let stepped = courier1.continuations().step_waits(
+        &courier1,
+        &fixture.host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped, waits::Stepped::Begun));
+
+    let decide = held_input
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("real Attempt::ask must send continuation prompt to helper");
+
+    let crash_db = fixture.root.join("asking-before-send-crash.sqlite3");
+    snapshot_sqlite(&fixture.db_path, &crash_db);
+    {
+        let snapped = crate::host::model::Registry::at(&crash_db)
+            .unwrap()
+            .limit_wait(fixture.lineage())
+            .unwrap()
+            .expect("Asking wait must be committed on disk before helper admission");
+        assert_eq!(snapped.phase, WaitPhase::Asking);
+        assert_eq!(snapped.current_asking_actor(), Some(fixture.actor));
+        assert!(
+            snapped.unsaid.is_some(),
+            "unsaid must remain persisted while asking a surviving takes_once helper"
+        );
+        let script = fixture.helper.script.lock().unwrap();
+        assert!(script.idle_prompts.is_empty());
+        assert!(script.taken_names.is_empty());
+    }
+
+    // Abort Daemon #1 cleanly without admitting the input on the helper.
+    decide
+        .send(Err("simulated crash before helper admission".into()))
+        .unwrap();
+    eventually("Daemon #1 attempt ends", || {
+        !courier1.continuations().moving()
+    });
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+    let reverted1 = ScriptedAsking::wait_in(&fixture.host).unwrap();
+    assert_eq!(reverted1.phase, WaitPhase::Waiting);
+    assert_eq!(reverted1.asking_actor, None);
+    assert!(reverted1.unsaid.is_some());
+
+    // Fresh Daemon #2 boots from the exact crash snapshot and adopts the
+    // surviving helper.
+    let (host2, _handle2) = fixture.open_daemon(&crash_db, true);
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let stepped2 = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped2, waits::Stepped::Begun),
+        "Daemon #2 must recover Asking -> Waiting and immediately retry"
+    );
+    eventually("Daemon #2 recovery attempt finishes", || {
+        !courier2.continuations().moving()
+    });
+
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.calls_of("taken_or_pending"), 1);
+        assert_eq!(
+            script.idle_prompts.len(),
+            1,
+            "recovered continuation must send exactly once"
+        );
+        assert_eq!(script.idle_prompts[0].0, vec![expected_name]);
+        assert!(
+            script.idle_prompts[0].1.contains("Continued on Work."),
+            "recovered prompt must preserve unsaid move explanation: {:?}",
+            script.idle_prompts[0].1
+        );
+    }
+    assert!(
+        ScriptedAsking::wait_in(&host2).is_none(),
+        "recovered wait must be forgotten once asked"
+    );
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// Real crash after the surviving helper already admitted the continuation
+/// prompt and before Daemon #1 could forget the wait: Daemon #2 sees `taken`,
+/// refreshes retained state, forgets the wait cleanly, leaves the stale old
+/// stop so it is never re-followed, never suppresses a newer turn, and also
+/// settles `taken` (while failing closed on untaken) for a completed helper.
+#[test]
+fn asking_crash_after_helper_took_prompt_forgets_wait_without_refollowing_old_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_crash_after_helper_took_prompt_forgets_wait_without_refollowing_old_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    let expected_name = limit_wait_prompt_name(fixture.lineage(), stopped_ms);
+    with_registry(&fixture.host, |registry| {
+        registry.follow_limit_stop(fixture.make_wait(stopped_ms, Some(fixture.unsaid())))
+    })
+    .unwrap();
+
+    // Let the surviving helper admit the continuation prompt, then pause its
+    // receipt before Daemon #1 can forget the wait.
+    let held_input = fixture.helper.hold_next_input();
+    let courier1 = ScriptedAsking::manual_courier(&fixture.host);
+    let stepped = courier1.continuations().step_waits(
+        &courier1,
+        &fixture.host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped, waits::Stepped::Begun));
+
+    let decide = held_input
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("real Attempt::ask must send continuation prompt");
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    decide.send(Ok(Some(release_rx))).unwrap();
+    eventually("helper admitted continuation prompt", || {
+        fixture.helper.script.lock().unwrap().idle_prompts.len() == 1
+    });
+
+    let crash_db = fixture.root.join("asking-after-send-crash.sqlite3");
+    snapshot_sqlite(&fixture.db_path, &crash_db);
+    {
+        let snapped = crate::host::model::Registry::at(&crash_db)
+            .unwrap()
+            .limit_wait(fixture.lineage())
+            .unwrap()
+            .expect("Asking wait must still be on disk before Daemon #1 concludes");
+        assert_eq!(snapped.phase, WaitPhase::Asking);
+        assert_eq!(snapped.current_asking_actor(), Some(fixture.actor));
+    }
+    release_tx.send(()).unwrap();
+    eventually("Daemon #1 worker exits", || {
+        !courier1.continuations().moving()
+    });
+
+    // Simulate the transient race where ResidentState still reports the old
+    // stop (`finished_at <= stopped_ms`, `!turn_accepted`).
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.finished_at = Some(stopped_ms);
+        script.failure = Some("You've hit your usage limit".into());
+    }
+    let (host2, _handle2) = fixture.open_daemon(&crash_db, true);
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let state_calls_before = fixture.helper.script.lock().unwrap().calls_of("state");
+    let stepped2 = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped2, waits::Stepped::Look(None)));
+    assert!(ScriptedAsking::wait_in(&host2).is_none());
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.idle_prompts.len(), 1, "must never double-send");
+        assert_eq!(script.idle_prompts[0].0, vec![expected_name]);
+        assert!(
+            script.calls_of("state") > state_calls_before,
+            "must refresh retained state before judging old_stopped"
+        );
+    }
+    let old_turn = Turn::of(&host2, fixture.session.id).unwrap();
+    assert!(
+        courier2
+            .continuations()
+            .has_ended(fixture.session.id, &old_turn),
+        "old stop must be marked left while retained state still shows finished_at <= stopped_ms"
+    );
+
+    // When retained state already moved to a newer turn (`finished_at > stopped_ms`),
+    // settling `taken` must forget the wait WITHOUT suppressing the newer turn.
+    let newer_stopped_ms = stopped_ms - 1_000;
+    let newer_name = limit_wait_prompt_name(fixture.lineage(), newer_stopped_ms);
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.taken_names.push(newer_name);
+        script.turn = 1;
+        script.finished_at = Some(stopped_ms + 5_000);
+    }
+    let newer_wait = fixture.make_wait(newer_stopped_ms, None);
+    ScriptedAsking::save_asking(&host2, newer_wait, Some(fixture.actor));
+    let (host3, _handle3) = fixture.open_daemon(&crash_db, true);
+    let courier3 = ScriptedAsking::manual_courier(&host3);
+    courier3.continuations().step_waits(
+        &courier3,
+        &host3,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(ScriptedAsking::wait_in(&host3).is_none());
+    let newer_turn = Turn::of(&host3, fixture.session.id).unwrap();
+    assert!(
+        !courier3
+            .continuations()
+            .has_ended(fixture.session.id, &newer_turn),
+        "settling a taken wait must never suppress a newer turn"
+    );
+
+    // Completed (`exited`) surviving helper: still settles `taken` cleanly,
+    // while failing closed to `Unsure` if `([], [])` (never re-asking).
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.exited = true;
+    }
+    let completed_taken_ms = stopped_ms - 2_000;
+    let completed_taken_name = limit_wait_prompt_name(fixture.lineage(), completed_taken_ms);
+    fixture
+        .helper
+        .script
+        .lock()
+        .unwrap()
+        .taken_names
+        .push(completed_taken_name);
+    let exited_taken = fixture.make_wait(completed_taken_ms, None);
+    ScriptedAsking::save_asking(&host3, exited_taken, Some(fixture.actor));
+    let (host4, _handle4) = fixture.open_daemon(&crash_db, true);
+    let courier4 = ScriptedAsking::manual_courier(&host4);
+    courier4.continuations().step_waits(
+        &courier4,
+        &host4,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        ScriptedAsking::wait_in(&host4).is_none(),
+        "completed surviving helper reporting taken must still forget wait"
+    );
+
+    let completed_untaken_ms = stopped_ms - 3_000;
+    let exited_untaken = fixture.make_wait(completed_untaken_ms, None);
+    ScriptedAsking::save_asking(&host4, exited_untaken, Some(fixture.actor));
+    let stepped_exited = courier4.continuations().step_waits(
+        &courier4,
+        &host4,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_exited, waits::Stepped::Look(None)));
+    assert_eq!(
+        ScriptedAsking::plan_in(&host4, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    assert_eq!(fixture.helper.script.lock().unwrap().idle_prompts.len(), 1);
+
+    let _ = crate::host::finish_chat_shutdown(&host4);
+    let _ = crate::host::finish_chat_shutdown(&host3);
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// In-flight `pending` and transient helper RPC failures defer without
+/// double-sending, and a pre-`taken_or_pending` helper whose in-flight prompt
+/// falls back to `([], [])` deduplicates safely via `ALREADY_TAKEN` on retry.
+#[test]
+fn asking_in_flight_pending_defers_and_pre_taken_or_pending_helper_dedups_via_already_taken() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_in_flight_pending_defers_and_pre_taken_or_pending_helper_dedups_via_already_taken",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    let name = limit_wait_prompt_name(fixture.lineage(), stopped_ms);
+
+    let wait = fixture.make_wait(stopped_ms, Some(fixture.unsaid()));
+    ScriptedAsking::save_asking(&fixture.host, wait, Some(fixture.actor));
+
+    // 1. Transient RPC error keeps `Asking` + `asking_actor` and defers.
+    fixture.helper.script.lock().unwrap().fail_taken_or_pending = Some("temporary busy".into());
+    let (host2, _handle2) = fixture.open_daemon(&fixture.db_path, true);
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let stepped_err = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_err, waits::Stepped::Look(Some(_))));
+    let after_err = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(after_err.phase, WaitPhase::Asking);
+    assert_eq!(after_err.current_asking_actor(), Some(fixture.actor));
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+
+    // 2. Helper reports `pending`: defers, then forgets once settled as `taken`.
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.fail_taken_or_pending = None;
+        script.pending_names.push(name.clone());
+    }
+    let stepped_pending = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_pending, waits::Stepped::Look(Some(_))));
+    let after_pending = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(after_pending.phase, WaitPhase::Asking);
+    assert_eq!(after_pending.current_asking_actor(), Some(fixture.actor));
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.pending_names.clear();
+        script.taken_names.push(name);
+    }
+    let stepped_taken = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_taken, waits::Stepped::Look(None)));
+    assert!(ScriptedAsking::wait_in(&host2).is_none());
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+
+    // 3. Pre-`taken_or_pending` helper with an in-flight prompt: fallback
+    //    `"taken"` returns `([], [])`, recovery resets `Asking -> Waiting`, and
+    //    retrying the exact same `limit-wait:<lineage>:<stopped_ms>` receives
+    //    `ALREADY_TAKEN` -> `After::Asked` with zero duplicate execution.
+    let legacy_stopped_ms = stopped_ms - 5_000;
+    let legacy_name = limit_wait_prompt_name(fixture.lineage(), legacy_stopped_ms);
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        script.predates_taken_or_pending = true;
+        script.taken_names.clear();
+        script.pending_names = vec![legacy_name.clone()];
+        script.input_names_received.clear();
+        script.idle_prompts.clear();
+    }
+    let legacy_wait = fixture.make_wait(legacy_stopped_ms, Some(fixture.unsaid()));
+    ScriptedAsking::save_asking(&host2, legacy_wait, Some(fixture.actor));
+
+    let (host3, _handle3) = fixture.open_daemon(&fixture.db_path, true);
+    let courier3 = ScriptedAsking::manual_courier(&host3);
+    let stepped_legacy = courier3.continuations().step_waits(
+        &courier3,
+        &host3,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_legacy, waits::Stepped::Begun));
+    eventually("legacy dedup attempt finishes", || {
+        !courier3.continuations().moving()
+    });
+    assert!(
+        ScriptedAsking::wait_in(&host3).is_none(),
+        "ALREADY_TAKEN must settle as Asked and forget the wait"
+    );
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert!(
+            script.idle_prompts.is_empty(),
+            "ALREADY_TAKEN must prevent duplicate prompt execution"
+        );
+        assert!(
+            script
+                .input_names_received
+                .iter()
+                .any(|names| names == &[legacy_name.clone()]),
+            "retry must reuse the exact deterministic limit-wait name"
+        );
+    }
+
+    let _ = crate::host::finish_chat_shutdown(&host3);
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// Startup adoption defers instead of prematurely giving up as `Unsure`, while
+/// absent/dead helpers, replaced helpers (`actor_B != asking_actor`), legacy
+/// `!takes_once` helpers, and pre-fix rows (`asking_actor: None`) stay fail-closed
+/// in `LimitWaitState::Unsure` and never query another actor's journal.
+#[test]
+fn asking_replaced_dead_or_legacy_helper_fails_closed_while_startup_adoption_defers() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_replaced_dead_or_legacy_helper_fails_closed_while_startup_adoption_defers",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    let expected_name = limit_wait_prompt_name(fixture.lineage(), stopped_ms);
+
+    let wait = fixture.make_wait(stopped_ms, Some(fixture.unsaid()));
+    ScriptedAsking::save_asking(&fixture.host, wait, Some(fixture.actor));
+
+    // 1. Startup adoption in flight (`taking_up` still adopting, then
+    //    `chat_spawning` holding the chat before it lands in `host.chats`):
+    //    defers with retry deadline instead of prematurely giving up as Unsure.
+    let (host_adopting, _) = fixture.open_daemon(&fixture.db_path, false);
+    host_adopting.lifecycle().taking_up().begin();
+    let courier_adopting = ScriptedAsking::manual_courier(&host_adopting);
+    let stepped_taking_up = courier_adopting.continuations().step_waits(
+        &courier_adopting,
+        &host_adopting,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped_taking_up, waits::Stepped::Look(Some(_))),
+        "must defer while taking_up is still adopting"
+    );
+    host_adopting.lifecycle().taking_up().open();
+    host_adopting
+        .lock()
+        .unwrap()
+        .chat_spawning
+        .insert(fixture.session.id, fixture.session.clone());
+    let stepped_defer = courier_adopting.continuations().step_waits(
+        &courier_adopting,
+        &host_adopting,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped_defer, waits::Stepped::Look(Some(_))),
+        "must defer while startup/chat adoption is still in flight"
+    );
+    assert_eq!(
+        ScriptedAsking::wait_in(&host_adopting).unwrap().phase,
+        WaitPhase::Asking
+    );
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+
+    // Once adoption completes and `actor_A` lands in `host.chats`, recovery runs.
+    let mut adopted_session = fixture.session.clone();
+    adopted_session.proof = Some(host_adopting.lock().unwrap().proof().clone());
+    let adopted_handle = runtime::Handle::fixture_scripted_reattach(
+        &fixture.helper,
+        &adopted_session,
+        Err("fixture has no account".into()),
+    );
+    adopted_handle.refresh_retained_state().unwrap();
+    {
+        host_adopting
+            .lock()
+            .unwrap()
+            .chat_spawning
+            .remove(&fixture.session.id);
+    }
+    ScriptedAsking::attach(
+        &host_adopting,
+        &adopted_session,
+        adopted_handle,
+        fixture.actor,
+    );
+    let stepped_recovered = courier_adopting.continuations().step_waits(
+        &courier_adopting,
+        &host_adopting,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_recovered, waits::Stepped::Begun));
+    eventually("adopted recovery finishes", || {
+        !courier_adopting.continuations().moving()
+    });
+    assert!(ScriptedAsking::wait_in(&host_adopting).is_none());
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.idle_prompts.len(), 1);
+        assert_eq!(script.idle_prompts[0].0, vec![expected_name]);
+    }
+
+    // 2. Absent/dead helper after startup completes: fails closed as `Unsure`.
+    let dead_stopped_ms = stopped_ms - 1_000;
+    let dead_wait = fixture.make_wait(dead_stopped_ms, None);
+    ScriptedAsking::save_asking(&host_adopting, dead_wait, Some(fixture.actor));
+    let (host_dead, _) = fixture.open_daemon(&fixture.db_path, false);
+    let courier_dead = ScriptedAsking::manual_courier(&host_dead);
+    let stepped_dead = courier_dead.continuations().step_waits(
+        &courier_dead,
+        &host_dead,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_dead, waits::Stepped::Look(None)));
+    assert_eq!(
+        ScriptedAsking::plan_in(&host_dead, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+
+    // 3. Replaced helper (`actor_B != asking_actor`): NEVER queries `actor_B`
+    //    and stays fail-closed in `Unsure`.
+    let mut replacement_session = fixture.session.clone();
+    replacement_session.proof = Some(host_dead.lock().unwrap().proof().clone());
+    let (handle_b, helper_b) = runtime::Handle::fixture_scripted(
+        &replacement_session,
+        Err("fixture has no account".into()),
+    );
+    helper_b.script.lock().unwrap().snapshot =
+        Some(ScriptedAsking::ready_snapshot(&replacement_session));
+    let actor_b = handle_b.surviving_once_actor().unwrap();
+    assert_ne!(actor_b, fixture.actor);
+    ScriptedAsking::attach(&host_dead, &replacement_session, handle_b, actor_b);
+    let stepped_replaced = courier_dead.continuations().step_waits(
+        &courier_dead,
+        &host_dead,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_replaced, waits::Stepped::Look(None)));
+    assert_eq!(
+        ScriptedAsking::plan_in(&host_dead, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    {
+        let script_b = helper_b.script.lock().unwrap();
+        assert_eq!(
+            script_b.calls_of("taken_or_pending"),
+            0,
+            "must never query replacement actor_B for actor_A's journal"
+        );
+        assert_eq!(script_b.calls_of("taken"), 0);
+        assert!(script_b.idle_prompts.is_empty());
+    }
+
+    // 4. Pre-fix row (`asking_actor: None`) on a modern helper stays fail-closed
+    //    and never queries `taken_or_pending`.
+    let legacy_row = fixture.make_wait(stopped_ms - 2_000, None);
+    ScriptedAsking::save_asking(&host_dead, legacy_row, None);
+    let stepped_none = courier_dead.continuations().step_waits(
+        &courier_dead,
+        &host_dead,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_none, waits::Stepped::Look(None)));
+    assert_eq!(
+        ScriptedAsking::plan_in(&host_dead, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    assert_eq!(
+        helper_b.script.lock().unwrap().calls_of("taken_or_pending"),
+        0
+    );
+
+    // 5. Legacy `!takes_once` helper: `Attempt::ask` records `asking_actor: None`
+    //    and takes `unsaid`, leaving any crash fail-closed in `Unsure`.
+    let (host_legacy, _) = fixture.open_daemon(&fixture.db_path, false);
+    let mut legacy_session = fixture.session.clone();
+    legacy_session.proof = Some(host_legacy.lock().unwrap().proof().clone());
+    let (handle_legacy, helper_legacy) =
+        runtime::Handle::fixture_scripted(&legacy_session, Err("fixture has no account".into()));
+    {
+        let mut script = helper_legacy.script.lock().unwrap();
+        script.predates_takes_once = true;
+        script.snapshot = Some(ScriptedAsking::ready_snapshot(&legacy_session));
+    }
+    handle_legacy.refresh_retained_state().unwrap();
+    assert!(handle_legacy.surviving_once_actor().is_none());
+    let legacy_instance = handle_legacy.actor_identity().unwrap().instance;
+    ScriptedAsking::attach(
+        &host_legacy,
+        &legacy_session,
+        handle_legacy,
+        legacy_instance,
+    );
+    with_registry(&host_legacy, |registry| {
+        registry.follow_limit_stop(fixture.make_wait(stopped_ms - 3_000, Some(fixture.unsaid())))
+    })
+    .unwrap();
+
+    let held_legacy = helper_legacy.hold_next_input();
+    let courier_legacy = ScriptedAsking::manual_courier(&host_legacy);
+    let stepped_legacy_ask = courier_legacy.continuations().step_waits(
+        &courier_legacy,
+        &host_legacy,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_legacy_ask, waits::Stepped::Begun));
+    let decide_legacy = held_legacy
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("legacy helper receives prompt");
+    let committed_legacy = ScriptedAsking::wait_in(&host_legacy).unwrap();
+    assert_eq!(committed_legacy.phase, WaitPhase::Asking);
+    assert_eq!(committed_legacy.asking_actor, None);
+    assert_eq!(committed_legacy.unsaid, None);
+    decide_legacy
+        .send(Err("simulated legacy crash".into()))
+        .unwrap();
+    eventually("legacy attempt unwinds", || {
+        !courier_legacy.continuations().moving()
+    });
+    let reverted_legacy = ScriptedAsking::wait_in(&host_legacy).unwrap();
+    assert_eq!(reverted_legacy.phase, WaitPhase::Waiting);
+    assert_eq!(reverted_legacy.asking_actor, None);
+    assert!(reverted_legacy.unsaid.is_some());
+
+    let _ = crate::host::finish_chat_shutdown(&host_legacy);
+    let _ = crate::host::finish_chat_shutdown(&host_dead);
+    let _ = crate::host::finish_chat_shutdown(&host_adopting);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// If the user interrupted the conversation before recovery ran, resetting
+/// `Asking -> Waiting` flows into `has_ended` and moves the wait to
+/// `WaitPhase::Ended` (`asking_actor: None`) without auto-continuing. Explicit
+/// `interrupted` and `wait_again` transitions also clear `asking_actor`.
+#[test]
+fn asking_user_interrupted_before_recovery_ends_wait_without_continuing() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_user_interrupted_before_recovery_ends_wait_without_continuing",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    let wait = fixture.make_wait(stopped_ms, Some(fixture.unsaid()));
+    ScriptedAsking::save_asking(&fixture.host, wait, Some(fixture.actor));
+
+    // 1. User interrupted before `step_waits` recovers `Asking -> Waiting`.
+    let (host2, _handle2) = fixture.open_daemon(&fixture.db_path, true);
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let turn = Turn::of(&host2, fixture.session.id).unwrap();
+    courier2
+        .continuations()
+        .leave(&host2, fixture.session.id, turn);
+
+    let stepped = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped, waits::Stepped::Look(None)));
+    let ended = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(ended.phase, WaitPhase::Ended);
+    assert_eq!(ended.asking_actor, None);
+    assert_eq!(ended.asking_revision, None);
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty(),
+        "interrupted conversation must not auto-continue after recovery"
+    );
+
+    // 2. `waits::interrupted` clears `asking_actor` when moving `Asking -> Ended`.
+    let asking_again = fixture.make_wait(stopped_ms - 1_000, None);
+    ScriptedAsking::save_asking(&host2, asking_again, Some(fixture.actor));
+    waits::interrupted(&courier2, &host2, fixture.session.id);
+    let after_interrupt = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(after_interrupt.phase, WaitPhase::Ended);
+    assert_eq!(after_interrupt.asking_actor, None);
+    assert_eq!(after_interrupt.asking_revision, None);
+
+    // 3. `waits::wait_again` clears `asking_actor` when moving `Asking -> Waiting`.
+    let asking_start = fixture.make_wait(stopped_ms - 2_000, None);
+    let asking_start = ScriptedAsking::save_asking(&host2, asking_start, Some(fixture.actor));
+    waits::wait_again(
+        &courier2,
+        &host2,
+        fixture.session.id,
+        fixture.lineage(),
+        LimitWaitChange::Start,
+        Some(asking_start),
+    )
+    .unwrap();
+    let after_start = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(after_start.phase, WaitPhase::Waiting);
+    assert_eq!(after_start.asking_actor, None);
+    assert_eq!(after_start.asking_revision, None);
+
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// Same-daemon `Unacknowledged` guard: while the local `RemoteActor` proxy
+/// still has an in-flight/uncertain input, `step_waits` defers without calling
+/// `taken_and_pending` or resetting `Asking -> Waiting`; once settled, it
+/// cleans up or retries cleanly; if the proxy marks the uncertain input
+/// `Unsettleable`, `step_waits` fails closed to `Unsure`.
+#[test]
+fn asking_same_daemon_in_flight_and_unsettleable_proxy_inputs_never_double_send() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_same_daemon_in_flight_and_unsettleable_proxy_inputs_never_double_send",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let (host, handle) = fixture.open_daemon(&fixture.db_path, true);
+    let handle = handle.expect("adopted handle");
+    let courier = ScriptedAsking::manual_courier(&host);
+
+    // 1. In-flight proxy input -> defers, then settles as `taken` once answered.
+    let stopped1 = now() - 3_000;
+    let name1 = limit_wait_prompt_name(fixture.lineage(), stopped1);
+    ScriptedAsking::save_asking(
+        &host,
+        fixture.make_wait(stopped1, Some(fixture.unsaid())),
+        Some(fixture.actor),
+    );
+    let held1 = fixture.helper.hold_next_input();
+    let answer1 = handle
+        .begin_courier_prompt(
+            "continue once".into(),
+            runtime::CourierEntry::Prompt,
+            None,
+            vec![name1.clone()],
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    let decide1 = held1
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("helper received held input");
+    assert_eq!(
+        handle.local_input_status(),
+        runtime::LocalInputStatus::InFlight
+    );
+    let stepped_inflight = courier.continuations().step_waits(
+        &courier,
+        &host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped_inflight, waits::Stepped::Look(Some(_))),
+        "must defer while local proxy still has an in-flight input"
+    );
+    assert_eq!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .calls_of("taken_or_pending"),
+        0
+    );
+    assert_eq!(
+        ScriptedAsking::wait_in(&host)
+            .unwrap()
+            .current_asking_actor(),
+        Some(fixture.actor)
+    );
+
+    decide1.send(Ok(None)).unwrap();
+    assert_eq!(answer1.within(crate::test_timing::EVENTUALLY), Some(Ok(())));
+    assert_eq!(
+        handle.local_input_status(),
+        runtime::LocalInputStatus::Clear
+    );
+
+    let stepped_taken = courier.continuations().step_waits(
+        &courier,
+        &host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_taken, waits::Stepped::Look(None)));
+    assert!(ScriptedAsking::wait_in(&host).is_none());
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.idle_prompts.len(), 1);
+        assert_eq!(script.idle_prompts[0].0, vec![name1]);
+    }
+
+    // 2. In-flight proxy input that is refused -> defers until clear, then
+    //    recovers `Asking -> Waiting` and retries once.
+    let stopped2 = stopped1 - 1_000;
+    let name2 = limit_wait_prompt_name(fixture.lineage(), stopped2);
+    ScriptedAsking::save_asking(
+        &host,
+        fixture.make_wait(stopped2, Some(fixture.unsaid())),
+        Some(fixture.actor),
+    );
+    let queries_before = fixture
+        .helper
+        .script
+        .lock()
+        .unwrap()
+        .calls_of("taken_or_pending");
+    let held2 = fixture.helper.hold_next_input();
+    let answer2 = handle
+        .begin_courier_prompt(
+            "refused first".into(),
+            runtime::CourierEntry::Prompt,
+            None,
+            vec![name2.clone()],
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    let decide2 = held2
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("helper received second held input");
+    assert_eq!(
+        handle.local_input_status(),
+        runtime::LocalInputStatus::InFlight
+    );
+    let stepped_inflight2 = courier.continuations().step_waits(
+        &courier,
+        &host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_inflight2, waits::Stepped::Look(Some(_))));
+    assert_eq!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .calls_of("taken_or_pending"),
+        queries_before
+    );
+
+    decide2.send(Err("transient refusal".into())).unwrap();
+    assert!(matches!(
+        answer2.within(crate::test_timing::EVENTUALLY),
+        Some(Err(runtime::Rejection::Refused(_)))
+    ));
+    assert_eq!(
+        handle.local_input_status(),
+        runtime::LocalInputStatus::Clear
+    );
+
+    let stepped_retry = courier.continuations().step_waits(
+        &courier,
+        &host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_retry, waits::Stepped::Begun));
+    eventually("retried continuation finishes", || {
+        !courier.continuations().moving()
+    });
+    assert!(ScriptedAsking::wait_in(&host).is_none());
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.idle_prompts.len(), 2);
+        assert_eq!(script.idle_prompts[1].0, vec![name2]);
+    }
+
+    // 3. Unsettleable proxy fence -> fails closed immediately to `Unsure`
+    //    without querying `taken_and_pending` or burning attempts.
+    let stopped3 = stopped1 - 2_000;
+    let name3 = limit_wait_prompt_name(fixture.lineage(), stopped3);
+    ScriptedAsking::save_asking(
+        &host,
+        fixture.make_wait(stopped3, Some(fixture.unsaid())),
+        Some(fixture.actor),
+    );
+    let queries_before_unsettleable = fixture
+        .helper
+        .script
+        .lock()
+        .unwrap()
+        .calls_of("taken_or_pending");
+    let held3 = fixture.helper.hold_next_input();
+    let answer3 = handle
+        .begin_courier_prompt(
+            "unsettleable".into(),
+            runtime::CourierEntry::Prompt,
+            None,
+            vec![name3],
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    let decide3 = held3
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("helper received third held input");
+    handle.fixture_stop_settling_uncertain_input();
+    assert_eq!(
+        handle.local_input_status(),
+        runtime::LocalInputStatus::Unsettleable
+    );
+    let stepped_unsettleable = courier.continuations().step_waits(
+        &courier,
+        &host,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_unsettleable, waits::Stepped::Look(None)));
+    assert_eq!(
+        ScriptedAsking::plan_in(&host, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    assert_eq!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .calls_of("taken_or_pending"),
+        queries_before_unsettleable
+    );
+    decide3.send(Err("cleanup".into())).unwrap();
+    let _ = answer3.within(crate::test_timing::EVENTUALLY);
+
+    let _ = crate::host::finish_chat_shutdown(&host);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// When `recover_asking` gets `([], [])` on an `Asking` wait lacking a
+/// `ResumePoint` after a turn (`turn.number > 0`), running before `at_the_stop`
+/// ensures resetting `Asking -> Waiting` flows into `at_the_stop`, which sees
+/// `went_on == None` and returns it to `Asking { asking_actor: None }`
+/// (`Unsure`) without auto-continuing.
+#[test]
+fn asking_without_resume_point_after_turn_falls_back_to_unsure_via_at_the_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_without_resume_point_after_turn_falls_back_to_unsure_via_at_the_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    fixture.helper.script.lock().unwrap().turn = 1;
+    let mut wait = fixture.make_wait(stopped_ms, None);
+    wait.point = None;
+    ScriptedAsking::save_asking(&fixture.host, wait, Some(fixture.actor));
+
+    let (host2, _handle2) = fixture.open_daemon(&fixture.db_path, true);
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    assert_eq!(Turn::of(&host2, fixture.session.id).unwrap().number, 1);
+    let stepped = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped, waits::Stepped::Look(None)));
+    let after = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(after.phase, WaitPhase::Asking);
+    assert_eq!(after.asking_actor, None);
+    assert_eq!(after.asking_revision, None);
+    assert_eq!(
+        ScriptedAsking::plan_in(&host2, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.calls_of("taken_or_pending"), 1);
+        assert!(
+            script.idle_prompts.is_empty(),
+            "missing ResumePoint with turn.number > 0 must not auto-continue"
+        );
+    }
+
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// Multi-session lineage: while an older session of the lineage is already
+/// live and `wait.session` (hosting `asking_actor`) is still arriving in
+/// `chat_spawning`, `recover_asking` runs before `at_the_stop` so `wait.session`
+/// is not clobbered, the older actor is never queried, and recovery runs once
+/// `asking_actor` lands.
+#[test]
+fn asking_multi_session_lineage_defers_while_asking_session_arrives_without_clobbering() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_multi_session_lineage_defers_while_asking_session_arrives_without_clobbering",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let old_session = fixture.session.clone();
+    let mut new_session = old_session.account_successor();
+    new_session.proof = old_session.proof.clone();
+    new_session.native_continuity = old_session.native_continuity.clone();
+    with_registry(&fixture.host, |registry| {
+        registry.prepare_chat_successor(new_session.id, &old_session, None, |_| false)
+    })
+    .unwrap();
+
+    let (handle_new, helper_new) =
+        runtime::Handle::fixture_scripted(&new_session, Err("fixture has no account".into()));
+    let actor_new = handle_new
+        .surviving_once_actor()
+        .expect("takes_once successor helper");
+    assert_ne!(actor_new, fixture.actor);
+    let new_snapshot = ScriptedAsking::ready_snapshot(&new_session);
+    helper_new.script.lock().unwrap().snapshot = Some(new_snapshot.clone());
+
+    let stopped_ms = now() - 2_000;
+    let expected_name = limit_wait_prompt_name(fixture.lineage(), stopped_ms);
+    let mut wait = LimitWait::new(
+        fixture.lineage(),
+        new_session.clone(),
+        Some(fixture.accounts.other.id()),
+        stopped_ms,
+        ResumePoint::last_sent(Provider::Claude, &new_snapshot),
+        Kept {
+            model: Some("opus".into()),
+            reasoning: None,
+            permission_mode: Some("plan".into()),
+        },
+        None,
+    );
+    wait.mode_chosen = true;
+    wait.unsaid = Some(fixture.unsaid());
+    ScriptedAsking::save_asking(&fixture.host, wait, Some(actor_new));
+
+    // Daemon #2 already hosts the older session (`fixture.actor`), while
+    // `new_session` (`actor_new`) is still arriving in `chat_spawning`.
+    let (host2, _) = fixture.open_daemon(&fixture.db_path, false);
+    let mut old_attached = old_session.clone();
+    old_attached.proof = Some(host2.lock().unwrap().proof().clone());
+    let old_handle = runtime::Handle::fixture_scripted_reattach(
+        &fixture.helper,
+        &old_attached,
+        Err("fixture has no account".into()),
+    );
+    old_handle.refresh_retained_state().unwrap();
+    ScriptedAsking::attach(&host2, &old_attached, old_handle, fixture.actor);
+    host2
+        .lock()
+        .unwrap()
+        .chat_spawning
+        .insert(new_session.id, new_session.clone());
+
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let stepped_defer = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped_defer, waits::Stepped::Look(Some(_))),
+        "must defer while wait.session is still arriving even if an older session is live"
+    );
+    let preserved = ScriptedAsking::wait_in(&host2).unwrap();
+    assert_eq!(
+        preserved.session.id, new_session.id,
+        "wait.session must not be clobbered to the older live session"
+    );
+    assert_eq!(preserved.phase, WaitPhase::Asking);
+    assert_eq!(preserved.current_asking_actor(), Some(actor_new));
+    assert_eq!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .calls_of("taken_or_pending"),
+        0
+    );
+    assert!(helper_new.script.lock().unwrap().idle_prompts.is_empty());
+
+    // Once `new_session` lands with `actor_new`, recovery sends once on it.
+    let mut new_attached = new_session.clone();
+    new_attached.proof = Some(host2.lock().unwrap().proof().clone());
+    let new_handle = runtime::Handle::fixture_scripted_reattach(
+        &helper_new,
+        &new_attached,
+        Err("fixture has no account".into()),
+    );
+    new_handle.refresh_retained_state().unwrap();
+    host2.lock().unwrap().chat_spawning.remove(&new_session.id);
+    ScriptedAsking::attach(&host2, &new_attached, new_handle, actor_new);
+
+    let stepped_recovered = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(matches!(stepped_recovered, waits::Stepped::Begun));
+    eventually("multi-session recovery finishes", || {
+        !courier2.continuations().moving()
+    });
+    assert!(ScriptedAsking::wait_in(&host2).is_none());
+    {
+        let script_new = helper_new.script.lock().unwrap();
+        assert_eq!(script_new.idle_prompts.len(), 1);
+        assert_eq!(script_new.idle_prompts[0].0, vec![expected_name]);
+        assert!(script_new.idle_prompts[0].1.contains("Continued on Work."));
+    }
+    assert!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .idle_prompts
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .helper
+            .script
+            .lock()
+            .unwrap()
+            .calls_of("taken_or_pending"),
+        0
+    );
+
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// A lost/out-of-reach helper on an `Asking` wait fails closed immediately
+/// (`Look::At(None)`, `LimitWaitState::Unsure`) before `at_the_stop`, rather
+/// than retrying every 15s when no ready snapshot is available.
+#[test]
+fn asking_lost_helper_fails_closed_immediately_without_spinning() {
+    if isolated(
+        "host::agent_execution::continuation::tests::asking_lost_helper_fails_closed_immediately_without_spinning",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let stopped_ms = now() - 2_000;
+    ScriptedAsking::save_asking(
+        &fixture.host,
+        fixture.make_wait(stopped_ms, Some(fixture.unsaid())),
+        Some(fixture.actor),
+    );
+
+    let (host2, handle2) = fixture.open_daemon(&fixture.db_path, true);
+    let handle2 = handle2.expect("adopted handle");
+    fixture.helper.script.lock().unwrap().snapshot = None;
+    handle2.fixture_lose_helper();
+    assert!(handle2.lost_helper());
+
+    let courier2 = ScriptedAsking::manual_courier(&host2);
+    let stepped = courier2.continuations().step_waits(
+        &courier2,
+        &host2,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now(),
+    );
+    assert!(
+        matches!(stepped, waits::Stepped::Look(None)),
+        "lost helper must fail closed immediately instead of scheduling a retry"
+    );
+    assert_eq!(
+        ScriptedAsking::plan_in(&host2, fixture.session.id),
+        Some(LimitWaitState::Unsure)
+    );
+    {
+        let script = fixture.helper.script.lock().unwrap();
+        assert_eq!(script.calls_of("taken_or_pending"), 0);
+        assert!(script.idle_prompts.is_empty());
+    }
+
+    let _ = crate::host::finish_chat_shutdown(&host2);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
 }

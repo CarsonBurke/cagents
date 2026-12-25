@@ -1249,6 +1249,75 @@ fn a_mode_picked_for_a_codex_chat_stands() {
     assert_eq!(trust.resumed, BTreeMap::new());
 }
 
+/// The record that goes with a chat's server holds it to the same as a look at the
+/// project's files did, also in a mode that somebody picked for it afterwards.
+#[test]
+fn a_codex_chat_is_held_to_the_same_by_its_servers_record() {
+    let fixture = Fixture::new();
+    let own = "home/.codex/config.toml";
+    let project = "project/.codex/config.toml";
+    let yolo = "approval_policy = 'never'\nsandbox_mode = 'danger-full-access'";
+    let strict = "approval_policy = 'untrusted'\nsandbox_mode = 'read-only'";
+    let unread = "sandbox_mode = ";
+    let holds = |trust: &CodexTrust| {
+        let saved = trust.saved.clone().unwrap();
+        let limit = |setting: &str| trust.limits.get(setting).copied();
+        // Nothing is sent with a resume that doesn't hold.
+        for (setting, mode) in &trust.resumed {
+            assert_eq!(limit(setting), Some(*mode));
+        }
+        // Full access limits nothing, named or not.
+        let sandbox = limit("sandbox")
+            .or(saved.mode)
+            .filter(|mode| *mode != "danger-full-access");
+        let approval = limit("approvalPolicy");
+        (sandbox, approval, saved.workspace, trust.configuration())
+    };
+    for (persons, projects) in [
+        ("", ""),
+        ("", yolo),
+        ("", strict),
+        ("", unread),
+        (yolo, ""),
+        (yolo, strict),
+        (strict, yolo),
+        (unread, yolo),
+        (
+            "[sandbox_workspace_write]\nnetwork_access = true",
+            "web_search = 'disabled'",
+        ),
+        (
+            yolo,
+            "[sandbox_workspace_write]\nnetwork_access = false\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = true",
+        ),
+    ] {
+        fixture.write(own, persons);
+        fixture.write(project, projects);
+        for (launch, asked) in [
+            (&[][..], Asked::Both),
+            (&NEVER[..], Asked::Both),
+            (&["-a", "untrusted", "-s", "read-only"][..], Asked::Both),
+            (&["--yolo"][..], Asked::Neither),
+        ] {
+            let started = |picked| {
+                let recipe = fixture.recipe("project", launch);
+                let place = fixture.place("project").unwrap();
+                let system = fixture.path("etc");
+                codex_off(&recipe, &place, asked, false, picked, &system).0
+            };
+            let record = KeptLimits::of(&started(None));
+            let modes = ["readOnly", "workspaceWrite", "yolo"].map(Some);
+            for picked in modes.into_iter().chain([None]) {
+                let started = started(picked);
+                let what = format!("{persons} {projects} {launch:?} {picked:?}");
+                assert_eq!(KeptLimits::of(&started), record, "{what}");
+                let kept = record.restored(picked);
+                assert_eq!(holds(&kept), holds(&started), "{what}");
+            }
+        }
+    }
+}
+
 /// What a chat has beyond the person's own modes, and beyond what somebody named
 /// for it, may come from the project, whatever its files say by now.
 #[test]

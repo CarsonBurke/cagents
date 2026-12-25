@@ -811,6 +811,13 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                let wants_stop = self.chat_card_runtime_mut(target).is_some_and(|runtime| {
+                    let wants = std::mem::take(&mut runtime.stop_on_return);
+                    if wants {
+                        let _ = runtime.present();
+                    }
+                    wants
+                });
                 if !confirmed {
                     self.end_idle_resume(target);
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -829,6 +836,17 @@ impl Cagents {
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
+                let stop_returned = if wants_stop
+                    && confirmed
+                    && self.chat_runtime(target).is_some_and(|runtime| {
+                        !runtime.disconnected
+                            && !runtime.provider_stopped()
+                            && runtime.snapshot.busy
+                    }) {
+                    self.interrupt_live_turn(target)
+                } else {
+                    Task::none()
+                };
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
@@ -839,6 +857,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let submitted = Task::batch([stop_returned, submitted]);
                 // The focused pane's input takes the keyboard once it
                 // is drawn, unless the person chose another control
                 // while it attached. An attachment that finishes
@@ -904,6 +923,7 @@ impl Cagents {
                     restored_queue,
                     queue_cleanup,
                     self.list_chat_models(target.card),
+                    self.ask_stops_left_running(target),
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),
@@ -1026,6 +1046,8 @@ impl Cagents {
                 // nothing moved: the conversation is still on its own
                 // account and the candidate never started, so there
                 // is nothing to retire and no account to restore.
+                // One that went unanswered was looked for on the other
+                // account first, and what the original shows says the rest.
                 // A send the person cancelled was withdrawn as they
                 // asked, and needs no explanation.
                 tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the background service did not admit an automatic account switch");
@@ -1205,6 +1227,15 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
+                    if !quiet
+                        || runtime.start_blocked.is_some()
+                        || runtime.resume_failed
+                        || runtime.capacity_refusal.is_some()
+                        || runtime.missing_cli_failure.is_some()
+                        || failure.recovery == chat::Recovery::Fresh
+                    {
+                        runtime.clear_stop_on_return();
+                    }
                     if restored_waiting {
                         self.persist();
                     }

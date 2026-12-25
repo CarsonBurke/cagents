@@ -1358,7 +1358,11 @@ impl Cagents {
             return Task::none();
         };
         if query.is_empty() {
-            return self.find_typed(target, query);
+            return Task::batch([
+                self.find_typed(target, query),
+                iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                    .map(cosmic::Action::App),
+            ]);
         }
         let navigation = &mut runtime.find_navigation;
         navigation.draft = Some(query);
@@ -3823,6 +3827,40 @@ impl Highlight {
 }
 pub(super) type HighlightResult = Ready<Result<Highlight, RawFailure>>;
 impl Cagents {
+    /// Escape on a chat pane with Find open closes Find once nothing drawn
+    /// over the transcript, such as a menu or an open image, answers it first.
+    /// A control that took the key, such as the Find field or the composer,
+    /// answers it itself.
+    pub(in crate::app) fn pane_find_key(
+        &mut self,
+        event: &iced::keyboard::Event,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
+        if captured
+            || !is_escape_press(event)
+            || self.input_focus.input_trace.escaped_outside_panes()
+        {
+            return None;
+        }
+        let card = self.workspace.focused()?;
+        if !self.card_holds_keyboard(card) {
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        runtime.find.as_ref()?;
+        if runtime.pressed_again() {
+            crate::interaction::spend_answer_key();
+            return Some((Task::none(), Projection::Unchanged));
+        }
+        let target = runtime.target;
+        Some((
+            self.handle_chat_ui(Action::CloseFind(target)),
+            Projection::Full,
+        ))
+    }
+
     pub(super) fn find_highlight(&mut self, target: Target, id: u64) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -4217,6 +4255,11 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
             && (runtime.selected_subagent.is_some() || !runtime.snapshot.has_earlier),
     };
     (window, places)
+}
+
+/// The place in the conversation of every loaded item that is drawn.
+pub(super) fn loaded_places(runtime: &Runtime) -> HashMap<String, u64> {
+    find_places(runtime).1
 }
 
 /// The group that draws `item`, if the window holds it: of several rows that

@@ -264,12 +264,69 @@ impl Request {
 }
 
 impl Reply {
+    /// The reply with each [`ProcessFailure::without_credentials`]: what a
+    /// program printed goes to the window as the window would show it.
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Resolved(resolved) => {
+                Self::Resolved(resolved.map(|request| Box::new(request.without_credentials())))
+            }
+            Self::Progress(progress) => Self::Progress(progress.without_credentials()),
+            Self::Operations(operations) => Self::Operations(
+                operations
+                    .into_iter()
+                    .map(Operation::without_credentials)
+                    .collect(),
+            ),
+            reply @ (Self::Project(_)
+            | Self::Branches(_)
+            | Self::Compared { .. }
+            | Self::Trusted
+            | Self::Untrusted { .. }
+            | Self::SetupPrepared(_)
+            | Self::PullRequest(_)
+            | Self::Reconciled(_)) => reply,
+        }
+    }
+
     pub fn encode(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(unencodable)
     }
 
     pub fn decode(reply: &str) -> Result<Self, String> {
         serde_json::from_str(reply).map_err(|error| error.to_string())
+    }
+}
+
+impl Progress {
+    fn without_credentials(self) -> Self {
+        match self {
+            Self::Finished(report) => Self::Finished(Box::new(report.without_credentials())),
+            progress @ (Self::Running(_) | Self::Unknown) => progress,
+        }
+    }
+}
+
+impl Operation {
+    fn without_credentials(self) -> Self {
+        match self {
+            Self::Running {
+                request,
+                generation,
+                stage,
+            } => Self::Running {
+                request: Box::new(request.without_credentials()),
+                generation,
+                stage,
+            },
+            Self::Finished {
+                report,
+                setup_waits,
+            } => Self::Finished {
+                report: Box::new(report.without_credentials()),
+                setup_waits,
+            },
+        }
     }
 }
 
@@ -361,7 +418,23 @@ pub fn resolve(
     consent: Option<&PrWorktreeCreationConsent>,
     cancel: &CancellationToken,
 ) -> Result<CreateWorktreeRequest, Refusal> {
+    if !has_repository(&input.repository) {
+        return Err(Refusal::Other(
+            "This project has no Git repository to add a worktree to.".into(),
+        ));
+    }
     pull_request::resolve_request(input, consent, cancel).map_err(Refusal::from)
+}
+
+/// Whether `folder` still has a repository. Git would find the one around a
+/// folder whose `.git` just went, and add the worktree to that.
+fn has_repository(folder: &Path) -> bool {
+    match crate::project_location::recorded_repository(folder) {
+        Ok(Some(_)) => true,
+        // A linked worktree's, or one kept elsewhere.
+        Ok(None) => crate::project_location::git_directories(folder).is_some(),
+        Err(_) => false,
+    }
 }
 
 pub fn prepare_setup(
@@ -382,11 +455,159 @@ pub fn reconcile_pull_request(
         .reconcile_existing_pr_checkout(plan, cancel)
         .map_err(|error| error.to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worktree_setup::{TrustReply, TrustRequest};
+    use crate::{
+        model::WorktreeId,
+        repository::{
+            BaseRevision, DestinationResidualState, ValidatedBranchName, WorktreeLock,
+            WorktreeOperationState, WorktreeRecord, WorktreeResidualState,
+        },
+        worktree_setup::{TrustReply, TrustRequest},
+    };
+
+    /// Every reply that carries a process's failure, each place it can be.
+    fn replies(stderr: &[u8]) -> Vec<Reply> {
+        let failure = || ProcessFailure {
+            kind: ProcessFailureKind::Exit,
+            program: "git".into(),
+            exit_code: Some(128),
+            signal: None,
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+            message: "process exited with status 128".into(),
+            started: true,
+        };
+        let operation_id: OperationId =
+            serde_json::from_str("\"2b498c52-7dc7-4c76-ad59-dfc488c40111\"").unwrap();
+        let request = CreateWorktreeRequest {
+            repository: "/repository".into(),
+            managed_root: "/repository/.worktrees".into(),
+            managed_ignore_root: None,
+            destination: "/repository/.worktrees/feature".into(),
+            branch: ValidatedBranchName::parse("feature").unwrap(),
+            base: BaseRevision::object_id("a".repeat(40)).unwrap(),
+            track: false,
+            operation_id,
+            setup_intent: None,
+            resolution_warnings: vec![failure(), failure()],
+            replaces_missing: false,
+        };
+        let report = |state, outcome| {
+            Box::new(WorktreeOperationReport {
+                operation_id,
+                generation: 1,
+                request: Some(request.clone()),
+                state,
+                outcome: Some(outcome),
+                detail: "done".into(),
+                created_at_unix_ms: 0,
+            })
+        };
+        let created = || {
+            report(
+                WorktreeOperationState::Created,
+                WorktreeCreationOutcome::Created {
+                    worktree: WorktreeRecord {
+                        id: serde_json::from_str::<WorktreeId>(
+                            "\"2b498c52-7dc7-4c76-ad59-dfc488c40112\"",
+                        )
+                        .unwrap(),
+                        path: request.destination.clone(),
+                        created_at_unix_ms: None,
+                        head_oid: None,
+                        branch: Some("refs/heads/feature".into()),
+                        detached: false,
+                        bare: false,
+                        lock: WorktreeLock {
+                            locked: false,
+                            reason: None,
+                        },
+                        prunable_reason: None,
+                    },
+                    warnings: vec![failure()],
+                },
+            )
+        };
+        let not_created = report(
+            WorktreeOperationState::NotCreated,
+            WorktreeCreationOutcome::NotCreated { failure: failure() },
+        );
+        let unknown = report(
+            WorktreeOperationState::OutcomeUnknown,
+            WorktreeCreationOutcome::OutcomeUnknown {
+                failure: failure(),
+                residual: WorktreeResidualState {
+                    branch_exists: true,
+                    registered_worktree: None,
+                    destination: DestinationResidualState::Absent,
+                },
+            },
+        );
+        vec![
+            Reply::Resolved(Ok(Box::new(request.clone()))),
+            Reply::Progress(Progress::Finished(created())),
+            Reply::Progress(Progress::Finished(not_created)),
+            Reply::Progress(Progress::Finished(unknown)),
+            Reply::Operations(vec![
+                Operation::Running {
+                    request: Box::new(request.clone()),
+                    generation: 1,
+                    stage: None,
+                },
+                Operation::Finished {
+                    report: created(),
+                    setup_waits: true,
+                },
+            ]),
+        ]
+    }
+
+    #[test]
+    fn every_reply_quotes_a_process_as_a_window_shows_it() {
+        let printed =
+            b"From \xff\nfatal: unable to access 'https://user:made-up@example.invalid/a.git/'\n";
+        let shown =
+            b"From \xff\nfatal: unable to access 'https://[redacted]@example.invalid/a.git/'\n";
+        for (printed, shown) in replies(printed).into_iter().zip(replies(shown)) {
+            assert_eq!(printed.without_credentials(), shown);
+        }
+        for ordinary in replies(b"Receiving: 10%\rdone\tin \xff\n\nfatal: no such ref\nno end") {
+            assert_eq!(ordinary.clone().without_credentials(), ordinary);
+        }
+    }
+
+    #[test]
+    fn a_folder_without_a_repository_gets_no_worktree_of_the_one_around_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let around = directory.path().canonicalize().unwrap();
+        let folder = around.join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let init = |path: &Path| {
+            let status = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        init(&around);
+        let input = WorktreeInput {
+            repository: folder.clone(),
+            input: "topic".into(),
+            base: "HEAD".into(),
+            managed_directory: ".worktrees".into(),
+            destination: String::new(),
+            operation_id: OperationId::new(),
+        };
+        assert!(matches!(
+            resolve(&input, None, &CancellationToken::new()),
+            Err(Refusal::Other(reason)) if reason.contains("no Git repository")
+        ));
+        init(&folder);
+        assert!(has_repository(&folder));
+    }
 
     /// The command line builds without this module and sends its own types.
     #[test]

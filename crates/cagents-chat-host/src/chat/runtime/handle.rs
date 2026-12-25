@@ -12,6 +12,19 @@ use crate::chat::{
     protocol::{Adapter, ProcessSpec, Step},
 };
 use std::{collections::BTreeMap, sync::Arc};
+/// Local proxy state for inputs submitted by this daemon to a retained helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInputStatus {
+    /// No local input is pending or uncertain on this proxy.
+    Clear,
+    /// An input from this proxy is still in flight, pending acknowledgement,
+    /// or actively retransmitting/settling.
+    InFlight,
+    /// An uncertain input became unresolvable (`unsettleable` and no longer
+    /// retransmitting), so this proxy cannot safely submit new inputs.
+    Unsettleable,
+}
+
 #[derive(Clone)]
 pub struct Handle(Owner);
 
@@ -21,6 +34,29 @@ pub enum ProviderState {
     Retiring,
     Parked,
     Exited,
+}
+
+/// Live lifecycle flags observed on an attached retained actor's resident state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedLiveState {
+    pub installed: bool,
+    pub owns_work: bool,
+    pub completed: bool,
+    pub closing: bool,
+    pub exited: bool,
+}
+
+impl RetainedLiveState {
+    /// Whether the provider still owns live work and has neither completed nor
+    /// begun closing.
+    pub fn is_live_work(self) -> bool {
+        self.owns_work && !self.completed && !self.closing && !self.exited
+    }
+
+    /// Whether the actor is installed and still owns live work.
+    pub fn is_live_installed(self) -> bool {
+        self.installed && self.is_live_work()
+    }
 }
 
 /// The observed parent turn on one exact actor, used by delayed interrupts.
@@ -127,6 +163,17 @@ impl Handle {
             );
         (Self(Owner::Remote(remote)), helper)
     }
+    /// Reattaches a fresh proxy to an existing surviving
+    /// [`ScriptedHelper`](super::retained_actor::transport::scripted_helper::ScriptedHelper),
+    /// preserving its `actor_instance` as after a daemon restart.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_scripted_reattach(
+        helper: &super::retained_actor::transport::scripted_helper::ScriptedHelper,
+        source: &crate::chat::Session,
+        scope: Result<crate::account::scope::LaunchAccountScope, String>,
+    ) -> Self {
+        Self(Owner::Remote(helper.reattach(source, scope)))
+    }
     /// A retained attachment whose proxy already recorded a terminal failure.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_failed_remote() -> Self {
@@ -161,6 +208,17 @@ impl Handle {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
         Self(Owner::Remote(RemoteActor::asking_fixture(requests)))
+    }
+    /// [`Self::fixture_asking_remote`] with first-observed request timestamps.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_asking_remote_at(
+        requests: Vec<chat::Request>,
+        request_asked_at: BTreeMap<String, u64>,
+    ) -> Self {
+        Self(Owner::Remote(RemoteActor::asking_at_fixture(
+            requests,
+            request_asked_at,
+        )))
     }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
@@ -425,10 +483,34 @@ impl Handle {
     ) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.hosts_live_provider(provider))
     }
+    /// The unique instance of a retained helper that outlives daemon restarts
+    /// and deduplicates named inputs (`Once`), or `None` for daemon-local
+    /// actors and legacy helpers that predate `takes_once`.
+    pub fn surviving_once_actor(&self) -> Option<uuid::Uuid> {
+        match &self.0 {
+            Owner::Remote(remote) if remote.takes_once() => Some(remote.identity().instance),
+            Owner::Local(_) | Owner::Remote(_) => None,
+        }
+    }
     pub fn actor_identity(&self) -> Option<ActorIdentity> {
         match &self.0 {
             Owner::Remote(remote) => Some(remote.identity()),
             _ => None,
+        }
+    }
+    /// The source descriptor returned by the helper in its `attach` response.
+    pub fn retained_attached_source(&self) -> Option<&chat::Session> {
+        match &self.0 {
+            Owner::Remote(remote) => Some(remote.attached_source()),
+            Owner::Local(_) => None,
+        }
+    }
+    /// Current lifecycle flags from the retained actor's resident state
+    /// (initialized from `attach`'s `Attached.resident` and advanced monotonically).
+    pub fn retained_live_state(&self) -> Option<RetainedLiveState> {
+        match &self.0 {
+            Owner::Remote(remote) => Some(remote.live_state()),
+            Owner::Local(_) => None,
         }
     }
     pub fn commit_retained_outcomes(&self, through: u64) -> Result<(), String> {
@@ -447,6 +529,22 @@ impl Handle {
                 remote.call_until("ack_outbox", serde_json::json!([through]), deadline)
             }
             _ => Err("This actor has no retained outcome outbox".into()),
+        }
+    }
+    /// Status of inputs submitted by this daemon's local proxy to its helper.
+    pub fn local_input_status(&self) -> LocalInputStatus {
+        match &self.0 {
+            Owner::Local(_) => LocalInputStatus::Clear,
+            Owner::Remote(remote) => remote.local_input_status(),
+        }
+    }
+    /// Marks the current uncertain input on this proxy as unresolvable
+    /// (`unsettleable` with no retransmission), as when settling times out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_stop_settling_uncertain_input(&self) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.fixture_stop_settling_uncertain_input(),
+            Owner::Local(_) => panic!("only a retained actor has an uncertain input fence"),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -484,6 +582,19 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_command(command),
             Owner::Remote(remote) => remote.submit(None, command),
+        }
+    }
+    /// As [`Self::try_command`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn try_command_once(
+        &self,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, None, command),
+            (Owner::Remote(remote), None) => remote.submit(None, command),
+            (Owner::Local(local), _) => local.try_command(command),
         }
     }
     /// Delivers work through the daemon's ledger, which outlives this owner.
@@ -524,9 +635,9 @@ impl Handle {
     /// the latest after `wait`: a steer's answer can come later, from its
     /// provider, and any answer can come after `wait`.
     ///
-    /// `names` are those of the messages in it. A conversation that outlives
-    /// the daemon takes nothing twice under one name, and refuses all of it
-    /// as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
+    /// `names` are those of the messages in it. Both live local actors and
+    /// retained helpers that outlive the daemon take nothing twice under one
+    /// name, and refuse all of it as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
     pub fn begin_courier_prompt(
         &self,
         text: String,
@@ -536,7 +647,7 @@ impl Handle {
         wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
+            Owner::Local(local) => local.begin_courier_prompt_named(text, entry, names, wait),
             Owner::Remote(remote) => {
                 remote.begin_courier_prompt(text, entry, evidence, names, wait)
             }
@@ -546,14 +657,27 @@ impl Handle {
     /// not refused since. One it still decides about is not among them.
     pub fn already_taken(&self, names: &[String]) -> Result<Vec<String>, String> {
         match &self.0 {
-            Owner::Local(_) => Ok(Vec::new()),
+            Owner::Local(local) => Ok(local.already_taken(names)),
             Owner::Remote(remote) => remote.already_taken(names),
+        }
+    }
+    /// Returns `(taken, pending)` among `names`: `taken` are settled as taken
+    /// or uncertain, while `pending` are still admitted and awaiting the
+    /// provider's decision. Older helpers that predate the combined query fall
+    /// back to `(already_taken(names), [])`.
+    pub fn taken_and_pending(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        match &self.0 {
+            Owner::Local(local) => Ok(local.taken_and_pending(names)),
+            Owner::Remote(remote) => remote.taken_and_pending(names),
         }
     }
     /// Whether a retained helper tracks message names and answers
     /// [`Self::already_taken`].
     pub fn takes_once(&self) -> bool {
-        matches!(&self.0, Owner::Remote(remote) if remote.state().takes_once)
+        self.surviving_once_actor().is_some()
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
@@ -587,6 +711,23 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.command_for_run(run, mailbox_command(text)),
             Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
+        }
+    }
+    /// As [`Self::deliver_mailbox`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn deliver_mailbox_once(
+        &self,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => {
+                remote.deliver_mailbox_once(name, run, text, evidence)
+            }
+            (Owner::Remote(remote), None) => remote.deliver_mailbox(run, text, evidence),
+            (Owner::Local(local), _) => local.command_for_run(run, mailbox_command(text)),
         }
     }
 
@@ -686,6 +827,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.command_for_run(run, command),
             Owner::Remote(remote) => remote.submit(Some(run), command),
+        }
+    }
+    /// As [`Self::command_for_run`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn command_for_run_once(
+        &self,
+        run: crate::model::RunId,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, Some(run), command),
+            (Owner::Remote(remote), None) => remote.submit(Some(run), command),
+            (Owner::Local(local), _) => local.command_for_run(run, command),
         }
     }
     pub fn close_if_idle_for_resume(
@@ -788,6 +943,26 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.interrupt_turn(turn.generation),
             Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
+        }
+    }
+    /// Whether the conversation's owner knows [`Self::stop_task`].
+    pub fn stops_tasks(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().stops_one_task,
+        }
+    }
+    /// Stops the one task the snapshot's `left_running` lists as `item`, and
+    /// waits up to 10 seconds to hear how that went.
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        if !self.stops_tasks() {
+            return Err(Rejection::Refused(
+                "This chat can't stop one command until its agent is restarted".into(),
+            ));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.stop_task(item),
+            Owner::Remote(remote) => remote.stop_task(item),
         }
     }
     pub fn update_native_source(
@@ -1620,6 +1795,31 @@ impl Handle {
             _ => None,
         }
     }
+    /// The goal a stopped conversation was still to finish.
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unfinished_goal(),
+            _ => None,
+        }
+    }
+
+    /// Has the conversation say that `goal` stayed with the account it moved
+    /// from, unless it has one here.
+    pub fn goal_stayed_behind(&self, goal: String) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(local) => local
+                .enqueue_actor_command(super::ActorCommand::GoalStayedBehind(goal))
+                .map(drop)
+                .map_err(String::from),
+            // Only Claude runs in one, whose goals move with its history.
+            Owner::Remote(_) => Ok(()),
+        }
+    }
 
     /// Whether a stopped provider had answered every permission mode the
     /// person chose, so the mode it last reported is the one to go on in.
@@ -1682,7 +1882,50 @@ impl Handle {
             Owner::Remote(remote) => {
                 let state = remote.state();
                 let request = chat::leading_request(&state.requests)?;
-                request.summary(directory, state.request_readings.get(&request.id))
+                let mut summary =
+                    request.summary(directory, state.request_readings.get(&request.id))?;
+                summary.asked_at_ms = state.request_asked_at.get(&request.id).copied();
+                Some(summary)
+            }
+        }
+    }
+    /// Unix milliseconds when the pending request `request_id` was first
+    /// observed, when known.
+    pub fn request_asked_at(&self, request_id: &str) -> Option<u64> {
+        match &self.0 {
+            Owner::Local(local) => local.request_asked_at(request_id),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                (!state.completed
+                    && state
+                        .requests
+                        .iter()
+                        .any(|request| request.id == request_id))
+                .then(|| state.request_asked_at.get(request_id).copied())
+                .flatten()
+            }
+        }
+    }
+    /// Unix milliseconds when each currently open request was first observed.
+    pub fn request_asked_at_map(&self) -> BTreeMap<String, u64> {
+        match &self.0 {
+            Owner::Local(local) => local.request_asked_at_map(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                if state.completed {
+                    return BTreeMap::new();
+                }
+                state
+                    .requests
+                    .iter()
+                    .filter_map(|request| {
+                        state
+                            .request_asked_at
+                            .get(&request.id)
+                            .copied()
+                            .map(|at| (request.id.clone(), at))
+                    })
+                    .collect()
             }
         }
     }
@@ -1740,19 +1983,6 @@ impl Handle {
                 .answers
                 .get(action)
                 .copied(),
-        }
-    }
-    /// Whether the provider read `action` as declining pending request
-    /// `request_id` when it asked it, or `None` for a retained helper that
-    /// predates recording declining actions.
-    pub fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
-        match &self.0 {
-            Owner::Local(local) => local.answer_declines(request_id, action),
-            Owner::Remote(remote) => remote
-                .state()
-                .request_declines
-                .get(request_id)
-                .map(|declines| declines.iter().any(|id| id == action)),
         }
     }
     pub fn requests(&self) -> Vec<chat::Request> {
@@ -2010,6 +2240,14 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.preserve_for_restart(),
             Owner::Remote(remote) => remote.preserve(),
+        }
+    }
+    /// Ends waits to admit new inputs on a retained helper attachment, as when
+    /// this daemon hands over to a successor, so callers already waiting hear
+    /// that nothing was sent before the connection closes.
+    pub fn stop_waiting_for_input(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.stop_waiting_for_input();
         }
     }
     /// Decides, before any close, whether it leaves running the work the

@@ -1540,6 +1540,31 @@ fn close_terminal_attention_does_not_block_on_host_mutex() {
     assert!(host.presentation().is_notification_closed(id));
 }
 
+#[cfg(target_os = "macos")]
+const UPGRADE_FIXTURE_CAT_MARKER: &str = "CAGENTS_TEST_UPGRADE_FIXTURE_CAT";
+
+#[cfg(target_os = "macos")]
+extern "C" fn hold_upgrade_fixture_cat() {
+    if std::env::var_os(UPGRADE_FIXTURE_CAT_MARKER).is_none() {
+        return;
+    }
+    use std::io::Read;
+    let mut buffer = [0_u8; 64];
+    loop {
+        match std::io::stdin().read(&mut buffer) {
+            Ok(0) => std::process::exit(0),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => std::process::exit(0),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static UPGRADE_FIXTURE_CAT: extern "C" fn() = hold_upgrade_fixture_cat;
+
 #[test]
 pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_restore() {
     if !upgrade_fixture_in_fresh_process() {
@@ -1553,30 +1578,20 @@ pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_resto
     let cwd = directory.path().canonicalize().unwrap();
     let executable = cwd.join("claude");
     #[cfg(target_os = "linux")]
-    let reader = "/bin/cat";
+    let body = "#!/bin/bash\nexec -a \"$0\" /bin/cat\n";
     #[cfg(target_os = "macos")]
-    let reader = {
+    let body = {
+        std::hint::black_box(hold_upgrade_fixture_cat as extern "C" fn());
         // The system cat's protected environment cannot establish the
-        // provider account. Keep the binary behavior with a local signature.
+        // provider account, and ad-hoc re-signing an arm64e copy is killed
+        // by AMFI on Apple Silicon. Copy the arm64 test binary instead.
         let reader = cwd.join("fixture-cat");
-        fs::copy("/bin/cat", &reader).unwrap();
-        let output = std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&reader)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        "./fixture-cat"
+        fs::copy(std::env::current_exe().unwrap(), &reader).unwrap();
+        format!(
+            "#!/bin/bash\nexport {UPGRADE_FIXTURE_CAT_MARKER}=1\nexec -a \"$0\" ./fixture-cat\n"
+        )
     };
-    fs::write(
-        &executable,
-        format!("#!/bin/bash\nexec -a \"$0\" {reader}\n"),
-    )
-    .unwrap();
+    fs::write(&executable, body).unwrap();
     fs::set_permissions(
         &executable,
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -5266,7 +5281,7 @@ fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
     held.set_held(chat, 12, true);
     held.set_held(chat, 12, false);
     assert_eq!(held.lined_up(chat), LinedUp::Held);
-    held.release_client(11);
+    held.set_held(chat, 11, false);
     assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
     assert!(
         !held.expects(chat),
@@ -5281,6 +5296,73 @@ fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
     held.expect(next, Duration::ZERO);
     assert!(!held.expects(next));
     assert_eq!(held.lined_up(next), LinedUp::No);
+}
+
+#[test]
+fn a_window_that_goes_away_keeps_its_follow_ups_lined_up_until_it_is_back() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let [chat, next] = [(); 2].map(|()| TerminalId::new());
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    assert!(held.release_client(12, 12));
+    assert_eq!(held.lined_up(chat), LinedUp::Held, "another holds some");
+    // That one was there all along, so what it lets go or sends is its own.
+    held.set_held(chat, 11, false);
+    held.sent(chat, 11);
+    assert!(!held.is_held(chat), "messages needn't wait for it");
+    assert_eq!(held.lined_up(chat), LinedUp::Away);
+
+    // Also where the conversation goes on in another process.
+    held.carry_over(chat, next);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    assert_eq!(held.lined_up(next), LinedUp::Away);
+    held.carry_over(chat, next);
+    held.carry_over(next, next);
+    assert_eq!(held.lined_up(next), LinedUp::Away);
+
+    // Back, it can hold something new.
+    held.set_held(next, 13, true);
+    assert_eq!(held.lined_up(next), LinedUp::Held);
+    assert!(!held.expects(next));
+    held.set_held(next, 13, false);
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+
+    // One that holds nothing leaves nothing behind.
+    assert!(!held.release_client(13, 13));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+}
+
+#[test]
+fn each_window_that_went_away_comes_back_for_itself() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let chat = TerminalId::new();
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.release_client(11, 12);
+    held.release_client(12, 12);
+    // One is back with nothing held, and sends what it had as a draft.
+    held.sent(chat, 13);
+    held.sent(chat, 13);
+    assert_eq!(held.lined_up(chat), LinedUp::Away, "the other isn't back");
+    held.sent(chat, 14);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+}
+
+#[test]
+fn a_chat_closed_for_good_has_nothing_lined_up() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let chat = TerminalId::new();
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.release_client(11, 12);
+    held.closed(chat);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    // Its window goes away only after that.
+    assert!(!held.release_client(12, 12));
+    assert_eq!(held.lined_up(chat), LinedUp::No);
 }
 
 #[test]

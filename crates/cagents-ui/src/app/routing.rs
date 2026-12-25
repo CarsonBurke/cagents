@@ -295,6 +295,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_report()
                 && !matches!(action, SidebarAction::ResizeFinished)
         }
+        Message::BrowserAgent(browser_agents::Action::FocusOwner(_)) => true,
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
@@ -542,6 +543,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPullRequest { .. }
                     | SidebarAction::BrowsePullRequests { .. }
                     | SidebarAction::NewWorktree { .. }
+                    | SidebarAction::CommitCommand {
+                        command: sidebar::CommitCommand::NewWorktree,
+                        ..
+                    }
                     | SidebarAction::NewChannel { .. }
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
@@ -554,6 +559,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
+            | Message::BrowserAgent(browser_agents::Action::FocusOwner(_))
             | Message::DecisionInbox(_)
     )
 }
@@ -569,6 +575,26 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
+    )
+}
+
+/// Whether a message is the person going to another pane. A save holds that
+/// off too briefly to notice, but a change to many files may not.
+///
+/// The editor writing them reports presses in itself too, as `focused`.
+pub(super) fn moves_focus(message: &Message, focused: Option<CardId>) -> bool {
+    matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::ShowBeside { .. }
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+    ) || matches!(
+        message,
+        Message::Viewport {
+            event: WorkspaceViewportEvent::PointerFocused { card, .. },
+            ..
+        } if Some(*card) != focused
     )
 }
 

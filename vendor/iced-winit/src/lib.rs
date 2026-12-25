@@ -1782,8 +1782,12 @@ async fn run_instance<P>(
                             }
                         }
                         // X11 drops what is drawn before a window is mapped,
-                        // so its picture comes with the next frame.
-                        if !(appears && platform_specific::is_x11()) {
+                        // so its picture comes with the next frame unless the
+                        // window is already obscured and skips further frames.
+                        if window.visibility.notifies_presented(
+                            appears,
+                            platform_specific::is_x11(),
+                        ) {
                             runtime::frame::presented(id);
                         }
                         if let Some(clock) = &frame_clock {
@@ -1914,7 +1918,7 @@ async fn run_instance<P>(
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
                             // Such as one that X11 maps behind a screen locker.
-                            if !window.visibility.is_withheld() {
+                            if window.visibility.notifies_when_obscured() {
                                 runtime::frame::presented(id);
                             }
                         }
@@ -2593,6 +2597,11 @@ async fn run_instance<P>(
                         window.request_draw();
                     } else if window.visibility.skips_frames() {
                         window.pause_for_visibility();
+                        // Such as one that X11 maps minimized or on another
+                        // workspace.
+                        if window.visibility.notifies_when_obscured() {
+                            runtime::frame::presented(id);
+                        }
                     }
                     if let Some(obscured) =
                         window.visibility.take_reported_obscured()

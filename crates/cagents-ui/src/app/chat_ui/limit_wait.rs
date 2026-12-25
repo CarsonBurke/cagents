@@ -154,7 +154,7 @@ pub(super) struct Ways {
 
 /// When a usage limit resets, as far as that can be said now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Resets {
+pub(super) enum Resets {
     /// Still to come, in words for a sentence.
     At(String),
     Passed,
@@ -175,6 +175,9 @@ struct Said {
     /// What follows.
     next: String,
     presses: Vec<(&'static str, LimitWaitChange)>,
+    /// Whether the chat's own account is still out of usage (so continuing on
+    /// another account is the main recovery action).
+    still_out: bool,
 }
 
 /// What to say of `view`. `limit` is the summary of the limit reported, and
@@ -230,15 +233,18 @@ fn said(
         }
         LimitWaitState::Ended if back => (
             "Usage is due back.".into(),
-            "This chat stays stopped until you start it.".into(),
+            "This chat stays stopped until you or another agent writes to it, or you start it."
+                .into(),
             vec![start],
         ),
         LimitWaitState::Ended => {
             let resets = when.map_or_else(String::new, |when| format!("Usage resets {when}. "));
             (
                 out,
-                format!("{resets}This chat won’t continue by itself."),
-                vec![("Continue by itself again", LimitWaitChange::Again)],
+                format!(
+                    "{resets}This chat won’t continue by itself, but a message from another agent can start it."
+                ),
+                vec![("Resume when back", LimitWaitChange::Again)],
             )
         }
         LimitWaitState::Overdue => (
@@ -246,7 +252,7 @@ fn said(
                 || "Usage has been back for more than a day.".into(),
                 |when| format!("Usage came back {when}."),
             ),
-            "This chat waits for you to start it.".into(),
+            "This chat waits for you to start it, or for a message.".into(),
             vec![start],
         ),
         LimitWaitState::Unsure => (
@@ -255,10 +261,12 @@ fn said(
             vec![start],
         ),
     };
+    let still_out = !back && matches!(view.state, LimitWaitState::Waiting | LimitWaitState::Ended);
     Said {
         what,
         next,
         presses,
+        still_out,
     }
 }
 
@@ -373,7 +381,7 @@ impl Runtime {
     /// When a limit resets that a `summary` reports, written at `reported`.
     /// What the daemon read of the account comes before the provider's words,
     /// for the limit that `holds` now.
-    fn limit_resets(
+    pub(super) fn limit_resets(
         &self,
         summary: &str,
         reported: Option<u64>,
@@ -419,7 +427,8 @@ impl Runtime {
             incident.current(),
             calendar,
         );
-        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit);
+        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit)
+            || chat::failure::counts_models_apart(self.session.launch.provider);
         let ways = self.limit_ways.borrow();
         let guidance = match &resets {
             _ if ways.next_message_moves => {
@@ -555,7 +564,7 @@ impl Runtime {
         let offer = ways.offer.as_ref();
         // An account with room answers it now, so it comes first.
         let mut buttons: Vec<Element<'static, Message>> = offer
-            .map(|offer| offer.button(self.target))
+            .map(|offer| offer.button(self.target, said.still_out, enabled))
             .into_iter()
             .collect();
         // The line's own way to stop it does the same.
@@ -620,7 +629,7 @@ impl Runtime {
                 .row_spacing(step::GAP_XS as u16)
                 .into(),
         ];
-        rows.extend(offer.and_then(|offer| offer.list(self.target)));
+        rows.extend(offer.and_then(|offer| offer.list(self.target, enabled)));
         if let Some(incident) = incident {
             rows.extend(resets.and_then(|resets| self.limit_resets_view(incident, resets)));
             rows.extend(self.opened_diagnostics(incident, design::sunken));

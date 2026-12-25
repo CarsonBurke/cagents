@@ -23,6 +23,7 @@ use crate::{
         ProcessOutput, SystemProcessExecutor,
     },
 };
+use cagents_os::credentials::without_credentials;
 
 mod authored;
 mod base_checks;
@@ -832,6 +833,8 @@ pub enum GhAuthState {
     Authenticated,
     Unauthenticated,
     Invalid,
+    /// gh has a token, and why it couldn't learn from GitHub whether it holds.
+    Unchecked(String),
     Unknown(String),
 }
 
@@ -952,6 +955,83 @@ pub enum PullRequestCreationOutcome {
     },
 }
 
+impl PullRequestCreationOutcome {
+    /// The outcome with each [`ProcessFailure::without_credentials`], which
+    /// [`CreationRefusal::of`] reads as it does the original.
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning,
+            } => Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning: normalization_warning
+                    .map(|warning| Box::new(warning.without_credentials())),
+            },
+            Self::NotCreated { failure, existing } => Self::NotCreated {
+                failure: naming_open_pull_request(failure),
+                existing,
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: naming_open_pull_request(failure),
+            },
+        }
+    }
+}
+
+/// `failure` without credentials. A window links to the pull request that is
+/// already open, and a repository's name can look like a key, so an address
+/// that would change for it is given as cagents writes that pull request's.
+fn naming_open_pull_request(failure: ProcessFailure) -> ProcessFailure {
+    let printed = {
+        let said = String::from_utf8_lossy(&failure.stderr);
+        open_pull_request(&said).map(|address| said[address].to_owned())
+    };
+    let mut failure = failure.without_credentials();
+    if let Some(printed) = printed {
+        let mut said = String::from_utf8_lossy(&failure.stderr).into_owned();
+        if let Some(shown) = open_pull_request(&said)
+            && said[shown.clone()] != printed
+            && let Some(page) = pull_request_page(&printed)
+        {
+            said.replace_range(shown, &page);
+            failure.stderr = said.into_bytes();
+        }
+    }
+    failure
+}
+
+/// The page of the pull request `address` names, whatever else is written in
+/// it, where the names are ones GitHub gives.
+fn pull_request_page(address: &str) -> Option<String> {
+    let key = PullRequestKey::from_url(address).ok()?;
+    let given = |name: &str| {
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    (given(&key.repository.owner) && given(&key.repository.name))
+        .then(|| key.repository.pull_request_url(key.number))
+}
+
+/// Where gh gives the address of the branch's open pull request, which it
+/// found before asking GitHub for another.
+fn open_pull_request(said: &str) -> Option<std::ops::Range<usize>> {
+    const FOUND: &str = " already exists:";
+    if !said.contains("a pull request for branch ") {
+        return None;
+    }
+    let after = said.find(FOUND)? + FOUND.len();
+    let rest = &said[after..];
+    let start = after + (rest.len() - rest.trim_start().len());
+    let address = &said[start..];
+    let length = address.find(char::is_whitespace).unwrap_or(address.len());
+    Some(start..start + length)
+}
+
 /// Why no pull request was created, where what gh said proves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreationRefusal {
@@ -970,15 +1050,9 @@ impl CreationRefusal {
             return None;
         }
         let said = String::from_utf8_lossy(&failure.stderr);
-        // gh found it before asking GitHub for another.
-        if said.contains("a pull request for branch ")
-            && let Some((_, rest)) = said.split_once(" already exists:")
-        {
+        if let Some(address) = open_pull_request(&said) {
             return Some(Self::AlreadyOpen {
-                url: rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|url| Url::parse(url).ok()),
+                url: Url::parse(&said[address]).ok(),
             });
         }
         // gh says "update failed" once there is a pull request.
@@ -1243,6 +1317,19 @@ pub enum ReviewMutationOutcome<T> {
 }
 
 impl<T> ReviewMutationOutcome<T> {
+    /// The outcome with its [`ProcessFailure::without_credentials`].
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Applied(value) => Self::Applied(value),
+            Self::NotApplied { failure } => Self::NotApplied {
+                failure: failure.without_credentials(),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: failure.without_credentials(),
+            },
+        }
+    }
+
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> ReviewMutationOutcome<U> {
         match self {
             Self::Applied(value) => ReviewMutationOutcome::Applied(map(value)),
@@ -1645,6 +1732,32 @@ pub fn is_connection_failure(reason: &str) -> bool {
     SAID.iter().any(|said| reason.contains(said))
 }
 
+/// Whether `reason` is that GitHub doesn't accept the token it was sent.
+fn is_token_rejection(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["http 401", "error: 401", "bad credentials"]
+        .iter()
+        .any(|said| reason.contains(said))
+}
+
+/// Whether `reason` is that this account can't see or use the repository.
+fn is_access_refusal(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    is_token_rejection(reason)
+        || [
+            "could not resolve to a repository",
+            "http 403",
+            "error: 403",
+            // GitHub's REST answer for a repository this account can't see.
+            // Only reads of a whole repository are asked about here.
+            "http 404",
+            "saml enforcement",
+            "required scopes",
+        ]
+        .iter()
+        .any(|said| lower.contains(said))
+}
+
 impl GitHubError {
     /// What a surface reports about this failure: for a `gh` that exited
     /// non-zero, the line it wrote about why, rather than its exit status.
@@ -1771,8 +1884,11 @@ impl GitHubAvailability {
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
-            Self::Failed { detail } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 format!("GitHub CLI couldn't read this repository: {detail}. Check your access with gh auth status.")
+            }
+            Self::Failed { detail } => {
+                format!("GitHub couldn't be read: {detail}. cagents will try again.")
             }
             Self::Ready { .. } => self.label().into(),
         }
@@ -1801,9 +1917,10 @@ impl GitHubAvailability {
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }
-            Self::Failed { .. } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 "GitHub CLI couldn't read this repository. Check your access with gh auth status."
             }
+            Self::Failed { .. } => "GitHub couldn't be read. cagents will try again.",
         }
     }
 
@@ -1876,6 +1993,84 @@ fn remote_url(remote: &str) -> Option<Url> {
     }
 }
 
+/// Where a remote's `address` says who signs in, with the `@` after it.
+fn sign_in(address: &str) -> Option<std::ops::Range<usize>> {
+    let Some((scheme, after)) = address.split_once("://") else {
+        // `user@host:path`, or a path on this computer.
+        let (host, _) = address.split_once(':')?;
+        let at = host.rfind('@').filter(|_| !host.contains('/'))?;
+        return Some(0..at + 1);
+    };
+    let scheme = transport(scheme);
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = after.trim_start_matches('/');
+    let start = address.len() - rest.len();
+    let host_ends = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = rest[..host_ends].rfind('@').or_else(|| {
+        // A password with one of those in it leaves an address nothing can
+        // read.
+        (!is_ssh(scheme) && Url::parse(address).is_err())
+            .then(|| rest.rfind('@'))
+            .flatten()
+    })?;
+    Some(start..start + at + 1)
+}
+
+/// What carries an address of `scheme`: `https` for `helper::https`.
+fn transport(scheme: &str) -> &str {
+    scheme.rsplit(':').next().unwrap_or(scheme)
+}
+
+fn is_ssh(scheme: &str) -> bool {
+    ["ssh", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|ssh| scheme.eq_ignore_ascii_case(ssh))
+}
+
+/// A remote's `address` without what signs in there; any other is returned as
+/// it is. SSH's login stays without its password: like the host, it says
+/// which of its settings apply, and signs nobody in.
+pub fn address_without_credentials(mut address: String) -> String {
+    let Some(mut part) = sign_in(&address) else {
+        return address;
+    };
+    let over_ssh = address
+        .split_once("://")
+        .is_none_or(|(scheme, _)| is_ssh(transport(scheme)));
+    if over_ssh {
+        let Some(login) = address[part.clone()].find(':') else {
+            return address;
+        };
+        part = part.start + login..part.end - 1;
+    }
+    address.replace_range(part, "");
+    address
+}
+
+/// A remote's `address` as a person is shown it, without what signs in there.
+pub fn shown_address(address: &str) -> String {
+    let mut address = address.to_owned();
+    if let Some(part) = sign_in(&address) {
+        address.replace_range(part, "");
+    }
+    if let Some(key) = remote_repository_key(&address) {
+        return key.gh_selector();
+    }
+    if !address.contains("://") {
+        return address;
+    }
+    let Ok(url) = Url::parse(&address) else {
+        return "an address that can't be read".into();
+    };
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path())
+}
+
 fn repository_key_from_url(parsed: &Url) -> Option<GitHubRepoKey> {
     if !matches!(parsed.scheme(), "https" | "ssh") {
         return None;
@@ -1923,6 +2118,20 @@ pub(crate) fn review_aliases<'a>(
             && candidate.owner.eq_ignore_ascii_case(&key.owner)
             && candidate.name.eq_ignore_ascii_case(&key.name))
         .then_some((remote, url))
+    })
+}
+
+/// Whether `address` can be `key`'s repository under a host that SSH's own
+/// configuration names, as `git@work:owner/repo` is.
+pub fn is_ssh_alias(address: &str, key: &GitHubRepoKey) -> bool {
+    let Some(url) = remote_url(address).filter(|url| url.scheme() == "ssh") else {
+        return false;
+    };
+    repository_key_from_url(&url).is_some_and(|candidate| {
+        !candidate.host.eq_ignore_ascii_case(&key.host)
+            && !OTHER_FORGES.contains(&candidate.host.as_str())
+            && candidate.owner.eq_ignore_ascii_case(&key.owner)
+            && candidate.name.eq_ignore_ascii_case(&key.name)
     })
 }
 
@@ -3015,7 +3224,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         program: self.gh.clone(),
                         exit_code: Some(0),
                         signal: None,
-                        stdout: excerpt(value.to_string().as_bytes()),
+                        // Before it is cut, which could hide what marks one.
+                        stdout: excerpt(without_credentials(&value.to_string()).as_bytes()),
                         stderr: Vec::new(),
                         message: format!("applied, but the payload was unreadable: {error}"),
                         started: true,
@@ -3629,7 +3839,14 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,
-        "error" | "failed" => GhAuthState::Invalid,
+        // gh says "error" of a token GitHub rejected and of a GitHub it
+        // couldn't reach or that returned a server error alike.
+        "error" | "failed" => match &account.error {
+            Some(error) if !error.trim().is_empty() && !is_token_rejection(error) => {
+                GhAuthState::Unchecked(error.clone())
+            }
+            _ => GhAuthState::Invalid,
+        },
         value => GhAuthState::Unknown(value.into()),
     };
     Ok(GhAuthStatus {

@@ -19,7 +19,7 @@ impl State {
             breadcrumb(self.run_trail(run), "Run", Some(1), busy),
             crate::design::title(format!(
                 "{} · {}",
-                run.definition.name,
+                crate::hidden_text::shown_line(&run.definition.name),
                 firing_state_label(firing, calendar)
             ))
             .into(),
@@ -52,6 +52,12 @@ impl State {
     fn run_facts(&self, run: &RunDetail, calendar: &Calendar) -> String {
         let firing = &run.firing;
         let mut facts = vec![run_origin(firing, calendar)];
+        facts.extend(
+            firing
+                .command
+                .as_ref()
+                .map(|command| format!("Command: {command}")),
+        );
         if let Some(started) = firing.started_ms {
             facts.push(format!("Started {}", moment(calendar, started)));
             if let Some(finished) = firing.finished_ms {

@@ -906,6 +906,7 @@ impl Runtime {
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
+            self.model_catalogs.borrow().version().hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -1689,6 +1690,7 @@ impl Runtime {
         let mut rows = Vec::new();
         let held = self.queue_held();
         let send_now = self.send_now_standing();
+        let overdue = self.send_now_overdue();
         let compacting = self.waiting_for_compaction();
         let after_stop = self.queue_after_stop();
         for queued in &self.snapshot.queued_messages {
@@ -1755,14 +1757,17 @@ impl Runtime {
             }
             rows.push(QueueRow {
                 key: queue_row_key("provider", queued.id.as_bytes()),
-                timing: QueueTiming::of_provider_message(
+                timing: match QueueTiming::of_provider_message(
                     queued.delivery,
                     recalling,
                     held,
                     send_now,
                     compacting,
                     after_stop,
-                ),
+                ) {
+                    QueueTiming::Leaving if overdue => QueueTiming::Overdue,
+                    timing => timing,
+                },
                 text: preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
@@ -1844,7 +1849,9 @@ impl Runtime {
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
                 } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
-                    if kind == chat::failure::FailureKind::NoAllowance {
+                    if !self.access_wait_recovers_automatically(kind) {
+                        QueueTiming::Held
+                    } else if kind == chat::failure::FailureKind::NoAllowance {
                         QueueTiming::WithUsage
                     } else {
                         QueueTiming::WithSignIn
@@ -1964,9 +1971,10 @@ impl Runtime {
             )])));
         }
         // "Sending…" is the one thing about the queue a reader can't see
-        // from its rows.
+        // from its rows. Beside messages that haven't gone it would read as
+        // said of them, so their own rows say it then.
         let status = match (status, self.queue_sending()) {
-            (Some(status), true) if !status.ends_with("sending now…") => {
+            (Some(status), true) if !overdue && !status.ends_with("sending now…") => {
                 Some(format!("{status} · Sending…"))
             }
             (None, true) => Some("Sending…".to_owned()),
@@ -2175,7 +2183,7 @@ impl Runtime {
         {
             controls.push(
                 widget::tooltip(
-                    design::body(stamp.clone())
+                    design::caption(stamp.clone())
                         .class(cosmic::theme::Text::Custom(design::timeline_text)),
                     design::caption(full.clone()),
                     widget::tooltip::Position::Top,
@@ -3140,7 +3148,13 @@ impl Runtime {
             let detail = if notice.is_some() {
                 literal_content::notice_body(self, item, cached, settings, None)
             } else {
-                prose::view(cached, settings, self.target, self.find.as_deref())
+                prose::view_on(
+                    cached,
+                    settings,
+                    self.target,
+                    self.find.as_deref(),
+                    design::raised,
+                )
             };
             rows.push(
                 widget::container(detail)
@@ -3380,7 +3394,13 @@ impl Runtime {
                 rows.push(step::hairline_divider());
                 rows.push(
                     widget::container(message_actions(
-                        prose::view(cached, settings, target, self.find.as_deref()),
+                        prose::view_on(
+                            cached,
+                            settings,
+                            target,
+                            self.find.as_deref(),
+                            design::raised,
+                        ),
                         self.message_copy(item),
                         Alignment::Start,
                         self.row_copy_note_shown(item),

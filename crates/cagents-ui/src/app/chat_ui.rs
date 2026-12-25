@@ -48,9 +48,8 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
 }
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for your projects to load";
-/// Why a Codex CLI running on its own in a terminal can't switch to chat, and
-/// what the person can do instead. The daemon gives the same reason when
-/// such a switch reaches it.
+/// Why a Codex CLI running on its own in a terminal can't switch to chat where
+/// the daemon is too old to end it, and what the person can do instead.
 pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the chat from Resume chat.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
@@ -156,11 +155,12 @@ mod agents;
 pub(in crate::app) mod blocked_recovery_tests;
 pub(in crate::app) mod carried_look;
 mod changes;
-pub(in crate::app) use changes::Follow as FollowChanges;
+pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit, OpenedEdit};
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
+mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
@@ -184,6 +184,8 @@ pub(super) use kept_draft::tests as kept_draft_tests;
 #[cfg(test)]
 pub(super) use new_chat_scope_tests::add_project;
 use pull_request_labels::LabelSources;
+#[cfg(test)]
+pub(super) use start_line::{answer_for_test, take_every_slot_for_test};
 #[cfg(test)]
 pub(super) use test_helpers::*;
 #[cfg(test)]
@@ -257,7 +259,9 @@ mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
+mod sending_now;
 mod side_question;
+mod start_line;
 mod status;
 mod step;
 mod stopped;
@@ -269,10 +273,12 @@ mod tool_text;
 mod turn;
 mod unanswered;
 pub(super) use request_keys::SECOND_PRESS;
+pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
@@ -874,6 +880,8 @@ struct Attempt {
     shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
+    /// Its place behind the chats on screen, until it is shown.
+    behind: Option<start_line::Behind>,
 }
 
 impl Attempt {
@@ -1252,6 +1260,9 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Older drafts that gave way to a later save, waiting to be offered in
+    /// the composer's prompt history when each card's runtime opens.
+    aside_drafts: HashMap<CardId, Vec<cagents_ui_composer::history::Prompt>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
     /// been dropped, until the next one opens. What they were made from is on
     /// this computer, so only this window can still send them.
@@ -1307,6 +1318,9 @@ pub(super) struct State {
     /// A card in this set has no chat runtime to hold the offer, because its
     /// start never produced one, so the failed card itself has to carry it.
     fresh_offers: HashSet<CardId>,
+    /// The terminals whose Codex the daemon is ending, for its conversation to
+    /// go on in chat, until it answers.
+    ending_codex: HashMap<CardId, TerminalId>,
     /// Capacity failures before a chat runtime exists (saved-pane hydration).
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
@@ -1416,6 +1430,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            aside_drafts: HashMap::new(),
             unsent_attachments: HashMap::new(),
             kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
@@ -1436,6 +1451,7 @@ impl Default for State {
             unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
+            ending_codex: HashMap::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
             held_ready: Vec::new(),
@@ -1518,6 +1534,7 @@ impl State {
             default_chats,
             peer_started,
             draft_models,
+            aside_drafts,
             held_for_start,
             held_for_update,
             held_until_saved,
@@ -1530,6 +1547,7 @@ impl State {
             confirmed_losses,
             parked,
             fresh_offers,
+            ending_codex,
             blocked_starts,
             agent_project_reopens,
             blocked_details,
@@ -1613,6 +1631,7 @@ impl State {
         default_chats.remove(&card);
         peer_started.remove(&card);
         draft_models.remove(&card);
+        aside_drafts.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
         held_until_saved.remove(&card);
@@ -1625,6 +1644,7 @@ impl State {
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
+        ending_codex.remove(&card);
         blocked_starts.remove(&card);
         agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
@@ -1696,10 +1716,6 @@ impl State {
         )
     }
 
-    pub(super) fn transition_pending(&self) -> bool {
-        !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
-    }
-
     /// Whether closing the window now could lose track of a conversation. One
     /// that only reconnects to what its card already names is safe to leave:
     /// the next window reconnects to it the same way.
@@ -1715,6 +1731,9 @@ impl State {
             .chain(&self.rebinding)
             .map(|target| target.card)
             .chain(self.phases.iter().filter_map(|(card, phase)| {
+                if phase.waits_in_line() {
+                    return None;
+                }
                 let holds = match phase {
                     Phase::Starting(attempt) => {
                         !matches!(
@@ -1736,7 +1755,6 @@ impl State {
                 holds.then_some(*card)
             }))
     }
-
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
@@ -3549,9 +3567,11 @@ impl ComposerRow {
         match self {
             Self::Attach => "attach files images add upload attachment",
             Self::Plan => "plan mode leave permissions explore",
-            Self::Steering => "steering steer after turn tools interrupt",
-            Self::Fork => "fork conversation branch",
-            Self::Compact => "compact conversation summarize context",
+            Self::Steering => {
+                "steering steer read reads at after when its next step wait waits until the turn ends done now send while it works messages queue tools interrupt"
+            }
+            Self::Fork => "fork chat conversation branch",
+            Self::Compact => "compact chat conversation summarize context",
         }
     }
 }
@@ -4539,6 +4559,8 @@ pub(super) struct Runtime {
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
+    /// Whether the reader folded the pinned Plan card to its single-line summary.
+    pub(super) plan_collapsed: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -4562,6 +4584,8 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Cached model catalogs across providers, as last supplied to the pane.
+    pub(in crate::app) model_catalogs: std::cell::RefCell<Arc<view::ModelCatalogs>>,
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
@@ -4603,6 +4627,11 @@ pub(super) struct Runtime {
     /// or this chat's next connection, with the start it waits for. `None` is
     /// whichever start brings back a chat that reconnects quietly.
     idle_resume: Option<(Option<Target>, IdleResumeAction)>,
+    /// Whether Stop was pressed while this chat reconnects quietly and waits
+    /// for its connection to come back. Kept apart from `idle_resume` so the
+    /// composer stays editable, a draft submitted meanwhile does not collide
+    /// with it, and ending the quiet window clears it without a refusal note.
+    stop_on_return: bool,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -4685,6 +4714,9 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// How a Send now whose messages read as being sent stands, and since
+    /// when it has.
+    sending_now: Option<(chat::SendNow, Instant)>,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
@@ -4694,6 +4726,9 @@ pub(super) struct Runtime {
     stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
+    /// The commands left running that the reader pressed Stop for, and what
+    /// became of each.
+    task_stops: view::TaskStops,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,

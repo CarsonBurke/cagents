@@ -814,11 +814,49 @@ fn a_session_says_what_it_asks() {
         session_row(&member, None, Detail::Sparse, 0)["needs"],
         "Run cargo test?"
     );
-    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
-    member.exited = true;
     assert!(
         session_row(&member, None, Detail::Sparse, 0)
+            .get("asked_at_ms")
+            .is_none()
+    );
+    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
+    assert!(format_member_line_at(&member, 0).contains("needs: Run cargo test?"));
+
+    // When asked_at_ms is present, human views show the wait duration and JSON
+    // carries asked_at_ms.
+    let now = 20 * 60_000;
+    let asked_at = 8 * 60_000;
+    member.request.as_mut().unwrap().asked_at_ms = Some(asked_at);
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, now)["asked_at_ms"],
+        asked_at
+    );
+    assert!(
+        context(&Row::from(&member), 8, false, None, now)
+            .contains("needs (waiting 12 min): Run cargo test?")
+    );
+    assert!(
+        format_member_line_at(&member, now).contains("needs (waiting 12 min): Run cargo test?")
+    );
+    let tree = topology_human_at(
+        &cagents::agent_execution::topology::build_topology(&Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![member.clone()],
+        }),
+        now,
+    );
+    assert!(tree.contains("waiting 12 min): Run cargo test?"), "{tree}");
+
+    member.exited = true;
+    assert!(
+        session_row(&member, None, Detail::Sparse, now)
             .get("needs")
+            .is_none()
+    );
+    assert!(
+        session_row(&member, None, Detail::Sparse, now)
+            .get("asked_at_ms")
             .is_none()
     );
 }
@@ -863,6 +901,9 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
+        // It asked to save a command, which its provider knows nothing of.
+        (ActivityState::Idle, Some(Standing::Approval), "waiting"),
+        (ActivityState::Working, Some(Standing::Approval), "waiting"),
         // The two were read apart and can't both hold.
         (
             ActivityState::Working,
@@ -1498,6 +1539,93 @@ fn only_accounts_that_need_attention_are_tabled() {
         (true, false)
     );
     assert_eq!(listed(with(UsageStatus::Ok, true), true), (true, false));
+
+    // Neither a special allowance running out nor a shorter 5-hour limit next
+    // to its end puts an account with a healthy main week in the table; only
+    // the main week running low (or needing sign-in) does.
+    let mut agy_special_only = SessionAccount {
+        id: "agy/system".parse().unwrap(),
+        label: Some("Antigravity".into()),
+        status: Some(UsageStatus::Warning),
+        remaining: vec![
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Gemini Models:gemini-weekly".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Gemini Models · Weekly".into(),
+                    used: 0.69,
+                    resets_at: Some(6 * 86_400),
+                    span_secs: Some(7 * 86_400),
+                    binding: false,
+                },
+                remaining_fraction: 0.31,
+                reset_elapsed: false,
+            },
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Gemini Models:gemini-5h".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Gemini Models · 5-hour".into(),
+                    used: 0.25,
+                    resets_at: Some(3 * 3600),
+                    span_secs: Some(5 * 3600),
+                    binding: false,
+                },
+                remaining_fraction: 0.75,
+                reset_elapsed: false,
+            },
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Claude and GPT models:3p-weekly".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Claude and GPT models · Weekly".into(),
+                    used: 1.0,
+                    resets_at: Some(6 * 86_400),
+                    span_secs: Some(7 * 86_400),
+                    binding: false,
+                },
+                remaining_fraction: 0.0,
+                reset_elapsed: false,
+            },
+        ],
+        stale: false,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    };
+    assert_eq!(listed(agy_special_only.clone(), false), (false, true));
+
+    // A critical shorter 5-hour limit still does not move a healthy-week
+    // account into the pressing accounts table.
+    agy_special_only.remaining[1].window.used = 0.94;
+    agy_special_only.remaining[1].remaining_fraction = 0.06;
+    assert_eq!(listed(agy_special_only.clone(), false), (false, true));
+
+    // Once the main week itself runs low, the account is tabled.
+    let mut low_week = agy_special_only.clone();
+    low_week.remaining[0].window.used = 0.85;
+    low_week.remaining[0].remaining_fraction = 0.15;
+    assert_eq!(listed(low_week, false), (true, false));
+
+    // Account phrases lead with the Gemini week for Gemini chats and switch
+    // to the third-party pool's week for a chat on a Claude model.
+    assert_eq!(
+        account_phrase_for_model(
+            &agy_special_only,
+            Some(cagents::agent::Provider::Antigravity),
+            Some("gemini-3.8-flash"),
+            0,
+        ),
+        "agy Antigravity: 31% of Weekly left, resets in 6 days; 5-hour: 6% left, resets in 3 hr"
+    );
+    assert_eq!(
+        account_phrase_for_model(
+            &agy_special_only,
+            Some(cagents::agent::Provider::Antigravity),
+            Some("claude-sonnet-4-5"),
+            0,
+        ),
+        "agy Antigravity: 0% of Claude and GPT models · Weekly left, resets in 6 days"
+    );
 }
 
 #[test]
@@ -2217,6 +2345,7 @@ fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
         id: "req-1".into(),
         token: "tok-1".into(),
         quick: Vec::new(),
+        asked_at_ms: None,
     });
     let sessions = Sessions {
         caller: None,
@@ -2317,6 +2446,7 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         id: "req-1".into(),
         token: "tok-1".into(),
         quick: Vec::new(),
+        asked_at_ms: None,
     });
     claude_member.account = Some(SessionAccount {
         id: "claude/system".parse().unwrap(),

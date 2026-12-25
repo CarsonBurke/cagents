@@ -272,6 +272,24 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
+        if saved_history && self.reads_unrecorded_chat() {
+            let reason = snapshot.read_only_reason.as_deref().unwrap_or_default();
+            let close = ("Close", Press::Close, !transitioning);
+            return Stopped {
+                guidance: if fresh_available {
+                    format!("{reason} {}", blocked_recovery::UNRECORDED_FRESH_TRADEOFF)
+                } else {
+                    reason.to_owned()
+                },
+                primary: Some(if fresh_available {
+                    ("Start a new chat", Press::StartFresh, enabled)
+                } else {
+                    close
+                }),
+                secondary: fresh_available.then_some(close),
+                primary_labels: &[],
+            };
+        }
         if saved_history {
             return Stopped {
                 guidance: match snapshot.read_only_reason.as_deref() {
@@ -397,9 +415,15 @@ impl Runtime {
         // Attaching again would only bring back this same stopped actor, and
         // nothing here can start its provider on the conversation yet.
         Stopped {
-            guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the chat with Resume chat in the new tab (+) menu."
-            ),
+            guidance: if self.return_session().launch.session_id.is_some() {
+                format!(
+                    "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
+                )
+            } else {
+                format!(
+                    "{provider} stopped before this chat was saved, so it can't be started again. To continue, copy anything you need from here and open a new chat."
+                )
+            },
             primary: None,
             secondary: None,
             primary_labels: &[],
@@ -428,6 +452,22 @@ impl Runtime {
     /// it back as `rejoin` says. `enabled`: its button can be pressed now.
     fn disconnected_offer(&self, rejoin: reattach::Rejoin, enabled: bool) -> Stopped {
         let provider = self.session.launch.provider.label();
+        let has_draft = self.composer_has_draft();
+        let and_draft = if has_draft {
+            ", and your draft is kept"
+        } else {
+            ""
+        };
+        let semi_draft = if has_draft {
+            "; your draft is kept"
+        } else {
+            ""
+        };
+        let sentence_draft = if has_draft {
+            " Your draft is kept."
+        } else {
+            ""
+        };
         match rejoin {
             // The window's banner says once what cannot be reached, and
             // pressing anything here could only fail the same way. The
@@ -436,13 +476,12 @@ impl Runtime {
                 return Stopped {
                     guidance: match crate::device::selected() {
                         Some(device) => format!(
-                            "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
+                            "This chat reconnects once {} is back. {provider} may still be working there{and_draft}.",
                             device.name
                         ),
-                        None => {
-                            "This chat reconnects once the background service answers again. Your draft is kept."
-                                .to_owned()
-                        }
+                        None => format!(
+                            "This chat reconnects once cagents answers again.{sentence_draft}"
+                        ),
                     },
                     primary: None,
                     secondary: None,
@@ -455,7 +494,7 @@ impl Runtime {
             reattach::Rejoin::Quiet | reattach::Rejoin::Rejoining => {
                 return Stopped {
                     guidance: format!(
-                        "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
+                        "Reconnecting to this chat. {provider} may still be working{and_draft}."
                     ),
                     primary: None,
                     secondary: None,
@@ -469,7 +508,7 @@ impl Runtime {
                     .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
                 return Stopped {
                     guidance: format!(
-                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
+                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again{semi_draft}."
                     ),
                     primary: Some(("Reconnect", Press::Reconnect, enabled)),
                     secondary: None,
@@ -483,27 +522,25 @@ impl Runtime {
         let lost = self.handle().is_some();
         let guidance = if reattaching && !lost {
             format!(
-                "This chat isn't connected yet. Reconnecting; {provider} may already be working, and your draft is kept."
+                "This chat isn't connected yet. Reconnecting; {provider} may already be working{and_draft}."
             )
         } else if reattaching {
             format!(
-                "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
+                "Lost the connection to this chat. Reconnecting; {provider} may still be working{and_draft}."
             )
         } else {
-            match (lost, self.sends_by_reconnecting()) {
+            match (lost, self.sends_by_reconnecting_for(rejoin)) {
                 (false, true) => {
                     format!("{provider} isn't connected. Send a message to continue.")
                 }
                 (false, false) => {
-                    format!(
-                        "{provider} isn't connected. Reconnect to continue; your draft is kept."
-                    )
+                    format!("{provider} isn't connected. Reconnect to continue{semi_draft}.")
                 }
                 (true, true) => format!(
                     "Lost the connection to this chat. {provider} may still be working. Send a message to continue."
                 ),
                 (true, false) => format!(
-                    "Lost the connection to this chat. {provider} may still be working; your draft is kept."
+                    "Lost the connection to this chat. {provider} may still be working{semi_draft}."
                 ),
             }
         };
@@ -637,9 +674,13 @@ impl Runtime {
     /// that needs an answer of the reader's, or still holds a message whose
     /// connection was lost with it, asks for that first.
     pub(super) fn sends_by_reconnecting(&self) -> bool {
+        self.sends_by_reconnecting_for(self.rejoin)
+    }
+
+    fn sends_by_reconnecting_for(&self, rejoin: reattach::Rejoin) -> bool {
         self.only_misses_its_connection()
             && matches!(
-                self.rejoin,
+                rejoin,
                 reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
             )
             && !self.provider_stopped()
@@ -741,7 +782,8 @@ impl Runtime {
         }
         let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
-            .primary?;
+            .primary
+            .filter(|(_, press, _)| *press != Press::Close)?;
         if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
             return Some(format!(
                 "Restore the folder this chat ran in, press {label} above, then {then}."
@@ -858,15 +900,17 @@ impl Runtime {
                     cosmic::iced::alignment::Vertical::Bottom,
                 );
                 let Some((incident, details)) = failure.and_then(|incident| {
-                    Some((incident, self.opened_diagnostics(incident, design::base)?))
+                    Some((incident, self.opened_diagnostics(incident, design::sunken)?))
                 }) else {
                     return line;
                 };
                 return widget::container(
                     widget::column::with_children(vec![
                         line,
-                        failure::card_text(self.connection_cause()),
-                        details,
+                        failure::notice_card(vec![
+                            failure::card_text(self.connection_cause()),
+                            details,
+                        ]),
                     ])
                     .spacing(space::S),
                 )
@@ -1049,11 +1093,12 @@ impl Runtime {
         /// before the buttons stack beneath the text.
         const MIN_TEXT_WIDTH: f32 = 160.0;
 
+        let has_primary = stopped.primary.is_some();
         let mut controls: Vec<Element<'_, Message>> = stopped
             .primary
             .into_iter()
             .map(|(label, pressed, enabled)| {
-                crate::ui_controls::button::quiet(label)
+                crate::ui_controls::button::secondary(label)
                     .keep_room_for(stopped.primary_labels.iter().copied())
                     .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                     .into()
@@ -1069,7 +1114,9 @@ impl Runtime {
         .label_gap(space::S)
         .stacked_gap(space::XS)
         .stacked_align(cosmic::iced::alignment::Horizontal::Left)
-        .stacked_outdent(space::M)
+        // Outdent only when the first stacked button is a transparent quiet
+        // button (e.g. Details alone); a filled secondary button aligns flush.
+        .stacked_outdent(if has_primary { 0.0 } else { space::M })
         .stack_if_shorter()
         .into()
     }
@@ -1338,5 +1385,41 @@ mod tests {
             Some("Once the last thing you asked for has finished, try again.")
         );
         assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
+    }
+
+    #[test]
+    fn disconnected_offer_mentions_kept_draft_only_when_composer_has_one() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-draft-gate"));
+        {
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.disconnected = true;
+            runtime.rejoin = reattach::Rejoin::Following;
+        }
+        let runtime = chat_runtime(&app, card);
+        let empty = runtime.disconnected_offer(reattach::Rejoin::Following, true);
+        assert!(
+            !empty.guidance.contains("draft is kept"),
+            "empty composer must not claim a draft is kept: {}",
+            empty.guidance
+        );
+        let out_of_reach = runtime.disconnected_offer(reattach::Rejoin::OutOfReach, false);
+        assert!(
+            !out_of_reach.guidance.contains("background service")
+                && !out_of_reach.guidance.contains("draft is kept"),
+            "{}",
+            out_of_reach.guidance
+        );
+
+        chat_runtime_mut(&mut app, card).replace_draft(
+            cosmic::widget::text_editor::Content::with_text("Follow-up note"),
+        );
+        let with_draft =
+            chat_runtime(&app, card).disconnected_offer(reattach::Rejoin::Following, true);
+        assert!(
+            with_draft.guidance.contains("your draft is kept"),
+            "non-empty draft should reassure the reader: {}",
+            with_draft.guidance
+        );
     }
 }

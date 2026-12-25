@@ -86,6 +86,11 @@ pub fn replace_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.replace"))
 }
 
+/// The field for a symbol's new name, over the symbol.
+pub(super) fn rename_focus_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.rename"))
+}
+
 pub fn focus_restore_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.view"))
 }
@@ -129,6 +134,8 @@ enum EditorMenuCommand {
     References(CardId, Option<LspPosition>),
     ToggleComment(CardId),
     Format(CardId),
+    Rename(CardId, Option<LspPosition>),
+    Fixes(CardId, Option<LspPosition>),
 }
 
 impl widget::menu::Action for EditorMenuCommand {
@@ -151,11 +158,20 @@ impl widget::menu::Action for EditorMenuCommand {
                 card,
                 action: EditorLspAction::Format,
             },
+            Self::Rename(card, at) => refactor_action(card, RefactorAction::StartRename(at)),
+            Self::Fixes(card, at) => refactor_action(card, RefactorAction::ListFixes(at)),
             Self::ToggleComment(card) => RepositoryAction::EditLines {
                 card,
                 edit: LineEdit::ToggleComment,
             },
         }
+    }
+}
+
+fn refactor_action(card: CardId, action: RefactorAction) -> RepositoryAction {
+    RepositoryAction::Language {
+        card,
+        action: EditorLspAction::Refactor(action),
     }
 }
 
@@ -180,7 +196,12 @@ pub(super) fn editor_context_menu(
         modifiers: modifiers.to_vec(),
         key: iced::keyboard::Key::Named(key),
     };
-    let ctrl = [Modifier::Ctrl];
+    let primary = if cfg!(target_os = "macos") {
+        Modifier::Super
+    } else {
+        Modifier::Ctrl
+    };
+    let ctrl = [primary];
     let mut entries = vec![
         (
             "Undo",
@@ -191,7 +212,7 @@ pub(super) fn editor_context_menu(
         (
             "Redo",
             EditorMenuCommand::Redo(card),
-            chord(&[Modifier::Ctrl, Modifier::Shift], "z"),
+            chord(&[primary, Modifier::Shift], "z"),
             !reading && document.history.can_redo(),
         ),
         (
@@ -238,6 +259,19 @@ pub(super) fn editor_context_menu(
             "Find references",
             EditorMenuCommand::References(card, lsp_target),
             named(&[Modifier::Shift], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+        entries.push((
+            "Rename symbol",
+            EditorMenuCommand::Rename(card, lsp_target),
+            // F2 does it too, except where that renames the pane.
+            named(&[Modifier::Shift], iced::keyboard::key::Named::F6),
+            !reading,
+        ));
+        entries.push((
+            "Quick fix",
+            EditorMenuCommand::Fixes(card, lsp_target),
+            chord(&ctrl, "."),
             !reading,
         ));
         entries.push((
@@ -470,11 +504,12 @@ fn file_chrome<'a, M: Clone + 'a>(
                 .width(Length::Fill),
             tooltip,
         ))
-        .width(Length::FillPortion(1))
-        .max_width(220)
+        .width(Length::Fill)
     });
     // Noneditable and failed files
     // still expose file information, so inspecting a binary diff is reversible.
+    // Committed and pull-request diffs hold no document (`DocumentState::None`),
+    // so they have no file-information surface to switch to.
     //
     // A file still on its way is shown as the text it almost always is, Edit
     // selected and nothing pressable, rather than as file information for a
@@ -483,73 +518,83 @@ fn file_chrome<'a, M: Clone + 'a>(
         runtime.document,
         DocumentState::Loading { predecessor: None }
     );
-    let file_information =
-        !editable && !opening && !matches!(runtime.document, DocumentState::Image { .. });
-    let preview = icon_button(
-        Icon::Preview,
-        if file_information {
-            "View file information"
-        } else {
-            "Preview file"
-        },
-    )
-    .selected(
-        runtime.source_surface == SourceSurface::Editor
-            && (!editable || !editing)
-            && (file_information || runtime.offers_markdown_mode(true)),
-    )
-    .on_press_maybe(
-        (if file_information {
-            !runtime.is_saving()
-        } else {
-            runtime.can_apply_markdown_mode(true)
-        })
-        .then(|| {
+    let has_editor_surface = !matches!(runtime.document, DocumentState::None);
+    let mut controls: Vec<Element<'_, RepositoryAction>> = if has_editor_surface {
+        let file_information = matches!(
+            runtime.document,
+            DocumentState::ReadOnly { .. }
+                | DocumentState::Failed { .. }
+                | DocumentState::Pdf { .. }
+        );
+        let preview = icon_button(
+            Icon::Preview,
             if file_information {
-                RepositoryAction::ApplySourceSurface { card, diff: false }
+                "View file information"
             } else {
+                "Preview file"
+            },
+        )
+        .selected(
+            runtime.source_surface == SourceSurface::Editor
+                && (!editable || !editing)
+                && (file_information || runtime.offers_markdown_mode(true)),
+        )
+        .on_press_maybe(
+            (if file_information {
+                !runtime.is_saving()
+            } else {
+                runtime.can_apply_markdown_mode(true)
+            })
+            .then(|| {
+                if file_information {
+                    RepositoryAction::ApplySourceSurface { card, diff: false }
+                } else {
+                    RepositoryAction::ApplyMarkdownMode {
+                        card,
+                        preview: true,
+                    }
+                }
+            }),
+        );
+        let preview = if editable {
+            preview
+        } else {
+            preview.id(focus_restore_id(card))
+        };
+        let edit = icon_button(Icon::Edit, "Edit file")
+            .selected((editable || opening) && editing)
+            .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
                 RepositoryAction::ApplyMarkdownMode {
                     card,
-                    preview: true,
+                    preview: false,
                 }
-            }
-        }),
-    );
-    let preview = if editable {
-        preview
+            }));
+        let edit = if editable {
+            edit.id(focus_restore_id(card))
+        } else {
+            edit
+        };
+        let mut modes = vec![preview.into(), edit.into()];
+        // A folder without Git has nothing to compare against, ever: an inactive
+        // Diff there would only promise a view this pane can never open.
+        if !runtime.directory_only {
+            modes.push(
+                icon_button(Icon::Diff, "View diff")
+                    .selected(
+                        runtime.source_surface == SourceSurface::Diff && runtime.can_show_diff(),
+                    )
+                    .on_press_maybe(
+                        runtime
+                            .can_show_diff()
+                            .then(|| RepositoryAction::ApplySourceSurface { card, diff: true }),
+                    )
+                    .into(),
+            );
+        }
+        vec![crate::ui_controls::segmented_controls(modes)]
     } else {
-        preview.id(focus_restore_id(card))
+        Vec::new()
     };
-    let edit = icon_button(Icon::Edit, "Edit file")
-        .selected((editable || opening) && editing)
-        .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
-            RepositoryAction::ApplyMarkdownMode {
-                card,
-                preview: false,
-            }
-        }));
-    let edit = if editable {
-        edit.id(focus_restore_id(card))
-    } else {
-        edit
-    };
-    let mut modes = vec![preview.into(), edit.into()];
-    // A folder without Git has nothing to compare against, ever: an inactive
-    // Diff there would only promise a view this pane can never open.
-    if !runtime.directory_only {
-        modes.push(
-            icon_button(Icon::Diff, "View diff")
-                .selected(runtime.source_surface == SourceSurface::Diff && runtime.can_show_diff())
-                .on_press_maybe(
-                    runtime
-                        .can_show_diff()
-                        .then(|| RepositoryAction::ApplySourceSurface { card, diff: true }),
-                )
-                .into(),
-        );
-    }
-    let mut controls: Vec<Element<'_, RepositoryAction>> =
-        vec![crate::ui_controls::segmented_controls(modes)];
     // File actions stay mounted whether or not they can run: an inactive
     // icon renders muted but keeps its tooltip, so the toolbar never jumps
     // around as edits, saves, and staging change what is available. What a
@@ -732,9 +777,9 @@ fn file_chrome<'a, M: Clone + 'a>(
     }
     // The common commands stay visible. File, comparison, review and external
     // editor commands use a popover rather than clipping an icon rail.
-    let primary_count = if editable { 2 } else { 1 };
+    let primary_count = usize::from(has_editor_surface) + usize::from(editable);
     let mut overflow: Vec<_> = note_save_as.into_iter().collect();
-    overflow.extend(controls.drain(primary_count..));
+    overflow.extend(controls.drain(primary_count.min(controls.len())..));
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
     // Tab doing something other than indenting is a mode the reader turned
@@ -786,6 +831,8 @@ fn file_chrome<'a, M: Clone + 'a>(
     if let Some(title) = title {
         let title: Element<'a, RepositoryAction> = title.into();
         header.push(title.map(map.clone()));
+    } else {
+        header.push(iced::widget::Space::new().width(Length::Fill).into());
     }
     let actions: Element<'a, RepositoryAction> = actions.into();
     header.push(actions.map(map.clone()));
@@ -2001,7 +2048,11 @@ fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>>
     let command = CopyImageCommand(card);
     let key_binds = HashMap::from([(
         KeyBind {
-            modifiers: vec![Modifier::Ctrl],
+            modifiers: vec![if cfg!(target_os = "macos") {
+                Modifier::Super
+            } else {
+                Modifier::Ctrl
+            }],
             key: iced::keyboard::Key::Character("c".into()),
         },
         command,
@@ -2310,6 +2361,145 @@ pub(super) fn completion_row(
         action: EditorLspAction::Choose { index, target },
     });
     Some(crate::ui_controls::owned(key, button))
+}
+
+/// The surface a popup over the editor's text is drawn on.
+fn editor_popup<'a>(
+    content: impl Into<Element<'a, RepositoryAction>>,
+) -> Element<'a, RepositoryAction> {
+    widget::container(content)
+        .class(crate::design::surface(
+            Some(crate::design::raised),
+            [crate::design::RADIUS_S; 4],
+            true,
+        ))
+        .padding(space::M)
+        .into()
+}
+
+/// The rename field, or the fixes to choose from, at the caret.
+fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, RepositoryAction> {
+    match popup {
+        RefactorPopup::Naming {
+            old,
+            new,
+            asked,
+            problem,
+        } => {
+            let field = crate::interaction::focused_key(
+                crate::ui_controls::field::text("New name", new.as_str())
+                    .id(rename_focus_id(card))
+                    .on_input(move |name| refactor_action(card, RefactorAction::RenameInput(name)))
+                    .width(Length::Fill),
+                move |event| {
+                    let keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(key),
+                        ..
+                    } = event
+                    else {
+                        return None;
+                    };
+                    match key {
+                        keyboard::key::Named::Escape => Some(RepositoryAction::Language {
+                            card,
+                            action: EditorLspAction::Dismiss,
+                        }),
+                        keyboard::key::Named::Enter => {
+                            Some(refactor_action(card, RefactorAction::Rename))
+                        }
+                        _ => None,
+                    }
+                },
+            );
+            let state: Cow<'_, str> = if *asked {
+                "Renaming\u{2026}".into()
+            } else if let Some(problem) = problem {
+                problem.as_str().into()
+            } else {
+                format!("Enter renames \u{201c}{old}\u{201d} everywhere it is used").into()
+            };
+            editor_popup(
+                widget::column::with_children(vec![
+                    field,
+                    crate::design::caption(state)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .into(),
+                ])
+                .spacing(space::XS)
+                .width(320),
+            )
+        }
+        RefactorPopup::Working { doing, .. } => editor_popup(
+            crate::design::caption(doing.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(320),
+        ),
+        RefactorPopup::Fixes {
+            list,
+            items,
+            selected,
+        } => editor_popup(
+            widget::column::with_children(
+                items
+                    .iter()
+                    .enumerate()
+                    .skip(selected.saturating_sub(4))
+                    .take(10)
+                    .map(|(index, item)| {
+                        let button = widget::button::custom(
+                            crate::design::body(item.title.as_str())
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                                .width(Length::Fill),
+                        )
+                        .class(crate::ui_controls::control_style(index == *selected, None))
+                        .width(Length::Fill)
+                        .on_press(refactor_action(
+                            card,
+                            RefactorAction::TakeFix { index, list: *list },
+                        ));
+                        crate::ui_controls::owned((*list, index), button)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(space::XS)
+            .width(420),
+        ),
+    }
+}
+
+/// What the last change across files did, and the way back.
+fn refactor_notice(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Option<Element<'_, RepositoryAction>> {
+    use crate::ui_controls::button;
+    Some(match runtime.refactor_notice()? {
+        RefactorNotice::Writing(doing) => notice(None, doing.into(), None, Vec::new()),
+        RefactorNotice::Said(said) => notice(
+            Some(said.heading.as_str()),
+            said.detail.as_str().into(),
+            None,
+            Vec::new(),
+        ),
+        RefactorNotice::Done(Done { change, problem }) => notice(
+            None,
+            change.purpose.done(change.files()).into(),
+            problem.as_deref(),
+            vec![
+                button::secondary("Undo")
+                    .description("Put every one of these files back as it was")
+                    .on_press_maybe(
+                        (!runtime.refactor_running())
+                            .then(|| refactor_action(card, RefactorAction::Undo)),
+                    )
+                    .into(),
+                icon_button(Icon::Close, "Close")
+                    .compact()
+                    .on_press(refactor_action(card, RefactorAction::CloseNotice))
+                    .into(),
+            ],
+        ),
+    })
 }
 
 /// What the reader must know about the file on disk, and their way out.
@@ -2873,12 +3063,18 @@ pub(super) fn editable_document_view<'a>(
     document: &'a EditorDocument,
     tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
-    let mut error_rows: Vec<Element<'a, RepositoryAction>> =
-        disk_notice(card, runtime, document).into_iter().collect();
     // Tab indents here, so a reader who arrived by Tab learns how to go on.
-    if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
-        error_rows.push(tab_exit_hint(tab));
-    }
+    let hint = if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
+        tab_exit_hint(tab)
+    } else {
+        iced::widget::Space::new().into()
+    };
+    // The notices are below the hint, whose place is kept while it is away: a
+    // press on one of their buttons can bring or take the keyboard, and the
+    // button must stay where it is, and stay pressed, until the release.
+    let mut error_rows = vec![hint];
+    error_rows.extend(disk_notice(card, runtime, document));
+    error_rows.extend(refactor_notice(card, runtime));
     let tab_moves = tab.moves;
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
@@ -2969,6 +3165,8 @@ pub(super) fn editable_document_view<'a>(
         )
     } else {
         let has_completions = !runtime.language.completions.is_empty();
+        let selected_fix = runtime.selected_fix();
+        let has_choices = has_completions || selected_fix.is_some();
         let popup: Option<Element<'a, RepositoryAction>> = if has_completions {
             let selected = runtime.language.selected;
             let first = selected.saturating_sub(4);
@@ -2981,20 +3179,13 @@ pub(super) fn editable_document_view<'a>(
                 .take(10)
                 .filter_map(|(index, _)| completion_row(card, runtime, index))
                 .collect::<Vec<_>>();
-            Some(
-                widget::container(
-                    widget::column::with_children(choices)
-                        .spacing(space::XS)
-                        .width(360),
-                )
-                .class(crate::design::surface(
-                    Some(crate::design::raised),
-                    [crate::design::RADIUS_S; 4],
-                    true,
-                ))
-                .padding(space::M)
-                .into(),
-            )
+            Some(editor_popup(
+                widget::column::with_children(choices)
+                    .spacing(space::XS)
+                    .width(360),
+            ))
+        } else if let Some(refactor) = &runtime.language.refactor {
+            Some(refactor_popup(card, refactor))
         } else if runtime.language.hover_diagnostic.is_some()
             || !runtime.language.hover_items().is_empty()
         {
@@ -3118,7 +3309,7 @@ pub(super) fn editable_document_view<'a>(
             .matched_brackets(document.matched_brackets())
             .popup(
                 popup,
-                if runtime.language.completions.is_empty() {
+                if !has_completions && runtime.language.refactor.is_none() {
                     runtime.language.hover_at
                 } else {
                     None
@@ -3217,6 +3408,17 @@ pub(super) fn editable_document_view<'a>(
                     {
                         Some(EditorLspAction::Diagnostic(!press.modifiers.shift()))
                     }
+                    Key::Named(Named::F2) if press.modifiers.is_empty() => {
+                        Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
+                    }
+                    Key::Named(Named::F6)
+                        if press.modifiers == iced::keyboard::Modifiers::SHIFT =>
+                    {
+                        Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
+                    }
+                    _ if quick_fix_chord(&press) => {
+                        Some(EditorLspAction::Refactor(RefactorAction::ListFixes(None)))
+                    }
                     Key::Named(Named::F12) => Some(if press.modifiers.shift() {
                         EditorLspAction::References(None)
                     } else {
@@ -3225,12 +3427,14 @@ pub(super) fn editable_document_view<'a>(
                     Key::Named(Named::Escape) if runtime.has_editor_results() => {
                         Some(EditorLspAction::Dismiss)
                     }
-                    Key::Named(Named::ArrowDown) if has_completions => {
+                    Key::Named(Named::ArrowDown) if has_choices => {
                         Some(EditorLspAction::Next(true))
                     }
-                    Key::Named(Named::ArrowUp) if has_completions => {
-                        Some(EditorLspAction::Next(false))
-                    }
+                    Key::Named(Named::ArrowUp) if has_choices => Some(EditorLspAction::Next(false)),
+                    Key::Named(Named::Tab | Named::Enter) if selected_fix.is_some() => selected_fix
+                        .map(|(index, list)| {
+                            EditorLspAction::Refactor(RefactorAction::TakeFix { index, list })
+                        }),
                     Key::Named(Named::Tab | Named::Enter) if has_completions => {
                         let index = runtime.language.selected;
                         runtime
@@ -3551,7 +3755,7 @@ fn diff_basis_controls(
     ])
 }
 
-fn diff_review_controls<'a>(
+pub(super) fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
@@ -3658,7 +3862,7 @@ fn diff_review_controls<'a>(
         // label, not its box, is what is centred.
         widget::container(
             crate::design::caption(if change_count == 0 {
-                "0/0".into()
+                "—".into()
             } else {
                 format!("{}/{change_count}", runtime.diff_change + 1)
             })
@@ -3666,7 +3870,11 @@ fn diff_review_controls<'a>(
             .center(),
         )
         .width(Length::Fixed(crate::design::STEPPER_LABEL_WIDTH)),
-        basis_label(&runtime.diff_basis),
+        if change_count == 0 {
+            "No changes".to_owned()
+        } else {
+            format!("Change {} of {change_count}", runtime.diff_change + 1)
+        },
     );
     let navigation = if labelled {
         toolbar_group(vec![
@@ -3701,29 +3909,29 @@ fn diff_review_controls<'a>(
                 .into(),
         ])
     };
+    let refreshing = runtime.mutation_refresh_pending
+        || runtime.finds_change()
+        || (runtime.stale_diff.is_some()
+            && matches!(
+                runtime.diff_state(&runtime.diff_basis),
+                Some(DiffState::Loading { .. })
+            ));
+    let spinner_slot = widget::container(if refreshing {
+        crate::ui_controls::activity_spinner(
+            f32::from(crate::design::ROW_ICON_SIZE),
+            crate::design::muted_icon_color,
+        )
+    } else {
+        iced::widget::Space::new().into()
+    })
+    .width(crate::design::ROW_ICON_SIZE)
+    .height(crate::design::ROW_ICON_SIZE);
     let mut controls = vec![
-        crate::interaction::tooltip(
-            widget::container(
-                if runtime.mutation_refresh_pending
-                    || runtime.finds_change()
-                    || (runtime.stale_diff.is_some()
-                        && matches!(
-                            runtime.diff_state(&runtime.diff_basis),
-                            Some(DiffState::Loading { .. })
-                        ))
-                {
-                    crate::ui_controls::activity_spinner(
-                        f32::from(crate::design::ROW_ICON_SIZE),
-                        crate::design::muted_icon_color,
-                    )
-                } else {
-                    iced::widget::Space::new().into()
-                },
-            )
-            .width(crate::design::ROW_ICON_SIZE)
-            .height(crate::design::ROW_ICON_SIZE),
-            "Refreshing diff",
-        ),
+        if refreshing {
+            crate::interaction::tooltip(spinner_slot, "Refreshing diff")
+        } else {
+            crate::interaction::tipless_tooltip(spinner_slot)
+        },
         mode,
         options,
         // Navigation commands are a plain cluster, distinct from mode choices.
@@ -3774,9 +3982,11 @@ pub(super) fn diff_surface<'a>(
         && !runtime.diff_basis.is_immutable()
     {
         return match &runtime.files {
-            FileListState::Failed(error) => {
-                information_state("Could not refresh file status", error.clone())
-            }
+            FileListState::Failed(error) => comparison_failed(
+                (!runtime.file_list_loading).then_some(RepositoryAction::RefreshFiles { card }),
+                "Could not refresh file status",
+                error,
+            ),
             _ => loading(),
         };
     }
@@ -3784,7 +3994,13 @@ pub(super) fn diff_surface<'a>(
     // with the model it superseded, which describes text the buffer no longer
     // holds.
     if let Some(error) = runtime.working_diff_failure() {
-        return comparison_failed("Could not compare the working buffer", error);
+        return comparison_failed(
+            runtime
+                .can_retry_diff()
+                .then_some(RepositoryAction::RetryDiff { card }),
+            "Could not compare the working buffer",
+            error,
+        );
     }
     match &runtime.basis_resolution {
         Some(BasisResolution::Resolving(_)) => loading(),
@@ -3805,23 +4021,46 @@ pub(super) fn diff_surface<'a>(
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
             {
-                information_state(
-                    "Nothing unstaged",
-                    match runtime.others_unstaged() {
+                let mut state = crate::ui_controls::placeholder("Nothing unstaged")
+                    .icon(Icon::Info)
+                    .detail(match runtime.others_unstaged() {
                         0 => "Every change in this worktree is staged.".to_owned(),
                         1 => "All of this file’s changes are staged. One other file has changes that aren’t."
                             .to_owned(),
                         others => format!(
                             "All of this file’s changes are staged. {others} other files have changes that aren’t."
                         ),
-                    },
-                )
+                    });
+                if runtime.can_select_diff_basis(&DiffBasis::HeadToIndex) {
+                    state = state.action(
+                        crate::ui_controls::button::secondary("View staged changes").on_press(
+                            RepositoryAction::ApplyDiffBasis {
+                                card,
+                                basis: DiffBasis::HeadToIndex,
+                            },
+                        ),
+                    );
+                }
+                state.into()
             }
             None if runtime.diff_basis == DiffBasis::HeadToIndex
                 && runtime.subject_has_changes(false)
                 && !runtime.subject_has_changes(true) =>
             {
-                information_state("Nothing staged", "None of this file’s changes are staged.")
+                let mut state = crate::ui_controls::placeholder("Nothing staged")
+                    .icon(Icon::Info)
+                    .detail("None of this file’s changes are staged.");
+                if runtime.can_select_diff_basis(&DiffBasis::IndexToWorktree) {
+                    state = state.action(
+                        crate::ui_controls::button::secondary("View unstaged changes").on_press(
+                            RepositoryAction::ApplyDiffBasis {
+                                card,
+                                basis: DiffBasis::IndexToWorktree,
+                            },
+                        ),
+                    );
+                }
+                state.into()
             }
             None => information_state(
                 "Nothing to compare",
@@ -3852,9 +4091,13 @@ pub(super) fn diff_surface<'a>(
                         .unwrap_or_else(|| no_text_view_height(content, height))
                 })
             }
-            Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
-                comparison_failed("Could not compute diff", error)
-            }
+            Some(DiffState::Ready(RenderedDiff::Error(error), _)) => comparison_failed(
+                runtime
+                    .can_retry_diff()
+                    .then_some(RepositoryAction::RetryDiff { card }),
+                "Could not compute diff",
+                error,
+            ),
         },
     }
 }
@@ -6421,14 +6664,21 @@ fn information_state<'a>(
     information_state_height(title, detail, Length::Fill)
 }
 
-/// Why there is no comparison to show. Nothing else says so when Retry fails
-/// again.
-fn comparison_failed<'a>(title: &'static str, error: &'a str) -> Element<'a, RepositoryAction> {
-    crate::ui_controls::placeholder(title)
+/// Why there is no comparison to show. Offers an inline Try again action when
+/// the comparison can be retried so readers don't have to hunt for a header icon.
+fn comparison_failed<'a>(
+    retry: Option<RepositoryAction>,
+    title: &'static str,
+    error: &'a str,
+) -> Element<'a, RepositoryAction> {
+    let mut state = crate::ui_controls::placeholder(title)
         .icon(Icon::Info)
         .detail(error)
-        .announced()
-        .into()
+        .announced();
+    if let Some(action) = retry {
+        state = state.action(crate::ui_controls::button::secondary("Try again").on_press(action));
+    }
+    state.into()
 }
 
 fn information_state_height<'a>(
@@ -6450,5 +6700,112 @@ pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
         "Choose a file from the sidebar."
     } else {
         "Choose a file in the inspector."
+    }
+}
+
+fn quick_fix_chord(press: &text_editor::KeyPress) -> bool {
+    quick_fix_chord_for(
+        &press.key,
+        press.physical_key,
+        press.modifiers,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn quick_fix_chord_for(
+    key: &iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+    modifiers: iced::keyboard::Modifiers,
+    macos: bool,
+) -> bool {
+    let primary = if macos {
+        modifiers.logo() && !modifiers.control()
+    } else {
+        modifiers.control() && !modifiers.logo()
+    };
+    primary
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && crate::interaction::latin_key(key, physical_key) == Some('.')
+}
+
+#[cfg(test)]
+mod key_binding_tests {
+    use super::*;
+    use cosmic::iced::keyboard::{
+        Key, Modifiers,
+        key::{Code, Physical},
+    };
+
+    #[test]
+    fn quick_fix_chord_uses_cmd_period_on_macos_and_ctrl_period_elsewhere() {
+        let dot = Key::Character(".".into());
+        let period = Physical::Code(Code::Period);
+        let comma = Key::Character(",".into());
+        let comma_code = Physical::Code(Code::Comma);
+
+        // macOS: Cmd+. (with or without Caps Lock) matches; Ctrl+. and extra
+        // modifiers do not.
+        assert!(quick_fix_chord_for(&dot, period, Modifiers::LOGO, true));
+        assert!(quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::CAPS_LOCK,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(&dot, period, Modifiers::CTRL, true));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::SHIFT,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::ALT,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::LOGO | Modifiers::CTRL,
+            true,
+        ));
+        assert!(!quick_fix_chord_for(
+            &comma,
+            comma_code,
+            Modifiers::LOGO,
+            true
+        ));
+
+        // Non-macOS: Ctrl+. (with or without Caps Lock) matches; Super+. and
+        // extra modifiers do not.
+        assert!(quick_fix_chord_for(&dot, period, Modifiers::CTRL, false));
+        assert!(quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::CAPS_LOCK,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(&dot, period, Modifiers::LOGO, false));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::ALT,
+            false,
+        ));
+        assert!(!quick_fix_chord_for(
+            &dot,
+            period,
+            Modifiers::CTRL | Modifiers::LOGO,
+            false,
+        ));
     }
 }

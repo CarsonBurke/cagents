@@ -348,14 +348,10 @@ impl Store {
             .map(|path| path.to_str().ok_or("The project path must be UTF-8"))
             .transpose()?;
         let mut sql =
-            String::from("SELECT sequence, record FROM candidates WHERE sequence < :before");
+            String::from("SELECT sequence, id, record FROM candidates WHERE sequence < :before");
         let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
         let before = before.unwrap_or(i64::MAX);
-        let fetch = limit as i64 + 1;
-        bindings.extend([
-            (":before", &before as &dyn rusqlite::ToSql),
-            (":limit", &fetch),
-        ]);
+        bindings.push((":before", &before as &dyn rusqlite::ToSql));
         if let Some(project) = &project {
             sql.push_str(" AND project = :project");
             bindings.push((":project", project));
@@ -380,15 +376,31 @@ impl Store {
                     FROM json_each(:pr_worktrees)
                 ))"));
         }
-        sql.push_str(" ORDER BY sequence DESC LIMIT :limit");
+        sql.push_str(" ORDER BY sequence DESC");
         let mut statement = self.0.prepare_cached(&sql).map_err(database)?;
-        let mut rows = statement
+        let raw = statement
             .query_map(bindings.as_slice(), |row| {
-                Ok((row.get::<_, i64>(0)?, decode(row, 1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(database)?;
+        let mut rows = Vec::new();
+        for row in raw {
+            let (sequence, id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                rows.push((sequence, candidate));
+                if rows.len() > limit {
+                    break;
+                }
+            }
+        }
         let earlier = earlier(&mut rows, limit, |(cursor, _)| *cursor);
         Ok(ListPage {
             candidates: rows.into_iter().map(|(_, record)| record).collect(),
@@ -397,13 +409,27 @@ impl Store {
     }
 
     pub(super) fn active(&self) -> Result<Vec<Candidate>> {
-        self.0
-            .prepare_cached(&format!("SELECT record FROM candidates WHERE {ACTIVE}"))
-            .map_err(database)?
-            .query_map([], |row| decode(row, 0))
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(database)
+        let mut statement = self
+            .0
+            .prepare_cached(&format!("SELECT id, record FROM candidates WHERE {ACTIVE}"))
+            .map_err(database)?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        let mut candidates = Vec::new();
+        for row in raw {
+            let (id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                candidates.push(candidate);
+            }
+        }
+        Ok(candidates)
     }
 
     pub(super) fn timeline(
@@ -417,17 +443,36 @@ impl Store {
             .0
             .prepare_cached(
                 "SELECT sequence, at_ms, kind FROM events
-                 WHERE candidate=?1 AND sequence < ?2 ORDER BY sequence DESC LIMIT ?3",
+                 WHERE candidate=?1 AND sequence < ?2 ORDER BY sequence DESC",
             )
             .map_err(database)?;
-        let mut events = statement
-            .query_map(
-                params![id.to_string(), before.unwrap_or(i64::MAX), limit as i64 + 1],
-                read_event,
-            )
-            .map_err(database)?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        let raw = statement
+            .query_map(params![id.to_string(), before.unwrap_or(i64::MAX)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(database)?;
+        let mut events = Vec::new();
+        for row in raw {
+            let (sequence, at_ms, kind) = row.map_err(database)?;
+            if let Some(kind) = crate::host::model::records::readable(
+                "candidate_events",
+                &sequence.to_string(),
+                serde_json::from_str::<EventKind>(&kind),
+            ) {
+                events.push(Event {
+                    sequence,
+                    at_ms,
+                    kind,
+                });
+                if events.len() > limit {
+                    break;
+                }
+            }
+        }
         let earlier = earlier(&mut events, limit, |event| event.sequence);
         events.reverse();
         Ok(TimelinePage {
@@ -587,9 +632,15 @@ impl Store {
         let tx = write_tx(&mut self.0)?;
         let mut candidate = candidate(&tx, id)?;
         candidate.channel = Some(channel);
+        let record = crate::host::model::records::over_stored(
+            &tx,
+            "SELECT record FROM candidates WHERE id=?1",
+            id,
+            &candidate,
+        )?;
         tx.execute(
             "UPDATE candidates SET channel=?2, record=?3 WHERE id=?1",
-            params![id.to_string(), channel.to_string(), encode(&candidate)?],
+            params![id.to_string(), channel.to_string(), record],
         )
         .map_err(database)?;
         commit_change(tx, &mut self.1)
@@ -745,9 +796,15 @@ impl Store {
             } else {
                 touch_seen(&mut candidate);
             }
+            let kind = crate::host::model::records::over_stored(
+                &tx,
+                "SELECT kind FROM events WHERE sequence=?1",
+                written.sequence,
+                &written.kind,
+            )?;
             tx.execute(
                 "UPDATE events SET kind=?2 WHERE sequence=?1",
-                params![written.sequence, encode(&written.kind)?],
+                params![written.sequence, kind],
             )
             .map_err(database)?;
             use crate::candidates::SessionStatus;
@@ -844,13 +901,28 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
 /// candidate keeps when it last changed: its work is as old as it was, so it
 /// neither moves up the list nor reads as unseen.
 fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
-    let queued = tx
-        .prepare(&format!("SELECT record FROM candidates WHERE {QUEUED}"))
-        .map_err(database)?
-        .query_map([], |row| decode::<Candidate>(row, 0))
-        .map_err(database)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(database)?;
+    let queued = {
+        let mut statement = tx
+            .prepare(&format!("SELECT id, record FROM candidates WHERE {QUEUED}"))
+            .map_err(database)?;
+        let raw = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        let mut rows = Vec::new();
+        for row in raw {
+            let (id, record) = row.map_err(database)?;
+            if let Some(candidate) = crate::host::model::records::readable(
+                "candidates",
+                &id,
+                serde_json::from_str::<Candidate>(&record),
+            ) {
+                rows.push(candidate);
+            }
+        }
+        rows
+    };
     for mut candidate in queued {
         let State::Queued { attempt, .. } = candidate.state else {
             continue;
@@ -911,9 +983,15 @@ fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {
 }
 
 fn save(tx: &Transaction<'_>, candidate: &Candidate) -> Result<()> {
+    let record = crate::host::model::records::over_stored(
+        tx,
+        "SELECT record FROM candidates WHERE id=?1",
+        candidate.id,
+        candidate,
+    )?;
     tx.execute(
         "UPDATE candidates SET record=?2 WHERE id=?1",
-        params![candidate.id.to_string(), encode(candidate)?],
+        params![candidate.id.to_string(), record],
     )
     .map_err(database)?;
     Ok(())

@@ -360,7 +360,10 @@ pub(super) fn standings(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::agent_execution::{Operation, directory::Scope};
+    use crate::{
+        agent::standing::Standing,
+        agent_execution::{Operation, directory::Scope},
+    };
     let AgentStandings { authority } = payload::<AgentStandings>(frame)?;
     let gate = control_gate(host);
     let _shared = gate.shared();
@@ -373,11 +376,19 @@ pub(super) fn standings(
             operation: Operation::SessionsWithPlacement(Scope::All),
         },
     )?;
-    let standings = crate::host::agent_execution::standings(host)
+    let standings = crate::host::agent_execution::standings(host);
+    let waits = |standing: Standing| standing == Standing::Approval;
+    let mut requests = if standings.iter().any(|(_, standing)| waits(*standing)) {
+        crate::host::agent_execution::undecided_requests(host)
+    } else {
+        Default::default()
+    };
+    let standings = standings
         .into_iter()
         .map(|(session, standing)| AgentStanding {
             session,
             standing: standing.name().into(),
+            saved_request: requests.remove(&session).filter(|_| waits(standing)),
         })
         .collect();
     reply::<AgentStandings>(frame, proof, AgentStandingsReply(standings), Vec::new())
@@ -439,7 +450,14 @@ pub(super) fn hook_activity(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+) -> Result<
+    (
+        NamedEnvelope,
+        Vec<ServerMessage>,
+        Option<crate::host::model::ConversationClaim>,
+    ),
+    ProtocolError,
+> {
     use crate::agent_execution::{Operation, mailbox::Hook};
     let request = payload::<TerminalHookActivity>(frame)?;
     let hook = Hook {
@@ -458,7 +476,7 @@ pub(super) fn hook_activity(
     crate::host::account_lifecycle::admit(host, &baseline)?;
     crate::host::worktree_removal::admit(host, &baseline)?;
     let peer = host.client_standing().peer_pid(client_id);
-    let text = crate::host::agent_execution::mailbox::take_for_hook(
+    let delivery = crate::host::agent_execution::mailbox::take_for_hook(
         host,
         &request.authority,
         hook,
@@ -468,7 +486,19 @@ pub(super) fn hook_activity(
     .map_err(|error| {
         ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
     })?;
-    reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+    match reply::<TerminalHookActivity>(frame, proof, delivery.text, Vec::new()) {
+        Ok((envelope, extras)) => Ok((envelope, extras, delivery.claim)),
+        Err(error) => {
+            if let Some(claim) = delivery.claim {
+                crate::host::agent_execution::mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::ReturnPending,
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn mobile_sessions(

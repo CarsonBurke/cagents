@@ -5,7 +5,11 @@ use cagents::agent_execution::Surface;
 use cagents::automations::{
     Automation, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem, Visibility,
 };
+use cagents::hidden_text;
+use std::borrow::Cow;
 use uuid::Uuid;
+
+mod proposals;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -15,6 +19,17 @@ pub(super) fn execute_with_context(
     command: AutomationCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let command = match command {
+        AutomationCommand::Proposals { id: None } => return proposals::list(context),
+        AutomationCommand::Proposals { id: Some(id) } => return proposals::show(id, context),
+        AutomationCommand::Approve { id, revision } => {
+            return proposals::resolve(id, revision, true, context);
+        }
+        AutomationCommand::Decline { id, revision } => {
+            return proposals::resolve(id, revision, false, context);
+        }
+        command => command,
+    };
     let authority = &context.authority;
     let wait = match &command {
         AutomationCommand::Propose {
@@ -57,13 +72,11 @@ pub(super) fn execute_with_context(
         ),
         None => error,
     };
-    if (unchanged.is_some() || !request.allowed_from_hosted_conversation())
-        && context.hosted_agent()
-    {
-        return Err(AppError::new(
-            "automation_authority",
+    if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
+        person_only(
+            context,
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
-        ));
+        )?;
     }
     let mut client = context.connect()?;
     let mut reply = match client.automation_with_visibility(authority.clone(), request) {
@@ -236,6 +249,14 @@ fn response_output(
     }
 }
 
+/// Refuses an agent what only the person may do, saying `refusal`.
+fn person_only(context: &ServiceRequestContext, refusal: &str) -> Result<(), AppError> {
+    if context.hosted_agent() {
+        return Err(AppError::new("automation_authority", refusal));
+    }
+    Ok(())
+}
+
 fn when_human(when: &cagents::automations::When) -> String {
     match when {
         cagents::automations::When::Schedule(schedule) => format!(
@@ -267,7 +288,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             automation.revision,
             automation.execution_revision,
         ),
-        super::format::plain(&automation.definition.name),
+        cagents::hidden_text::shown_line(&automation.definition.name).into_owned(),
         format!("Starts: {}", when_human(&automation.definition.when)),
     ];
     let agent = &automation.definition.agent;
@@ -300,6 +321,22 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             lines.push(format!("Next run: {local} ({when})"));
         }
     }
+    if let Some(command) = &automation.definition.command {
+        let mut runs = format!(
+            "runs the saved command {}",
+            shown(&command.name, hidden_text::reveal_line)
+        );
+        if let Some(revision) = command.revision {
+            runs.push_str(&format!(" at command revision {revision}"));
+        }
+        // What enabling or running it with that revision agrees to.
+        runs.push_str(", which tells the agent:");
+        for line in shown(&automation.definition.prompt, hidden_text::reveal).lines() {
+            runs.push_str("\n    ");
+            runs.push_str(line);
+        }
+        lines.push(runs);
+    }
     let active: Vec<String> = automation.held().map(|id| id.to_string()).collect();
     match active.as_slice() {
         [] => {}
@@ -314,9 +351,17 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         if why.and_then(StartProblem::folder_doubt).is_some() {
             lines.push(confirm_folder_hint(automation));
         } else if unchanged && !automation.enabled {
+            let command = automation
+                .definition
+                .command
+                .as_ref()
+                .and_then(|command| command.revision)
+                .map_or_else(String::new, |revision| {
+                    format!(" --command-revision {revision}")
+                });
             lines.push(super::format::hint(&[(
                 format!(
-                    "{} automation enable {} --revision {} --confirm",
+                    "{} automation enable {} --revision {}{command} --confirm",
                     super::format::program(),
                     automation.id,
                     automation.revision
@@ -326,6 +371,11 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         }
     }
     lines.join("\n")
+}
+
+/// `text` with what it hides written out.
+fn shown(text: &str, reveal: fn(&str) -> Option<String>) -> Cow<'_, str> {
+    reveal(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -362,7 +412,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
         format!(
             "{}\t{}\t{}",
             coverage.session,
-            coverage.name,
+            cagents::hidden_text::shown_line(&coverage.name),
             if coverage.on { "on" } else { "off" }
         )
     }));
@@ -524,7 +574,7 @@ fn list_human(
             .map(|entry| {
                 [
                     entry.id.to_string(),
-                    entry.name.clone(),
+                    cagents::hidden_text::shown_line(&entry.name).into_owned(),
                     entry.provider.executable().into(),
                     status_human(entry, now_ms),
                     entry.directory.display().to_string(),
@@ -589,7 +639,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 [
                     run.id.to_string(),
                     run.automation.to_string(),
-                    run.name.clone(),
+                    cagents::hidden_text::shown_line(&run.name).into_owned(),
                     run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
                     detail,
@@ -675,7 +725,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     use cagents::automations::{FiringState, Trigger};
     let firing = &detail.firing;
     let result = detail.run.as_ref().map(|run| &run.result);
-    let name = super::format::plain(if !firing.name.is_empty() {
+    let name = cagents::hidden_text::shown_line(if !firing.name.is_empty() {
         firing.name.as_str()
     } else {
         detail.definition.name.as_str()
@@ -969,9 +1019,15 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
+        AutomationCommand::Proposals { .. }
+        | AutomationCommand::Approve { .. }
+        | AutomationCommand::Decline { .. } => {
+            unreachable!("answering requests to schedule work has its own path")
+        }
         AutomationCommand::Create { definition } => (
             "automation.create",
             Request::Create {
+                id: None,
                 definition: read_new_definition(&definition)?,
             },
         ),
@@ -1004,6 +1060,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             id,
             revision,
             confirm,
+            command_revision,
         } => (
             "automation.enable",
             Request::SetEnabled {
@@ -1011,6 +1068,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: true,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Disable { id, revision } => (
@@ -1020,6 +1078,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: false,
                 confirmed: false,
+                shown_command: None,
             },
         ),
         AutomationCommand::Remove { id, revision } => {
@@ -1030,6 +1089,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             execution_revision,
             request_id,
             confirm,
+            command_revision,
         } => (
             "automation.run_now",
             Request::RunNow {
@@ -1037,6 +1097,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 execution_revision,
                 request: request_id,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Cancel { id, firing } => {
@@ -1159,9 +1220,20 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         let mut known = serde_json::to_value(&definition).map_err(invalid)?;
         // Left out where they say nothing, and `channel` is `placement` by its
         // earlier name.
-        for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+        for field in [
+            "reuse_minutes",
+            "account_chosen",
+            "visibility",
+            "builtin",
+            "command",
+        ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
+            }
+        }
+        if let Some(command) = known.get_mut("command").and_then(Value::as_object_mut) {
+            for field in ["revision", "input", "question"] {
+                command.entry(field).or_insert(Value::Null);
             }
         }
         known["agent"]["target"]["channel"] = Value::Null;
@@ -1200,6 +1272,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headless,
             event: None,
+            command: None,
             builtin: None,
         };
         let human = list_human(
@@ -1221,6 +1294,12 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let hiding = cagents::automations::Summary {
+            name: "Morning\u{200b} check".into(),
+            ..entry.clone()
+        };
+        let human = list_human(&[hiding], "cagents automation list", 20, 120_000);
+        assert!(human.contains(r"Morning\u{200b} check"), "{human}");
         let status = |change: fn(&mut cagents::automations::Summary)| {
             let mut entry = entry.clone();
             entry.blocked = None;
@@ -1289,6 +1368,7 @@ mod tests {
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: None,
+            command: None,
         }
     }
 
@@ -1355,6 +1435,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -1395,6 +1477,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed\tNightly review";
         let facts = "Started by hand · Requested 1 min ago · Ended 59 sec ago · /repo";
@@ -1536,6 +1620,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -1804,8 +1890,12 @@ mod tests {
                 execution_revision: 7,
                 request: retry.parse().unwrap(),
                 confirmed: true,
+                shown_command: None,
             }
         );
+        arguments.extend(["--command-revision", "4"]);
+        let (_, shown) = request(parse(&arguments).unwrap()).unwrap();
+        assert_eq!(shown.shown_command(), Some(4));
     }
 
     #[test]
@@ -2242,6 +2332,25 @@ mod tests {
                 "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
         );
+        automation.definition.command = Some(cagents::automations::CommandChoice {
+            id: Uuid::from_u128(2),
+            name: "Look into".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        automation.definition.prompt = "Look into it\nthen\u{200b} report".into();
+        let human = automation_human(&automation, true, false, 120_000);
+        assert!(
+            human.contains("--revision 5 --command-revision 3 --confirm`"),
+            "what turns it on names the command it would run"
+        );
+        assert!(
+            human.contains(
+                "runs the saved command Look into at command revision 3, which tells the agent:\n    Look into it\n    then\\u{200b} report\n"
+            ),
+            "and it can be read there first: {human}"
+        );
     }
 
     #[test]
@@ -2269,6 +2378,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let run_now = |firing: Firing| {
             response_output(
@@ -2506,6 +2617,7 @@ mod tests {
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
+            command: None,
         };
         let next = Occurrence {
             due_ms: 120_000 + 7_200_000,
@@ -2654,6 +2766,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let truncated_result = ResultSummary {
             text: "Summary...".into(),
@@ -2902,7 +3016,7 @@ mod tests {
         let shown_lines: Vec<&str> = shown.lines().collect();
         assert_eq!(shown_lines.len(), 6, "{shown}");
         assert_eq!(shown_lines[0].split('\t').count(), 4, "{shown}");
-        assert_eq!(shown_lines[1], "Bad   [31mname");
+        assert_eq!(shown_lines[1], r"Bad\u{a}\u{9}\u{1b}[31mname");
         // A cron with control characters is none the daemon keeps.
         assert_eq!(shown_lines[2], "Starts: Invalid schedule (UTC [0m)");
         assert_eq!(shown_lines[3], "Agent: claude · claude -opus [1m · high  ");
@@ -2946,6 +3060,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let mut detail = test_detail(firing, None);
         detail.definition = definition;
@@ -2958,7 +3074,7 @@ mod tests {
         assert_eq!(run_lines.len(), 2, "{run_shown}");
         assert_eq!(run_lines[0].split('\t').count(), 3, "{run_shown}");
         assert!(
-            run_lines[0].ends_with("\tNightly   [31mreview"),
+            run_lines[0].ends_with("\tNightly\\u{9}\\u{a}\\u{1b}[31mreview"),
             "{run_shown}"
         );
         assert!(

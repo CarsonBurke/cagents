@@ -148,6 +148,9 @@ pub enum Action {
     /// and sends the first message that came back for it.
     RetryRefusedView(Target),
     Switch(CardId),
+    /// The daemon ended the Codex a person ran in this terminal, and what
+    /// resumes its conversation; or why it didn't.
+    CodexEnded(CardId, TerminalId, Result<String, chat::StartFailure>),
     Ready(Target, Ready),
     ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
@@ -345,6 +348,8 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
+    /// Folds or unfolds the pinned Plan card above the transcript.
+    TogglePlan(Target),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -436,6 +441,9 @@ pub enum Action {
     /// Captured by the rendered surface, independently of later focus changes.
     OpenDocumentFrom(Target, Option<PathBuf>, String),
     OpenChangedFile(Target, PathBuf),
+    /// Opens the edited file that waited for its worktree's changes; see
+    /// [`Cagents::held_edit_due`].
+    OpenHeldEdit,
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
@@ -501,6 +509,9 @@ pub enum Action {
     ImageWritten(text_copy::Intent, WriteResult),
     /// The clipboard took text copied from the named control, or didn't.
     TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
+    /// The clipboard took text copied with [`text_copy::copy_saying`], which
+    /// the notice then says in these words, or didn't.
+    CopySaid(text_copy::Intent, String, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -593,6 +604,14 @@ pub enum Action {
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// Stops one command the agent left running, by the row that started it.
+    StopTask(Target, String),
+    /// How that Stop, pressed at the instant given, went.
+    TaskStopFinished(Target, String, Instant, chat::TaskStop),
+    /// The command has had time enough to go since that Stop.
+    TaskStopOverdue(Target, String, Instant),
+    /// Whether one command can be stopped alone is known, where it wasn't.
+    TaskStopsKnown(Target),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1072,6 +1091,7 @@ impl Action {
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
+            Self::CodexEnded(..) => "CodexEnded",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
             Self::PageWaited(..) => "PageWaited",
@@ -1160,6 +1180,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
+            Self::TogglePlan(..) => "TogglePlan",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
@@ -1200,6 +1221,7 @@ impl Action {
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
             Self::OpenDocumentFrom(..) => "OpenDocumentFrom",
             Self::OpenChangedFile(..) => "OpenChangedFile",
+            Self::OpenHeldEdit => "OpenHeldEdit",
             Self::ChangedFileResolved(..) => "ChangedFileResolved",
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",
@@ -1232,6 +1254,7 @@ impl Action {
             Self::ImageCopied(..) => "ImageCopied",
             Self::ImageWritten(..) => "ImageWritten",
             Self::TextWritten(..) => "TextWritten",
+            Self::CopySaid(..) => "CopySaid",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1266,6 +1289,10 @@ impl Action {
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::StopTask(..) => "StopTask",
+            Self::TaskStopFinished(..) => "TaskStopFinished",
+            Self::TaskStopOverdue(..) => "TaskStopOverdue",
+            Self::TaskStopsKnown(..) => "TaskStopsKnown",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1469,6 +1496,7 @@ impl Action {
             | Self::AppendProviderDraft(..)
             | Self::Command(..)
             | Self::Interrupt(..)
+            | Self::StopTask(..)
             | Self::CancelAutomaticSend(..)
             | Self::RetryUnconfirmed(..)
             | Self::DismissUnconfirmed(..)
@@ -1476,6 +1504,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
+            | Self::TogglePlan(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)
             | Self::AgentsMore(..)
@@ -1702,6 +1731,9 @@ impl Action {
             | Self::UnconfirmedBecame(..)
             | Self::AskDeliveringAgain(..)
             | Self::CommandsDue(..)
+            | Self::TaskStopFinished(..)
+            | Self::TaskStopOverdue(..)
+            | Self::TaskStopsKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)
@@ -1734,6 +1766,7 @@ impl Action {
             | Self::ImageCopied(..)
             | Self::ImageWritten(..)
             | Self::TextWritten(..)
+            | Self::CopySaid(..)
             | Self::LimitWaitRead(..)
             | Self::LimitAnswerLate(..)
             | Self::WaitingWorkRead(..)
@@ -1779,6 +1812,8 @@ impl Action {
             | Self::RequestKeyboard(..)
             | Self::ComposerRests
             | Self::HandoffFinished(..)
+            // Codex has ended by then, or says why it hasn't.
+            | Self::CodexEnded(..)
             | Self::CloseFinished(..)
             | Self::HeldCloseFinished(..)
             | Self::FreshCloseFinished(..)
@@ -1791,6 +1826,8 @@ impl Action {
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
             | Self::ReadingMoved(..)
+            // The person pressed the edit earlier; this is its wait ending.
+            | Self::OpenHeldEdit
             // Closing what is open is never refused.
             | Self::DismissPicker(..) => false,
         }

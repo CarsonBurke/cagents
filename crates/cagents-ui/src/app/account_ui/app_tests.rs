@@ -109,16 +109,16 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         ],
     );
     let quota = shown(&app);
-    assert_eq!(quota.text, "Claude and GPT models · 5-hour: 14% left");
-    // A picker's row has the pool's long name apart, so that a narrow one
-    // cuts that and never the figure.
+    // The main pool's week leads, without the pool prefix, and a warning on
+    // the third-party pool does not tint the Gemini week.
+    assert_eq!(quota.text, "81% left");
     let (window, figure) = choice_figure(
         app.account_ui.account(&id).unwrap(),
         app.account_ui.now_ms,
         AccountUsageDisplay::Left,
     );
-    assert_eq!(window, Some("Claude and GPT models · 5-hour"));
-    assert_eq!(figure.text, "14% left");
+    assert_eq!(window, Some("Weekly"));
+    assert_eq!(figure.text, "81% left");
     assert!(
         quota
             .when
@@ -127,16 +127,21 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         "{:?}",
         quota.when
     );
-    assert_eq!(quota.tone, ChipTone::Low);
-    // Every pool's windows are behind it, with what is left of each.
+    assert_eq!(quota.tone, ChipTone::Current);
+    // Every pool's windows are behind it in order: main week, main 5-hour,
+    // then special pool week and 5-hour.
     let tip = quota.tooltip.plain();
-    for row in [
-        "Gemini Models · 5-hour",
-        "Gemini Models · Weekly",
-        "Claude and GPT models · Weekly",
-    ] {
-        assert!(tip.contains(row), "{tip}");
-    }
+    let lines: Vec<_> = tip.lines().collect();
+    assert!(lines[1].starts_with("Gemini Models · Weekly:"), "{tip}");
+    assert!(lines[2].starts_with("Gemini Models · 5-hour:"), "{tip}");
+    assert!(
+        lines[3].starts_with("Claude and GPT models · Weekly:"),
+        "{tip}"
+    );
+    assert!(
+        lines[4].starts_with("Claude and GPT models · 5-hour:"),
+        "{tip}"
+    );
     assert!(!tip.contains("Limits"), "{tip}");
 
     answer(&mut app, UsageStatus::NeedsLogin, None, Vec::new());

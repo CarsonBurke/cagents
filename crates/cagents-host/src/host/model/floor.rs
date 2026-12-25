@@ -282,6 +282,195 @@ pub(super) fn session_inventory_from_db(
     Ok(referenced)
 }
 
+/// Terminal transcript names (`<name>` of `<name>.log`) claimed by saved
+/// panes, retention pins, terminal sources, and open agents in the shared
+/// workspace model. Returns `(names, complete)`; any unreadable row marks
+/// `complete` false so pruning keeps unclaimed transcripts on that pass.
+pub(super) fn claimed_transcript_names_from_db(
+    db: &Connection,
+) -> Result<(std::collections::HashSet<String>, bool), String> {
+    #[derive(serde::Deserialize)]
+    struct TerminalClaim {
+        id: TerminalId,
+        #[serde(default)]
+        transcript_path: Option<PathBuf>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ChatClaim {
+        id: TerminalId,
+        #[serde(default)]
+        terminal: Option<TerminalClaim>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum PaneDescriptorClaim {
+        Terminal(TerminalClaim),
+        Chat(ChatClaim),
+    }
+
+    #[derive(serde::Deserialize)]
+    enum HostedSessionClaim {
+        Chat(ChatClaim),
+        Terminal(TerminalClaim),
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AgentClaim {
+        #[serde(default)]
+        session: Option<HostedSessionClaim>,
+        #[serde(default)]
+        console: Option<TerminalClaim>,
+    }
+
+    fn record_terminal(names: &mut std::collections::HashSet<String>, terminal: &TerminalClaim) {
+        names.insert(terminal.id.to_string());
+        if let Some(name) = terminal
+            .transcript_path
+            .as_deref()
+            .and_then(crate::persistence::transcript_name)
+        {
+            names.insert(name.to_owned());
+        }
+    }
+
+    fn record_chat(names: &mut std::collections::HashSet<String>, chat: &ChatClaim) {
+        names.insert(chat.id.to_string());
+        if let Some(terminal) = &chat.terminal {
+            record_terminal(names, terminal);
+        }
+    }
+
+    let mut names = std::collections::HashSet::new();
+    let mut complete = true;
+
+    let mut panes = db
+        .prepare(
+            "SELECT id, kind, resource, descriptor_format, descriptor
+             FROM panes WHERE kind IN ('terminal', 'chat')",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut pane_rows = panes.query([]).map_err(|error| error.to_string())?;
+    while let Some(row) = pane_rows.next().map_err(|error| error.to_string())? {
+        let id: String = row.get(0).map_err(|error| error.to_string())?;
+        let kind: String = row.get(1).map_err(|error| error.to_string())?;
+        let resource: Option<String> = row.get(2).map_err(|error| error.to_string())?;
+        let descriptor_format: i64 = row.get(3).map_err(|error| error.to_string())?;
+        let descriptor: String = row.get(4).map_err(|error| error.to_string())?;
+        if let Some(resource) = resource
+            && !resource.is_empty()
+        {
+            names.insert(resource);
+        }
+        if descriptor_format != super::views::store::DESCRIPTOR_FORMAT {
+            complete = false;
+            tracing::warn!(
+                pane = %id,
+                kind = %kind,
+                descriptor_format,
+                "unsupported workspace pane transcript claim format; \
+                 skipping orphan removal for this pass"
+            );
+            continue;
+        }
+        match serde_json::from_str::<PaneDescriptorClaim>(&descriptor) {
+            Ok(PaneDescriptorClaim::Terminal(terminal)) => record_terminal(&mut names, &terminal),
+            Ok(PaneDescriptorClaim::Chat(chat)) => record_chat(&mut names, &chat),
+            Err(error) => {
+                complete = false;
+                tracing::warn!(
+                    pane = %id,
+                    kind = %kind,
+                    %error,
+                    "unreadable workspace pane transcript claim; \
+                     skipping orphan removal for this pass"
+                );
+            }
+        }
+    }
+
+    let mut pins = db
+        .prepare(
+            "SELECT terminal FROM shared_terminal_retention_pins
+             UNION
+             SELECT terminal FROM terminal_retention_pins",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut pin_rows = pins.query([]).map_err(|error| error.to_string())?;
+    while let Some(row) = pin_rows.next().map_err(|error| error.to_string())? {
+        let terminal: String = row.get(0).map_err(|error| error.to_string())?;
+        if !terminal.is_empty() {
+            names.insert(terminal);
+        }
+    }
+
+    let mut sources = db
+        .prepare("SELECT pane, source, ended FROM shared_view_terminal_sources")
+        .map_err(|error| error.to_string())?;
+    let mut source_rows = sources.query([]).map_err(|error| error.to_string())?;
+    while let Some(row) = source_rows.next().map_err(|error| error.to_string())? {
+        let pane: String = row.get(0).map_err(|error| error.to_string())?;
+        let source: String = row.get(1).map_err(|error| error.to_string())?;
+        let ended: String = row.get(2).map_err(|error| error.to_string())?;
+        for (column, json) in [("source", source), ("ended", ended)] {
+            match serde_json::from_str::<TerminalClaim>(&json) {
+                Ok(terminal) => record_terminal(&mut names, &terminal),
+                Err(error) => {
+                    complete = false;
+                    tracing::warn!(
+                        pane = %pane,
+                        column,
+                        %error,
+                        "unreadable workspace terminal source transcript claim; \
+                         skipping orphan removal for this pass"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut agents = db
+        .prepare("SELECT id, session_id, record FROM agents WHERE closed = 0")
+        .map_err(|error| error.to_string())?;
+    let mut agent_rows = agents.query([]).map_err(|error| error.to_string())?;
+    while let Some(row) = agent_rows.next().map_err(|error| error.to_string())? {
+        let id: String = row.get(0).map_err(|error| error.to_string())?;
+        let session_id: Option<String> = row.get(1).map_err(|error| error.to_string())?;
+        let record: String = row.get(2).map_err(|error| error.to_string())?;
+        if let Some(session_id) = session_id
+            && !session_id.is_empty()
+        {
+            names.insert(session_id);
+        }
+        match serde_json::from_str::<AgentClaim>(&record) {
+            Ok(agent) => {
+                match &agent.session {
+                    Some(HostedSessionClaim::Chat(chat)) => record_chat(&mut names, chat),
+                    Some(HostedSessionClaim::Terminal(terminal)) => {
+                        record_terminal(&mut names, terminal)
+                    }
+                    None => {}
+                }
+                if let Some(console) = &agent.console {
+                    record_terminal(&mut names, console);
+                }
+            }
+            Err(error) => {
+                complete = false;
+                tracing::warn!(
+                    agent = %id,
+                    %error,
+                    "unreadable workspace agent transcript claim; \
+                     skipping orphan removal for this pass"
+                );
+            }
+        }
+    }
+
+    Ok((names, complete))
+}
+
 pub(super) fn append_window_database_sessions(
     referenced: &mut BTreeSet<TerminalId>,
     include_saved_conversations: bool,
