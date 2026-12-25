@@ -36,6 +36,7 @@ const MAX_RECORD: u64 = 128 * 1024;
 const CLEANUP_WINDOW: Duration = Duration::from_secs(2);
 const RETIREMENT_VERSION: u32 = 1;
 const MAX_RETIREMENT_RECORD: u64 = 1024;
+const NOT_STARTED: &str = "The first command could not be started";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,7 +198,9 @@ struct Receipt {
 pub(in crate::host::automations) enum Status {
     Running,
     Complete(Outcome),
-    /// An unlocked lease without a receipt cannot prove that descendants died.
+    /// The owner ended after recording its start and without a receipt, which
+    /// cannot prove that descendants died, or it isn't known whether there was
+    /// one. Another kernel boot settles either.
     CleanupUnconfirmed,
 }
 
@@ -485,7 +488,7 @@ impl Worker {
                 .to_str()
                 .ok_or_else(|| io::Error::other("Unexpected precheck file"))?;
             let known = matches!(name, "request" | "started" | "receipt" | "cancel" | "lease")
-                || [".request-", ".started-", ".receipt-"]
+                || [".request-", ".started-", ".receipt-", ".lease-"]
                     .iter()
                     .any(|prefix| {
                         name.strip_prefix(prefix)
@@ -573,6 +576,36 @@ impl Worker {
         File::open(root)?.sync_all()
     }
 
+    /// There is no lease, so the daemon or the computer stopped around the
+    /// launch, and what this firing left may have been lost with it. It is
+    /// recorded as started in this boot, the last it can have been, which lets
+    /// the next one settle it. That also keeps it from ever being launched.
+    fn record_unknown_start(&self) -> io::Result<()> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        // The lease comes last: one without a recorded start would say that
+        // nothing ran.
+        match read_record::<Started>(&self.directory.join("started")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => create_record(
+                &self.directory,
+                "started",
+                &Started {
+                    firing: self.firing,
+                    revision: self.revision,
+                    boot: crate::daemon::read_boot_id().map_err(io::Error::other)?,
+                    pid: 0,
+                    start: 0,
+                },
+            )?,
+            Err(error) => return Err(error),
+        }
+        create_record(&self.directory, "lease", &())?;
+        match self.directory.parent() {
+            Some(root) => File::open(root)?.sync_all(),
+            None => Ok(()),
+        }
+    }
+
     pub fn status(&mut self) -> io::Result<Status> {
         self.reaped()?;
         match read_record::<Receipt>(&self.directory.join("receipt")) {
@@ -587,7 +620,13 @@ impl Worker {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let lease = private_file(&self.directory.join("lease"))?;
+        let lease = match private_file(&self.directory.join("lease")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.record_unknown_start()?;
+                private_file(&self.directory.join("lease"))?
+            }
+            lease => lease?,
+        };
         match crate::instance::owned_file_lock(lease, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(_lease) => {
                 // The owner can publish between the first read and releasing its
@@ -598,21 +637,29 @@ impl Worker {
                 {
                     return Ok(Status::Complete(receipt.outcome));
                 }
-                if let Ok(started) = read_record::<Started>(&self.directory.join("started")) {
-                    if started.firing != self.firing || started.revision != self.revision {
-                        return Err(io::Error::other(
-                            "Precheck start proof belongs to another firing",
-                        ));
+                let started = match read_record::<Started>(&self.directory.join("started")) {
+                    Ok(started) => started,
+                    // The lease passes from the daemon to the owner without a
+                    // gap, and the owner saves its start before it launches the
+                    // command. So nothing ran, and nothing will.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Ok(Status::Complete(failed(NOT_STARTED.into())));
                     }
-                    if started.boot != crate::daemon::read_boot_id().map_err(io::Error::other)? {
-                        // A different kernel boot proves old descendants extinct,
-                        // but says nothing about command effects before shutdown.
-                        return Ok(Status::Complete(Outcome::Stopped {
-                            state: FiringState::Interrupted,
-                            skip: None,
-                            diagnostic: "The system restarted before the precheck result was recorded; its effects are uncertain and it was not repeated".into(),
-                        }));
-                    }
+                    Err(error) => return Err(error),
+                };
+                if started.firing != self.firing || started.revision != self.revision {
+                    return Err(io::Error::other(
+                        "Precheck start proof belongs to another firing",
+                    ));
+                }
+                if started.boot != crate::daemon::read_boot_id().map_err(io::Error::other)? {
+                    // A different kernel boot proves old descendants extinct,
+                    // but says nothing about command effects before shutdown.
+                    return Ok(Status::Complete(Outcome::Stopped {
+                        state: FiringState::Interrupted,
+                        skip: None,
+                        diagnostic: "The system restarted before the precheck result was recorded; its effects are uncertain and it was not repeated".into(),
+                    }));
                 }
                 Ok(Status::CleanupUnconfirmed)
             }
@@ -704,7 +751,9 @@ pub(crate) fn entry() -> Option<Result<(), String>> {
     })())
 }
 
-fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<()> {
+/// Everything the supervisor needs before it may launch the command, ending
+/// with the durable record that it is about to. Returns what to launch.
+fn prepare_supervision(directory: &Path, request: &Request) -> io::Result<PathBuf> {
     // SIG_IGN survives exec and automatically reaps children. That would
     // invalidate the unreaped-PID invariant used by OwnedChildren, so restore
     // normal waitable children before this dedicated owner launches anything.
@@ -715,11 +764,18 @@ fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<(
     // subreaper can prove. Darwin has none, so there a precheck fails here,
     // before it records a start or runs anything, rather than leave orphans
     // it could not account for.
-    crate::process::become_subreaper()?;
+    crate::process::become_subreaper().map_err(|error| {
+        if cfg!(target_os = "macos") {
+            io::Error::other("cagents can't run one on macOS yet")
+        } else {
+            error
+        }
+    })?;
     let pid = std::process::id();
     let stat = fs::read(format!("/proc/{pid}/stat"))?;
     let (_, start) = crate::model::agent_recovery::process_identity(&stat)
         .ok_or_else(|| io::Error::other("Invalid precheck process identity"))?;
+    let executable = crate::process::current_executable()?;
     create_record(
         directory,
         "started",
@@ -731,7 +787,26 @@ fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<(
             start,
         },
     )?;
-    let mut command = Command::new(crate::process::current_executable()?);
+    Ok(executable)
+}
+
+fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<()> {
+    let executable = match prepare_supervision(directory, request) {
+        Ok(executable) => executable,
+        Err(error) => {
+            // The command wasn't launched, and this owner never will.
+            return create_record(
+                directory,
+                "receipt",
+                &Receipt {
+                    firing: request.firing,
+                    revision: request.revision,
+                    outcome: failed(format!("{NOT_STARTED}: {error}")),
+                },
+            );
+        }
+    };
+    let mut command = Command::new(executable);
     command
         .arg(EXECUTOR)
         .arg(directory)
@@ -1114,6 +1189,27 @@ mod tests {
             .open(directory.join("lease"))
             .unwrap();
         let mut worker = Worker::recover(root.path(), firing, 1);
+        // Its owner ended before it saved a start, so the command never ran.
+        assert!(matches!(
+            worker.status().unwrap(),
+            Status::Complete(Outcome::Stopped {
+                state: FiringState::Failed,
+                ..
+            })
+        ));
+        create_record(
+            &directory,
+            "started",
+            &Started {
+                firing,
+                revision: 1,
+                boot: crate::daemon::read_boot_id().unwrap(),
+                pid: std::process::id(),
+                start: 1,
+            },
+        )
+        .unwrap();
+        // This one may have launched it.
         assert!(matches!(
             worker.status().unwrap(),
             Status::CleanupUnconfirmed
@@ -1462,6 +1558,60 @@ mod tests {
         assert!(Worker::recover(root.path(), firing, 2).status().is_err());
         std::os::unix::fs::symlink(directory.join("receipt"), directory.join("alias")).unwrap();
         assert!(read_record::<Receipt>(&directory.join("alias")).is_err());
+    }
+
+    #[test]
+    fn a_launch_that_left_no_lease_is_settled_by_the_next_boot() {
+        // The daemon stopped before it made the directory, or before the lease.
+        for made in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            crate::secure_file::prepare_private_directory(root.path()).unwrap();
+            let firing = Uuid::new_v4();
+            let directory = root.path().join(firing.to_string());
+            if made {
+                crate::secure_file::prepare_private_directory(&directory).unwrap();
+                // One that stopped as it recorded this left it half done.
+                create_record(&directory, &format!(".lease-{}", Uuid::new_v4()), &()).unwrap();
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    Worker::recover(root.path(), firing, 1).status().unwrap(),
+                    Status::CleanupUnconfirmed
+                ));
+            }
+            let target = root.path().metadata().unwrap();
+            let request = Request {
+                firing,
+                revision: 1,
+                directory: root.path().into(),
+                target_identity: crate::automations::DirectoryIdentity {
+                    device: target.dev(),
+                    inode: target.ino(),
+                },
+                precheck: Precheck {
+                    command: "exit 0".into(),
+                    timeout_seconds: 5,
+                },
+            };
+            let refused = Worker::launch(root.path(), &request).err().unwrap();
+            assert_eq!(refused.error.kind(), io::ErrorKind::AlreadyExists);
+
+            let path = directory.join("started");
+            let mut started: Started = read_record(&path).unwrap();
+            started.boot = crate::model::BootId::new("previous-kernel-boot");
+            fs::remove_file(&path).unwrap();
+            create_record(&directory, "started", &started).unwrap();
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(matches!(
+                worker.status().unwrap(),
+                Status::Complete(Outcome::Stopped {
+                    state: FiringState::Interrupted,
+                    ..
+                })
+            ));
+            assert!(worker.retire().unwrap());
+            assert!(!directory.exists());
+        }
     }
 
     #[test]

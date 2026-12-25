@@ -2,6 +2,11 @@
 //! it could ask or be tried again by hand.
 
 use crate::process::{ProcessFailure, ProcessFailureKind};
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::{
+    process::shell_quote,
+    repository::{Oid, PushTarget, ValidatedBranchName, ValidationError},
+};
 
 const NOT_ALLOWED: &str = "The account Git signs in with can’t write to this project. If the project is yours, sign Git in again with an account or token that can write to it. If not, ask its owner for access, or push to a fork.";
 
@@ -196,9 +201,152 @@ fn unsigned(lines: &[String]) -> Option<String> {
     ))
 }
 
+/// The command, to paste into a terminal, that replaces `seen`, the commit
+/// `target` was shown to have, with `branch`. Git refuses it where the remote
+/// has another by then, whatever was fetched meanwhile.
+///
+/// It names the remote and both branches: without them `push.default` or
+/// `remote.<name>.push` chooses, which can force every branch there is, and a
+/// branch named alone can still be sent to another name.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn force_push_command(
+    branch: &ValidatedBranchName,
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let there = target.remote_side_ref()?;
+    let there = there.as_str();
+    let to = there.strip_prefix("refs/heads/").unwrap_or(there);
+    let seen = abbreviated(seen);
+    // Git reads a leading + as an unconditional force, not as part of a name.
+    let from = if branch.as_str().starts_with('+') {
+        branch.full_ref()
+    } else {
+        branch.as_str().to_owned()
+    };
+    Ok(format!(
+        "git push {} {} {}",
+        shell_quote(&format!("--force-with-lease={to}:{seen}")),
+        shell_quote(target.remote()),
+        shell_quote(&format!("{from}:{to}"))
+    ))
+}
+
+/// The command, to paste into a terminal, that brings copies of `commits` to
+/// `branch` and then does [`force_push_command`].
+///
+/// It is one command so that what Git refuses to copy, over a conflict or an
+/// uncommitted change, isn't deleted by the push. `-x` notes in each copy what
+/// it is of, which still tells once a conflict made the two differ. A checkout
+/// that isn't on `branch` goes to it, or stops where another has it.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn bring_over_command(
+    branch: &ValidatedBranchName,
+    commits: &[Oid],
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let push = force_push_command(branch, target, seen)?;
+    let commits = commits.iter().map(abbreviated).collect::<Vec<_>>();
+    Ok(format!(
+        "git switch {} && git cherry-pick -x {} && {push}",
+        shell_quote(branch.as_str()),
+        commits.join(" ")
+    ))
+}
+
+/// The command, to paste into a terminal, that lists what `seen`, the commit
+/// shown for the upstream, has and `branch` lacks. It ends at that commit
+/// rather than at the upstream, which a fetch moves, and leaves out no
+/// copies: Git takes commits that differ in white space for those.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn upstream_log_command(branch: &ValidatedBranchName, seen: &Oid) -> String {
+    let range = format!("{}..{}", branch.as_str(), abbreviated(seen));
+    format!("git log {}", shell_quote(&range))
+}
+
+/// Long enough to name one commit in any repository.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn abbreviated(commit: &Oid) -> &str {
+    &commit.as_str()[..12]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_push_waits_for_the_commits_to_bring_over() {
+        let oid = |digit: &str| Oid::parse(digit.repeat(40)).unwrap();
+        let named = |branch: &str| ValidatedBranchName::parse(branch).unwrap();
+        let bring = |branch: &str, commits: &[Oid]| {
+            let target = PushTarget::SetUpstream {
+                remote: "origin".into(),
+                remote_branch: named(branch),
+            };
+            bring_over_command(&named(branch), commits, &target, &oid("a")).unwrap()
+        };
+        assert_eq!(
+            bring("topic", &[oid("1"), oid("2")]),
+            "git switch topic && git cherry-pick -x 111111111111 222222222222 && \
+             git push --force-with-lease=topic:aaaaaaaaaaaa origin topic:topic"
+        );
+        assert_eq!(
+            bring("a;id", &[oid("1")]),
+            "git switch 'a;id' && git cherry-pick -x 111111111111 && \
+             git push '--force-with-lease=a;id:aaaaaaaaaaaa' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            upstream_log_command(&named("topic"), &oid("a")),
+            "git log topic..aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            upstream_log_command(&named("a;id"), &oid("a")),
+            "git log 'a;id..aaaaaaaaaaaa'"
+        );
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_force_push_names_the_one_branch_it_replaces() {
+        use crate::repository::ValidatedRefName;
+
+        let command = |remote: &str, branch: &str, there: &str| {
+            let target = PushTarget::Upstream {
+                remote: remote.into(),
+                remote_ref: ValidatedRefName::parse(format!("refs/remotes/{remote}/{there}"))
+                    .unwrap(),
+            };
+            force_push_command(
+                &ValidatedBranchName::parse(branch).unwrap(),
+                &target,
+                &Oid::parse("0123456789abcdef".repeat(4)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            command("origin", "topic", "topic"),
+            "git push --force-with-lease=topic:0123456789ab origin topic:topic"
+        );
+        assert_eq!(
+            command("te/am", "mine", "work/topic"),
+            "git push --force-with-lease=work/topic:0123456789ab te/am mine:work/topic"
+        );
+        // Git accepts these names, and this is pasted into a shell.
+        assert_eq!(
+            command("origin", "a;id", "a;id"),
+            "git push '--force-with-lease=a;id:0123456789ab' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            command("o$r", "it's", "$(id)"),
+            r"git push '--force-with-lease=$(id):0123456789ab' 'o$r' 'it'\''s:$(id)'"
+        );
+        assert_eq!(
+            command("origin", "+p", "+p"),
+            "git push --force-with-lease=+p:0123456789ab origin refs/heads/+p:+p"
+        );
+    }
 
     fn failure(kind: ProcessFailureKind, said: &str) -> ProcessFailure {
         ProcessFailure {

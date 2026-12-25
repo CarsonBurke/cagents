@@ -2891,6 +2891,7 @@ fn repository_loads_project_only_their_affected_views() {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         });
     }
     app.shared_views.view_projection_count.set(0);
@@ -3505,7 +3506,7 @@ fn title_update(model: &WorkspaceModel, edit: ModelEdit) -> ModelUpdate {
     };
     let sequence = model.sequence + 1;
     let mut after = model.clone();
-    after.fold(sequence, &edit);
+    test_server::retitle(&mut after, &edit);
     let channel = after.channel(*id).expect("fixture has a canonical channel");
     assert_ne!(
         model.channel(*id),
@@ -6564,6 +6565,39 @@ fn shared_layout_echo_preserves_observed_terminal_exit() {
             recipe: expected_launch,
             last_exit: observed_exit,
         }
+    );
+}
+
+#[test]
+fn an_end_the_registry_reports_first_is_seen_then() {
+    let (mut app, channel, _, mut pane) = fixture();
+    pane.kind = CardKind::Terminal(fresh_terminal_session(
+        LaunchRecipe::shell(PathBuf::from("/repo")).unwrap(),
+    ));
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    app.workspace_model.views = vec![view.clone()];
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    app.set_residency(pane.id, Residency::Hibernated);
+    assert!(app.terminal_recovery.ends_seen.is_empty());
+
+    let CardKind::Terminal(incoming) = &mut view.panes[0].kind else {
+        panic!()
+    };
+    incoming.continuity = TerminalContinuity::Exited {
+        last_exit: terminal_exit(0, None),
+    };
+    let terminal = incoming.id;
+    drop(app.project_shared_view(&view, &owned));
+    let seen = app.terminal_recovery.ends_seen.get(&terminal).copied();
+    assert!(seen.is_some());
+    // Projected again, it is the same end.
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.terminal_recovery.ends_seen.get(&terminal).copied(),
+        seen
     );
 }
 
@@ -10425,21 +10459,34 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     // Unsaved, the next start reads the old name back and migrates the
     // view again (#3032).
     let mut stream = iced::runtime::task::into_stream(task).expect("projection saves");
-    let saved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
-                result,
-                ..
-            })) = action
+    // The two are written side by side, so either can be told of first.
+    let (mut settings_saved, mut view_saved) = (false, false);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(settings_saved && view_saved) {
+            match stream
+                .next()
+                .await
+                .expect("the projection saves the settings and the view")
             {
-                return result;
+                iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
+                    result,
+                    ..
+                })) => {
+                    result.unwrap();
+                    settings_saved = true;
+                }
+                iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
+                    result,
+                ))) => {
+                    result.unwrap();
+                    view_saved = true;
+                }
+                _ => {}
             }
         }
-        Err("projection did not save the window's settings".into())
     })
     .await
-    .expect("the settings save finishes");
-    saved.unwrap();
+    .expect("both saves finish");
     let view: WindowView =
         serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -11093,16 +11140,17 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         let strip = Cagents::rebuild_workspace(&app.durable);
         app.workspace = Cagents::rebuild_workspace(&Default::default());
         app.status = None;
+        app.notices.clear();
         drop(
             app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
                 stopping,
                 Ok(()),
             ))),
         );
-        assert!(
-            app.status.is_none(),
-            "visited={visited}: nothing went wrong: {:?}",
-            app.status
+        assert_eq!(
+            super::super::tests::last_notice(&app),
+            None,
+            "visited={visited}: nothing went wrong"
         );
         assert!(
             app.closes_out_of_sight(pane.id),
@@ -12405,6 +12453,12 @@ fn retained_channel_close_accepts_its_projected_retirement_before_the_receipt() 
                 drop(app.reconcile_shared_views());
             }
             assert!(
+                app.channel_ui.is_deleting(source),
+                "the registry has yet to answer"
+            );
+            let deleted = test_server::channel_deleted(&app.workspace_model, source);
+            drop(app.apply_workspace_model_update(deleted));
+            assert!(
                 !app.durable
                     .channels
                     .iter()
@@ -12434,6 +12488,96 @@ fn retained_channel_close_accepts_its_projected_retirement_before_the_receipt() 
             drop(close); // No provider request is polled by this ordering fixture.
         }
     }
+}
+
+/// The registry refuses to delete a channel while it holds a session it could
+/// not restore. The channel and its panes stay as they were, the window says
+/// why, and trying again deletes them once the registry agrees.
+#[test]
+fn a_channel_the_registry_refuses_to_delete_stays_with_its_panes() {
+    let (mut app, source, _, pane) = channel_move_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let here = |app: &Cagents| {
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| channel.id == source && channel.cards.contains(&pane.id))
+    };
+    let asked = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::DeleteChannel { id } if *id == source))
+            .collect::<Vec<_>>()
+    };
+
+    drop(app.delete_channel(source));
+    assert!(app.channel_ui.is_deleting(source) && here(&app));
+    let mut deletions = asked();
+    assert_eq!(deletions.len(), 1);
+    app.card_state_mut(pane.id).unwrap().width_fraction = 0.68;
+    app.persist();
+    assert!(
+        rx.try_recv().is_err(),
+        "a channel being deleted is withheld"
+    );
+    let reason = "Fixture holds a session it could not restore";
+    let refusal = test_server::refused(deletions.remove(0), reason);
+    assert_eq!(refusal.len(), 1, "the refusal is the one answer");
+    for update in refusal {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
+    }
+    assert!(!app.channel_ui.is_deleting(source) && !app.channel_ui.was_deleted(source));
+    assert!(here(&app));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .any(|notice| notice.message.starts_with("Could not delete"))
+    );
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { scope, change, .. }
+                if scope == Scope::Channel(source) && change.pane_id() == pane.id)),
+        "what changed meanwhile is published"
+    );
+
+    drop(app.handle_channel_ui(super::super::channel_ui::Action::RetryFailed(source)));
+    assert_eq!(asked().len(), 1);
+    let deleted = test_server::channel_deleted(&app.workspace_model, source);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(!here(&app) && app.channel_ui.was_deleted(source));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert_eq!(asked(), [], "the registry is not asked again");
+}
+
+/// Someone moves a pane out of a channel while the registry is still to
+/// answer this window's deletion of it. The pane is no longer the channel's.
+#[test]
+fn a_pane_moved_out_of_a_channel_being_deleted_stays_open() {
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    let (tx, _rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    drop(app.delete_channel(source));
+    assert!(app.channel_ui.is_deleting(source));
+    views::transfer(
+        &mut app.workspace_model.views,
+        &Scope::Channel(source),
+        pane.id,
+        &Scope::Channel(destination),
+        None,
+    )
+    .unwrap();
+    let deleted = test_server::channel_deleted(&app.workspace_model, source);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(app.channel_ui.was_deleted(source));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| channel.id == destination && channel.cards.contains(&pane.id))
+    );
 }
 
 #[test]
@@ -12814,7 +12958,7 @@ fn a_pane_reopening_in_a_channel_keeps_its_place_until_it_starts() {
     .unwrap();
     // A conversation that ran, so starting it connects rather than drafts.
     session.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
-    let held = app.place_reopening_beside(first.id, session.clone());
+    let held = app.place_reopening_beside(first.id, CardId::new(), session.clone());
     assert_eq!(order(&app), [first.id, held, last.id]);
 
     // The view does not list it until it starts, and it stays where it was
@@ -13865,7 +14009,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -13880,7 +14024,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
@@ -13906,7 +14050,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -13916,7 +14060,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,

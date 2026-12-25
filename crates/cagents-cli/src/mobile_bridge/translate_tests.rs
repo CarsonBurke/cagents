@@ -168,7 +168,7 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 }
 
 #[test]
-fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
+fn an_expired_login_says_where_to_sign_in_without_terminal_commands() {
     let report = chat::failure::claude_error_report(
         "authentication_failed",
         "Failed to authenticate: this login reached its time limit and cannot be renewed. Run \
@@ -192,7 +192,16 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         shown(cagents::agent::Provider::Claude, "The model is overloaded"),
         "The model is overloaded"
     );
-    assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+    assert_eq!(
+        shown(
+            cagents::agent::Provider::Codex,
+            "Your access token could not be refreshed. Please log out and sign in again."
+        ),
+        "Codex sign-in is no longer valid. Sign in to the account on your computer to continue."
+    );
+    // A tool's refusal is not the account's.
+    let refused = "The server answered 401 Unauthorized";
+    assert_eq!(shown(cagents::agent::Provider::Codex, refused), refused);
 
     // The transcript has the same report, in the terminal's words.
     let mut said = text("refused", chat::failure::reported_text(&report));
@@ -207,6 +216,58 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         panic!("a report")
     };
     assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
+fn a_claude_failure_reads_the_same_in_its_item_and_the_error() {
+    use cagents::agent::Provider;
+    let shown = |code: &str, words: &str| {
+        let mut said = text("failed", words);
+        assert!(chat::failure::mark_provider_error(
+            Provider::Claude,
+            &mut said
+        ));
+        let mut mirror = Mirror::new(Provider::Claude, place(), true);
+        // The item comes first; the publication with the error shares it.
+        let before = snapshot(vec![said]);
+        mirror.update("s", &before, true).unwrap();
+        let mut failed = before.clone();
+        failed.generation += 1;
+        failed.error = Some(chat::failure::claude_error_report(code, words));
+        let update = mirror.update("s", &failed, false).unwrap();
+        // A phone that starts following now is told the same.
+        let whole = mirror.update("s", &failed, true).unwrap();
+        let api::ItemBody::Delivery { body, .. } = &whole.items[0].body else {
+            panic!("a report")
+        };
+        assert_eq!(update.state.error, whole.state.error);
+        (body.clone(), whole.state.error.unwrap(), update.items.len())
+    };
+    let limit = "You've hit your limit";
+    assert_eq!(
+        shown("rate_limit", limit),
+        (limit.into(), limit.into(), 0),
+        "the code isn't for reading"
+    );
+    // Only the code says that this key came from the environment, or that
+    // these words refuse a login at all.
+    for (code, words, summary) in [
+        (
+            "authentication_failed",
+            "Something new about this login",
+            "Claude sign-in is no longer valid.",
+        ),
+        (
+            "external_authentication_failed",
+            "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+            "Claude refused the key or token it was given.",
+        ),
+    ] {
+        let (body, error, sent) = shown(code, words);
+        assert_eq!(body, summary);
+        assert!(error.starts_with(summary), "{error}");
+        assert_eq!(sent, 1, "the item is worded again");
+    }
 }
 
 #[test]
@@ -457,33 +518,222 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
     );
 }
 
-/// The phone tells what an answer grants by its label alone, in the words it
-/// was released with.
+/// How a released phone app sorts an answer: by the words in its ID and label.
+fn sorted_by_words(answer: &api::Choice) -> &'static str {
+    let mentions = |words: &[&str]| {
+        [&answer.id, &answer.label]
+            .iter()
+            .any(|text| words.iter().any(|word| text.to_lowercase().contains(word)))
+    };
+    if mentions(&["deny", "decline", "reject", "cancel", "abort"]) {
+        "refuses"
+    } else if mentions(&["session", "always", "every", "remember"]) {
+        "lasts"
+    } else {
+        "once"
+    }
+}
+
+/// `actions`, each an ID, a label and a description, as the phone gets them.
+fn answers_to(actions: &[(&str, &str, &str)]) -> Vec<api::Choice> {
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "Command approval".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: actions
+            .iter()
+            .map(|(id, label, description)| chat::Choice {
+                id: (*id).into(),
+                label: (*label).into(),
+                description: (*description).into(),
+            })
+            .collect(),
+        subject: None,
+    }];
+    conversation_state(&held).requests.remove(0).actions
+}
+
+/// The phone tells what an answer grants by its label, in the words it was
+/// released with.
 #[test]
 fn the_phone_reads_what_an_answer_grants_from_its_label() {
-    let label = |id: &str, label: &str| {
-        action_label(&chat::Choice {
-            id: id.into(),
-            label: label.into(),
-            description: String::new(),
-        })
-    };
-    for (id, desktop, phone) in [
+    for (id, desktop, phone, sorted) in [
         (
             "approve:bypassPermissions",
             "Approve",
             "Approve and bypass permissions",
+            "once",
         ),
-        ("approve:manual", "Approve", "Approve and ask before edits"),
+        (
+            "approve:manual",
+            "Approve",
+            "Approve and ask before edits",
+            "once",
+        ),
+        (
+            "decision-1",
+            "Always allow \u{201c}git push\u{201d}",
+            "Allow and remember \u{201c}git push\u{201d}",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Always deny cancel.example",
+            "Deny and remember cancel.example",
+            "refuses",
+        ),
+        ("decision-2", "Always deny", "Deny and remember", "refuses"),
+        (
+            "decision-1",
+            "Allow in this chat",
+            "Allow in this chat session",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Allow these 3 files in this chat",
+            "Allow these 3 files in this chat session",
+            "lasts",
+        ),
+        (
+            "accept",
+            "Allow this folder in this chat",
+            "Allow this folder in this chat session",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Allow in this chat (2)",
+            "Allow in this chat session (2)",
+            "lasts",
+        ),
+        ("allow", "Allow once", "Allow once", "once"),
+    ] {
+        let answer = answers_to(&[(id, desktop, "What it covers.")]).remove(0);
+        assert_eq!(answer.label, phone);
+        assert_eq!(answer.description, "What it covers.");
+        assert_eq!(sorted_by_words(&answer), sorted, "{phone}");
+    }
+}
+
+/// A rule can hold a word for refusing. Allowing it for good still reads as
+/// allowing, and the description says which rule it is.
+#[test]
+fn a_remembered_rule_reads_as_allowed_whatever_words_it_holds() {
+    let whole = "git rebase --abort --quiet --no-autostash --no-verify origin/release";
+    let answers = answers_to(&[
+        ("decision-0", "Allow once", ""),
         (
             "decision-1",
             "Always allow \u{201c}git rebase --abort\u{201d}",
-            "Allow and remember \u{201c}git rebase --abort\u{201d}",
+            "Allows every command that starts with git rebase --abort to run.",
         ),
-        ("decision-2", "Always deny", "Deny and remember"),
-        ("allow", "Allow once", "Allow once"),
+        (
+            "decision-2",
+            "Always allow \u{201c}git rebase --abort -\u{2026}erify origin/release\u{201d} (1)",
+            &format!("Allows every command that starts with {whole} to run."),
+        ),
+        (
+            "decision-3",
+            "Always allow Reject.example",
+            "Allows network access to Reject.example.",
+        ),
+        ("decision-4", "Decline", ""),
+    ]);
+    let labels: Vec<_> = answers.iter().map(|answer| answer.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Allow once",
+            "Allow and remember",
+            "Allow and remember (2)",
+            "Allow and remember (3)",
+            "Decline",
+        ]
+    );
+    let sorted: Vec<_> = answers.iter().map(sorted_by_words).collect();
+    assert_eq!(sorted, ["once", "lasts", "lasts", "lasts", "refuses"]);
+    assert_eq!(
+        answers[1].description,
+        "Allows every command that starts with git rebase --abort to run."
+    );
+    assert!(answers[2].description.contains(whole));
+
+    // One that already has the next number keeps it.
+    let named = "Allows every command that starts with git merge --abort to run.";
+    let numbered: Vec<_> = answers_to(&[
+        ("decision-0", "Always allow git merge --abort", named),
+        ("decision-1", "Always allow git merge --abort", named),
+        ("decision-2", "Always allow (2)", "Allows something else."),
+    ])
+    .into_iter()
+    .map(|answer| answer.label)
+    .collect();
+    assert_eq!(
+        numbered,
+        [
+            "Allow and remember",
+            "Allow and remember (3)",
+            "Allow and remember (2)"
+        ]
+    );
+
+    // An agent that names the rule only in the answer's own words.
+    let unsaid = answers_to(&[(
+        "remember",
+        "Always allow git merge --abort",
+        chat::ACP_LASTING_DESCRIPTION,
+    )])
+    .remove(0);
+    assert_eq!(unsaid.label, "Allow and remember");
+    assert_eq!(sorted_by_words(&unsaid), "lasts");
+    assert_eq!(
+        unsaid.description,
+        "Always allow git merge --abort. Remembered after this request"
+    );
+}
+
+/// An answer that may last is never read as one for this request alone, which
+/// the phone could offer first and without its terms.
+#[test]
+fn an_answer_that_may_last_says_so() {
+    for (id, label, description, phone, sorted) in [
+        (
+            "keep",
+            "Yes, and don't ask again for git",
+            chat::ACP_LASTING_DESCRIPTION,
+            "Yes, and don't ask again for git (remembered)",
+            "lasts",
+        ),
+        (
+            "decision-1",
+            "Accept with file policy",
+            "Writes in /srv.",
+            "Accept with file policy (may be remembered)",
+            "lasts",
+        ),
+        (
+            "other",
+            "Go on",
+            chat::subject::UNKNOWN_ANSWER,
+            "Go on (may be remembered)",
+            "lasts",
+        ),
+        (
+            "decision-2",
+            "Decline with reason",
+            "No.",
+            "Decline with reason",
+            "refuses",
+        ),
+        ("go", "Yes", chat::ACP_ALLOW_ONCE_DESCRIPTION, "Yes", "once"),
     ] {
-        assert_eq!(label(id, desktop), phone);
+        let answer = answers_to(&[(id, label, description)]).remove(0);
+        assert_eq!(answer.label, phone);
+        assert_eq!(sorted_by_words(&answer), sorted, "{phone}");
     }
 }
 
@@ -1067,6 +1317,35 @@ fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
     let update = mirror.update("s", &learned, false).unwrap();
     assert_eq!(update.catalog.unwrap().skills[0].name, "release");
     assert_eq!(mirror.update("s", &learned, false), None);
+}
+
+/// The phone ticks the mode chosen, so the one the turn keeps can be tapped to
+/// take that back, and says that it still has it.
+#[test]
+fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
+    let provider = cagents::agent::Provider::Codex;
+    let mut mirror = Mirror::new(provider, place(), true);
+    let mut held = snapshot(Vec::new());
+    held.busy = true;
+    held.capabilities.permission_modes = vec!["yolo".into(), "readOnly".into()];
+    held.permission_mode = Some("yolo".into());
+    let first = mirror.update("s", &held, true).unwrap();
+    assert_eq!(first.state.permission_mode.as_deref(), Some("yolo"));
+    let usual = first.catalog.unwrap().permission_modes;
+
+    held.next_permission_mode = Some("readOnly".into());
+    let chosen = mirror.update("s", &held, false).unwrap();
+    assert_eq!(chosen.state.permission_mode.as_deref(), Some("readOnly"));
+    let modes = chosen.catalog.unwrap().permission_modes;
+    assert_eq!(modes[0].description, "In force until this turn ends");
+    assert_eq!(modes[1], usual[1]);
+    assert_eq!(mirror.update("s", &held, false), None);
+
+    held.busy = false;
+    held.permission_mode = held.next_permission_mode.take();
+    let ended = mirror.update("s", &held, false).unwrap();
+    assert_eq!(ended.state.permission_mode.as_deref(), Some("readOnly"));
+    assert_eq!(ended.catalog.unwrap().permission_modes, usual);
 }
 
 #[test]

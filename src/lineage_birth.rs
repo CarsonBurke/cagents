@@ -323,7 +323,9 @@ impl Ledger {
         }
     }
 
-    /// Readers see the old record or the new one, never part of one.
+    /// Readers see the old record or the new one, never part of one. A launch
+    /// waits for this, but not for the disk, which can take seconds when busy:
+    /// a record counts for the current boot, whose processes see it at once.
     #[cfg(any(feature = "host", test))]
     fn write(&self, path: &Path, value: &impl Serialize) -> io::Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -337,8 +339,14 @@ impl Ledger {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)?;
         file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, path)?;
+        // A power cut can leave one that didn't reach the disk unreadable, and
+        // the next boot then has to take it for its own. The kernel gets to it
+        // by itself later, should no thread start.
+        let _ = std::thread::Builder::new()
+            .name("lineage-flush".into())
+            .spawn(move || file.sync_all());
+        Ok(())
     }
 }
 

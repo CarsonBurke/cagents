@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -23,7 +25,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts" / "fixture-workspace"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 
-from fixture_workspace import apply, claude, codex, content, profiles  # noqa: E402
+from fixture_workspace import apply, claude, codex, codex_check, content, profiles, scenes  # noqa: E402
 from fixture_workspace.generate import OWNER, PLAN_FORMAT  # noqa: E402
 from fixture_workspace.workspace import Planner  # noqa: E402
 
@@ -516,7 +518,7 @@ class Profiles(unittest.TestCase):
                 self.assertTrue(card["kind"]["session_id"], card["title"])
 
     def test_titles_repeat_only_once_every_topic_is_used(self):
-        planner = self.plan("website")
+        planner = self.plan("sidebar")
         uses = Counter(card["title"] for card in planner.cards
                        if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
                        and card["kind"]["session_id"] and card["id"] not in planner.kept_titles)
@@ -529,6 +531,258 @@ class Profiles(unittest.TestCase):
         doubled = profiles.resolve("small", scale=2)
         self.assertEqual(doubled.projects, base.projects)
         self.assertEqual(doubled.claude_transcripts, base.claude_transcripts * 2)
+
+
+class Scenes(unittest.TestCase):
+    """What the website's pictures show: tasks somebody would have, each
+    named once and whole."""
+
+    HOME = "/nonexistent/fixture/home"
+
+    def plan(self, name, seed=4):
+        return Planner(profiles.resolve(name), seed, "/nonexistent/fixture").plan()
+
+    def assert_titles(self, titles):
+        titles = list(titles)
+        self.assertEqual([], [title for title, uses in Counter(titles).items() if uses > 1])
+        for title in titles:
+            with self.subTest(title=title):
+                self.assertLessEqual(len(title), scenes.LONGEST_TITLE)
+                self.assertRegex(title, r"^[A-Z]")
+                self.assertRegex(title, r"[A-Za-z0-9?]$")
+                self.assertIn(" ", title)
+
+    def live_channels(self):
+        """The channels website-scene.sh's `live` opens, as (project, title,
+        worktree), read from the script."""
+        script = (REPOSITORY / "tests/fixtures/website-scene.sh").read_text()
+        live = script[script.index("\nlive)"):script.index("\nhero-prepare)")]
+        found = re.findall(r"^ +\w+=\$\(open_channel (\S+) '([^']+)' (\S+)\)$", live, re.M)
+        self.assertEqual(len(found), live.count("open_channel "))
+        return found
+
+    def test_the_longest_title_is_the_apps(self):
+        rule = (REPOSITORY / "src/workspace_model/conversation_titles.rs").read_text()
+        self.assertIn(f"SHORT_WHOLE: usize = {scenes.LONGEST_TITLE};", rule)
+
+    def test_sidebar_titles_are_unique_and_whole(self):
+        planner = self.plan("website")
+        self.assert_titles([channel["title"] for channel in planner.channels]
+                           + [title for _, title, _ in self.live_channels()])
+
+    def test_board_titles_are_unique_and_whole(self):
+        self.assert_titles(worktree.title for project in scenes.WEBSITE.values()
+                           for worktree in project.worktrees.values())
+
+    def test_conversation_titles_are_unique_and_whole(self):
+        titles = []
+        for name in ("website", "build-server"):
+            planner = self.plan(name)
+            chats = [card for card in planner.cards if card["kind"]["type"] == "chat"]
+            titles += [card["title"] for card in chats]
+            specs = {spec.get("session_id") or spec.get("thread_id"): spec for spec in planner.claude + planner.codex}
+            for card in chats:
+                self.assertEqual(specs.pop(card["kind"]["session_id"])["prompts"], [card["title"]])
+            self.assertEqual(specs, {})
+            (window,) = planner.windows
+            self.assertEqual((window["user_titles"], window["drafts"]), ({}, {}))
+        self.assert_titles(titles)
+
+    def test_every_open_chat_works_in_a_worktree_the_board_describes(self):
+        # An agent in a main checkout puts a card named after the default
+        # branch on the board, and a worktree the board leaves out is named
+        # after its own.
+        planner = self.plan("website")
+        described = {f"{self.HOME}/projects/{project}/.worktrees/{branch}"
+                     for project, work in scenes.WEBSITE.items() for branch in work.worktrees}
+        self.assertEqual({worktree["path"] for project in planner.projects for worktree in project["worktrees"]
+                          if not worktree["main"]}, described)
+        live = {f"{self.HOME}/projects/{project}/.worktrees/{branch}" for project, _, branch in self.live_channels()}
+        opened = {card["scope"] for card in planner.cards
+                  if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None}
+        self.assertLessEqual(live | opened, described)
+        self.assertFalse(live & opened)
+
+    def test_terminals_show_nothing_of_the_computer_they_run_on(self):
+        # The pictures are published. A shell's prompt or a process list names
+        # the person and the computer that took them.
+        for name in ("website", "build-server"):
+            for card in self.plan(name).cards:
+                if card["kind"]["type"] == "terminal":
+                    self.assertIn(card["kind"]["arguments"], [["-lc", "git log --oneline"]])
+
+    def test_the_board_has_cards_in_every_column(self):
+        columns = Counter()
+        numbers = []
+        for project, work in scenes.WEBSITE.items():
+            for branch, worktree in work.worktrees.items():
+                pull = worktree.pull_request
+                if pull:
+                    self.assertTrue(work.owner, f"{project} has a pull request and no remote")
+                    numbers.append((project, pull.number))
+                if pull and pull.merged:
+                    self.assertFalse(worktree.dirty, f"{branch} would not count as landed")
+                    columns["landed"] += 1
+                elif worktree.age <= 3 * scenes.HOUR:
+                    columns["active"] += 1
+                elif worktree.age > 7 * scenes.DAY:
+                    columns["stale"] += 1
+                else:
+                    columns["review" if pull and not pull.draft else "started"] += 1
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertGreaterEqual(min(columns[name] for name in ("active", "started", "review", "stale")), 2)
+        self.assertGreaterEqual(columns["landed"], 1)
+
+    def test_the_scene_dates_and_names_the_board(self):
+        """website-scene.py on a generated workspace: every worktree gets its
+        commit, and each planned pull request is on the offline forge."""
+        with tempfile.TemporaryDirectory(prefix="fixture-website-", dir="/var/tmp") as root:
+            run("generate", "--profile", "website", "--seed", "4", "--root", root)
+            for step in ("homes", "code", "board", "busy"):
+                subprocess.run([sys.executable, "-I", str(REPOSITORY / "tests/fixtures/website-scene.py"), step, root],
+                               check=True)
+            seeds = {pull["title"]: pull for pull in json.loads(
+                Path(root, "home/.config/fixture-forge-prs.json").read_text())}
+            for project, work in scenes.WEBSITE.items():
+                for branch, planned in work.worktrees.items():
+                    checkout = Path(root, "home/projects", project, ".worktrees", branch)
+                    head, title = subprocess.run(
+                        ["git", "-C", str(checkout), "log", "--format=%H %s", "main..HEAD"],
+                        check=True, capture_output=True, text=True).stdout.strip().split(" ", 1)
+                    self.assertEqual(title, planned.title)
+                    pull = seeds.pop(title, None)
+                    self.assertEqual(bool(pull), bool(planned.pull_request), title)
+                    if pull:
+                        self.assertEqual((pull["headRefOid"], pull["headRefName"], pull["number"]),
+                                         (head, branch, planned.pull_request.number))
+            self.assertEqual(seeds, {})
+
+
+SCENE_TOOL = """\
+#!/usr/bin/python3
+import json, os, sys
+state = os.environ["SCENE_STATE"]
+calls = json.load(open(state)) if os.path.exists(state) else []
+argv = sys.argv[1:]
+calls.append(argv)
+json.dump(calls, open(state, "w"))
+argv = [word for word in argv if word not in ("cli", "--json")]
+command = " ".join(argv[:2])
+tries = sum(1 for call in calls if [word for word in call if word not in ("cli", "--json")] == argv)
+if command == "channel list":
+    made = [call[call.index("--title") + 1] for call in calls if "spawn" in call and "--title" in call]
+    print(json.dumps({"data": {"channels": [{"id": "made-" + title, "title": title} for title in made
+                                            if title == os.environ.get("SCENE_MADE")]}}))
+    sys.exit()
+if command == os.environ["SCENE_REFUSES"] and tries <= int(os.environ.get("SCENE_TIMES", "1")):
+    print("a line that is not JSON", file=sys.stderr)
+    print(json.dumps({"ok": False, "error": {"kind": "protocol", "message": "database is locked", "details": {
+        "code": os.environ["SCENE_CODE"], "retryable": os.environ["SCENE_CODE"] == "store_busy",
+        "message": "database is locked"}}}), file=sys.stderr)
+    sys.exit(1)
+number = os.environ.get("SCENE_ID", str(len(calls)))
+if command == "account link":
+    home = argv[-1].replace("~", os.environ["CAGENTS_EVIDENCE_TASK"] + "/fixture/home", 1)
+    with open(os.environ["CAGENTS_EVIDENCE_TASK"] + "/fixture/config/cagents-development/accounts.toml", "a") as file:
+        file.write(f'[[account]]\\nlinked_home = "{home}"\\n')
+print(json.dumps({"account link": {"data": {"account": "claude/" + str(len(calls))}},
+                  "account list": {"data": {"accounts": [{"id": "claude/work"}]}},
+                  "channel spawn": {"data": {"channel": {"id": number}}},
+                  "agent spawn": {"data": {"agent": {"id": number}}}}.get(command, {})))
+"""
+
+
+class SceneSteps(unittest.TestCase):
+    """website-scene.sh, with native-evidence replaced by a tool that records
+    what it is asked and refuses as the app does."""
+
+    def setUp(self):
+        self.task = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="fixture-scene-", dir="/var/tmp")))
+        self.fixture = self.task / "fixture"
+        run("generate", "--profile", "website", "--seed", "4", "--root", str(self.fixture))
+        self.tool = self.task / "tool"
+        self.tool.write_text(SCENE_TOOL)
+        self.tool.chmod(0o700)
+        # `prepare` or the app makes it.
+        (self.fixture / "config/cagents-development").mkdir(parents=True)
+        # Waiting between tries is the script's; this only shortens it.
+        (self.task / "bin").mkdir()
+        (self.task / "bin/sleep").symlink_to("/usr/bin/true")
+
+    def step(self, step, refuses="", code="store_busy", **extra):
+        state = self.task / "calls.json"
+        state.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(REPOSITORY / "tests/fixtures/website-scene.sh"), step], capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{self.task / 'bin'}:{os.environ['PATH']}",
+                 "CAGENTS_EVIDENCE_TASK": str(self.task), "CAGENTS_EVIDENCE_TOOL": str(self.tool),
+                 "SCENE_STATE": str(state), "SCENE_REFUSES": refuses, "SCENE_CODE": code, **extra})
+        return result, json.loads(state.read_text())
+
+    def spawned(self, calls, kind):
+        return [call for call in calls if call[2:4] == [kind, "spawn"]]
+
+    def test_live_asks_again_while_the_store_is_busy(self):
+        for refuses in ("account link", "channel spawn", "agent spawn"):
+            with self.subTest(refuses=refuses):
+                result, calls = self.step("live", refuses)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                asked = [call for call in calls if call[2:4] == refuses.split()]
+                self.assertEqual(asked[::2], asked[1::2], "each is asked for again, unchanged")
+                agents = self.spawned(calls, "agent")
+                keys = {call[call.index("--idempotency-key") + 1] for call in agents}
+                self.assertEqual(len(keys), 6)
+                self.assertTrue(all(call[call.index("--channel") + 1] for call in agents))
+
+    def test_a_channel_made_before_the_refusal_is_not_made_twice(self):
+        result, calls = self.step("live", "channel spawn", SCENE_MADE="Render invoices as PDF")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        titles = Counter(call[call.index("--title") + 1] for call in self.spawned(calls, "channel"))
+        self.assertEqual(titles["Render invoices as PDF"], 1)
+        last = self.spawned(calls, "agent")[-1]
+        self.assertEqual(last[last.index("--channel") + 1], "made-Render invoices as PDF")
+
+    def test_live_stops_at_a_channel_it_cannot_make(self):
+        for case, code, environment, tries in (("refused for good", "invalid_request", {"SCENE_TIMES": "99"}, 1),
+                                               ("busy throughout", "store_busy", {"SCENE_TIMES": "99"}, 30)):
+            with self.subTest(case=case):
+                result, calls = self.step("live", "channel spawn", code, **environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("database is locked", result.stderr)
+                self.assertEqual(len(self.spawned(calls, "channel")), tries)
+                self.assertEqual(self.spawned(calls, "agent"), [])
+
+    def test_steps_stop_at_an_empty_id(self):
+        for step in ("live", "hero"):
+            with self.subTest(step=step):
+                result, calls = self.step(step, SCENE_ID="")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("a reply had no ID", result.stderr)
+                self.assertEqual(len(self.spawned(calls, "channel")), 1)
+                self.assertEqual(self.spawned(calls, "agent"), [])
+
+    def test_hero_starts_its_nine_agents(self):
+        result, calls = self.step("hero", "agent spawn")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        agents = self.spawned(calls, "agent")
+        self.assertEqual(agents[::2], agents[1::2])
+        self.assertEqual(len(agents), 18)
+
+    def test_preparing_writes_the_settings_the_pictures_use(self):
+        known = (REPOSITORY / "src/settings.rs").read_text()
+        for step in ("prepare", "hero-prepare"):
+            with self.subTest(step=step):
+                settings = self.fixture / "config/cagents-development/settings.toml"
+                settings.unlink(missing_ok=True)
+                result, calls = self.step(step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                written = tomllib.loads(settings.read_text())
+                self.assertEqual(written, {"schema_version": 3, "app_theme": "dark", "account_usage_display": "left",
+                                           "context_usage_display": "used"})
+                self.assertIn(f"SETTINGS_SCHEMA_VERSION: u32 = {written.pop('schema_version')};", known)
+                for name in written:
+                    self.assertIn(f"pub {name}: ", known)
+                self.assertEqual(calls[-1], ["save-seed"])
 
 
 STUB = """\
@@ -685,6 +939,32 @@ class WriterLocks(unittest.TestCase):
             finally:
                 for file in held:
                     file.close()
+
+
+class CodexReadBack(unittest.TestCase):
+    def test_an_answer_that_arrives_with_another_line_is_read(self):
+        with tempfile.TemporaryDirectory(prefix="fixture-workspace-", dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            sessions = Path(home, ".codex/sessions/2026/01/01")
+            sessions.mkdir(parents=True)
+            name = "rollout-019e0000-0000-7000-8000-000000000001.jsonl"
+            (sessions / name).write_text('{"type":"task_started"}\n')
+            peer = Path(home, "codex")
+            # Every answer comes in one write with a notification before it.
+            peer.write_text(textwrap.dedent(f"""\
+                #!{sys.executable}
+                import json, os, sys
+                if sys.argv[1:] == ["--version"]:
+                    sys.exit(print("codex 0"))
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    if "id" in request:
+                        answer = {{"id": request["id"], "result": {{"thread": {{"turns": [{{}}]}}}}}}
+                        os.write(1, (json.dumps({{"method": "notice"}}) + "\\n" + json.dumps(answer) + "\\n").encode())
+            """))
+            peer.chmod(0o755)
+            said = []
+            self.assertEqual(codex_check.check(home, home, codex=str(peer), limit=2, log=said.append), [], said)
 
 
 if __name__ == "__main__":

@@ -12,28 +12,50 @@ struct AtWork {
     owner: crate::daemon::holder_registry::Record,
     courier: Option<mailbox::Courier>,
     _notifications: crate::host::notifications::Broker,
-    _lease: crate::daemon::HostLease,
+    lease: Option<crate::daemon::HostLease>,
+}
+
+/// Takes the broker's reports to `host`. How a helper's turn ended reaches its
+/// run through the broker.
+pub(super) fn notified(host: &SharedHost) -> crate::host::notifications::Broker {
+    let broker =
+        crate::host::notifications::Broker::start(host, crate::notifications::Application::Cagents)
+            .unwrap();
+    host.services().set_notifications(Some(broker.handle()));
+    broker
+}
+
+pub(super) fn leased(host: &SharedHost) -> crate::daemon::HostLease {
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    crate::daemon::HostLease::acquire(&paths, &proof).unwrap()
 }
 
 impl AtWork {
     fn new() -> Self {
+        Self::start(true)
+    }
+
+    /// `shown`: whether a pane shows the agent.
+    fn start(shown: bool) -> Self {
         let (host, request, path) = fixture();
         let root = path.parent().unwrap().to_path_buf();
-        let proof = host.lock().unwrap().proof().clone();
-        let paths = crate::daemon::RuntimePaths::discover().unwrap();
-        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-        // How a helper's turn ended reaches its run through the broker.
-        let notifications = crate::host::notifications::Broker::start(
-            &host,
-            crate::notifications::Application::Cagents,
-        )
-        .unwrap();
-        host.services()
-            .set_notifications(Some(notifications.handle()));
+        let lease = leased(&host);
+        let notifications = notified(&host);
         let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
         let agent = accepted.agent.id;
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
-        resume::show_in_a_channel(&host, &path, &accepted);
+        if shown {
+            resume::show_in_a_channel(&host, &path, &accepted);
+        } else {
+            let (chat, _) = resume::confirmed_conversation(&host, &path, &accepted);
+            let registry = registry(&host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            let bound = registry.agent(agent).unwrap().session;
+            registry
+                .bind_agent(agent, bound.as_ref(), HostedSession::Chat(chat))
+                .unwrap();
+        }
         let owner = owner_of(&host, agent);
         let mut this = Self {
             host,
@@ -44,13 +66,17 @@ impl AtWork {
             owner,
             courier: None,
             _notifications: notifications,
-            _lease: lease,
+            lease: Some(lease),
         };
         this.run = this.prompt("HOLD_UNTIL_INTERRUPT");
         eventually(
             || this.root.join("turn-open").exists() && this.state(this.run) == State::Running,
             "the turn never began",
         );
+        // The provider can read the prompt before its helper has said so. The
+        // dispatch holds this gate until then, and a helper killed first
+        // leaves a run nobody may repeat.
+        drop(agent_gate(&this.host, agent).lock().unwrap());
         this
     }
 
@@ -535,4 +561,278 @@ fn what_a_killed_start_left_running_can_be_ended() {
     assert!(left.is_empty(), "{left:?}");
     close().unwrap();
     assert_nothing_held(&host, None);
+}
+
+/// A window shows an agent's conversation for the first time after the daemon
+/// that ran it was replaced.
+struct FirstShown {
+    work: AtWork,
+    source: chat::Session,
+    serving: crate::model::HostSessionProof,
+    channel: crate::model::ChannelId,
+    _gone: Vec<SharedHost>,
+}
+
+impl FirstShown {
+    const WINDOW: u64 = 1;
+
+    /// The next daemon serves, and nothing has gone on yet.
+    fn new() -> Self {
+        let mut work = AtWork::start(false);
+        work.lose_helper();
+        let (next, _, _) = fixture_after_a_restart();
+        let (gone, serving) = Self::replace_daemon(&mut work, next);
+        let source = resume::session_of(&work.host, work.agent);
+        assert_ne!(source.proof.as_ref(), Some(&serving));
+        let channel = crate::model::ChannelId::new();
+        let this = Self {
+            work,
+            source,
+            serving,
+            channel,
+            _gone: vec![gone],
+        };
+        this.edit(crate::workspace_model::ModelEdit::CreateChannel {
+            id: channel,
+            repository: this.work.root.join("project"),
+            title: "Recovery".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+        this
+    }
+
+    /// `next` serves in place of the daemon that did, which it returns.
+    fn replace_daemon(
+        work: &mut AtWork,
+        next: SharedHost,
+    ) -> (SharedHost, crate::model::HostSessionProof) {
+        crate::host::model::Registry::at(&work.root.join("registry.sqlite3"))
+            .unwrap()
+            .interrupt_unproven_agent_runs(now())
+            .unwrap();
+        next.lock().unwrap().register_client(Self::WINDOW);
+        work.lease = None;
+        work.lease = Some(leased(&next));
+        work._notifications = notified(&next);
+        let serving = next.lock().unwrap().proof().clone();
+        (std::mem::replace(&mut work.host, next), serving)
+    }
+
+    /// The daemon is replaced once more, while the agent has nothing to do.
+    fn replaced_again(&mut self) {
+        drop(self.work.courier.take());
+        crate::host::finish_chat_shutdown(&self.work.host).unwrap();
+        let boot = crate::daemon::read_boot_id().unwrap();
+        let (next, _, _) = fixture_served("last-fixture", boot);
+        let (gone, serving) = Self::replace_daemon(&mut self.work, next);
+        self._gone.push(gone);
+        self.serving = serving;
+    }
+
+    fn edit(
+        &self,
+        edit: crate::workspace_model::ModelEdit,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, crate::terminal_ipc::ProtocolError>
+    {
+        crate::host::workspace::edit_delta(&self.work.host, Self::WINDOW, edit)
+    }
+
+    fn scope(&self) -> crate::workspace_model::views::Scope {
+        crate::workspace_model::views::Scope::Channel(self.channel)
+    }
+
+    /// The pane of a window that holds `session` for the agent.
+    fn pane(&self, session: &chat::Session) -> crate::workspace_model::views::Pane {
+        crate::workspace_model::views::Pane {
+            id: crate::model::CardId::from_uuid(self.work.agent.as_uuid()),
+            title: "Agent".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: crate::model::CardKind::Chat(session.clone()),
+            scope: Some(self.work.root.join("project")),
+        }
+    }
+
+    fn seed(
+        &self,
+        panes: Vec<crate::workspace_model::views::Pane>,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, crate::terminal_ipc::ProtocolError>
+    {
+        self.edit(crate::workspace_model::ModelEdit::SeedView {
+            scope: self.scope(),
+            closed: vec![],
+            panes,
+        })
+    }
+
+    /// Saves the pane of a window that holds `session` for the agent.
+    fn show(
+        &self,
+        session: &chat::Session,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, crate::terminal_ipc::ProtocolError>
+    {
+        self.seed(vec![self.pane(session)])
+    }
+
+    /// Windows that hold the channel, still empty, see `change` made to it.
+    /// They have to read what the daemon saved, as it isn't what was asked.
+    fn assert_windows_read(&self, change: crate::workspace_model::views::Change) {
+        self.seed(vec![]).unwrap();
+        let model = registry(&self.work.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .model()
+            .unwrap();
+        let mut mirror = crate::workspace_model::delta::Mirror::for_model(&model);
+        let edit = crate::workspace_model::ModelEdit::ChangeView {
+            scope: self.scope(),
+            expected_revision: mirror.revision(&self.scope()).unwrap(),
+            operation: uuid::Uuid::new_v4(),
+            change,
+        };
+        let receipt = self.edit(edit.clone()).unwrap();
+        let applied = mirror.apply(&edit, &receipt.effects);
+        assert_eq!(applied.unresolved, [self.scope()]);
+        assert!(applied.changes.views.is_empty(), "{applied:?}");
+        self.assert_followed();
+    }
+
+    fn go_on(&mut self) {
+        self.work.courier = Some(mailbox::Courier::start(&self.work.host).unwrap());
+        let ended = settled(&self.work.host, self.work.run);
+        assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    }
+
+    /// The one pane shows the conversation where the agent went on in it.
+    fn assert_followed(&self) {
+        let reopened = resume::session_of(&self.work.host, self.work.agent);
+        assert_eq!(reopened.proof.as_ref(), Some(&self.serving));
+        let shown = resume::panes(&self.work.host);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            crate::agent_execution::same_chat_process(&shown[0], &reopened),
+            "{shown:?} {reopened:?}"
+        );
+    }
+
+    fn assert_left_out(&self, session: &chat::Session) {
+        self.show(session).unwrap();
+        assert!(resume::panes(&self.work.host).is_empty());
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_pane_first_shown_before_its_cut_off_agent_goes_on_follows_it() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    // Only what the agent's record holds is let in.
+    first.assert_left_out(&chat::Session {
+        id: TerminalId::new(),
+        ..first.source.clone()
+    });
+    first
+        .show(&first.source)
+        .expect("the pane shows the conversation as its agent records it");
+    assert_eq!(resume::panes(&first.work.host), [first.source.clone()]);
+    first.go_on();
+    first.assert_followed();
+    // A window that wasn't open meanwhile still names the earlier session.
+    first
+        .show(&first.source)
+        .expect("a pane its view already holds keeps nothing back");
+    first.assert_followed();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_window_that_missed_its_agent_going_on_gets_the_conversation_as_it_is_now() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    first
+        .show(&first.source)
+        .expect("the pane shows where its agent went on");
+    first.assert_followed();
+    // Saying it again, as a reopened window does, changes nothing.
+    first.show(&first.source).unwrap();
+    first.assert_followed();
+}
+
+/// An update replaces the daemon the agent went on under, too.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_window_that_missed_its_agent_going_on_under_a_replaced_daemon_shows_it_too() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    first.replaced_again();
+    let went_on = resume::session_of(&first.work.host, first.work.agent);
+    assert_ne!(went_on.proof.as_ref(), Some(&first.serving));
+    first
+        .show(&first.source)
+        .expect("the pane shows the conversation as its agent records it");
+    assert_eq!(resume::panes(&first.work.host), [went_on]);
+    // Its next prompt reopens the agent, and the pane goes along.
+    let next = first.work.prompt("Go on with something else");
+    assert_eq!(settled(&first.work.host, next).state, State::Succeeded);
+    first.assert_followed();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_an_earlier_conversation_of_an_agent_shows_every_window_the_current_one() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    first.assert_windows_read(crate::workspace_model::views::Change::Insert {
+        pane: first.pane(&first.source),
+        before: None,
+    });
+}
+
+/// It was reopened in place: only the daemon that serves it is another.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_a_conversation_under_its_earlier_daemon_shows_every_window_the_current_one() {
+    if isolated_retained() {
+        return;
+    }
+    let mut first = FirstShown::new();
+    first.go_on();
+    let earlier = chat::Session {
+        proof: first.source.proof.clone(),
+        ..resume::session_of(&first.work.host, first.work.agent)
+    };
+    first.assert_windows_read(crate::workspace_model::views::Change::InsertIfEmpty {
+        pane: first.pane(&earlier),
+    });
 }

@@ -147,7 +147,7 @@ impl Fixture {
     }
 
     fn settle_loss_with(&mut self, owner: &ExecutionOwner) -> Result<bool, String> {
-        require_execution_owner(&self.registry, Some(owner), true, None)?;
+        require_execution_owner(&self.registry, Some(owner), true, || None)?;
         self.registry.commit_native_actor_loss(
             self.identity.instance,
             &self.identity.record,
@@ -202,7 +202,7 @@ fn missing_pending_and_revoked_owners_cannot_settle_an_accepted_run() {
         assert!(fixture.settle_loss().is_err(), "phase {phase}");
         fixture.assert_unsettled();
         // Cleanup attention and a zero-run loss still grant no run authority.
-        require_execution_owner(&fixture.registry, None, false, None).unwrap();
+        require_execution_owner(&fixture.registry, None, false, || None).unwrap();
         fixture.assert_unsettled();
     }
 }
@@ -581,7 +581,9 @@ fn a_confirmed_identity_projects_the_resident_source_until_retirement() {
         .confirm_native_actor_identity(&captured.0, &resident)
         .unwrap();
     let check = |fixture: &Fixture, projected: &Session| {
-        require_execution_owner(&fixture.registry, Some(&captured), true, Some(projected))
+        require_execution_owner(&fixture.registry, Some(&captured), true, || {
+            Some(projected.clone())
+        })
     };
     assert!(check(&fixture, &project(&registered, &confirmed)).is_err());
     assert!(check(&fixture, &resident).is_ok());
@@ -1070,4 +1072,143 @@ fn a_failed_outcome_is_remembered_unless_a_later_turn_had_started() {
     // Another followed it.
     assert_eq!(left(Outcome::Failed, (3, 5)), None);
     assert_eq!(left(Outcome::Succeeded, (2, 4)), None);
+}
+
+/// Has the helper name `conversation` and publishes it as the broker does.
+fn confirm_and_publish(
+    host: &SharedHost,
+    registry: &super::super::super::agent_execution::SharedRegistry,
+    target: &SemanticTarget,
+    script: &Mutex<crate::chat::runtime::Script>,
+    conversation: &str,
+) {
+    script.lock().unwrap().confirmed_session = Some(conversation.into());
+    target.handle.refresh_retained_state().unwrap();
+    assert!(persist_confirmed_identity(host, target, registry).unwrap());
+}
+
+/// An answer whose outcome waits in the helper, on an actor whose conversation
+/// `between` can change right before the owner check after `skipped` others.
+/// Returns what the answer came to, or nothing once there are no more checks.
+fn answer_with(
+    fixture: &ScriptedActors,
+    skipped: usize,
+    between: impl FnOnce(&SharedHost, &SemanticTarget, &Mutex<crate::chat::runtime::Script>) + 'static,
+) -> Option<Result<(), String>> {
+    let actor = &fixture.actors[0];
+    actor.script().outbox = vec![OutboxEntry {
+        sequence: 1,
+        update: Update::Execution {
+            run: actor.run,
+            update: crate::agent_execution::Update::Finished {
+                state: crate::agent_execution::State::Succeeded,
+                result: Default::default(),
+            },
+        },
+        confirmed_session: None,
+        turn: None,
+    }];
+    let target = SemanticTarget {
+        handle: actor.handle.clone(),
+        source: actor.source.clone(),
+        identity: actor.identity.clone(),
+        notifications: None,
+    };
+    let (host, script) = (fixture.host.clone(), actor.helper.script.clone());
+    owner_check_fence::arm(skipped, move || between(&host, &target, &script));
+    let answered = AnswerSync::capture(&fixture.host, &actor.handle)
+        .and_then(|captured| captured.expect("a retained actor").complete(&fixture.host));
+    (!owner_check_fence::disarm()).then_some(answered)
+}
+
+/// A chat just started is often answered while its provider still names the
+/// conversation. Whichever check that lands before, the answer is confirmed.
+#[test]
+fn an_answer_is_confirmed_when_its_chat_gains_its_identity_before_any_owner_check() {
+    let mut checks = 0;
+    loop {
+        let fixture = ScriptedActors::new(1);
+        let actor = &fixture.actors[0];
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let answered = answer_with(&fixture, checks, {
+            let registry = fixture.registry.clone();
+            let conversation = conversation.clone();
+            move |host, target, script| {
+                confirm_and_publish(host, &registry, target, script, &conversation);
+            }
+        });
+        let Some(answered) = answered else { break };
+        assert_eq!(answered, Ok(()), "before check {checks}");
+        assert_eq!(fixture.census_session(actor), Some(conversation));
+        assert_eq!(
+            fixture.run(actor).state,
+            crate::agent_execution::State::Succeeded
+        );
+        assert!(actor.script().outbox.is_empty(), "before check {checks}");
+        checks += 1;
+    }
+    // On capture, before and after reading, before and after the commit, and
+    // on the durable cursor.
+    assert!(checks >= 6, "only {checks} owner checks");
+}
+
+/// The same moment gives no other process, account or conversation a pass,
+/// even one that arrives together with the confirmed conversation.
+#[test]
+fn an_answer_is_refused_when_its_owner_changes_right_before_an_owner_check() {
+    for change in ["process", "account", "conversation", "missing"] {
+        // The first check is the capture's own; the next is after the answer.
+        for skipped in [0, 1] {
+            let fixture = ScriptedActors::new(1);
+            let actor = &fixture.actors[0];
+            let registry = fixture.registry.clone();
+            let database = fixture.fault();
+            let answered = answer_with(&fixture, skipped, move |host, target, script| {
+                let conversation = uuid::Uuid::new_v4().to_string();
+                confirm_and_publish(host, &registry, target, script, &conversation);
+                let id = target.identity.instance.to_string();
+                if change == "missing" {
+                    database
+                        .execute("DELETE FROM native_actor_ownerships WHERE actor=?1", [&id])
+                        .unwrap();
+                    return;
+                }
+                let stored: String = database
+                    .query_row(
+                        "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let mut ownership: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                let changed = match change {
+                    "process" => &mut ownership["owner"]["holder"]["start"],
+                    "account" => &mut ownership["scope"]["Ok"]["inode"],
+                    _ => &mut ownership["source"]["launch"]["session_id"],
+                };
+                *changed = match changed.as_u64() {
+                    Some(number) => (number + 1).into(),
+                    None => uuid::Uuid::new_v4().to_string().into(),
+                };
+                assert_eq!(
+                    database
+                        .execute(
+                            "UPDATE native_actor_ownerships SET ownership=?1 WHERE actor=?2",
+                            rusqlite::params![ownership.to_string(), id],
+                        )
+                        .unwrap(),
+                    1
+                );
+            });
+            let error = answered.expect("the check was reached").unwrap_err();
+            let expected = if change == "missing" {
+                "lost its durable ownership registration"
+            } else {
+                "ownership changed after source authentication"
+            };
+            assert!(error.contains(expected), "{change}, {skipped}: {error}");
+            assert!(!fixture.run(actor).state.is_terminal(), "{change}");
+            assert_eq!(actor.script().outbox.len(), 1, "{change}, {skipped}");
+        }
+    }
 }

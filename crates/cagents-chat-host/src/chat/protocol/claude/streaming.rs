@@ -49,7 +49,7 @@ impl StreamEventIds {
 struct Block {
     item: Item,
     input: StreamedInput,
-    /// Whether an assistant frame carried the call whole.
+    /// Whether an assistant frame carried the block whole.
     carried: bool,
     /// Whether the call's block stopped. A call neither carried nor stopped
     /// when its message ended was cut off.
@@ -105,6 +105,9 @@ enum BlockStart<'a> {
 pub(super) struct ActiveMessages {
     by_parent: HashMap<String, ActiveMessage>,
     block_count: usize,
+    /// The prose of the main conversation's last response, by item ID, that
+    /// Claude Code gave up on. It leaves once something takes its place.
+    abandoned: Vec<String>,
 }
 
 impl ActiveMessages {
@@ -213,6 +216,9 @@ impl ActiveMessages {
     /// nothing settled.
     #[must_use]
     fn stop(&mut self, parent: &str) -> Vec<String> {
+        if parent.is_empty() {
+            self.abandoned.clear();
+        }
         let Some(message) = self.by_parent.remove(parent) else {
             return Vec::new();
         };
@@ -220,7 +226,32 @@ impl ActiveMessages {
         message.unsettled_calls().collect()
     }
 
-    /// Records that an assistant frame carried `parent`'s call `id` whole.
+    /// The prose of `parent`'s message that never gets an assistant frame,
+    /// by item ID, as Claude Code marks the stop of a response it cut short.
+    /// A stop without the marker says nothing of its blocks.
+    fn abandoned_prose(&self, parent: &str, marker: &Value) -> Vec<String> {
+        let (Some(message), Some(from)) = (
+            self.by_parent.get(parent),
+            marker["from_block_index"].as_u64(),
+        ) else {
+            return Vec::new();
+        };
+        if message.id != string(marker, "api_message_id") {
+            return Vec::new();
+        }
+        message
+            .blocks
+            .iter()
+            .filter(|(index, _)| **index >= from)
+            .filter_map(|(_, block)| block.as_ref())
+            .filter(|block| {
+                !block.carried && matches!(block.item.content, ItemContent::Text { .. })
+            })
+            .map(|block| block.item.id.clone())
+            .collect()
+    }
+
+    /// Records that an assistant frame carried `parent`'s block `id` whole.
     pub(super) fn carried(&mut self, parent: &str, id: &str) {
         if let Some(message) = self.by_parent.get_mut(parent) {
             for block in message.blocks.values_mut().flatten() {
@@ -317,7 +348,7 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
         }
         ToolProjection::Raw => return item.clone(),
     };
-    let content = match tool_content(name, input.value(), cwd) {
+    let mut content = match tool_content(name, input.value(), cwd) {
         content @ ItemContent::Command { .. } => content,
         _ => command_content(
             String::new(),
@@ -326,6 +357,16 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
             action,
         ),
     };
+    // Where a shell command runs is said once it is whole, when its block
+    // stops or its assistant frame arrives; see `Item::being_written`.
+    if let ItemContent::Command {
+        action: CommandAction::Run,
+        working_directory,
+        ..
+    } = &mut content
+    {
+        working_directory.clear();
+    }
     shown(content)
 }
 
@@ -334,6 +375,16 @@ impl Claude {
     pub(super) fn end_stream(&mut self, parent: &str, step: &mut Step) {
         let calls = self.streams.stop(parent);
         self.discard_unfinished_calls(parent, calls, step);
+    }
+
+    /// Something new answers in place of a response that was cut short, so
+    /// what that one had written goes. Nothing does after a Stop or a last
+    /// failure, and there it stays.
+    pub(super) fn discard_abandoned(&mut self, step: &mut Step) {
+        let ids = std::mem::take(&mut self.streams.abandoned);
+        if !ids.is_empty() {
+            step.events.push(Event::ItemsRemoved { ids });
+        }
     }
 
     /// A tool call whose message ended, or was replaced by a retried
@@ -372,6 +423,7 @@ impl Claude {
                     .start(parent, required(&event["message"], "id"))?;
                 self.discard_unfinished_calls(parent, displaced, step);
                 if parent.is_empty() {
+                    self.discard_abandoned(step);
                     self.confirm_root_message(frame, id, step);
                     self.update_usage(&event["message"]["usage"], step);
                     self.observe_request(&event["message"]["usage"], step);
@@ -653,7 +705,15 @@ impl Claude {
                     self.update_usage(&event["usage"], step);
                 }
             }
-            "message_stop" => self.end_stream(parent, step),
+            "message_stop" => {
+                let abandoned = self
+                    .streams
+                    .abandoned_prose(parent, &frame["abandoned_blocks"]);
+                self.end_stream(parent, step);
+                if parent.is_empty() {
+                    self.streams.abandoned = abandoned;
+                }
+            }
             "ping" => {}
             "error" => {
                 let message = content_text(&event["error"]);

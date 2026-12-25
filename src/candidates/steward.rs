@@ -1,6 +1,7 @@
-//! The steward queue: branches and pull requests the person marked for an
-//! agent to work through, softly or up to merging them. The queue only keeps
-//! them in order. What runs is an automation of the person's own, started by
+//! The steward queue: branches and pull requests the person, or an agent with
+//! Full approvals, marked for an agent to work through, softly or up to
+//! merging them. The queue only keeps them in order. What runs is an
+//! automation of the person's own, started by
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
@@ -12,7 +13,8 @@ use uuid::Uuid;
 use super::items::ItemRef;
 use crate::{
     github_identity::PullRequestKey,
-    model::AgentId,
+    model::{AgentId, TerminalId},
+    prompt_data::{self, Prompt},
     work::{ItemKey, branch_display, branch_name},
 };
 
@@ -92,6 +94,10 @@ pub struct Entry {
     pub mode: Mode,
     pub state: State,
     pub queued_at_unix_ms: u64,
+    /// The session of the agent that queued it, or that said last how far it
+    /// is to be taken. Absent where the person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_by: Option<TerminalId>,
     /// When its run ended, after which the item no longer changes by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_unix_ms: Option<u64>,
@@ -139,7 +145,7 @@ pub fn same_pull_request(a: &str, b: &str) -> bool {
 }
 
 /// A request of `steward.queue.v1`, answered with the whole queue. Any
-/// session can read it; only the person changes it.
+/// session can read it; the person and agents with Full approvals change it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
@@ -215,30 +221,44 @@ impl Work {
         }
     }
 
-    /// `prompt` with its placeholders filled in, and nothing else changed. One
-    /// the item has nothing for reads “none”.
+    /// `prompt` with its placeholders filled in, and nothing else in it
+    /// changed. One the item has nothing for reads “none”. The folder and the
+    /// branch, whose names can be anyone's, are named there and follow as
+    /// data, as is an address that isn't plainly a pull request's.
     pub fn prompt(&self, prompt: &str) -> String {
-        let path = |path: &Option<PathBuf>| path.as_ref().map(|path| path.display().to_string());
+        let path = |path: &Path| path.to_string_lossy().into_owned();
+        let address = self
+            .pull_request
+            .as_deref()
+            .and_then(prompt_data::pull_request_address);
+        // In the order of `PLACEHOLDERS`: what stands there, and otherwise
+        // the value it names.
         let values = [
-            path(&self.worktree),
-            self.branch.clone(),
-            self.pull_request.clone(),
-            Some(self.mode.word().to_owned()),
+            (None, "worktree", self.worktree.as_deref().map(path)),
+            (None, "branch", self.branch.clone()),
+            (address, "pull_request", self.pull_request.clone()),
+            (Some(self.mode.word().to_owned()), "mode", None),
         ];
+        let mut named = [false; PLACEHOLDERS.len()];
         let mut filled = String::with_capacity(prompt.len());
         let mut rest = prompt;
-        // One pass, so a branch named like a placeholder stays a name.
         while let Some(at) = rest.find('{') {
             filled.push_str(&rest[..at]);
             rest = &rest[at..];
             match PLACEHOLDERS
                 .iter()
-                .zip(&values)
-                .find(|((name, _), _)| rest.starts_with(name))
+                .position(|(placeholder, _)| rest.starts_with(placeholder))
             {
-                Some(((name, _), value)) => {
-                    filled.push_str(value.as_deref().unwrap_or("none"));
-                    rest = &rest[name.len()..];
+                Some(index) => {
+                    match &values[index] {
+                        (Some(said), ..) => filled.push_str(said),
+                        (None, name, Some(_)) => {
+                            named[index] = true;
+                            filled.push_str(&prompt_data::named(name));
+                        }
+                        (None, _, None) => filled.push_str("none"),
+                    }
+                    rest = &rest[PLACEHOLDERS[index].0.len()..];
                 }
                 None => {
                     filled.push('{');
@@ -247,7 +267,18 @@ impl Work {
             }
         }
         filled.push_str(rest);
-        filled
+        let mut prompt = Prompt::new(filled);
+        if named.contains(&true) {
+            prompt.explain_names();
+            prompt.data(
+                values
+                    .into_iter()
+                    .zip(named)
+                    .filter(|(_, named)| *named)
+                    .filter_map(|((_, name, value), _)| Some((name, value?.into()))),
+            );
+        }
+        prompt.finish()
     }
 
     /// The item in a few words, for a run's history.
@@ -277,6 +308,7 @@ pub fn name(item: &ItemRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt_data::{HOSTILE, split};
 
     fn work() -> Work {
         Work {
@@ -291,11 +323,64 @@ mod tests {
 
     #[test]
     fn a_prompt_is_the_persons_own_with_its_placeholders_filled_in_once() {
-        assert_eq!(
-            work().prompt("Review {branch} in {worktree} ({pull_request}); {mode}. {other} {"),
-            "Review {mode} in /app/.worktrees/fix (none); merge. {other} {"
+        let asked = "Review {branch} in {worktree} ({pull_request}); {mode}. {other} {";
+        let (words, values) = split(&work().prompt(asked));
+        assert!(
+            words.starts_with("Review <branch> in <worktree> (none); merge. {other} {\n\n"),
+            "{words}"
         );
+        assert_eq!(
+            values,
+            [serde_json::json!({"worktree": "/app/.worktrees/fix", "branch": "{mode}"})]
+        );
+        // Nothing follows a prompt that names nothing of the item.
         assert_eq!(work().prompt("Tidy up"), "Tidy up");
+        let opened = Work {
+            pull_request: Some("https://github.com/Me/App/pull/7".into()),
+            ..work()
+        };
+        assert_eq!(
+            opened.prompt("Take {pull_request} on: {mode}"),
+            "Take https://github.com/Me/App/pull/7 on: merge"
+        );
+    }
+
+    #[test]
+    fn nothing_an_item_is_called_changes_what_its_run_is_told_to_do() {
+        let asked = "Review {branch} in {worktree} ({pull_request}); {mode}.";
+        let told = |name: &str| {
+            let work = Work {
+                worktree: Some(name.into()),
+                branch: Some(name.into()),
+                pull_request: Some(name.into()),
+                ..work()
+            };
+            split(&work.prompt(asked))
+        };
+        let (words, _) = told("fix");
+        for hostile in HOSTILE {
+            let (hostile_words, values) = told(hostile);
+            assert_eq!(hostile_words, words, "{hostile:?}");
+            for name in ["worktree", "branch", "pull_request"] {
+                assert_eq!(values[0][name], **hostile, "{name}");
+            }
+        }
+        // With its pull request known by number, only the names are data.
+        let known = |branch: &str| {
+            let work = Work {
+                branch: Some(branch.into()),
+                pull_request: Some("https://github.com/Me/App/pull/7".into()),
+                ..work()
+            };
+            split(&work.prompt(asked))
+        };
+        let (words, _) = known("fix");
+        assert!(words.contains("(https://github.com/Me/App/pull/7); merge."));
+        for hostile in HOSTILE {
+            let (told, values) = known(hostile);
+            assert_eq!(told, words, "{hostile:?}");
+            assert_eq!(values[0].get("pull_request"), None);
+        }
     }
 
     #[test]

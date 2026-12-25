@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::github::PullRequestFilePage;
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug, Clone)]
 pub enum PageAction {
@@ -48,6 +49,7 @@ pub(super) struct Pages {
     /// While `loading`, the page being reread for revalidation; otherwise the
     /// in-flight request is the next unread page at `cursor`.
     pub(super) revalidating: Option<String>,
+    pub(super) base_start: BaseStart,
 }
 
 impl Default for Pages {
@@ -68,6 +70,7 @@ impl Default for Pages {
             hidden_reread_done: BTreeSet::new(),
             origin: HashMap::new(),
             revalidating: None,
+            base_start: BaseStart::default(),
         }
     }
 }
@@ -77,6 +80,41 @@ pub(super) fn matches_context(page: &PullRequestFilePage, context: &ReviewContex
         && page.head_oid == context.head_oid
         && page.base_oid == context.base_oid
         && page.viewer == context.viewer
+}
+
+/// Where the changes start from a base branch commit, once GitHub said.
+type BaseStart = Arc<Mutex<Option<(String, String)>>>;
+
+/// Takes `page`, read after the base branch moved on, as one of the review at
+/// `context` if its changes still start from `merge_base`: that leaves its
+/// files and their marks as they are. GitHub is asked once for each such move.
+fn on_shown_base(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    mut page: PullRequestFilePage,
+    context: &ReviewContext,
+    merge_base: &Oid,
+    known: &BaseStart,
+    cancellation: &CancellationToken,
+) -> Result<PullRequestFilePage, crate::github::GitHubError> {
+    if page.base_oid != context.base_oid && page.head_oid == context.head_oid {
+        let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = known()
+            .as_ref()
+            .filter(|(base, _)| *base == page.base_oid)
+            .map(|(_, start)| start.clone());
+        let start = if let Some(start) = said {
+            start
+        } else {
+            let start = api.review_merge_base(key, &page.base_oid, &page.head_oid, cancellation)?;
+            *known() = Some((page.base_oid.clone(), start.clone()));
+            start
+        };
+        if start == merge_base.as_str() {
+            page.base_oid.clone_from(&context.base_oid);
+        }
+    }
+    Ok(page)
 }
 
 /// Why a file page is requested.
@@ -205,6 +243,8 @@ impl State {
                 if !revalidation && self.pages.cursor.is_none() {
                     for file in &mut self.files {
                         if file.sync == ViewedSync::Unknown {
+                            // Nor does GitHub have a mark for it.
+                            file.viewed = false;
                             file.sync = ViewedSync::Unlisted;
                         }
                     }
@@ -212,9 +252,12 @@ impl State {
                 if let Some(range) = self.range.clone() {
                     self.read_marks(&page.files, &range);
                 }
+                // Whatever is read from here on was asked for after them.
+                self.viewed_after_load.clear();
                 // A successful page read settles the stale marks for its
                 // cursor even if GitHub no longer lists some of their paths.
                 self.pages.revalidate.retain(|_, origin| *origin != cursor);
+                self.clear_answered_mark();
                 self.cache_dirty = true;
                 if self.landing.is_some() {
                     self.land();
@@ -314,6 +357,10 @@ impl State {
         else {
             return ActionTask::none();
         };
+        let (Some(context), Some(range)) = (&self.context, &self.range) else {
+            return ActionTask::none();
+        };
+        let (context, merge_base) = (context.clone(), range.merge_base.clone());
         let revalidation = read != PageRead::Next;
         if !revalidation && self.pages.seen.len() >= 99 {
             self.pages.error =
@@ -331,6 +378,7 @@ impl State {
         self.pages.loading = true;
         self.pages.revalidating = revalidation.then(|| cursor.clone());
         let api = self.api.clone();
+        let base_start = Arc::clone(&self.pages.base_start);
         let cancellation = self.cancellation.clone();
         let generation = self.generation;
         let load = self.load_generation;
@@ -339,6 +387,17 @@ impl State {
                 let request_cursor = cursor.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     api.pull_request_file_page(&key, Some(&request_cursor), &cancellation)
+                        .and_then(|page| {
+                            on_shown_base(
+                                api.as_ref(),
+                                &key,
+                                page,
+                                &context,
+                                &merge_base,
+                                &base_start,
+                                &cancellation,
+                            )
+                        })
                         .map(Arc::new)
                         .map_err(|error| error.to_string())
                 })
@@ -498,7 +557,7 @@ mod tests {
         let (mut state, _) = state();
         drop(state.update(Action::Open(target(1))));
         let name = |i: usize| format!("src/file-{i:04}.rs");
-        let path = |i: usize| RepoPath::parse(&name(i)).unwrap();
+        let path = |i: usize| RepoPath::parse(name(i)).unwrap();
         let mut snapshot = loaded(
             (0..103)
                 .map(|i| entry(&name(i), ChangeKind::Modified))
@@ -531,7 +590,11 @@ mod tests {
 
         finish_load(&mut state, snapshot);
         assert_eq!(state.files[100].sync, ViewedSync::Unlisted);
-        let list = state.file_list(false, &crate::shortcut_hints::EditorChords::default());
+        let list = state.file_list(
+            false,
+            crate::repository_widget::CommentRoom::Shown,
+            &crate::shortcut_hints::EditorChords::default(),
+        );
         let texts = super::super::tests::element_texts(list);
         let caption = "GitHub doesn’t list 1 file, so it can’t be marked viewed";
         assert!(texts.iter().any(|text| text == caption), "{texts:?}");
@@ -646,6 +709,56 @@ mod tests {
         answer(&mut state, vec![remote_file("file-0105.rs", true)], "me");
         assert!(state.files[105].viewed);
         assert_eq!(state.files[105].sync, ViewedSync::Settled);
+    }
+
+    /// The base branch moving on changes neither the files nor their marks,
+    /// unless the changes then start from another commit.
+    #[tokio::test]
+    async fn a_page_read_after_the_base_moved_on_is_taken() {
+        use cosmic::iced::futures::StreamExt;
+
+        for (start, taken) in [("c", true), ("e", false)] {
+            let mut state = thousand_files();
+            let context = state.context.clone().unwrap();
+            let api = Arc::new(ScriptedApi::new());
+            *api.merge_base.lock().unwrap() = Some(start.repeat(40));
+            state.api = api.clone();
+            for next_cursor in [Some("page-3".to_owned()), None] {
+                *api.page.lock().unwrap() = Some(PullRequestFilePage {
+                    files: vec![remote_file("file-0105.rs", true)],
+                    next_cursor,
+                    viewer: context.viewer.clone(),
+                    pull_request_id: context.pull_request_id.clone(),
+                    head_oid: context.head_oid.clone(),
+                    base_oid: "d".repeat(40),
+                });
+                state.pages.error = None;
+                let page = state.load_file_page(true);
+                let mut answers = iced::runtime::task::into_stream(page).unwrap();
+                while let Some(effect) = answers.next().await {
+                    if let iced::runtime::Action::Output(answer) = effect {
+                        drop(state.update_inner(answer));
+                    }
+                }
+                assert_eq!(state.files[105].viewed, taken);
+                assert_eq!(state.pages.error.is_none(), taken);
+            }
+            let asked = api
+                .merge_base_calls
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(asked, 1, "one move of the base is one question");
+        }
+    }
+
+    #[test]
+    fn a_file_github_does_not_list_counts_as_not_viewed() {
+        let mut state = thousand_files();
+        // As a mark that couldn't be confirmed leaves it.
+        state.files[999].viewed = true;
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer(&mut state, vec![remote_file("file-0105.rs", true)], "me");
+        assert_eq!(state.files[999].sync, ViewedSync::Unlisted);
+        assert!(!state.files[999].viewed);
     }
 
     #[tokio::test]
@@ -1244,6 +1357,227 @@ mod tests {
         })));
         assert!(state.pages.error.is_none());
     }
+
+    fn fail_page(state: &mut State, cursor: &str, error: &str) {
+        drop(state.update(Action::FilePage(PageAction::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            cursor: cursor.into(),
+            result: Err(error.into()),
+        })));
+    }
+
+    #[test]
+    fn next_unviewed_and_mark_viewed_and_advance_retry_after_page_error() {
+        let next_path = RepoPath::parse("file-0100.rs").unwrap();
+
+        // NextUnviewed clears a prior page error and retries loading the next page.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::NextUnviewed));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+
+        // MarkViewedAndAdvance on an unknown file clears a prior page error and retries.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        drop(review.update(Action::SelectFile(next_path.clone())));
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::MarkViewedAndAdvance));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.hydrate_all);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.files[100].sync, ViewedSync::Settled);
+        assert!(!review.files[100].viewed);
+
+        // MarkViewedAndAdvance on the last known unviewed file retries when advancing
+        // into unknown marks.
+        let (mut review, _) = state();
+        drop(review.update(Action::Open(target(1))));
+        let mut snapshot = loaded(
+            (0..105)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), i != 99))
+                .collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut review, snapshot);
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        drop(review.update(Action::SelectFile(RepoPath::parse("file-0099.rs").unwrap())));
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::MarkViewedAndAdvance));
+        assert!(review.files[99].viewed);
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+
+        // ReviewChanges from the description also clears a prior page error and retries.
+        let mut review = thousand_files();
+        drop(review.update(Action::FilePage(PageAction::More)));
+        fail_page(&mut review, "page-2", "network");
+        assert_eq!(review.pages.error.as_deref(), Some("network"));
+        assert!(!review.pages.loading);
+        drop(review.update(Action::ReviewChanges(1)));
+        assert!(review.pages.error.is_none());
+        assert!(review.pages.seek_unviewed);
+        assert!(review.pages.loading);
+        answer(&mut review, vec![remote_file("file-0100.rs", false)], "me");
+        assert_eq!(review.selected.as_ref(), Some(&next_path));
+    }
+
+    #[test]
+    fn unchanged_refresh_preserves_later_page_github_only_files_and_revalidates_them() {
+        let (mut state, _) = state();
+        drop(state.update(Action::Open(target(1))));
+        let mut snapshot = loaded(
+            (0..100)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                .collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut state, snapshot.clone());
+        assert_eq!(state.files.len(), 100);
+
+        let gh_viewed = |viewed: bool| crate::github::PullRequestFile {
+            path: "github-only-0100.rs".into(),
+            additions: 12,
+            deletions: 3,
+            change_type: Some(crate::github::RemoteValue("ADDED".into())),
+            viewer_viewed_state: if viewed {
+                FileViewedState::Viewed
+            } else {
+                FileViewedState::Unviewed
+            },
+        };
+        let gh_unviewed = |viewed: bool| crate::github::PullRequestFile {
+            path: "github-only-0101.rs".into(),
+            additions: 5,
+            deletions: 1,
+            change_type: Some(crate::github::RemoteValue("MODIFIED".into())),
+            viewer_viewed_state: if viewed {
+                FileViewedState::Viewed
+            } else {
+                FileViewedState::Unviewed
+            },
+        };
+
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer(&mut state, vec![gh_viewed(true), gh_unviewed(false)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(state.pages.cursor.is_none());
+
+        let viewed_path = RepoPath::parse("github-only-0100.rs").unwrap();
+        let unviewed_path = RepoPath::parse("github-only-0101.rs").unwrap();
+        drop(state.update(Action::SelectFile(unviewed_path.clone())));
+        drop(state.take_effects());
+
+        // A 30-second unchanged-revision refresh carries only page 1; it must
+        // keep page-2+ GitHub-only files, their diff metadata, selection, and
+        // viewed baselines, and revalidate them on demand.
+        let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+        let load = state.load_generation;
+        drop(state.update(Action::RefreshIfDue(due)));
+        assert_eq!(state.load_generation, load + 1);
+        finish_load(&mut state, snapshot.clone());
+
+        assert_eq!(state.files.len(), 102);
+        assert_eq!(state.selected.as_ref(), Some(&unviewed_path));
+        assert!(
+            !state.take_effects().contains(&Effect::CloseFile),
+            "unchanged refresh must not close an open page-2+ GitHub-only file"
+        );
+        let retained_viewed = &state.files[state.file_index(&viewed_path).unwrap()];
+        assert_eq!(retained_viewed.entry.kind, ChangeKind::Added);
+        assert_eq!(retained_viewed.entry.added_lines, Some(12));
+        assert_eq!(retained_viewed.entry.removed_lines, Some(3));
+        assert!(retained_viewed.viewed);
+        assert_eq!(retained_viewed.sync, ViewedSync::Settled);
+        let retained_unviewed = &state.files[state.file_index(&unviewed_path).unwrap()];
+        assert_eq!(retained_unviewed.entry.kind, ChangeKind::Modified);
+        assert_eq!(retained_unviewed.entry.added_lines, Some(5));
+        assert_eq!(retained_unviewed.entry.removed_lines, Some(1));
+        assert!(!retained_unviewed.viewed);
+        assert_eq!(retained_unviewed.sync, ViewedSync::Settled);
+        assert!(
+            state
+                .seen
+                .of_viewer("me")
+                .iter()
+                .any(|at| at.paths.contains(&viewed_path)),
+            "viewed baseline for a retained GitHub-only file must not be pruned"
+        );
+        assert!(state.pages.cursor.is_none());
+        assert!(state.pages.loading);
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
+
+        // Revalidating page 2 updates marks in place without duplicating rows.
+        answer(&mut state, vec![gh_viewed(false), gh_unviewed(true)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(!state.files[state.file_index(&viewed_path).unwrap()].viewed);
+        assert!(state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert!(state.pages.revalidate.is_empty());
+
+        // An unverified mark on a page-2+ GitHub-only file survives an
+        // unchanged refresh and reopens pagination to reconcile it.
+        drop(state.update(Action::ToggleViewed(unviewed_path.clone())));
+        let outcome = viewed_answer(
+            &state,
+            vec![(
+                unviewed_path.clone(),
+                false,
+                ViewedOutcome::Unknown("lost receipt".into()),
+            )],
+        );
+        drop(state.update(outcome));
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Unverified
+        );
+        drop(state.update(Action::Refresh));
+        finish_load(&mut state, snapshot.clone());
+        assert_eq!(state.files.len(), 102);
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Unknown
+        );
+        assert!(!state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert_eq!(state.pages.cursor.as_deref(), Some("page-2"));
+        assert!(state.pages.loading);
+        answer(&mut state, vec![gh_viewed(false), gh_unviewed(true)], "me");
+        assert_eq!(state.files.len(), 102);
+        assert!(state.files[state.file_index(&unviewed_path).unwrap()].viewed);
+        assert_eq!(
+            state.files[state.file_index(&unviewed_path).unwrap()].sync,
+            ViewedSync::Settled
+        );
+
+        // A new head resets pagination and does not carry over old GitHub-only files.
+        snapshot.context.head_oid = "d".repeat(40);
+        snapshot.range.head = Oid::parse(&snapshot.context.head_oid).unwrap();
+        finish_load(&mut state, snapshot);
+        assert_eq!(state.files.len(), 100);
+        assert!(state.file_index(&viewed_path).is_none());
+        assert!(state.file_index(&unviewed_path).is_none());
+        assert!(state.pages.loading);
+    }
 }
 
 pub(super) const OVERSCAN: usize = 8;
@@ -1380,7 +1714,7 @@ pub(super) fn reveal_row(id: widget::Id, position: usize, depth: usize) -> iced:
     })
 }
 
-fn reveal_offset(
+pub(super) fn reveal_offset(
     position: usize,
     depth: usize,
     padding: f32,

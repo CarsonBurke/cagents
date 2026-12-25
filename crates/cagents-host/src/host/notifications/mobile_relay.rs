@@ -1,9 +1,11 @@
 //! A best-effort wake-up from committed attention. The journal stays the
 //! source of truth for unread state and is never changed by relay delivery.
+//! How far the alerts got is kept beside it, so that a new daemon sends the one
+//! the last had yet to.
 
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -19,6 +21,7 @@ use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
 use notify::{EventKindMask, RecursiveMode, Watcher};
 use serde::Serialize;
 use ureq::{
+    Timeout,
     config::Config,
     http::Uri,
     unversioned::{
@@ -28,11 +31,12 @@ use ureq::{
 };
 use url::{Origin, Url};
 
-use super::journal::Journal;
+use super::journal::{Journal, Reader};
 use crate::{
     mobile::{
         notify::{Detail, Settings, public_address},
         pairing::AuthorizedKeys,
+        push::{read_private, write_private},
     },
     model::TerminalId,
     notifications::{Event, Kind, Target, TestOutcome},
@@ -42,9 +46,17 @@ const POLL: Duration = Duration::from_secs(1);
 const WATCH_RETRY: Duration = Duration::from_secs(60);
 const COALESCE: Duration = Duration::from_secs(2);
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_AGE: Duration = Duration::from_secs(30);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long an alert nobody has read yet is still worth sending, as after the
+/// network was away. It doesn't run while the computer sleeps.
+const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(7);
+/// For the lookup and for the connection each. Both fit in [`HTTP_TIMEOUT`],
+/// so a failure to connect is told from an answer that never came.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Attempts that may have reached the relay, which would alert again at each.
 const MAX_ATTEMPTS: u32 = 3;
+/// The longest wait between attempts that found no relay.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const GENERIC: &str = "An agent needs you";
 
 type Test = oneshot::Sender<TestOutcome>;
@@ -174,8 +186,13 @@ fn run(
     send: impl Fn(&Settings, Alert) -> Result<(), Failure>,
 ) {
     let mut settings = None;
-    let mut journal = None;
+    let mut journal = Reader::default();
     let mut delivery = Delivery::default();
+    let covered_path = journal_path.with_file_name("phone-relay.json");
+    // How far the last daemon got, until its settings are known, and what the
+    // file says, as far as this one knows.
+    let mut left = load_covered(&covered_path);
+    let mut saved = left;
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
     let watch = || {
@@ -195,24 +212,30 @@ fn run(
             .filter(|settings| settings.enabled);
         if next != settings {
             settings = next;
-            journal = None;
+            journal = Reader::default();
             delivery.reset();
+            // Only what this daemon starts with is what the last one used.
+            delivery.resume = left.take();
         }
+        left = None;
         if let Some(settings) = &settings {
-            if journal.is_none() {
-                journal = Journal::open_reader(journal_path).ok();
-            }
-            if let Some(reader) = &mut journal
-                && delivery
+            let polled = journal.at(journal_path).is_ok_and(|reader| {
+                delivery
                     .poll(Instant::now, reader, settings, |alert| {
                         send(settings, alert)
                     })
-                    .is_err()
-            {
+                    .is_ok()
+            });
+            if !polled {
                 // A read failure cannot authorize a send. Reopen on the next
                 // pass. Keep the original expiry and attempt budget.
-                journal = None;
+                journal = Reader::default();
             }
+        }
+        // Until the first pass, the file is still what the last daemon left.
+        if delivery.resume.is_none() && delivery.through != saved {
+            save_covered(&covered_path, delivery.through);
+            saved = delivery.through;
         }
         // A healthy, disabled relay parks until a settings change, test, or
         // shutdown. Poll only for active attention or to recover a lost watch.
@@ -265,10 +288,41 @@ fn run(
     }
 }
 
+/// The notices the last daemon's alerts covered. `None` where it sent none, or
+/// where that can't be read, which leaves all there are as covered.
+fn load_covered(path: &Path) -> Option<i64> {
+    let read = read_private(path).and_then(|bytes| {
+        bytes
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(io::Error::from)
+    });
+    read.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not read how far mobile alerts got");
+        None
+    })
+}
+
+fn save_covered(path: &Path, through: Option<i64>) {
+    let saved = match through {
+        Some(through) => write_private(path, through.to_string().as_bytes()),
+        None => match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        },
+    };
+    if let Err(error) = saved {
+        tracing::warn!(%error, "Could not save how far mobile alerts got");
+    }
+}
+
 #[derive(Default)]
 struct Delivery {
     /// Notices already covered, including the startup and opt-in backlog.
     through: Option<i64>,
+    /// Those the last daemon covered, until the first pass takes it. What came
+    /// after and is still news is alerted for.
+    resume: Option<i64>,
     batch: Option<Batch>,
     minimum_until: Option<Instant>,
     relay_until: HashMap<Origin, Instant>,
@@ -280,11 +334,14 @@ struct Batch {
     due: Instant,
     expires: Instant,
     attempts: u32,
+    /// Attempts in a row that never reached the relay.
+    unreached: u32,
 }
 
 impl Delivery {
     fn reset(&mut self) {
         self.through = None;
+        self.resume = None;
         self.batch = None;
     }
 
@@ -317,7 +374,11 @@ impl Delivery {
         let now = clock();
         let latest = journal.latest_ordinal()?;
         let Some(mut through) = self.through else {
-            self.through = Some(latest);
+            self.through = Some(match self.resume {
+                Some(covered) => journal.old_through(covered.min(latest))?,
+                None => latest,
+            });
+            self.resume = None;
             return Ok(());
         };
         if let Some(batch) = self.batch
@@ -336,11 +397,14 @@ impl Delivery {
             due: now + COALESCE,
             expires: now + MAX_AGE,
             attempts: 0,
+            unreached: 0,
         });
-        // Collect the initial burst. Once it has been attempted, later
-        // arrivals get their own window and retry budget.
-        if batch.attempts == 0 {
+        // One alert speaks for everything unread. What arrives while it is
+        // tried again renews its window and retry budget.
+        if latest > batch.through {
             batch.through = latest;
+            batch.expires = now + MAX_AGE;
+            batch.attempts = 0;
         }
         let alert = journal
             .unread_events_since(through, batch.through)?
@@ -356,8 +420,19 @@ impl Delivery {
             self.batch = Some(batch);
             return Ok(());
         }
-        batch.attempts += 1;
         let result = send(alert);
+        if result.as_ref().is_err_and(|failure| failure.unreached) {
+            // As while there is no network. Nothing was sent, so trying until
+            // it is back alerts once.
+            let wait = Duration::from_secs(1 << batch.unreached.min(6)).min(MAX_BACKOFF);
+            batch.unreached += 1;
+            batch.due = clock() + wait;
+            self.batch = Some(batch);
+            self.throttle(&settings.server, clock(), Duration::ZERO);
+            return Ok(());
+        }
+        batch.attempts += 1;
+        batch.unreached = 0;
         let retry_after = result.err().and_then(|failure| failure.retry);
         let mut wait = retry_after.unwrap_or_default();
         if retry_after.is_some() && batch.attempts < MAX_ATTEMPTS {
@@ -409,6 +484,26 @@ impl Alert {
 struct Failure {
     message: &'static str,
     retry: Option<Duration>,
+    /// Nothing was sent, as no connection was made.
+    unreached: bool,
+}
+
+/// Whether `error` came before the request was sent.
+fn before_sending(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::NetworkDown
+        ),
+        _ => false,
+    }
 }
 
 fn publish(
@@ -426,6 +521,7 @@ fn publish(
         .map_err(|message| Failure {
             message,
             retry: None,
+            unreached: false,
         })?;
     // A journal decision or test command may have selected the destination
     // before an opt-out or a new relay selection was saved.
@@ -433,6 +529,7 @@ fn publish(
         return Err(Failure {
             message: "Mobile notification settings changed",
             retry: None,
+            unreached: false,
         });
     }
     post(&settings.server, &topic, alert)
@@ -451,7 +548,11 @@ impl Resolver for PublicResolver {
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let mut addresses = self.empty();
-        for &address in &DefaultResolver::default().resolve(uri, config, timeout)? {
+        // Whatever a lookup fails with, no address was found.
+        let found = DefaultResolver::default()
+            .resolve(uri, config, timeout)
+            .map_err(|_| ureq::Error::HostNotFound)?;
+        for &address in &found {
             if public_address(address.ip()) {
                 addresses.push(address);
             }
@@ -472,6 +573,8 @@ impl Http {
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(HTTP_TIMEOUT))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .max_idle_connections(0)
     }
 
@@ -515,9 +618,10 @@ impl Http {
                     .header("Content-Type", "application/json")
                     .send(&json)
             })
-            .map_err(|_| Failure {
+            .map_err(|error| Failure {
                 message: "Could not reach the mobile notification relay",
                 retry: Some(Duration::ZERO),
+                unreached: before_sending(&error),
             })?;
         let status = response.status();
         if status.is_success() {
@@ -537,6 +641,7 @@ impl Http {
         Err(Failure {
             message: "The mobile notification relay refused the request",
             retry,
+            unreached: false,
         })
     }
 }

@@ -305,7 +305,7 @@ fn total_with_records(used: u64, total: u64, records: (u64, u64)) -> u64 {
 
 /// The block size and the total, free and user-available blocks of the file
 /// system holding `path`.
-#[cfg(all(any(feature = "host", feature = "ui"), not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 #[allow(
     clippy::useless_conversion,
     reason = "the field widths differ by platform"
@@ -328,7 +328,7 @@ pub(crate) fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)
 
 /// Darwin's `statvfs` reports 32-bit block counts, which a large volume
 /// overflows; `statfs` counts in 64 bits.
-#[cfg(all(any(feature = "host", feature = "ui"), target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: the path is NUL-terminated and statfs fills the buffer.
