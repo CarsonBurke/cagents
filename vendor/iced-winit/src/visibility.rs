@@ -118,6 +118,21 @@ impl Visibility {
         self.is_withheld() || (self.is_obscured() && self.presented)
     }
 
+    /// Whether `frame::presented` should run right after presenting a frame.
+    ///
+    /// X11 drops frames drawn before a window is mapped, so a newly appearing
+    /// X11 window waits for its post-map frame unless it is already obscured
+    /// and skips further frames.
+    pub fn notifies_presented(&self, appears: bool, is_x11: bool) -> bool {
+        !(appears && is_x11) || self.skips_frames()
+    }
+
+    /// Whether an occlusion or hidden-state report should release
+    /// `frame::presented` waiters because no further frame will be drawn.
+    pub fn notifies_when_obscured(&self) -> bool {
+        self.skips_frames() && !self.is_withheld()
+    }
+
     /// Whether an application update leaves rebuilding the window's interface
     /// to the frame that shows it, so that however many updates arrive between
     /// two frames, the window is built and laid out once. That holds before the
