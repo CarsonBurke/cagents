@@ -45,6 +45,14 @@ struct Reopening {
     due: u64,
 }
 
+/// An accepted dispatch attempt that has claimed `run` in this daemon and has
+/// not yet started submitting a prompt to `session`.
+struct StartingRun {
+    run: RunId,
+    session: Option<TerminalId>,
+    requeued: bool,
+}
+
 /// How long a run that ended has had subagents at work. A computer's sleep
 /// doesn't count, as nothing works then.
 struct LeftAtWork {
@@ -88,6 +96,12 @@ struct Inner {
     /// The runs whose chats their subagents keep open. Lost with the daemon,
     /// after which they have the whole time again.
     left_at_work: BTreeMap<RunId, LeftAtWork>,
+    /// Monotonic token for active `starting_runs` entries.
+    next_starting_token: u64,
+    /// Claimed dispatch attempts before prompt submission begins, keyed by
+    /// per-attempt token so a superseded helper's exit cannot collide with a
+    /// successor helper's dispatch for the same run.
+    starting_runs: BTreeMap<u64, StartingRun>,
 }
 
 impl ExecutionCoordination {
@@ -180,6 +194,76 @@ impl ExecutionCoordination {
             .unwrap_or_else(PoisonError::into_inner)
             .reopenings
             .remove(&agent);
+    }
+
+    /// Records a newly claimed dispatch attempt before its worker can submit a
+    /// prompt, returning its unique token.
+    pub(in crate::host) fn begin_starting_run(
+        &self,
+        run: RunId,
+        session: Option<TerminalId>,
+    ) -> u64 {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.next_starting_token = inner.next_starting_token.wrapping_add(1);
+        let token = inner.next_starting_token;
+        inner.starting_runs.insert(
+            token,
+            StartingRun {
+                run,
+                session,
+                requeued: false,
+            },
+        );
+        token
+    }
+
+    /// The still-unsubmitted dispatch attempt targeting `session`, if any.
+    pub(in crate::host) fn starting_run_for_session(
+        &self,
+        session: TerminalId,
+    ) -> Option<(u64, RunId)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .starting_runs
+            .iter()
+            .find(|(_, entry)| !entry.requeued && entry.session == Some(session))
+            .map(|(token, entry)| (*token, entry.run))
+    }
+
+    /// Marks `token` as already requeued by lost-helper cleanup so its
+    /// dispatcher yields quietly without failing or clearing a later attempt.
+    pub(in crate::host) fn mark_starting_run_requeued(&self, token: u64) {
+        if let Some(entry) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .starting_runs
+            .get_mut(&token)
+        {
+            entry.requeued = true;
+        }
+    }
+
+    /// Whether `token` was already requeued by lost-helper cleanup.
+    pub(in crate::host) fn is_starting_run_requeued(&self, token: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .starting_runs
+            .get(&token)
+            .is_some_and(|entry| entry.requeued)
+    }
+
+    /// Removes `token` once prompt submission begins or the dispatch attempt
+    /// finishes, returning whether lost-helper cleanup had already requeued it.
+    pub(in crate::host) fn finish_starting_run(&self, token: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .starting_runs
+            .remove(&token)
+            .is_some_and(|entry| entry.requeued)
     }
 
     /// When the first conversation that could not be opened is tried again, or

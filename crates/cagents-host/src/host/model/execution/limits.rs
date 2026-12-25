@@ -753,7 +753,11 @@ pub(super) fn cut_off(
     went_down: bool,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
+    if !matches!(run.state, State::Running | State::Waiting)
+        || run.provider_key.is_none()
+        || continuation_forgone(tx, run.id)?
+        || stop_asked(tx, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
@@ -769,8 +773,6 @@ pub(super) fn cut_off(
     if trouble.is_too_much(before, went_down).is_some() {
         return Ok(None);
     }
-    // One that had yet to go on from its last stop did nothing since.
-    let counted = run.state == State::Accepted && last.as_ref().is_some_and(|last| last.counted);
     let run = take_back_in(tx, run.clone(), true)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt, cut)
@@ -788,7 +790,7 @@ pub(super) fn cut_off(
                 Some(trouble),
             )?,
             crate::chat::CONTINUE_AFTER_CUT,
-            if counted { CUT_COUNTED } else { CUT },
+            CUT,
         ],
     )?;
     Ok(Some(run))
@@ -978,7 +980,11 @@ pub(super) fn cut_and_over(
     went_down: bool,
     now_ms: u64,
 ) -> Result<Option<String>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(db, run.id)? || stop_asked(db, run.id)? {
+    if !matches!(run.state, State::Running | State::Waiting)
+        || run.provider_key.is_none()
+        || continuation_forgone(db, run.id)?
+        || stop_asked(db, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(db, run.agent)?;

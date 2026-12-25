@@ -21,6 +21,10 @@ pub(crate) struct Unsent {
     /// Whether its automation would still start it. One that would not is
     /// cancelled when it is dispatched.
     pub current: bool,
+    /// Whether its automation answers permission prompts. A prompt somebody
+    /// waited on is not worth an orphaned run after a crash; the next prompt
+    /// starts a run of its own.
+    pub(crate) answers_prompts: bool,
 }
 
 impl Registry {
@@ -89,13 +93,15 @@ impl Registry {
         if agent.closed || run.started_ms.is_some() {
             return Ok(None);
         }
+        let automation = read_automation(&self.db, firing.automation)?;
         Ok(Some(Unsent {
             accepted: Accepted {
                 agent,
                 run,
                 created: true,
             },
-            current: still_current(&read_automation(&self.db, firing.automation)?, firing),
+            current: still_current(&automation, firing),
+            answers_prompts: automation.definition.when.answers_prompts(),
         }))
     }
 
