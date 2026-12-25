@@ -1867,7 +1867,7 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     };
     spec.provider = Provider::Muse;
     let person = Authority::default();
-    let accepted = submit(&killed, &person, request.clone()).unwrap();
+    let accepted = submit(&killed, &person, request).unwrap();
     let first = settled(&killed, accepted.run.id);
     assert_eq!(first.state, State::Succeeded, "{first:?}");
     let named = || {
@@ -1926,6 +1926,154 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
         .unwrap();
     assert!(ended());
     let answered = ask("once-it-ended");
+    assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    crate::host::finish_chat_shutdown(&next).unwrap();
+}
+
+/// An earlier build whose refused start replaced `agent_authorities` and left a
+/// pending row in `native_actor_ownerships` still refuses prompts while that
+/// helper runs, and stops refusing once the helper is gone.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the fixture ends as the system's Python, whose environment Darwin hides"
+)]
+fn abandoned_pending_row_from_earlier_build_does_not_block_earlier_provider_ended() {
+    use crate::daemon::holder_registry::{Kind, Process, Record};
+    const NAME: &str = "host::agent_execution::tests::acp_mode::abandoned_pending_row_from_earlier_build_does_not_block_earlier_provider_ended";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (killed, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    let person = Authority::default();
+    let accepted = submit(&killed, &person, request).unwrap();
+    let first = settled(&killed, accepted.run.id);
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+    let named = || {
+        let session = super::resume::session_of(&killed, accepted.agent.id);
+        session.launch.session_id.is_some().then_some(session)
+    };
+    eventually(|| named().is_some(), "the conversation got no name");
+    let chat = named().unwrap();
+    let provider = killed.lock().unwrap().chats[&chat.id].handle();
+    super::resume::pane_in_a_new_channel(
+        &killed,
+        &root.join("project"),
+        crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
+        chat,
+    );
+    let process = provider.provider_process().unwrap();
+    assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+    eventually(|| provider.is_completed(), "the provider never ended");
+
+    // Start a fresh daemon so the in-memory `ended_providers` cache is empty.
+    let (next, _, _) = fixture_after_a_restart();
+    let source = super::resume::session_of(&next, accepted.agent.id);
+    let store = registry(&next).unwrap();
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let mut tried = source.clone();
+    tried.proof = Some(crate::model::HostSessionProof {
+        host_incarnation: crate::model::HostIncarnation::new("earlier-build"),
+        ..next.lock().unwrap().proof().clone()
+    });
+    store
+        .lock()
+        .unwrap()
+        .fresh_agent_authority(&HostedSession::Chat(tried.clone()))
+        .unwrap();
+
+    // While the pending helper is still alive, prompts must still be refused.
+    let live_actor = uuid::Uuid::new_v4();
+    let live_process = Process::read(std::process::id() as i32).unwrap();
+    let live_owner = Record {
+        version: 4,
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: boot.clone(),
+        terminal: source.id,
+        holder: live_process.clone(),
+        root: live_process,
+        build: None,
+    };
+    store
+        .lock()
+        .unwrap()
+        .register_pending_native_actor_ownership(
+            live_actor,
+            &live_owner,
+            &tried,
+            Err("fixture scope"),
+        )
+        .unwrap();
+    assert!(
+        !crate::host::agent_execution::resume::earlier_provider_ended(&store, &source).unwrap(),
+        "a live pending helper must still block prompts"
+    );
+    store
+        .lock()
+        .unwrap()
+        .forget_uninstalled_native_actor(
+            &crate::chat::runtime::ActorIdentity {
+                instance: live_actor,
+                record: live_owner,
+            },
+            &tried,
+        )
+        .unwrap();
+
+    // Once that pending helper has exited, the leftover pending row must not
+    // refuse prompts forever.
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dead_process = Process::read(child.id() as i32).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let dead_actor = uuid::Uuid::new_v4();
+    let dead_owner = Record {
+        version: 4,
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot,
+        terminal: source.id,
+        holder: dead_process.clone(),
+        root: dead_process,
+        build: None,
+    };
+    store
+        .lock()
+        .unwrap()
+        .register_pending_native_actor_ownership(
+            dead_actor,
+            &dead_owner,
+            &tried,
+            Err("fixture scope"),
+        )
+        .unwrap();
+    assert!(
+        crate::host::agent_execution::resume::earlier_provider_ended(&store, &source).unwrap(),
+        "a proved-gone pending helper must not block prompts"
+    );
+    let submitted = submit(
+        &next,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(accepted.agent.id),
+            prompt: "Carry on".into(),
+            idempotency_key: "after-pending-helper-gone".into(),
+        },
+    )
+    .unwrap();
+    let answered = settled(&next, submitted.run.id);
     assert_eq!(answered.state, State::Succeeded, "{answered:?}");
     crate::host::finish_chat_shutdown(&next).unwrap();
 }

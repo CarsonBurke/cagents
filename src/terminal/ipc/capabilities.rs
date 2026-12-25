@@ -129,6 +129,7 @@ pub enum Capability {
     ChatOwnWindow,
     WorkFetch,
     ProjectTrustV2,
+    DaemonShutdownWaiting,
 }
 
 impl Capability {
@@ -228,6 +229,7 @@ impl Capability {
         Self::ChatOwnWindow,
         Self::WorkFetch,
         Self::ProjectTrustV2,
+        Self::DaemonShutdownWaiting,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -331,6 +333,7 @@ impl Capability {
             Self::ChatOwnWindow => "chat.own_window.v1",
             Self::WorkFetch => "work.fetch.v1",
             Self::ProjectTrustV2 => "project.trust.v2",
+            Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
         }
     }
 

@@ -27,8 +27,9 @@ pub(in crate::host) use reconciliation::{
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
 pub(super) use startup::{
-    ClosedStartup, OwnedCodexStartup, forget_lost_startups, killed_startup_owners,
-    local_startup_conflicts, settle_ended_startups,
+    ClosedStartup, OwnedCodexStartup, cleanup_refused_start, forget_lost_startups,
+    killed_startup_owners, local_startup_conflicts, retire_refused_installed_start,
+    settle_ended_startups,
 };
 pub(in crate::host) use startup::{
     Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_abandoned_startups,
@@ -2040,6 +2041,39 @@ pub(super) fn publish_authenticated_source_for_start(
             )?;
             #[cfg(all(test, target_os = "linux"))]
             startup_install_fixture::pause_before_commit(source.id);
+            let mut projected = source.clone();
+            projected.launch.session_id = handle
+                .confirmed_session_id()
+                .or(projected.launch.session_id);
+            projected.native_continuity =
+                chat::runtime::retained_continuity(projected.launch.provider);
+            let console_released =
+                projected.terminal.is_none() && console.is_none() && pair.is_none();
+            let _prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+                identity.instance,
+                &identity.record,
+                &projected,
+                handle.launch_account_scope(),
+            )
+            .map_err(SetupError::Unavailable)?;
+            if matches!(publication, Publication::Install | Publication::Console(_)) {
+                let replacement = match publication {
+                    Publication::Console(intent) => Some(intent),
+                    _ => None,
+                };
+                let registry = super::super::agent_execution::registry(host)
+                    .map_err(SetupError::Unavailable)?;
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .preflight_adopt_native_actor(
+                        retained,
+                        console_released,
+                        replacement,
+                        &projected,
+                    )
+                    .map_err(SetupError::Unavailable)?;
+            }
         }
         handle
             .commit_native_installation()
@@ -3741,7 +3775,7 @@ fn close_with_target_inner(
                 return Ok(());
             }
         };
-    verify_close_ownership(
+    let pending_ownership = verify_close_ownership(
         host,
         &identity,
         &issued,
@@ -3769,6 +3803,7 @@ fn close_with_target_inner(
         );
     }
     let mut failed_handoff = false;
+    let mut unadopted_pending = false;
     for retained in &sources {
         use crate::agent_execution::HostedSession;
         let current = match retained {
@@ -3783,9 +3818,22 @@ fn close_with_target_inner(
                 failed_handoff = true;
                 continue;
             }
+            HostedSession::Terminal(_)
+                if pending_ownership && matches!(authority, CloseAuthority::Shutdown(..)) =>
+            {
+                unadopted_pending = true;
+                continue;
+            }
             _ => return Err("Retained execution ownership changed to another surface".into()),
         };
         if issued != *current && !lineage.contains(current) {
+            if pending_ownership && matches!(authority, CloseAuthority::Shutdown(..)) {
+                // Promotion and agent adoption commit in one transaction, so a
+                // still-pending helper never acquired this older agent binding.
+                // Retire the helper without touching the unadopted agent.
+                unadopted_pending = true;
+                continue;
+            }
             return Err(
                 "The current execution descriptor is outside this exact retained actor lineage"
                     .into(),
@@ -3809,22 +3857,25 @@ fn close_with_target_inner(
     let mut unpaired = None;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
-    } else if ending == Ending::Closed {
+    } else if ending == Ending::Closed && !unadopted_pending {
         // A console its helper was never paired with has no other owner.
         unpaired = super::console_relaunch::close_attached(host, source.id, &proof)?;
     }
     authority.require_current(host, &target)?;
     if let Some(verified) = retired {
         publish_verified_retirement(host, &handle, &source, verified)?;
-    } else if failed_handoff {
+    } else if failed_handoff || unadopted_pending {
         finish_failed_upgrade_restart(host, &handle, &source)?;
     } else {
         finish_close(host, &handle, &source)?;
     }
     authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
-    ending.end(host, &source)?;
+    if !unadopted_pending {
+        ending.end(host, &source)?;
+    }
     if ending == Ending::Closed
+        && !unadopted_pending
         && !registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())

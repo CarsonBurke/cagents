@@ -473,6 +473,257 @@ fn managed_dispatch_shutdown(already_waiting_for_cleanup: bool) {
 }
 
 #[test]
+fn refused_start_ends_its_helper_and_removes_its_pending_row() {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
+    };
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let proof = host.lock().unwrap().proof().clone();
+    let project = root.join("project");
+    let mut source = provider_chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(proof.clone());
+    let mut other_lineage = source.clone();
+    other_lineage.proof = Some(HostSessionProof {
+        host_incarnation: HostIncarnation::new("earlier-daemon"),
+        ..proof.clone()
+    });
+    other_lineage.launch.recipe.program = "other-agent".into();
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    {
+        let mut store = registry.lock().unwrap();
+        store
+            .apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Fixture project".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: project.clone(),
+                            directory: project.clone(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "Initial prompt".into(),
+                    idempotency_key: "refused-start-fixture".into(),
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(other_lineage.clone()),
+            )
+            .unwrap();
+    }
+    let context = Arc::new(ExecutionContext::capture(&project).unwrap());
+    let observation = Observation::install(source.clone(), Some(context.clone()));
+    let refusal =
+        super::super::chat::start_execution(&host, 0, source.clone(), context.clone()).unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("The durable agent belongs to another session lineage"),
+        "{}",
+        refusal.message
+    );
+    let identity = context.retained_startup_identity().unwrap();
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the refused start's helper to have spawned");
+    };
+    let helper = helper.unwrap();
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the refused start to end and reap its helper");
+    };
+    assert_eq!(status.unwrap().code(), Some(73));
+    assert!(helper_exited(&helper));
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownership(identity.instance)
+            .unwrap()
+            .is_none(),
+        "refused start must remove its pending ownership row once the helper ends"
+    );
+    assert!(host.lock().unwrap().native_actor_startups.is_empty());
+    assert!(!super::super::chat::has_native_owner(&source).unwrap());
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!HostLease::is_held(&paths).unwrap());
+}
+
+#[test]
+fn ordinary_exit_ends_an_unadopted_committed_pending_helper() {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
+    };
+    use crate::chat::runtime::Handle;
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let proof = host.lock().unwrap().proof().clone();
+    let project = root.join("project");
+    let mut source = provider_chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(proof.clone());
+    let mut old_source = source.clone();
+    old_source.proof = Some(HostSessionProof {
+        host_incarnation: HostIncarnation::new("earlier-daemon"),
+        ..proof.clone()
+    });
+    old_source.launch.recipe.program = "other-agent".into();
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let agent_id = {
+        let mut store = registry.lock().unwrap();
+        store
+            .apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Fixture project".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: project.clone(),
+                            directory: project.clone(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "Initial prompt".into(),
+                    idempotency_key: "unadopted-pending-stop".into(),
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(old_source.clone()),
+            )
+            .unwrap();
+        accepted.agent.id
+    };
+    let context = Arc::new(ExecutionContext::capture(&project).unwrap());
+    let observation = Observation::install(source.clone(), Some(context.clone()));
+    let (mut spec, adapter) = provider_chat::protocol::create(&source.launch).unwrap();
+    spec.execution = Some(context.clone());
+    let prepared = provider_chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
+    let environment = spec.environment.clone();
+    let pending = Handle::start_remote_owned(
+        spec,
+        source.clone(),
+        prepared,
+        environment,
+        Vec::new(),
+        |_| {},
+    )
+    .unwrap();
+    let identity = pending.actor_identity().unwrap();
+    context.remember_startup_census(&identity, source.clone());
+    registry
+        .lock()
+        .unwrap()
+        .register_pending_native_actor_ownership(
+            identity.instance,
+            &identity.record,
+            &source,
+            pending.launch_account_scope(),
+        )
+        .unwrap();
+    pending.commit_native_installation().unwrap();
+    host.lock().unwrap().native_actor_startups.insert(
+        source.id,
+        super::super::chat::retained_actor::Startup::for_test(source.clone(), context.clone()),
+    );
+    drop(pending);
+
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the unadopted committed pending helper");
+    };
+    let helper = helper.unwrap();
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected daemon stop to end and reap the unadopted pending helper");
+    };
+    assert_eq!(status.unwrap().code(), Some(74));
+    assert!(helper_exited(&helper));
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!HostLease::is_held(&paths).unwrap());
+    assert!(host.lock().unwrap().native_actor_startups.is_empty());
+    let store = registry.lock().unwrap();
+    assert!(
+        store
+            .native_actor_retirement(identity.instance)
+            .unwrap()
+            .is_some()
+    );
+    let agent = store.agent(agent_id).unwrap();
+    assert!(
+        !agent.closed,
+        "daemon stop must not close the unadopted agent"
+    );
+    assert_eq!(agent.session, Some(HostedSession::Chat(old_source)));
+}
+
+#[test]
 fn ordinary_exit_retires_a_committed_actor_when_host_publication_failed() {
     committed_startup_shutdown(StartupCut::Publication);
 }
@@ -930,6 +1181,22 @@ fn committed_startup_shutdown(cut: StartupCut) {
             .unwrap(),
         ServerResponse::Listed { .. },
     ));
+    assert!(matches!(
+        Rpc::connect(&paths.socket)
+            .request(ClientRequest::DaemonStatus)
+            .unwrap(),
+        ServerResponse::DaemonStatus(status)
+            if status.shutdown == Some(crate::terminal_ipc::ShutdownState::Draining)
+    ));
+    wait_for(|| {
+        host.lifecycle()
+            .shutdown_waiting()
+            .as_deref()
+            .is_some_and(|waiting| {
+                waiting.contains("pending Claude helper")
+                    && waiting.contains("fixture retirement write refused")
+            })
+    });
     assert!(
         registry
             .lock()

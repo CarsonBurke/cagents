@@ -314,6 +314,7 @@ struct SharedLifecycleInner {
     /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
     parked_update_promotions: AtomicU64,
     startup_recovery: Mutex<Option<String>>,
+    shutdown_waiting: Mutex<Option<String>>,
     taking_up: TakingUp,
 }
 
@@ -327,6 +328,7 @@ impl Default for SharedLifecycle {
             #[cfg(target_os = "macos")]
             parked_update_promotions: AtomicU64::new(u64::MAX),
             startup_recovery: Mutex::new(None),
+            shutdown_waiting: Mutex::new(None),
             taking_up: TakingUp::default(),
         }))
     }
@@ -473,6 +475,22 @@ impl SharedLifecycle {
             None if self.shutting_down() => ShutdownState::Draining,
             None => ShutdownState::Running,
         }
+    }
+
+    pub(in crate::host) fn set_shutdown_waiting(&self, waiting: Option<String>) {
+        *self
+            .0
+            .shutdown_waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = waiting;
+    }
+
+    pub(in crate::host) fn shutdown_waiting(&self) -> Option<String> {
+        self.0
+            .shutdown_waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub(in crate::host) fn close_ordinary_exit_registration(&self) {

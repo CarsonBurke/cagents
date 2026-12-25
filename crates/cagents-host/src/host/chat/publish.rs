@@ -1279,6 +1279,7 @@ fn start_publishing_inner(
         (source_handle, replacing)
     };
     let mut managed_startup = None;
+    let mut remote_startup = None;
     let result = (|| {
         if let Some((original, _, _)) = direct_resume {
             original.require_current(host)?;
@@ -1587,12 +1588,13 @@ fn start_publishing_inner(
                 retained_actor::Startup {
                     source: startup_source.clone(),
                     requested: requested_source.clone(),
-                    context,
+                    context: context.clone(),
                     local: false,
                     owned_codex: None,
                     failed_close: None,
                 },
             );
+            remote_startup = Some((startup_source.clone(), context));
         } else if let Some(context) = execution
             .as_ref()
             .filter(|_| agent_directory.is_some() || replacing_failed.is_some())
@@ -1639,6 +1641,7 @@ fn start_publishing_inner(
                 .map_err(retryable_unavailable)?;
             if marked == super::super::model::ClaimCas::Superseded {
                 managed_startup = None;
+                remote_startup = None;
                 if remote && let Some(context) = execution.as_ref() {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     if state
@@ -1912,7 +1915,17 @@ fn start_publishing_inner(
         if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
-            if !retain {
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &handle,
+                        &startup_source,
+                        &session,
+                        context,
+                    );
+                }
+            } else {
                 let _ = handle.close();
             }
             return Err(retryable_unavailable(
@@ -1945,11 +1958,24 @@ fn start_publishing_inner(
         };
         record.set_mode_known(true);
         record.set_starts_unnoted(begins_codex_thread);
-        let reservation = state
-            .chat_spawning
-            .get(&reservation_id)
-            .cloned()
-            .ok_or_else(|| unavailable("Native startup lost its exact reservation"))?;
+        let Some(reservation) = state.chat_spawning.get(&reservation_id).cloned() else {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
+            drop(state);
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &handle,
+                        &startup_source,
+                        &session,
+                        context,
+                    );
+                }
+            } else {
+                let _ = handle.close();
+            }
+            return Err(unavailable("Native startup lost its exact reservation"));
+        };
         let proof = state.proof().clone();
         drop(state);
         let expected_saved = if remote
@@ -2016,7 +2042,17 @@ fn start_publishing_inner(
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            if !retain {
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
                 let _ = record.handle().close();
             }
             return Err(refusal);
@@ -2024,9 +2060,20 @@ fn start_publishing_inner(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
                 drop(state);
                 drop(publication_store);
-                if !remote {
+                if remote {
+                    if !retain && let Some(context) = execution.as_ref() {
+                        retained_actor::retire_refused_installed_start(
+                            host,
+                            &record.handle(),
+                            &startup_source,
+                            &record.session(),
+                            context,
+                        );
+                    }
+                } else {
                     let _ = record.handle().close();
                 }
                 return Err(error);
@@ -2038,9 +2085,22 @@ fn start_publishing_inner(
                 .get(&id)
                 .is_none_or(|record| !previous.matches(record))
         {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle().close();
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
+                let _ = record.handle().close();
+            }
             return Err(retryable_unavailable(
                 "The completed chat changed before its exact replacement was installed",
             ));
@@ -2184,9 +2244,22 @@ fn start_publishing_inner(
             && let Err(failure) =
                 store.handoff_agent_session(terminal, &HostedSession::Chat(record.session()))
         {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
-            let _ = record.handle().close();
+            if remote {
+                if !retain && let Some(context) = execution.as_ref() {
+                    retained_actor::retire_refused_installed_start(
+                        host,
+                        &record.handle(),
+                        &startup_source,
+                        &record.session(),
+                        context,
+                    );
+                }
+            } else {
+                let _ = record.handle().close();
+            }
             return Err(retryable_unavailable(failure));
         }
         // A window that showed a crashed chat connects to it again when its
@@ -2322,6 +2395,9 @@ fn start_publishing_inner(
             })
     })();
     let result = result.map_err(|mut failure| {
+        if let Some((source, context)) = remote_startup {
+            retained_actor::cleanup_refused_start(host, &source, &context);
+        }
         if let Some(pending) = managed_startup {
             let cleanup = pending.context.reconcile_cleanup();
             if !matches!(

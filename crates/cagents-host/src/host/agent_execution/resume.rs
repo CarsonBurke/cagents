@@ -882,13 +882,28 @@ pub(super) fn earlier_provider_ended(
     {
         return Ok(false);
     }
-    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
-    let given = {
-        let registry = registry();
-        if registry.has_provider_ended(source) {
+    let registry_lock = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let (given, check_pending) = {
+        let store = registry_lock();
+        if store.has_provider_ended(source) {
             return Ok(true);
         }
-        registry.authority_given_to(source)?
+        match store.authority_given_to(source)? {
+            Some(given) => (Some(given), false),
+            None => (None, true),
+        }
+    };
+    let given = if check_pending {
+        match abandoned_pending_authority(registry, source)? {
+            PendingAuthority::Ended => {
+                registry_lock().provider_ended(source);
+                return Ok(true);
+            }
+            PendingAuthority::CheckToken(authority) => Some(authority),
+            PendingAuthority::None => None,
+        }
+    } else {
+        given
     };
     let Some(given) = given.as_ref().and_then(Authority::token) else {
         return Ok(false);
@@ -898,7 +913,7 @@ pub(super) fn earlier_provider_ended(
         let runs = crate::daemon::lost_processes::provider_given(source.launch.provider, given);
         match runs {
             Ok(false) => {
-                registry().provider_ended(source);
+                registry_lock().provider_ended(source);
                 return Ok(true);
             }
             _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
@@ -908,6 +923,100 @@ pub(super) fn earlier_provider_ended(
                 return Ok(false);
             }
         }
+    }
+}
+
+enum PendingAuthority {
+    None,
+    Ended,
+    CheckToken(Authority),
+}
+
+/// An earlier build whose refused start replaced `agent_authorities` and left a
+/// pending row in `native_actor_ownerships` already proved the pre-helper
+/// provider ended before starting its helper. Once that helper and its provider
+/// are proved gone, do not let that leftover pending row refuse prompts for
+/// good.
+fn abandoned_pending_authority(
+    registry: &super::SharedRegistry,
+    source: &Session,
+) -> Result<PendingAuthority, String> {
+    let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+    let (rows, current_authority) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut after = None;
+        let mut rows = Vec::new();
+        loop {
+            let page = store.native_actor_ownerships_in(
+                after,
+                128,
+                crate::host::model::ActorCensus::Allocation(source.id),
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            for ownership in page {
+                after = Some(ownership.actor());
+                if ownership.source().id == source.id && ownership.owner().boot == boot {
+                    let retired = store.native_actor_retirement(ownership.actor())?.is_some();
+                    rows.push((ownership, retired));
+                }
+            }
+        }
+        let authority = store.authority_entry_for_session(source.id)?;
+        (rows, authority)
+    };
+    if rows.is_empty() {
+        return Ok(PendingAuthority::None);
+    }
+    let mut matching_pending = Vec::new();
+    for (ownership, retired) in &rows {
+        if !ownership.is_pending() {
+            return Ok(PendingAuthority::None);
+        }
+        if *retired {
+            if !ownership.owner().holder.is_gone() || !ownership.owner().root.is_gone() {
+                return Ok(PendingAuthority::None);
+            }
+        } else {
+            match chat::runtime::retained_actor_abandoned(
+                &ownership.owner().holder,
+                &ownership.owner().root,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Ok(PendingAuthority::None),
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %ownership.actor(),
+                        chat = %source.id,
+                        %error,
+                        "cannot tell whether an abandoned pending helper ended"
+                    );
+                    return Ok(PendingAuthority::None);
+                }
+            }
+        }
+        if ownership.source().launch.provider == source.launch.provider
+            && ownership.source().proof != source.proof
+        {
+            matching_pending.push(ownership);
+        }
+    }
+    if matching_pending.is_empty() {
+        return Ok(PendingAuthority::None);
+    }
+    match current_authority {
+        None => Ok(PendingAuthority::Ended),
+        Some((authority, HostedSession::Chat(stored))) => {
+            if matching_pending.iter().any(|ownership| {
+                crate::agent_execution::same_chat_process(&stored, ownership.source())
+            }) {
+                Ok(PendingAuthority::CheckToken(authority))
+            } else {
+                Ok(PendingAuthority::None)
+            }
+        }
+        Some((_, HostedSession::Terminal(_))) => Ok(PendingAuthority::None),
     }
 }
 

@@ -1580,6 +1580,137 @@ impl Registry {
         })
     }
 
+    /// Read-only preflight matching [`Self::adopt_and_register_native_actor`]
+    /// so lineage, retired-agent, and console refusals fail before a new
+    /// helper commits installation and becomes detached from startup rollback.
+    pub(in crate::host) fn preflight_adopt_native_actor(
+        &self,
+        retained: &[HostedSession],
+        release_console: bool,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+        source: &crate::chat::Session,
+    ) -> Result<(), String> {
+        use crate::agent_execution::{same_chat_process, same_terminal_process};
+        let successor = HostedSession::Chat(source.clone());
+        if retained.is_empty() || retained.iter().any(|entry| entry.id() != successor.id()) {
+            return Err("Agent adoption requires exact same-session holder lineage".into());
+        }
+        if let Some(intent) = replacement {
+            super::console_relaunch::require_current(&self.db, intent)?;
+            if source.id != intent.source.id
+                || !source
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| intent.recognizes_target(terminal))
+                || intent.replacement_holder.is_none()
+            {
+                return Err(
+                    "The acknowledged console does not match its replacement intent".into(),
+                );
+            }
+        }
+        let authority: Option<String> = self
+            .db
+            .query_row(
+                "SELECT source FROM agent_authorities WHERE session_id = ?1",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let recognizes = |stored: &HostedSession| {
+            same_authenticated_session(&successor, stored)
+                || retained
+                    .iter()
+                    .any(|expected| same_authenticated_session(expected, stored))
+        };
+        if let Some(authority) = &authority
+            && !recognizes(&decode::<HostedSession>(authority)?)
+        {
+            return Err("The issuing capability belongs to another session lineage".into());
+        }
+        let row: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agents WHERE session_id = ?1 OR id = (SELECT agent FROM agent_launches WHERE session_id = ?1)",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if replacement.is_some() && row.is_none() {
+            return Err("The console replacement's agent binding disappeared".into());
+        }
+        if let Some(row) = row {
+            let agent: Agent = decode(&row)?;
+            if !is_live_agent(&self.db, agent.id)? {
+                return Err("A retired agent cannot regain process authority".into());
+            }
+            if replacement.is_some_and(|intent| {
+                agent.id != intent.agent || agent.console.as_ref() != Some(&intent.console)
+            }) {
+                return Err("The agent's console changed during its replacement".into());
+            }
+            if let Some(bound) = &agent.session {
+                let mut console_released = false;
+                if release_console
+                    && replacement.is_none()
+                    && let (Some(console), HostedSession::Chat(bound_chat)) =
+                        (&agent.console, bound)
+                {
+                    let issued = || {
+                        retained.iter().filter_map(|entry| match entry {
+                            HostedSession::Chat(chat) => Some(chat),
+                            HostedSession::Terminal(_) => None,
+                        })
+                    };
+                    let gave_up = source.terminal.is_none()
+                        && crate::agent_execution::console_agent(&console.launch) == Some(agent.id)
+                        && issued().any(|entry| same_chat_process(entry, bound_chat))
+                        && issued()
+                            .filter_map(|entry| entry.terminal.as_deref())
+                            .any(|had| same_terminal_process(had, console));
+                    if gave_up
+                        && super::console_relaunch::agent_console_relaunch_in(&self.db, agent.id)?
+                            .is_none()
+                    {
+                        console_released = true;
+                    }
+                }
+                if !console_released {
+                    if !recognizes(bound) {
+                        return Err("The durable agent belongs to another session lineage".into());
+                    }
+                    if let Some(console) = &agent.console {
+                        source
+                            .terminal
+                            .as_deref()
+                            .filter(|terminal| {
+                                terminal.id == console.id
+                                    && (terminal.launch == console.launch || replacement.is_some())
+                            })
+                            .ok_or(
+                                "The retained console does not match the durable provider pair",
+                            )?;
+                    }
+                }
+            } else {
+                let pending: String = self
+                    .db
+                    .query_row(
+                        "SELECT source FROM agent_launches WHERE agent = ?1",
+                        [agent.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !recognizes(&decode::<HostedSession>(&pending)?) {
+                    return Err("The private launch belongs to another session lineage".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Adopt an authenticated retained native actor's durable agent/authority
     /// binding (and any released or replaced console) together with its
     /// `Installed` census ownership in one `BEGIN IMMEDIATE` transaction.
@@ -3155,20 +3286,31 @@ impl Registry {
         &self,
         session: &crate::chat::Session,
     ) -> Result<Option<Authority>, String> {
+        let Some((authority, stored)) = self.authority_entry_for_session(session.id)? else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&stored);
+        Ok(same.then_some(authority))
+    }
+
+    /// The authority token and recorded session currently stored for
+    /// `session_id`, if any.
+    pub(in crate::host) fn authority_entry_for_session(
+        &self,
+        session_id: TerminalId,
+    ) -> Result<Option<(Authority, HostedSession)>, String> {
         let given: Option<(String, String)> = self
             .db
             .query_row(
                 "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
-                [session.id.to_string()],
+                [session_id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((token, source)) = given else {
-            return Ok(None);
-        };
-        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
-        Ok(same.then(|| Authority::session(token)))
+        given
+            .map(|(token, source)| Ok((Authority::session(token), decode(&source)?)))
+            .transpose()
     }
 
     /// The provider that an earlier daemon ran `session` in has ended. It is
