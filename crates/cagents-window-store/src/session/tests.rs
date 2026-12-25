@@ -5413,6 +5413,14 @@ fn only_the_rows_on_a_damaged_page_are_lost() {
         .position(|text| text == b"text-0200")
         .unwrap();
     damage_page(&path, at);
+    // Damage inside a value, which SQLite doesn't notice.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0300")
+        .unwrap();
+    bytes[at] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
     let boot = BootId::new("saved");
 
     // No page a start reads is damaged, so only a save can find it.
@@ -5428,13 +5436,64 @@ fn only_the_rows_on_a_damaged_page_are_lost() {
     for kept in [0, 150, 250, 399] {
         assert!(note(&path, kept).is_some(), "{kept}");
     }
-    assert_eq!(note(&path, 200), None);
+    for lost in [200, 300] {
+        assert_eq!(note(&path, lost), None, "{lost}");
+    }
     assert!(
         !directory
             .path()
             .join("sessions.sqlite3.damage-noted")
             .exists()
     );
+}
+
+/// One value that can't be read hides every pane of a window, so the panes come
+/// back without it.
+#[test]
+fn a_bad_value_beside_the_damage_costs_no_pane() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let saved = saved_window(&path, 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, '{')",
+            [format!(
+                "workspace:{}:navigation:pending_chat_admissions",
+                saved.id
+            )],
+        )
+        .unwrap();
+    damage_page(&path, first_page_of(&path, "projects"));
+    std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+}
+
+/// Stopped just before the new file got the name, the old one has lost its log
+/// there. It isn't read again without it.
+#[test]
+fn a_replacement_cut_short_is_finished() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let kept = directory.path().join("sessions.sqlite3.damaged");
+    let saved = saved_window(&path, 0);
+    std::fs::rename(&path, directory.path().join("sessions.sqlite3.replacement")).unwrap();
+    std::fs::write(&path, "not an SQLite database").unwrap();
+    std::fs::hard_link(&path, &kept).unwrap();
+    let kept_log = directory.path().join("sessions.sqlite3.damaged-wal");
+    std::fs::write(&kept_log, "its log").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert_eq!(runtime.damaged_copy(), Some(&*kept));
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "not an SQLite database"
+    );
+    assert_eq!(std::fs::read_to_string(&kept_log).unwrap(), "its log");
 }
 
 #[test]

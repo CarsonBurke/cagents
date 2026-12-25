@@ -1,19 +1,22 @@
 //! A window database SQLite can no longer read as a whole.
 //!
-//! A bad sector or a copy cut short damages some of its pages. Everything on
+//! A fault of the disk or a copy cut short damages some of its pages. Everything on
 //! the others can still be read, and the window could save nothing until the
 //! file is replaced, so it is replaced by one that holds what can be read. The
 //! damaged file stays beside it.
 
-use std::fs;
+use std::{fs, os::unix::fs::MetadataExt};
 
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 
 use super::*;
 
 /// How many damaged files are kept of one database before it is left as it is,
 /// so a failing disk can't be filled with them.
 const MOST_COPIES: usize = 8;
+
+/// What SQLite keeps beside a database that is open or wasn't closed.
+const LOGS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Whether SQLite found the file itself damaged, rather than something wrong
 /// with what is stored in it.
@@ -88,71 +91,185 @@ fn copy_path(path: &Path, copy: usize) -> PathBuf {
 /// writing, by one with what can still be read of it. Starts an empty one if
 /// that isn't `usable`. Returns where the damaged file is kept.
 ///
-/// Stopped at any point, it leaves the damaged database or the new one at
-/// `path`, and every file of the damaged one under one name or both.
+/// Fails, and leaves `path` as it is, over anything that may pass, such as a
+/// full disk. Stopped at any point, it has either not begun to replace the
+/// file or is [finished](finish_replacement) by the next start.
 pub(crate) fn replace_damaged(
     path: &Path,
     boot_id: &BootId,
-    usable: impl Fn(&StateStore) -> bool,
+    usable: impl Fn(&StateStore) -> Result<()>,
 ) -> Result<PathBuf> {
-    let replacement = sqlite_sidecar_path(path, ".replacement");
+    let replacement = replacement_path(path);
     remove_database(&replacement)?;
     let rows = salvage(path, &replacement)?;
-    let read = StateStore::open(&replacement, boot_id.clone()).is_ok_and(|store| usable(&store));
-    if !read {
+    let is_usable = || match StateStore::open(&replacement, boot_id.clone())
+        .and_then(|store| usable(&store))
+    {
+        Ok(()) => Ok(true),
+        Err(error) if is_about_content(&error) => {
+            tracing::warn!(%error, "what was read of a damaged database can't be used as it is");
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    };
+    let mut used = is_usable()?;
+    if !used {
+        // The arrangement of the panes, one bad value of which hides them all.
+        open_replacement(&replacement)?.execute("DELETE FROM metadata", [])?;
+        used = is_usable()?;
+    }
+    if !used {
         remove_database(&replacement)?;
         drop(StateStore::open(&replacement, boot_id.clone())?);
     }
+    fold_log(&replacement)?;
 
     let kept = keep(path)?;
-    // The log goes before the database it belongs to, or SQLite would apply it
-    // to the replacement.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        remove_if_exists(&sqlite_sidecar_path(path, suffix))?;
-    }
-    fs::rename(&replacement, path)?;
-    // Closing it folded its own log into it.
-    for suffix in ["-wal", "-shm"] {
-        remove_if_exists(&sqlite_sidecar_path(&replacement, suffix))?;
-    }
-    remove_if_exists(&note_path(path))?;
-    sync_parent(path)?;
+    swap(path, &replacement)?;
     tracing::warn!(
         kept = %kept.display(),
         rows,
-        used = read,
+        used,
         "replaced a window's damaged database by what could still be read of it"
     );
     Ok(kept)
 }
 
+/// Finishes a replacement of the database at `path` that was stopped once the
+/// damaged file had its second name. The replacement was complete by then, and
+/// the damaged file may have lost its log at `path`, so it must not be opened
+/// there. Returns where the damaged file is kept.
+pub(crate) fn finish_replacement(path: &Path) -> Result<Option<PathBuf>> {
+    let replacement = replacement_path(path);
+    if !replacement.exists() {
+        return Ok(None);
+    }
+    let Some(kept) = kept_already(path)? else {
+        return Ok(None);
+    };
+    keep_logs(path, &kept)?;
+    swap(path, &replacement)?;
+    tracing::warn!(kept = %kept.display(), "finished replacing a window's damaged database");
+    Ok(Some(kept))
+}
+
+fn replacement_path(path: &Path) -> PathBuf {
+    sqlite_sidecar_path(path, ".replacement")
+}
+
+/// Whether `error` is about what a database holds, and so comes back however
+/// often it is read.
+fn is_about_content(error: &StoreError) -> bool {
+    match error {
+        StoreError::Card { error, .. } => is_about_content(error),
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+            error.code,
+            rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch
+        ),
+        StoreError::Sqlite(_)
+        | StoreError::Serialization(_)
+        | StoreError::InvalidUuid { .. }
+        | StoreError::StaleGeneration { .. }
+        | StoreError::InvalidState(_)
+        | StoreError::CorruptRow { .. } => true,
+        StoreError::Io(_)
+        | StoreError::UnsupportedSchema { .. }
+        | StoreError::InvalidBusyTimeout { .. }
+        | StoreError::MutexPoisoned
+        | StoreError::Closed => false,
+    }
+}
+
+/// Leaves everything committed to the database at `path` in its main file,
+/// which is all that is moved.
+fn fold_log(path: &Path) -> Result<()> {
+    let connection = open_replacement(path)?;
+    let busy = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    connection.close().map_err(|(_, error)| error)?;
+    let log = sqlite_sidecar_path(path, "-wal");
+    if busy != 0 || fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+        return Err(io::Error::other("the new database still has a log").into());
+    }
+    Ok(())
+}
+
+/// Puts the replacement in the place of the damaged database, all of which has
+/// a second name.
+fn swap(path: &Path, replacement: &Path) -> Result<()> {
+    for suffix in LOGS {
+        remove_if_exists(&sqlite_sidecar_path(path, suffix))?;
+    }
+    // Were the damaged database's log still there after a power cut, SQLite
+    // would apply it to the replacement.
+    sync_parent(path)?;
+    fs::rename(replacement, path)?;
+    for suffix in LOGS {
+        remove_if_exists(&sqlite_sidecar_path(replacement, suffix))?;
+    }
+    remove_if_exists(&note_path(path))?;
+    sync_parent(path)?;
+    Ok(())
+}
+
 /// Gives the files of the damaged database at `path` a second name, which they
 /// keep.
 fn keep(path: &Path) -> Result<PathBuf> {
+    if let Some(kept) = kept_already(path)? {
+        keep_logs(path, &kept)?;
+        return Ok(kept);
+    }
     for copy in 1..=MOST_COPIES {
         let kept = copy_path(path, copy);
         match fs::hard_link(path, &kept) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Ok(()) => {
+                keep_logs(path, &kept)?;
+                return Ok(kept);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        for suffix in ["-wal", "-journal"] {
-            match fs::hard_link(
-                sqlite_sidecar_path(path, suffix),
-                sqlite_sidecar_path(&kept, suffix),
-            ) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-        }
-        sync_parent(path)?;
-        return Ok(kept);
     }
     Err(io::Error::other(format!(
         "{MOST_COPIES} damaged copies of {} are kept already",
         path.display()
     ))
     .into())
+}
+
+/// The second name the database at `path` has.
+fn kept_already(path: &Path) -> Result<Option<PathBuf>> {
+    let file = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(file) => Ok(Some((file.dev(), file.ino()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let Some(database) = file(path)? else {
+        return Ok(None);
+    };
+    for copy in 1..=MOST_COPIES {
+        let kept = copy_path(path, copy);
+        if file(&kept)? == Some(database) {
+            return Ok(Some(kept));
+        }
+    }
+    Ok(None)
+}
+
+/// Gives the logs still at `path` their second name too. Those that are gone
+/// have it already.
+fn keep_logs(path: &Path, kept: &Path) -> Result<()> {
+    for suffix in ["-wal", "-journal"] {
+        let log = sqlite_sidecar_path(path, suffix);
+        if log.exists() {
+            let kept = sqlite_sidecar_path(kept, suffix);
+            remove_if_exists(&kept)?;
+            fs::hard_link(log, kept)?;
+        }
+    }
+    sync_parent(path)?;
+    Ok(())
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -170,9 +287,10 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 fn remove_database(path: &Path) -> io::Result<()> {
-    ["-wal", "-shm", "-journal", ""]
-        .into_iter()
-        .try_for_each(|suffix| remove_if_exists(&sqlite_sidecar_path(path, suffix)))
+    for suffix in LOGS {
+        remove_if_exists(&sqlite_sidecar_path(path, suffix))?;
+    }
+    remove_if_exists(path)
 }
 
 /// Reads without folding the log into the database, which stays as it was
@@ -185,6 +303,17 @@ fn open_read_only(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    Ok(connection)
+}
+
+fn open_replacement(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
     Ok(connection)
 }
 
@@ -203,13 +332,7 @@ fn salvage(from: &Path, into: &Path) -> Result<usize> {
     }
 
     prepare_private_database(into)?;
-    let mut into = Connection::open_with_flags(
-        crate::secure_file::sqlite_path(into),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    configure_connection(&into, DEFAULT_BUSY_TIMEOUT)?;
+    let mut into = open_replacement(into)?;
     migrate(&mut into)?;
     // Rows come without those they refer to until all are here.
     into.pragma_update(None, "foreign_keys", false)?;
@@ -290,9 +413,9 @@ fn salvage_table(from: &Connection, into: &Transaction<'_>, table: &str) -> Resu
             if order == "ASC" {
                 last = id;
             }
-            let Ok(values) = (1..=shared.len())
-                .map(|column| row.get::<_, Value>(column))
-                .collect::<rusqlite::Result<Vec<_>>>()
+            let Some(values) = (1..=shared.len())
+                .map(|column| row.get_ref(column).ok().and_then(readable))
+                .collect::<Option<Vec<_>>>()
             else {
                 continue;
             };
@@ -309,6 +432,17 @@ fn salvage_table(from: &Connection, into: &Transaction<'_>, table: &str) -> Resu
         }
     }
     Ok(copied)
+}
+
+/// A stored value, unless damage SQLite can't notice left text that is none.
+fn readable(value: ValueRef<'_>) -> Option<Value> {
+    Some(match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(value) => Value::Integer(value),
+        ValueRef::Real(value) => Value::Real(value),
+        ValueRef::Text(text) => Value::Text(std::str::from_utf8(text).ok()?.to_owned()),
+        ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
+    })
 }
 
 /// Removes the rows whose parent couldn't be read. Returns how many.

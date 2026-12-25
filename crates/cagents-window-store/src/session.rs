@@ -951,19 +951,23 @@ impl SessionRuntime {
         boot_id: BootId,
     ) -> Result<(Self, Option<WorkspaceState>), SessionError> {
         let path = database_path.as_ref();
-        let damage = match crate::persistence::noted_damage(path) {
-            Some(damage) => damage,
-            None => match Self::open(path, boot_id.clone()) {
-                Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {
-                    error.to_string()
-                }
-                opened => return opened,
-            },
+        let kept = if let Some(kept) = crate::persistence::finish_replacement(path)? {
+            kept
+        } else {
+            let damage = match crate::persistence::noted_damage(path) {
+                Some(damage) => damage,
+                None => match Self::open(path, boot_id.clone()) {
+                    Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {
+                        error.to_string()
+                    }
+                    opened => return opened,
+                },
+            };
+            tracing::error!(database = %path.display(), %damage, "a window's database is damaged");
+            crate::persistence::replace_damaged(path, &boot_id, |store| {
+                restore_session(store).map(drop)
+            })?
         };
-        tracing::error!(database = %path.display(), %damage, "a window's database is damaged");
-        let kept = crate::persistence::replace_damaged(path, &boot_id, |store| {
-            restore_session(store).is_ok()
-        })?;
         let (mut session, restored) = Self::open(path, boot_id)?;
         session.damaged_copy = Some(kept);
         Ok((session, restored))
@@ -2502,7 +2506,7 @@ struct RestoredSession {
 /// A card storage cannot decode is dropped with a warning rather than failing
 /// the open: the writer thread must exist even then, or one unreadable card
 /// would disable saving for the whole run.
-fn restore_session(store: &StateStore) -> Result<RestoredSession, SessionError> {
+fn restore_session(store: &StateStore) -> Result<RestoredSession, StoreError> {
     let restored = store
         .list_workspaces()?
         .into_iter()
