@@ -1382,11 +1382,10 @@ fn device_configuration_preserves_regular_symlink_missing_and_bounds_contracts()
         br#"{"devices":[{"name":"fixture","host":"offline"},{"name":"fixture","host":"offline"}]}"#,
     )
     .unwrap();
+    let repeated = list_from_path(&path).unwrap_err().to_string();
     assert!(
-        list_from_path(&path)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate")
+        repeated.contains("is named fixture. Rename or remove all but one"),
+        "{repeated}"
     );
     fs::write(&path, br#"{"devices":[{"name":"local","host":"offline"}]}"#).unwrap();
     assert!(list_from_path(&path).is_err());
@@ -1533,8 +1532,10 @@ fn only_another_carrier_can_leave_out_the_host() {
             format!(r#"{{"devices":[{{"name":"build"{carrier}}}]}}"#),
         )
         .unwrap();
-        let error = list_from_path(&path).unwrap_err().to_string();
-        assert!(error.contains("missing field `host`"), "{error}");
+        let listed = list_with_problems_from_path(&path).unwrap();
+        let problem = listed[0].1.as_deref().unwrap();
+        assert!(problem.contains("it has no `host`"), "{problem}");
+        saved_from_path(&path, "build").unwrap_err();
     }
 }
 
@@ -1778,7 +1779,7 @@ fn conflicting_saved_device_ids_refuse_that_device_alone() {
         list_from_path(&path).unwrap(),
         [build.clone(), studio.clone()]
     );
-    let listed = list_with_conflicts_from_path(&path).unwrap();
+    let listed = list_with_problems_from_path(&path).unwrap();
     assert_eq!(listed[0].0, build);
     refused(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -1795,12 +1796,13 @@ fn conflicting_saved_device_ids_refuse_that_device_alone() {
         );
         assert_eq!(registry.remote_by_name("build"), None);
         refused(save_to_path(&path, build.clone()).unwrap_err());
-        assert_eq!(
-            save_to_path(&path, profile("build", "elsewhere", "cagents"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::AlreadyExists
-        );
+        // As the app adds it again, with its own default program.
+        for again in [
+            profile("build", "fw16", "~/.local/bin/cagents"),
+            profile("build", "elsewhere", "cagents"),
+        ] {
+            refused(save_to_path(&path, again).unwrap_err());
+        }
 
         assert_eq!(
             saved_from_path(&path, "studio").unwrap(),
@@ -1858,6 +1860,334 @@ fn conflicting_saved_device_ids_refuse_that_device_alone() {
     .unwrap();
     let connected = registry.connect_saved_from(path.clone(), "build").unwrap();
     assert_eq!(connected.device_id(), Some(in_registry));
+}
+
+/// `bad` is refused with `fault` and where to correct it wherever it could be
+/// used, while "studio" beside it works.
+fn assert_refused_alone(path: &Path, bad: &Device, fault: &str, studio_id: DeviceId) {
+    let studio = profile("studio", "studio.lan", "cagents");
+    let directory = path.parent().unwrap().canonicalize().unwrap();
+    let refused = |error: io::Error| {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        let error = error.to_string();
+        for named in [fault, "build", directory.to_str().unwrap()] {
+            assert!(error.contains(named), "{named}: {error}");
+        }
+    };
+    let listed = list_with_problems_from_path(path).unwrap();
+    let find = |name: &str| {
+        listed
+            .iter()
+            .find(|(device, _)| device.name == name)
+            .unwrap()
+    };
+    let problem = find("build").1.clone().unwrap();
+    refused(io::Error::new(io::ErrorKind::InvalidData, problem));
+    assert_eq!(find("studio"), &(studio.clone(), None));
+    assert_eq!(list_from_path(path).unwrap().len(), listed.len());
+
+    let registry = DeviceRegistry::new();
+    refused(saved_from_path(path, "build").unwrap_err());
+    refused(
+        registry
+            .connect_saved_from(path.to_owned(), "build")
+            .unwrap_err(),
+    );
+    assert_eq!(registry.remote_by_name("build"), None);
+    refused(save_to_path(path, bad.clone()).unwrap_err());
+
+    // One connected before the entry went bad: it is neither given out nor
+    // bound any more, and is told why.
+    let any_id: DeviceId = uuid::Uuid::from_u128(9).to_string().parse().unwrap();
+    let context = |id: Option<DeviceId>| {
+        let binding = identity::Binding::with_mirror_state(path.to_owned(), id, id.is_some());
+        ConnectionContext::with_binding(bad.clone(), Some(binding))
+    };
+    registry.insert(context(Some(any_id)));
+    refused(
+        registry
+            .connect_saved_from(path.to_owned(), "build")
+            .unwrap_err(),
+    );
+    refused(context(Some(any_id)).verify_saved().unwrap_err());
+    let unbound = identity::Binding::new(path.to_owned(), None);
+    refused(unbound.refresh_expected(bad).unwrap_err());
+    match unbound.check(bad, Some(any_id)).unwrap_err() {
+        IdentityError::Configuration { source, .. } => refused(source),
+        other => panic!("{other}"),
+    }
+
+    assert_eq!(
+        saved_from_path(path, "studio").unwrap(),
+        Some(studio.clone())
+    );
+    let known = known_from_path(path).unwrap();
+    assert!(known.contains(&(studio_id, studio.clone())), "{known:?}");
+    assert!(
+        known.iter().all(|(_, device)| device.name != "build"),
+        "{known:?}"
+    );
+    let connected = registry
+        .connect_saved_from(path.to_owned(), "studio")
+        .unwrap();
+    assert_eq!(connected.device_id(), Some(studio_id));
+    save_to_path(path, studio).unwrap();
+}
+
+/// Saves "attic" and connects to it for the first time, which rewrites both
+/// files.
+fn save_and_bind_another(path: &Path) {
+    let attic = profile("attic", "attic.lan", "cagents");
+    let attic_id: DeviceId = uuid::Uuid::from_u128(4).to_string().parse().unwrap();
+    save_to_path(path, attic.clone()).unwrap();
+    identity::Binding::new(path.to_owned(), None)
+        .check(&attic, Some(attic_id))
+        .unwrap();
+}
+
+#[test]
+fn a_bad_entry_is_refused_alone_and_kept_as_typed() {
+    let studio_id: DeviceId = uuid::Uuid::from_u128(3).to_string().parse().unwrap();
+    let old_id = uuid::Uuid::from_u128(1).to_string();
+    for (entry, fault) in [
+        (
+            r#"{"name":"build", "host":"fw16",  "device_id":"not-an-id", "mine":1}"#,
+            "its `device_id` isn't a device ID",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","device_id":7}"#,
+            "its `device_id` isn't a device ID",
+        ),
+        (
+            r#"{"name":"build","host":"-oProxyCommand=x"}"#,
+            "its `host` is empty",
+        ),
+        (r#"{"host":"fw 16", "name":"build"}"#, "its `host` is empty"),
+        (
+            r#"{"name":"build","host":["fw16"]}"#,
+            "its `host` isn't text",
+        ),
+        (r#"{"name":"build"}"#, "it has no `host`"),
+        (
+            r#"{"name":"build","host":"fw16","host":"other"}"#,
+            "it has more than one `host`. Correct",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","executable":"a","executable":"b"}"#,
+            "it has more than one `executable`. Correct",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","device_id":"x","device_id":null}"#,
+            "it has more than one `device_id`. Correct",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","executable":""}"#,
+            "its `executable` is empty",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","executable":"a\u0007"}"#,
+            "its `executable` is empty",
+        ),
+        (
+            r#"{"name":"build","host":"fw16","executable":null}"#,
+            "its `executable` isn't text",
+        ),
+        (
+            r#"["build", "fw16", "cagents", null, "not-an-id"]"#,
+            "its `device_id` isn't a device ID",
+        ),
+        (r#"["build"]"#, "it has no `host`"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices.json");
+        let bindings = path.with_file_name(DEVICE_BINDINGS_FILE_NAME);
+        let write = |entry: &str| {
+            fs::write(
+                &path,
+                format!(r#"{{"devices":[{entry},{{"name":"studio","host":"studio.lan"}}]}}"#),
+            )
+            .unwrap();
+        };
+        write(entry);
+        fs::write(
+            &bindings,
+            format!(r#"{{"bindings":{{"build":"{old_id}","studio":"{studio_id}"}}}}"#),
+        )
+        .unwrap();
+
+        let build = profile("build", "fw16", "cagents");
+        assert_refused_alone(&path, &build, fault, studio_id);
+        save_and_bind_another(&path);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains(entry), "{entry}: {written}");
+        let written = fs::read_to_string(&bindings).unwrap();
+        assert!(written.contains(&old_id), "{written}");
+        assert_refused_alone(&path, &build, fault, studio_id);
+
+        // Nothing that only lists the device is given a host or program that
+        // was refused, nor one of two.
+        let listed = list_from_path(&path).unwrap();
+        let listed = listed.iter().find(|device| device.name == "build").unwrap();
+        assert!(
+            ["", "fw16"].contains(&listed.host.as_str()),
+            "{}",
+            listed.host
+        );
+        assert_eq!(listed.executable, "cagents");
+        if entry.contains("other") {
+            assert_eq!(listed.host, "");
+        }
+
+        // Corrected by hand, it is the device it was.
+        write(r#"{"name":"build","host":"fw16"}"#);
+        let connected = DeviceRegistry::new()
+            .connect_saved_from(path.clone(), "build")
+            .unwrap();
+        assert_eq!(connected.device_id(), Some(old_id.parse().unwrap()));
+    }
+}
+
+#[test]
+fn every_fault_of_an_entry_is_told_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    fs::write(
+        &path,
+        r#"{"devices":[{"name":"build","host":"","executable":"","device_id":"x"}]}"#,
+    )
+    .unwrap();
+    let error = saved_from_path(&path, "build").unwrap_err().to_string();
+    for field in ["`host`", "`executable`", "`device_id`"] {
+        assert!(error.contains(field), "{field}: {error}");
+    }
+}
+
+#[test]
+fn a_bad_id_among_the_bindings_is_refused_alone_and_kept_as_typed() {
+    let studio_id: DeviceId = uuid::Uuid::from_u128(3).to_string().parse().unwrap();
+    let in_registry = uuid::Uuid::from_u128(1).to_string();
+    let build = profile("build", "fw16", "cagents");
+    let twice = format!(r#""{in_registry}","build": "{studio_id}""#);
+    for (typed, fault) in [
+        (r#""not-an-id""#, "isn't a device ID"),
+        ("null", "isn't a device ID"),
+        (r#"{"id": 7}"#, "isn't a device ID"),
+        (twice.as_str(), "more than once"),
+    ] {
+        for (saved_id, remedy) in [
+            (
+                format!(r#","device_id":"{in_registry}""#),
+                in_registry.as_str(),
+            ),
+            (String::new(), "as a new device"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("devices.json");
+            let bindings = path.with_file_name(DEVICE_BINDINGS_FILE_NAME);
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"devices":[{{"name":"build","host":"fw16"{saved_id}}},{{"name":"studio","host":"studio.lan"}}]}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &bindings,
+                format!(r#"{{"bindings":{{"build":{typed},"studio":"{studio_id}"}}}}"#),
+            )
+            .unwrap();
+
+            assert_refused_alone(&path, &build, fault, studio_id);
+            assert_refused_alone(&path, &build, remedy, studio_id);
+            save_and_bind_another(&path);
+            let written = fs::read_to_string(&bindings).unwrap();
+            for value in typed.split(r#","build": "#) {
+                assert!(
+                    written.contains(&format!(r#""build": {value}"#)),
+                    "{written}"
+                );
+            }
+            assert_refused_alone(&path, &build, remedy, studio_id);
+
+            // Taken out by hand, the device connects as the message says.
+            fs::write(
+                &bindings,
+                format!(r#"{{"bindings":{{"studio":"{studio_id}"}}}}"#),
+            )
+            .unwrap();
+            let connected = DeviceRegistry::new()
+                .connect_saved_from(path.clone(), "build")
+                .unwrap();
+            assert_eq!(
+                connected.device_id(),
+                (!saved_id.is_empty()).then(|| in_registry.parse().unwrap())
+            );
+        }
+    }
+}
+
+/// A device can be saved under a name the bindings file has a bad ID for.
+#[test]
+fn a_bad_id_of_a_removed_device_does_not_refuse_a_new_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    fs::write(
+        path.with_file_name(DEVICE_BINDINGS_FILE_NAME),
+        r#"{"bindings":{"build":"not-an-id"}}"#,
+    )
+    .unwrap();
+    let build = profile("build", "fw16", "cagents");
+    save_to_path(&path, build.clone()).unwrap();
+    assert_eq!(saved_from_path(&path, "build").unwrap(), Some(build));
+}
+
+/// What can't be blamed on one device by name still refuses them all, and the
+/// message says where to look.
+#[test]
+fn faults_of_the_whole_file_refuse_every_device_and_say_where() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let studio = r#"{"name":"studio","host":"studio.lan"}"#;
+    let refused = |document: &str, expected: &[&str]| {
+        fs::write(&path, document).unwrap();
+        let error = saved_from_path(&path, "studio").unwrap_err().to_string();
+        assert!(error.contains("devices.json"), "{error}");
+        for expected in expected {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        save_to_path(&path, profile("attic", "attic.lan", "cagents")).unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), document);
+    };
+    refused(
+        &format!("{{\"devices\":[\n{studio},\n{{\"name\" \"build\"}}]}}"),
+        &["line 3 column"],
+    );
+    refused("[]", &["line 1 column"]);
+    refused(r#"{"devices":{}}"#, &["line 1 column"]);
+    for (entry, fault) in [
+        (r#"{"host":"fw16"}"#, "has no `name`"),
+        (r#"{"name":7,"host":"fw16"}"#, "isn't text"),
+        (r#"{"name":"local","host":"fw16"}"#, "can't be used"),
+        (
+            r#"{"name":"a","name":"b","host":"h"}"#,
+            "more than one `name`",
+        ),
+        ("7", "isn't a device"),
+    ] {
+        refused(
+            &format!(r#"{{"devices":[{studio},{entry}]}}"#),
+            &["Entry 2", fault],
+        );
+    }
+    refused(
+        &format!(r#"{{"devices":[{studio},{studio}]}}"#),
+        &["is named studio. Rename or remove all but one"],
+    );
+    // A bad entry still holds its name.
+    refused(
+        &format!(r#"{{"devices":[{studio},{{"name":"studio","host":""}}]}}"#),
+        &["is named studio. Rename or remove all but one"],
+    );
 }
 
 /// A process that connected to a device before its saved IDs came to differ
@@ -1956,8 +2286,9 @@ fn device_bindings_store_enforces_safety_bounds_and_keeps_extensions() {
         serde_json::json!(other_id.to_string())
     );
 
-    // Corrupt, duplicate-key, invalid-name, >64-entry, oversized, directory,
-    // dangling-symlink, and live-symlink bindings files fail closed.
+    // Corrupt, invalid-name, >64-entry, oversized, directory,
+    // dangling-symlink, and live-symlink bindings files fail closed. A
+    // repeated name costs only its device.
     let mode = fs::metadata(&bindings).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
@@ -1969,12 +2300,13 @@ fn device_bindings_store_enforces_safety_bounds_and_keeps_extensions() {
         format!(r#"{{"bindings":{{"build":"{build_id}","build":"{other_id}"}}}}"#),
     )
     .unwrap();
-    assert!(
-        read_devices(&path)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate device binding")
-    );
+    for saved in read_devices(&path).unwrap() {
+        assert_eq!(
+            saved.problem.is_some(),
+            saved.device.name == "build",
+            "{saved:?}"
+        );
+    }
 
     fs::write(
         &bindings,
@@ -2035,7 +2367,7 @@ fn device_save_covers_positional_entries_pruning_mirroring_and_tight_limit() {
     let build_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
 
     // 4- and 5-element legacy positional entries parse carrier and device_id;
-    // trailing 6th element is rejected.
+    // trailing 6th element costs that entry.
     fs::write(
         &path,
         format!(
@@ -2056,7 +2388,7 @@ fn device_save_covers_positional_entries_pruning_mirroring_and_tight_limit() {
         format!(r#"{{"devices":[["build","fw16","cagents",null,"{build_id}","extra"]]}}"#),
     )
     .unwrap();
-    assert!(read_devices(&path).is_err());
+    assert!(read_devices(&path).unwrap()[0].problem.is_some());
 
     // Re-saving an unchanged #7672-style profile mirrors its binding into
     // device-bindings.json without modifying devices.json.

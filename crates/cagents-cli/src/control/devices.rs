@@ -438,7 +438,7 @@ fn list(reply: &Reply, relay: &[DeviceRelayStatus]) -> Result<CommandOutput, App
         return Err(AppError::new("device", "unexpected reply to listing links"));
     };
     let devices =
-        cagents::device::list_with_conflicts().map_err(|error| AppError::new("device", error))?;
+        cagents::device::list_with_problems().map_err(|error| AppError::new("device", error))?;
     Ok(format_device_list(&devices, links, relay))
 }
 
@@ -449,7 +449,7 @@ fn format_device_list(
 ) -> CommandOutput {
     let rows: Vec<Value> = devices
         .iter()
-        .map(|(device, conflict)| {
+        .map(|(device, problem)| {
             let link = links.iter().find(|link| link.device == device.name);
             let relay_state = link
                 .filter(|link| link.agents_allowed)
@@ -465,7 +465,7 @@ fn format_device_list(
             if let Some(RelayState::BackingOff { reason }) = relay_state {
                 row["relay_error"] = json!(reason);
             }
-            if let Some(reason) = conflict {
+            if let Some(reason) = problem {
                 row["problem"] = json!(reason);
             }
             row
@@ -478,7 +478,7 @@ fn format_device_list(
             "{:<16}  {:<24}  {:<12}  {}",
             "DEVICE", "SSH HOST", "AGENTS", "RELAY"
         )];
-        for (device, conflict) in devices {
+        for (device, problem) in devices {
             let link = links.iter().find(|link| link.device == device.name);
             let relay_state = link
                 .filter(|link| link.agents_allowed)
@@ -487,7 +487,7 @@ fn format_device_list(
             lines.push(format!(
                 "{:<16}  {:<24}  {:<12}  {}",
                 device.name,
-                device.host,
+                printable(&device.host),
                 match link {
                     None => "not linked",
                     Some(link) if link.agents_allowed => "allowed",
@@ -495,14 +495,15 @@ fn format_device_list(
                 },
                 // The relay stops for the same reason, which is told in full
                 // beneath the table.
-                match conflict {
-                    Some(_) => "can't connect".into(),
-                    None => relay_state.map_or_else(|| "-".into(), relay_label),
+                match problem {
+                    Some(_) => "can't connect".to_owned(),
+                    None => relay_state
+                        .map_or_else(|| "-".into(), |state| printable(&relay_label(state))),
                 },
             ));
         }
-        for reason in devices.iter().filter_map(|(_, conflict)| conflict.as_ref()) {
-            lines.push(format!("\n{reason}"));
+        for reason in devices.iter().filter_map(|(_, problem)| problem.as_ref()) {
+            lines.push(format!("\n{}", printable(reason)));
         }
         lines.join("\n")
     };
@@ -551,7 +552,7 @@ mod tests {
             (device("lab", "lab.example"), None),
             (device("legacy", "legacy.example"), None),
             (device("denied", "denied.example"), None),
-            (device("plain", "plain.example"), None),
+            (device("plain", "plain\u{1b}[2J\n.example"), None),
             (device("split", "split.example"), Some(differ.to_owned())),
         ];
         let links = vec![
@@ -597,6 +598,13 @@ mod tests {
             out.human
         );
         assert!(out.human.contains("waiting for update"), "{}", out.human);
+        // A host typed for a connection other than SSH can hold anything.
+        assert!(!out.human.contains('\u{1b}'), "{:?}", out.human);
+        assert!(
+            out.human.contains(r"plain\u{1b}[2J\n.example"),
+            "{}",
+            out.human
+        );
         // Said once, in full, beneath the table.
         assert!(out.human.contains("can't connect"), "{}", out.human);
         assert!(out.human.ends_with(differ), "{}", out.human);

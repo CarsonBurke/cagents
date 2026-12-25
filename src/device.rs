@@ -2,6 +2,7 @@
 //! SSH trust configuration.
 use crate::descriptor::OutputHangup;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -78,7 +79,7 @@ const DEVICE_BINDINGS_FILE_NAME: &str = "device-bindings.json";
 #[derive(Debug, Default)]
 struct Devices {
     devices: Vec<SavedDevice>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Debug)]
@@ -86,22 +87,21 @@ struct SavedDevice {
     device: Device,
     /// How to reach the device, kept as written so that saving another
     /// profile loses nothing a newer version added. SSH when absent.
-    carrier: Option<Box<serde_json::value::RawValue>>,
+    carrier: Option<Box<RawValue>>,
     /// The ID to expect of the device, from either file: `devices.json`'s
-    /// where `conflict` says that the other disagrees.
+    /// where the other disagrees.
     device_id: Option<DeviceId>,
-    conflict: Option<ConflictingId>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
-}
-
-/// The ID `device-bindings.json` holds for a device that `devices.json` gives
-/// another. Which is right can't be told from here, so the device is refused
-/// and both are kept as they are until a person makes them agree.
-#[derive(Debug)]
-struct ConflictingId {
-    in_bindings: DeviceId,
-    /// Where both files are.
-    directory: PathBuf,
+    /// What to tell a person about a device that nothing may connect to or
+    /// bind until its entries are corrected by hand. Which of two IDs is
+    /// right, or what an unusable value was meant to be, can't be told from
+    /// here, so both files keep what they say about it.
+    problem: Option<String>,
+    /// The entry exactly as typed, where this version can't use it. `device`
+    /// then holds what could be read of it. For SSH that leaves out a host or
+    /// program that can't be used, so nothing that only lists the device can
+    /// run one; what another carrier's entry says there isn't checked.
+    as_typed: Option<Box<RawValue>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 impl SavedDevice {
@@ -126,31 +126,25 @@ impl SavedDevice {
         self.device == *device && self.other_carrier().is_none()
     }
 
-    /// What to tell a person about a device whose two saved IDs differ.
-    fn conflict_reason(&self) -> Option<String> {
-        let (in_registry, conflict) = self.device_id.zip(self.conflict.as_ref())?;
-        let name = &self.device.name;
-        Some(format!(
-            "The saved IDs of {name} differ: {in_registry} in devices.json, {} in {DEVICE_BINDINGS_FILE_NAME}. Both files are in {}. Give {name} the same ID in both, or remove {name} from both, then connect again.",
-            conflict.in_bindings,
-            conflict.directory.display(),
-        ))
+    /// Whether this is the entry to ask about `device`: the profile itself, or
+    /// one under its name that can't be read well enough to tell.
+    fn answers_for(&self, device: &Device) -> bool {
+        self.connects_with(device) || self.as_typed.is_some() && self.device.name == device.name
     }
 
-    /// Fails for a device whose two saved IDs differ, which nothing may
-    /// connect to or bind.
-    fn refuse_conflict(&self) -> io::Result<()> {
-        self.conflict_reason().map_or(Ok(()), |reason| {
-            Err(io::Error::new(io::ErrorKind::InvalidData, reason))
+    /// Fails for a device whose entries have to be corrected first.
+    fn refuse_problem(&self) -> io::Result<()> {
+        self.problem.as_ref().map_or(Ok(()), |problem| {
+            Err(io::Error::new(io::ErrorKind::InvalidData, problem.clone()))
         })
     }
 
     /// The profile to connect with. A profile for a carrier this version
     /// doesn't know is refused, never dialled at its `host`: a newer version
     /// can leave one there for older readers, and SSH may find another
-    /// computer at it. So is one whose saved IDs differ.
+    /// computer at it. So is one with a `problem`.
     fn into_connectable(self) -> io::Result<Device> {
-        self.refuse_conflict()?;
+        self.refuse_problem()?;
         match self.other_carrier() {
             None => Ok(self.device),
             Some(kind) => Err(io::Error::new(
@@ -163,20 +157,132 @@ impl SavedDevice {
         }
     }
 
-    fn validate(&self) -> io::Result<()> {
-        // Another carrier's profile is only listed and kept, so its name is
-        // all that has to make sense here.
-        match self.other_carrier() {
-            None => validate(&self.device),
-            Some(_) => validate_name(&self.device.name),
+    /// Reads the `position`th entry of `configuration`. It fails only for one
+    /// without a name to list it and refuse it by. Any other fault is that
+    /// device's `problem`, and costs no other device.
+    fn from_entry(typed: &RawValue, position: usize, configuration: &Path) -> io::Result<Self> {
+        let nameless = |fault: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Entry {position} of the devices in {} {fault}. Correct or remove it: until then, none of your saved devices can be used.",
+                    configuration.display()
+                ),
+            )
+        };
+        let entry: TypedEntry =
+            serde_json::from_str(typed.get()).map_err(|_| nameless("isn't a device"))?;
+        if entry.repeated.contains(&"name") {
+            return Err(nameless("has more than one `name`"));
         }
+        let name = entry.name.ok_or_else(|| nameless("has no `name`"))?;
+        let name: String = serde_json::from_str(name.get())
+            .map_err(|_| nameless("has a `name` that isn't text"))?;
+        validate_name(&name)
+            .map_err(|error| nameless(&format!("has a `name` that can't be used ({error})")))?;
+
+        let mut faults: Vec<String> = entry
+            .repeated
+            .iter()
+            .map(|field| format!("it has more than one `{field}`"))
+            .collect();
+        if entry.overlong {
+            faults.push("its list has more values than a device has".into());
+        }
+        // Which of several was meant can't be told, so none of them is.
+        let once = |field: &str| !entry.repeated.contains(&field);
+        let mut text = |field: &str, value: Option<&RawValue>| {
+            let value = serde_json::from_str::<String>(value.filter(|_| once(field))?.get());
+            value
+                .map_err(|_| faults.push(format!("its `{field}` isn't text")))
+                .ok()
+        };
+        let host = text("host", entry.host);
+        let executable = text("executable", entry.executable);
+        let device_id = entry.device_id.filter(|_| once("device_id"));
+        let device_id = device_id.and_then(|id| {
+            serde_json::from_str::<Option<DeviceId>>(id.get()).unwrap_or_else(|_| {
+                faults.push("its `device_id` isn't a device ID".into());
+                None
+            })
+        });
+
+        let host_was_read = host.is_some();
+        let mut saved = Self {
+            device: Device {
+                name,
+                host: host.unwrap_or_default(),
+                executable: executable.unwrap_or_else(default_executable),
+            },
+            carrier: entry
+                .carrier
+                .filter(|carrier| carrier.get() != "null")
+                .map(ToOwned::to_owned),
+            device_id,
+            problem: None,
+            as_typed: None,
+            extra: entry.extra,
+        };
+        // Another carrier's profile is only listed and kept, so it can leave
+        // out the host, and what it says there doesn't have to suit SSH.
+        if saved.other_carrier().is_none() {
+            if entry.host.is_none() {
+                faults.push("it has no `host`".into());
+            } else if host_was_read && !valid_host(&saved.device.host) {
+                faults.push(
+                    "its `host` is empty, starts with a hyphen or has a space or control character in it"
+                        .into(),
+                );
+                saved.device.host.clear();
+            }
+            if !valid_executable(&saved.device.executable) {
+                faults.push("its `executable` is empty or has a control character in it".into());
+                saved.device.executable = default_executable();
+            }
+        }
+        if !faults.is_empty() {
+            let name = &saved.device.name;
+            saved.problem = Some(format!(
+                "The entry for {name} in {} can't be used: {}. Correct it there, then connect again.",
+                configuration.display(),
+                faults.join(", and ")
+            ));
+            saved.as_typed = Some(typed.to_owned());
+        }
+        Ok(saved)
     }
+}
+
+/// `devices.json` as typed: its entries are read one by one afterwards, so
+/// that a fault in one is not a fault of the file.
+struct TypedDevices<'a> {
+    devices: Vec<&'a RawValue>,
+    extra: BTreeMap<String, Box<RawValue>>,
+}
+
+/// One entry as typed: its fields are read one by one afterwards, so that a
+/// value that can't be used still leaves the device's name.
+#[derive(Default)]
+struct TypedEntry<'a> {
+    name: Option<&'a RawValue>,
+    host: Option<&'a RawValue>,
+    executable: Option<&'a RawValue>,
+    carrier: Option<&'a RawValue>,
+    device_id: Option<&'a RawValue>,
+    /// The fields above that an object gives more than once.
+    repeated: Vec<&'static str>,
+    /// Whether a positional array goes on after the fields above.
+    overlong: bool,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Debug, Default)]
 struct DeviceBindings {
     bindings: BTreeMap<String, DeviceId>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+    /// What stands where a device's one ID should, for devices refused over
+    /// it: something that isn't an ID, or several values.
+    unusable: BTreeMap<String, Vec<Box<RawValue>>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 impl Serialize for Devices {
@@ -191,47 +297,12 @@ impl Serialize for Devices {
     }
 }
 
-impl<'de> Deserialize<'de> for Devices {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DevicesVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for DevicesVisitor {
-            type Value = Devices;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a device registry object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut devices = None;
-                let mut extra = BTreeMap::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "devices" {
-                        if devices.is_some() {
-                            return Err(serde::de::Error::duplicate_field("devices"));
-                        }
-                        devices = Some(map.next_value()?);
-                    } else {
-                        extra.insert(key, map.next_value()?);
-                    }
-                }
-                Ok(Devices {
-                    devices: devices.unwrap_or_default(),
-                    extra,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(DevicesVisitor)
-    }
-}
-
 impl Serialize for SavedDevice {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        if let Some(typed) = &self.as_typed {
+            return typed.serialize(serializer);
+        }
         // Only a carrier other than SSH may leave its profile without a host.
         let host = (!self.device.host.is_empty()).then_some(&self.device.host);
         let len = 2
@@ -258,14 +329,52 @@ impl Serialize for SavedDevice {
     }
 }
 
+impl<'de> Deserialize<'de> for TypedDevices<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DevicesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DevicesVisitor {
+            type Value = TypedDevices<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a device registry object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut devices = None;
+                let mut extra = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "devices" {
+                        if devices.is_some() {
+                            return Err(serde::de::Error::duplicate_field("devices"));
+                        }
+                        devices = Some(map.next_value()?);
+                    } else {
+                        extra.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(TypedDevices {
+                    devices: devices.unwrap_or_default(),
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DevicesVisitor)
+    }
+}
+
 // Accept the same field order for legacy positional entries as well as
 // preserving extra keys in object entries.
-impl<'de> Deserialize<'de> for SavedDevice {
+impl<'de> Deserialize<'de> for TypedEntry<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SavedDeviceVisitor;
+        struct EntryVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for SavedDeviceVisitor {
-            type Value = SavedDevice;
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = TypedEntry<'de>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a saved device object or legacy positional array")
@@ -275,107 +384,81 @@ impl<'de> Deserialize<'de> for SavedDevice {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let name = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let host = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let executable = seq.next_element()?.unwrap_or_else(default_executable);
-                let carrier = seq
-                    .next_element::<Option<Box<serde_json::value::RawValue>>>()?
-                    .flatten();
-                let device_id = seq.next_element::<Option<DeviceId>>()?.flatten();
-                Ok(SavedDevice {
-                    device: Device {
-                        name,
-                        host,
-                        executable,
-                    },
-                    carrier,
-                    device_id,
-                    conflict: None,
-                    extra: BTreeMap::new(),
-                })
+                let mut entry = TypedEntry {
+                    name: seq.next_element()?,
+                    host: seq.next_element()?,
+                    executable: seq.next_element()?,
+                    carrier: seq.next_element()?,
+                    device_id: seq.next_element()?,
+                    ..TypedEntry::default()
+                };
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    entry.overlong = true;
+                }
+                Ok(entry)
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut name = None;
-                let mut host = None;
-                let mut executable = None;
-                let mut carrier = None;
-                let mut device_id = None;
-                let mut extra = BTreeMap::new();
+                let mut entry = TypedEntry::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => {
-                            if name.is_some() {
-                                return Err(serde::de::Error::duplicate_field("name"));
-                            }
-                            name = Some(map.next_value()?);
-                        }
-                        "host" => {
-                            if host.is_some() {
-                                return Err(serde::de::Error::duplicate_field("host"));
-                            }
-                            host = Some(map.next_value()?);
-                        }
-                        "executable" => {
-                            if executable.is_some() {
-                                return Err(serde::de::Error::duplicate_field("executable"));
-                            }
-                            executable = Some(map.next_value()?);
-                        }
-                        "carrier" => {
-                            if carrier.is_some() {
-                                return Err(serde::de::Error::duplicate_field("carrier"));
-                            }
-                            carrier = Some(map.next_value()?);
-                        }
-                        "device_id" => {
-                            if device_id.is_some() {
-                                return Err(serde::de::Error::duplicate_field("device_id"));
-                            }
-                            device_id = Some(map.next_value()?);
-                        }
+                    let (field, value) = match key.as_str() {
+                        "name" => ("name", &mut entry.name),
+                        "host" => ("host", &mut entry.host),
+                        "executable" => ("executable", &mut entry.executable),
+                        "carrier" => ("carrier", &mut entry.carrier),
+                        "device_id" => ("device_id", &mut entry.device_id),
                         _ => {
-                            extra.insert(key, map.next_value()?);
+                            entry.extra.insert(key, map.next_value()?);
+                            continue;
                         }
+                    };
+                    if value.replace(map.next_value()?).is_some()
+                        && !entry.repeated.contains(&field)
+                    {
+                        entry.repeated.push(field);
                     }
                 }
-                let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
-                let executable = executable.unwrap_or_else(default_executable);
-                let missing_host = host.is_none();
-                let saved = SavedDevice {
-                    device: Device {
-                        name,
-                        host: host.unwrap_or_default(),
-                        executable,
-                    },
-                    carrier: carrier.flatten(),
-                    device_id: device_id.flatten(),
-                    conflict: None,
-                    extra,
-                };
-                if missing_host && saved.other_carrier().is_none() {
-                    return Err(serde::de::Error::missing_field("host"));
-                }
-                Ok(saved)
+                Ok(entry)
             }
         }
 
-        deserializer.deserialize_any(SavedDeviceVisitor)
+        deserializer.deserialize_any(EntryVisitor)
     }
 }
 
 impl Serialize for DeviceBindings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Bound<'a> {
+            Id(&'a DeviceId),
+            Unusable(&'a RawValue),
+        }
+        /// Every value under its name, so one typed twice is written twice.
+        struct Bindings<'a>(Vec<(&'a String, Bound<'a>)>);
+        impl Serialize for Bindings<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                for (name, bound) in &self.0 {
+                    map.serialize_entry(name, bound)?;
+                }
+                map.end()
+            }
+        }
+        let ids = self.bindings.iter().map(|(name, id)| (name, Bound::Id(id)));
+        let unusable = self.unusable.iter().flat_map(|(name, typed)| {
+            typed
+                .iter()
+                .map(move |typed| (name, Bound::Unusable(typed.as_ref())))
+        });
+        let mut bindings: Vec<_> = ids.chain(unusable).collect();
+        bindings.sort_by_key(|(name, _)| *name);
         let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
-        map.serialize_entry("bindings", &self.bindings)?;
+        map.serialize_entry("bindings", &Bindings(bindings))?;
         for (key, value) in &self.extra {
             map.serialize_entry(key, value)?;
         }
@@ -385,7 +468,11 @@ impl Serialize for DeviceBindings {
 
 impl<'de> Deserialize<'de> for DeviceBindings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueBindings(BTreeMap<String, DeviceId>);
+        #[derive(Default)]
+        struct UniqueBindings {
+            ids: BTreeMap<String, DeviceId>,
+            unusable: BTreeMap<String, Vec<Box<RawValue>>>,
+        }
 
         impl<'de> Deserialize<'de> for UniqueBindings {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -405,15 +492,23 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                         self,
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
-                        let mut bindings = BTreeMap::new();
-                        while let Some((name, id)) = map.next_entry::<String, DeviceId>()? {
-                            if bindings.insert(name.clone(), id).is_some() {
-                                return Err(serde::de::Error::custom(format!(
-                                    "duplicate device binding {name:?}"
-                                )));
+                        let mut typed = BTreeMap::<String, Vec<Box<RawValue>>>::new();
+                        while let Some((name, value)) = map.next_entry::<String, &RawValue>()? {
+                            typed.entry(name).or_default().push(value.to_owned());
+                        }
+                        let mut bindings = UniqueBindings::default();
+                        for (name, values) in typed {
+                            let id = match values.as_slice() {
+                                [value] => serde_json::from_str(value.get()).ok(),
+                                _ => None,
+                            };
+                            if let Some(id) = id {
+                                bindings.ids.insert(name, id);
+                            } else {
+                                bindings.unusable.insert(name, values);
                             }
                         }
-                        Ok(UniqueBindings(bindings))
+                        Ok(bindings)
                     }
                 }
 
@@ -441,13 +536,15 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                         if bindings.is_some() {
                             return Err(serde::de::Error::duplicate_field("bindings"));
                         }
-                        bindings = Some(map.next_value::<UniqueBindings>()?.0);
+                        bindings = Some(map.next_value::<UniqueBindings>()?);
                     } else {
                         extra.insert(key, map.next_value()?);
                     }
                 }
+                let UniqueBindings { ids, unusable } = bindings.unwrap_or_default();
                 Ok(DeviceBindings {
-                    bindings: bindings.unwrap_or_default(),
+                    bindings: ids,
+                    unusable,
                     extra,
                 })
             }
@@ -530,7 +627,7 @@ impl ConnectionContext {
             .document
             .devices;
         if let Some(saved) = saved.iter().find(|saved| saved.device.name == *name) {
-            saved.refuse_conflict()?;
+            saved.refuse_problem()?;
             if (id.is_some() || saved.device_id.is_none()) && self.still_saved_as(saved, id) {
                 return Ok(());
             }
@@ -673,7 +770,7 @@ impl DeviceRegistry {
                 .find(|saved| saved.device.name == name)
                 .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
             // One connected before its IDs came to differ is refused too.
-            saved.refuse_conflict()?;
+            saved.refuse_problem()?;
             if let Some((context, id)) = connected
                 && context.still_saved_as(&saved, id)
             {
@@ -1385,14 +1482,16 @@ pub fn configuration_path() -> io::Result<PathBuf> {
         .map(|dirs| dirs.config_dir().join("devices.json"))
         .ok_or_else(|| io::Error::other("configuration directory unavailable"))
 }
-/// Every saved device, whether or not this version can connect to it.
+/// Every saved device, whether or not this version can connect to it. A host or
+/// program that can't be used is left out of its device; connect by name, which
+/// says why it is refused.
 pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
 }
 /// Every saved device, as [`list`] gives them, each with what to tell a person
-/// when its saved IDs differ, so that it can't be used until they agree.
-pub fn list_with_conflicts() -> io::Result<Vec<(Device, Option<String>)>> {
-    list_with_conflicts_from_path(&configuration_path()?)
+/// when it can't be used until its entries are corrected.
+pub fn list_with_problems() -> io::Result<Vec<(Device, Option<String>)>> {
+    list_with_problems_from_path(&configuration_path()?)
 }
 /// The saved device `name` to connect with, if there is one.
 pub fn saved(name: &str) -> io::Result<Option<Device>> {
@@ -1429,7 +1528,7 @@ fn remember_names(devices: &[SavedDevice]) {
     let mut names = SAVED_NAMES.write().unwrap_or_else(|p| p.into_inner());
     for saved in devices {
         if let Some(id) = saved.device_id
-            && saved.conflict.is_none()
+            && saved.problem.is_none()
         {
             names.insert(id, saved.device.name.clone());
         }
@@ -1465,13 +1564,10 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
         .collect())
 }
 
-fn list_with_conflicts_from_path(path: &Path) -> io::Result<Vec<(Device, Option<String>)>> {
+fn list_with_problems_from_path(path: &Path) -> io::Result<Vec<(Device, Option<String>)>> {
     Ok(read_devices(path)?
         .into_iter()
-        .map(|saved| {
-            let reason = saved.conflict_reason();
-            (saved.device, reason)
-        })
+        .map(|saved| (saved.device, saved.problem))
         .collect())
 }
 
@@ -1489,6 +1585,12 @@ fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
 
 fn bindings_path(configuration_target: &Path) -> io::Result<PathBuf> {
     Ok(configuration_directory(configuration_target)?.join(DEVICE_BINDINGS_FILE_NAME))
+}
+
+/// Names the file a fault is in: serde's own message gives only the line and
+/// column.
+fn unreadable(path: &Path, error: serde_json::Error) -> io::Error {
+    io::Error::other(format!("{} can't be read: {error}", path.display()))
 }
 
 fn read_bindings(path: &Path) -> io::Result<DeviceBindings> {
@@ -1515,14 +1617,22 @@ fn read_bindings(path: &Path) -> io::Result<DeviceBindings> {
                 return Err(io::Error::other("device-bindings.json exceeds 64 KiB"));
             }
             let bindings: DeviceBindings =
-                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if bindings.bindings.len() > MAX_DEVICES {
+                serde_json::from_slice(&bytes).map_err(|error| unreadable(path, error))?;
+            if bindings.bindings.len() + bindings.unusable.len() > MAX_DEVICES {
                 return Err(io::Error::other(
                     "device-bindings.json binds at most 64 devices",
                 ));
             }
-            for name in bindings.bindings.keys() {
-                validate_name(name)?;
+            for name in bindings.bindings.keys().chain(bindings.unusable.keys()) {
+                validate_name(name).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} has a device name that can't be used, {name:?}: {error}. Correct or remove it: until then, none of your saved devices can be used.",
+                            path.display()
+                        ),
+                    )
+                })?;
             }
             Ok(bindings)
         }
@@ -1561,43 +1671,77 @@ fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
             if bytes.len() > MAX_CONFIGURATION_BYTES {
                 return Err(io::Error::other("devices.json exceeds 64 KiB"));
             }
-            let document: Devices = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if document.devices.len() > MAX_DEVICES {
+            let typed: TypedDevices =
+                serde_json::from_slice(&bytes).map_err(|error| unreadable(&target, error))?;
+            if typed.devices.len() > MAX_DEVICES {
                 return Err(io::Error::other("configure at most 64 devices"));
             }
-            for saved in &document.devices {
-                saved.validate()?;
-            }
-            let mut names = std::collections::HashSet::new();
-            if document
+            let devices = typed
                 .devices
                 .iter()
-                .any(|saved| !names.insert(&saved.device.name))
+                .enumerate()
+                .map(|(index, entry)| SavedDevice::from_entry(entry, index + 1, &target))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut names = std::collections::HashSet::new();
+            if let Some(repeated) = devices
+                .iter()
+                .map(|saved| &saved.device.name)
+                .find(|name| !names.insert(*name))
             {
-                return Err(io::Error::other("duplicate device name"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "More than one device in {} is named {repeated}. Rename or remove all but one: until then, none of your saved devices can be used.",
+                        target.display()
+                    ),
+                ));
             }
-            document
+            Devices {
+                devices,
+                extra: typed.extra,
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Devices::default(),
         Err(error) => return Err(error),
     };
-    let bindings = read_bindings(&bindings_path(&target)?)?;
+    let bindings_path = bindings_path(&target)?;
+    let bindings = read_bindings(&bindings_path)?;
     let mut registry_device_ids = BTreeMap::new();
     for saved in &mut document.devices {
+        let name = &saved.device.name;
         if let Some(id) = saved.device_id {
-            registry_device_ids.insert(saved.device.name.clone(), id);
+            registry_device_ids.insert(name.clone(), id);
         }
-        match (
-            saved.device_id,
-            bindings.bindings.get(&saved.device.name).copied(),
-        ) {
+        // The other devices are not in doubt, so a device with a problem is
+        // refused alone, wherever it would be used.
+        if saved.problem.is_some() {
+            continue;
+        }
+        if let Some(typed) = bindings.unusable.get(name) {
+            let remedy = match saved.device_id {
+                Some(id) => {
+                    format!("remove {name} from that file to go by its ID in devices.json, {id}")
+                }
+                None => format!("remove {name} from that file to connect to it as a new device"),
+            };
+            let file = bindings_path.display();
+            saved.problem = Some(if typed.len() > 1 {
+                format!(
+                    "{name} is in {file} more than once. Keep only the one with the right ID, or {remedy}."
+                )
+            } else {
+                format!(
+                    "The ID of {name} in {file} isn't a device ID. Correct it there, or {remedy}."
+                )
+            });
+            continue;
+        }
+        match (saved.device_id, bindings.bindings.get(name).copied()) {
             (Some(in_registry), Some(in_bindings)) if in_registry != in_bindings => {
-                // The other devices are not in doubt, so this one alone is
-                // refused, wherever it would be used.
-                saved.conflict = Some(ConflictingId {
-                    in_bindings,
-                    directory: configuration_directory(&target)?.to_path_buf(),
-                });
+                saved.problem = Some(format!(
+                    "The saved IDs of {name} differ: {in_registry} in devices.json, {in_bindings} in {DEVICE_BINDINGS_FILE_NAME}. Both files are in {}. Give {name} the same ID in both, or remove {name} from both, then connect again.",
+                    configuration_directory(&target)?.display(),
+                ));
             }
             (None, Some(in_bindings)) => {
                 saved.device_id = Some(in_bindings);
@@ -1627,17 +1771,20 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate(device: &Device) -> io::Result<()> {
-    validate_name(&device.name)?;
-    if device.host.is_empty()
-        || device.host.starts_with('-')
-        || device
-            .host
+/// Whether `host` can be given to SSH as the computer to connect to.
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host
             .bytes()
             .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
-        || device.executable.is_empty()
-        || device.executable.bytes().any(|c| c.is_ascii_control())
-    {
+}
+fn valid_executable(executable: &str) -> bool {
+    !executable.is_empty() && !executable.bytes().any(|c| c.is_ascii_control())
+}
+fn validate(device: &Device) -> io::Result<()> {
+    validate_name(&device.name)?;
+    if !valid_host(&device.host) || !valid_executable(&device.executable) {
         return Err(io::Error::other("invalid SSH host or remote executable"));
     }
     Ok(())
@@ -3273,20 +3420,26 @@ fn lock_configuration(path: &Path) -> io::Result<crate::instance::OwnedLock> {
 
 fn synced_bindings(config: &LoadedConfiguration) -> DeviceBindings {
     let mut bindings = BTreeMap::new();
+    let mut unusable = BTreeMap::new();
     for saved in &config.document.devices {
-        // An ID that `devices.json` contradicts stays, or saving another
-        // device would settle which of the two is right.
-        let in_bindings = saved
-            .conflict
-            .as_ref()
-            .map(|conflict| conflict.in_bindings)
-            .or(saved.device_id);
-        if let Some(id) = in_bindings {
-            bindings.insert(saved.device.name.clone(), id);
+        let name = &saved.device.name;
+        // Saving another device must not settle what is wrong with this one,
+        // so whatever is there for it stays.
+        let id = if saved.problem.is_some() {
+            if let Some(typed) = config.bindings.unusable.get(name) {
+                unusable.insert(name.clone(), typed.clone());
+            }
+            config.bindings.bindings.get(name).copied()
+        } else {
+            saved.device_id
+        };
+        if let Some(id) = id {
+            bindings.insert(name.clone(), id);
         }
     }
     DeviceBindings {
         bindings,
+        unusable,
         extra: config.bindings.extra.clone(),
     }
 }
@@ -3325,7 +3478,10 @@ fn encode_bindings_within_limit(bindings: &DeviceBindings) -> io::Result<Vec<u8>
 
 fn pending_bindings_bytes(config: &LoadedConfiguration) -> io::Result<Option<Vec<u8>>> {
     let next_bindings = synced_bindings(config);
-    if next_bindings.bindings == config.bindings.bindings {
+    // What can't be used is only ever kept or, with its device, dropped.
+    if next_bindings.bindings == config.bindings.bindings
+        && next_bindings.unusable.len() == config.bindings.unusable.len()
+    {
         return Ok(None);
     }
     encode_bindings_within_limit(&next_bindings).map(Some)
@@ -3405,8 +3561,9 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
+        // Whatever is being added, this is what keeps the name from working.
+        existing.refuse_problem()?;
         return if existing.connects_with(&device) {
-            existing.refuse_conflict()?;
             sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(
@@ -3419,7 +3576,8 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         device,
         carrier: None,
         device_id: None,
-        conflict: None,
+        problem: None,
+        as_typed: None,
         extra: BTreeMap::new(),
     });
     config
@@ -3498,7 +3656,7 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     if !bindings.is_empty() {
         let binding_bytes = encode_bindings_within_limit(&DeviceBindings {
             bindings,
-            extra: BTreeMap::new(),
+            ..DeviceBindings::default()
         })?;
         write_atomic(
             directory,
