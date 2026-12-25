@@ -1952,6 +1952,23 @@ class Evidence(EvidenceFixture):
         self.assertEqual(self.run_tool("env", str(fixture / "bin/cagentsd"), "-Ic", name).stdout,
                          "workstation False cpu=1,memory=2,disk=3\n")
 
+    def test_only_the_app_believes_the_computer_slept(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        fixture = self.task / "fixture"
+        gap = ("import time; "
+               "print(time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC))")
+        for name in ("cagents-ui", "cagentsd"):
+            (fixture / "bin" / name).symlink_to("/usr/bin/python3")
+
+        def slept(name: str) -> float:
+            return float(self.run_tool("env", str(fixture / "bin" / name), "-Ic", gap).stdout)
+
+        before = slept("cagents-ui")
+        (fixture / "slept-seconds").write_text("3600\n")
+        self.assertAlmostEqual(slept("cagents-ui") - before, 3600, delta=1)
+        self.assertAlmostEqual(slept("cagentsd"), before, delta=1)
+
     def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
         self.built("before")
         self.built("after")
@@ -2818,10 +2835,14 @@ class Evidence(EvidenceFixture):
         refused = self.run_tool("seed-device", "../x", "--profile", "small", check=False)
         self.assertEqual(refused.returncode, 2)
 
-        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3")
+        refused = self.run_tool("seed-device", "fixture-device", "--profile", "small", "--epoch", "now", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3", "--epoch", "1790000000")
         device = fixture / "devices" / "fixture-device"
         self.assertEqual((self.logs / "fixture-workspace").read_text().split(),
-                         ["generate", "--profile", "website", "--seed", "3", "--root", str(device)])
+                         ["generate", "--profile", "website", "--seed", "3", "--epoch", "1790000000",
+                          "--root", str(device)])
         self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
         self.assertFalse((device / "home" / "stale").exists())
         self.assertTrue((fixture / "home" / "kept").exists())

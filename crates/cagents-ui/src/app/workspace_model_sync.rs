@@ -495,7 +495,7 @@ pub enum ModelUpdate {
     SavedCheckoutRefused {
         channel: ChannelId,
         attempt: uuid::Uuid,
-        error: String,
+        refusal: CheckoutRefusal,
     },
     ViewRefused {
         scope: crate::workspace_model::views::Scope,
@@ -1795,7 +1795,13 @@ fn publish_with_mirror(
                             error: message.clone(),
                         });
                     }
-                    if let ModelEdit::CreateChannel { id, .. } = &request {
+                    if let ModelEdit::CreateChannel {
+                        id,
+                        repository,
+                        checkout,
+                        ..
+                    } = &request
+                    {
                         let update = match saved_checkout_attempt {
                             _ if publication.strip_channel => ModelUpdate::StripChannelAnswered {
                                 request: *id,
@@ -1804,7 +1810,11 @@ fn publish_with_mirror(
                             Some(attempt) => ModelUpdate::SavedCheckoutRefused {
                                 channel: *id,
                                 attempt,
-                                error: error.to_string(),
+                                refusal: checkout_refusal(
+                                    repository,
+                                    checkout.as_deref(),
+                                    error.to_string(),
+                                ),
                             },
                             None => ModelUpdate::ChannelCreationRefused {
                                 channel: *id,
@@ -2261,6 +2271,23 @@ fn channels_absent_from_model(
 mod app_sync;
 mod unsent_changes;
 pub(super) use unsent_changes::LeavingBy;
+
+/// Why `checkout` was refused with `error`, by what is at its path now. A
+/// missing worktree is accepted, so what is refused there is something else
+/// in its place, unless it still claims to be this worktree. Another device's
+/// files can't be looked at from here.
+fn checkout_refusal(repository: &Path, checkout: Option<&Path>, error: String) -> CheckoutRefusal {
+    let found = checkout.filter(|checkout| {
+        !crate::device::is_remote() && std::fs::symlink_metadata(checkout).is_ok()
+    });
+    match found {
+        Some(checkout) if !claims_worktree(repository, checkout) => CheckoutRefusal::Occupied,
+        _ => CheckoutRefusal::Failed {
+            error,
+            present: found.is_some(),
+        },
+    }
+}
 
 /// Whether `checkout` still claims to be one of `repository`'s linked
 /// worktrees, though the two no longer name each other: its `.git` file points

@@ -2661,6 +2661,10 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
             )])),
             ..Omp::default()
         };
+        let state = adapter.request("get_state");
+        let mut named = state_reply(&state, "original");
+        named["data"]["sessionName"] = "Fix the parser".into();
+        adapter.receive(named).unwrap();
         let send = adapter
             .command_for_run(
                 RunId::new(),
@@ -2677,7 +2681,13 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
             .unwrap();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
-        assert_eq!(adapter.unresolved_legacy_slash.as_deref(), id.as_str());
+        assert_eq!(
+            adapter
+                .unresolved_legacy_slash
+                .as_ref()
+                .map(|slash| slash.request.as_str()),
+            id.as_str()
+        );
         if switched {
             let state = adapter.request("get_state");
             adapter.receive(state_reply(&state, "new")).unwrap();
@@ -2687,7 +2697,7 @@ fn a_stopped_slash_command_that_fails_after_a_switch_is_an_earlier_chats() {
                 "success":false,"error":"Cost cap reached."}))
             .unwrap();
         let expected = if switched {
-            "An earlier chat in this pane failed: Cost cap reached."
+            "“Fix the parser”, an earlier chat in this pane, failed: Cost cap reached."
         } else {
             "Cost cap reached."
         };
@@ -4130,6 +4140,7 @@ fn late_failed_receipt_notifies_without_finishing_the_new_conversation() {
 fn only_a_late_failure_of_a_left_conversation_notifies() {
     for (status, told) in [("completed", 0), ("aborted", 0), ("error", 1)] {
         let (mut adapter, _, prompt) = managed_test_prompt();
+        adapter.session_title = Some("Fix the parser".into());
         let request = text(&prompt.writes[0], "id").to_owned();
         let mut steps: Vec<_> = [
             json!({"type":"response","id":request,"command":"prompt","success":true}),
@@ -4156,6 +4167,13 @@ fn only_a_late_failure_of_a_left_conversation_notifies() {
         );
         let replay = replay_managed_steps(prompt, steps);
         assert_eq!(replay.notices.len(), told, "{status}");
+        // The notice opens the pane's new chat, so it says which one failed.
+        for (_, content) in &replay.notices {
+            assert_eq!(
+                content.preview,
+                "“Fix the parser”, an earlier chat in this pane, failed: Oh My Pi did not report why the prompt failed."
+            );
+        }
         assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
     }
 }
@@ -6300,6 +6318,38 @@ fn switching_sessions_rechecks_unscoped_activity_before_loading_history() {
             .unwrap();
         assert!(history.events.contains(&Event::Ready(true)));
     }
+}
+
+#[test]
+fn a_turn_found_in_a_switched_session_can_be_stopped_before_its_history_loads() {
+    let mut adapter = Omp {
+        started: true,
+        ready: true,
+        session_id: Some("old".into()),
+        ..Omp::default()
+    };
+    let request = adapter.request("get_state");
+    let mut running = state_reply(&request, "new");
+    running["data"]["isStreaming"] = true.into();
+    let switched = adapter.receive(running).unwrap();
+    assert!(switched.events.contains(&Event::Ready(false)));
+    assert!(adapter.activity.turn_is_busy());
+
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["type"], "abort");
+    // Only Stop goes ahead of the history.
+    assert!(adapter.command(Command::Compact).is_err());
+
+    adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+    let ended = adapter
+        .receive(json!({"type":"agent_end","isTerminal":true}))
+        .unwrap();
+    assert!(!adapter.activity.turn_is_busy());
+    let loading = adapter
+        .receive(state_reply(&write(&ended, "get_state"), "new"))
+        .unwrap();
+    write(&loading, "get_messages_page");
 }
 
 #[test]

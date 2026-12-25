@@ -715,8 +715,7 @@ pub enum Message {
     QuickOpen,
     GoToLine,
     QuickOpenQueryChanged(String),
-    QuickOpenNext,
-    QuickOpenPrevious,
+    QuickOpenStep(cagents_ui_kit::interaction::ListStep),
     QuickOpenActivate,
     /// A row of the palette was chosen: the file it names, or the line
     /// typed when it names none.
@@ -742,6 +741,8 @@ pub enum Message {
     FileRevealed(Result<cagents_ui_kit::file_manager::RevealOutcome, String>),
     /// A tab's image encoded for Copy image, by the copy it was for.
     ImageEncoded(u64, Result<cagents_ui_kit::image_clipboard::Png, String>),
+    /// The clipboard took that copy's image, or didn't.
+    ImageWritten(u64, iced::runtime::clipboard::WriteResult),
     Lsp(u64, Option<LspEvent>),
     OperationRecovery(cagents_ui_kit::operation_recovery::Action),
     Complete,
