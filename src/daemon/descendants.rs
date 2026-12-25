@@ -7,7 +7,7 @@
 //! that never forked is the one case that can prove exact absence.
 use super::{
     holder_registry::Process,
-    hosted_work::{HostedWork, Row},
+    hosted_work::{HostedWork, Row, note_left},
 };
 use crate::{pinned_process::PinnedProcess, process::table};
 use std::{
@@ -39,6 +39,9 @@ pub struct Tracker {
     /// Whether the last census could tell the daemon and the sessions it
     /// hosts from this root's work, so that `tracked` holds none of them.
     hosted_apart: bool,
+    /// What the last census left out of this root's work only because it may
+    /// be hosted, and why.
+    suspected: BTreeMap<i32, &'static str>,
 }
 
 impl Tracker {
@@ -146,6 +149,7 @@ impl Tracker {
             reaped_exit_event: false,
             lost_coverage: false,
             hosted_apart: false,
+            suspected: BTreeMap::new(),
         };
         tracker.watch(pid)?;
         Ok(tracker)
@@ -505,8 +509,15 @@ impl Tracker {
             })
             .collect();
         let apart = HostedWork::read().apart(&table, [self_pid, self.root.pid]);
-        records.retain(|record| !apart.contains(&(record.bsd.pbsi_pid as i32)));
-        self.tracked.retain(|pid, _| !apart.contains(pid));
+        records.retain(|record| !apart.contains_key(&(record.bsd.pbsi_pid as i32)));
+        let suspected: Vec<_> = table
+            .iter()
+            .filter_map(|row| {
+                let reason = (*apart.get(&row.pid)?)?;
+                Some((row, self.tracked.contains_key(&row.pid), reason))
+            })
+            .collect();
+        self.tracked.retain(|pid, _| !apart.contains_key(pid));
         self.hosted_apart = true;
         let mut boundaries = self.tracked.clone();
         boundaries.insert(self.root.pid, self.root.clone());
@@ -584,6 +595,19 @@ impl Tracker {
                 self.record_descendant(Process { pid, start }, &mut boundaries, &mut failure);
             }
             if boundaries.len() == before {
+                // Every suspect of this user is apart; only those that
+                // would have been this root's work say anything of it.
+                self.suspected = suspected
+                    .into_iter()
+                    .filter(|(row, tracked, _)| {
+                        *tracked
+                            || [Some(row.parent), Some(row.group), row.session]
+                                .into_iter()
+                                .flatten()
+                                .any(|id| boundaries.contains_key(&id))
+                    })
+                    .map(|(row, _, reason)| (row.pid, reason))
+                    .collect();
                 return (records, failure);
             }
         }
@@ -652,6 +676,7 @@ impl Tracker {
         loop {
             let stopped = self.stop();
             if matches!(stopped, Ok(true)) {
+                self.note_suspected();
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -660,6 +685,13 @@ impl Tracker {
                 }));
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Called once a stop has ended, for what it left.
+    pub(super) fn note_suspected(&self) {
+        for (&pid, &reason) in &self.suspected {
+            note_left(pid, reason);
         }
     }
 

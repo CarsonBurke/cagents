@@ -7,11 +7,11 @@
 //! None of them is the session's own work, so ending it must leave them.
 use super::{
     LOCK_OPEN_FLAGS, PinnedProcess, PlatformError, RuntimePaths, StoredLockMetadata, current_uid,
-    holder_registry::{self, Process},
+    holder_registry::{self, Process, Registered},
     open_validated_pidfd, peer_scope, read_lock_metadata, validate_lock_file,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{File, Metadata, OpenOptions},
     io,
     os::unix::fs::OpenOptionsExt,
@@ -23,6 +23,17 @@ pub struct HostedWork {
     holders: Vec<Process>,
     /// Some record could not be read, so a holder can be missing above.
     unlisted: bool,
+}
+
+/// Why a process is not the work of the session being ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spared {
+    /// The lease or a session's record names it.
+    Known,
+    /// Neither can name it, and it may be the daemon or a holder for this
+    /// reason. It may also be the session's own work, so whoever leaves it
+    /// must say so.
+    Suspected(&'static str),
 }
 
 /// What the lease says of the daemon.
@@ -47,8 +58,8 @@ impl HostedWork {
             Err(PlatformError::MissingRuntimeDirectory) => Self::default(),
             Err(_) => Self {
                 daemon: Daemon::Unnamed(None),
-                holders: Vec::new(),
                 unlisted: true,
+                ..Self::default()
             },
         }
     }
@@ -63,60 +74,76 @@ impl HostedWork {
 
     fn read_at(paths: &RuntimePaths) -> Self {
         let daemon = daemon(paths);
-        let (holders, unlisted) = match holder_registry::holders(&paths.directory) {
-            Ok(registered) => (registered.processes, registered.unread),
-            Err(_) => (Vec::new(), true),
-        };
+        let registered =
+            holder_registry::holders(&paths.directory).unwrap_or_else(|_| Registered {
+                unread: true,
+                ..Registered::default()
+            });
         Self {
             daemon,
-            holders,
-            unlisted,
+            holders: registered.processes,
+            unlisted: registered.unread,
         }
     }
 
-    /// Whether `process` is the daemon or holds a session. Where the lease or
-    /// the registry can't say, the process itself has to show that it is
-    /// neither.
-    pub fn includes(&self, process: &Process) -> bool {
-        matches!(&self.daemon, Daemon::Named(daemon) if daemon == process)
+    /// Why `process` has to be left: it is the daemon or holds a session.
+    /// Where the lease or the registry can't say, the process itself has to
+    /// show that it is neither.
+    pub fn spares(&self, process: &Process) -> Option<Spared> {
+        if matches!(&self.daemon, Daemon::Named(daemon) if daemon == process)
             || self.holders.contains(process)
-            || self
-                .may_include(process)
-                // One that is gone is nothing to spare.
-                .unwrap_or_else(|error| error.kind() != io::ErrorKind::NotFound)
+        {
+            return Some(Spared::Known);
+        }
+        match self.suspicion(process) {
+            Ok(reason) => reason.map(Spared::Suspected),
+            // One that is gone is nothing to spare.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(Spared::Suspected("it could not be inspected")),
+        }
     }
 
-    fn may_include(&self, process: &Process) -> io::Result<bool> {
+    fn suspicion(&self, process: &Process) -> io::Result<Option<&'static str>> {
         if !self.unlisted && !matches!(self.daemon, Daemon::Unnamed(_)) {
-            return Ok(false);
+            return Ok(None);
         }
         let pin = PinnedProcess::open(u32::try_from(process.pid).map_err(io::Error::other)?)?;
         if pin.uid()? != current_uid() || !process.is_current() {
-            return Ok(false);
+            return Ok(None);
         }
-        match &self.daemon {
-            Daemon::Unnamed(Some(lock)) if pin.holds_open(lock)? => Ok(true),
-            Daemon::Unnamed(None) => peer_scope::is_host(&pin),
-            _ => Ok(self.unlisted && peer_scope::is_host(&pin)?),
+        if let Daemon::Unnamed(Some(lock)) = &self.daemon
+            && pin.holds_open(lock)?
+        {
+            return Ok(Some("it has the daemon's lock file open"));
         }
+        let named = (self.unlisted || matches!(self.daemon, Daemon::Unnamed(None)))
+            && peer_scope::is_host(&pin)?;
+        Ok(named.then_some("it is named as the daemon or a session's holder"))
     }
 
     /// Everything in `table` that belongs to a hosted process rather than to
     /// `own`, a session's holder and root: each hosted process and what runs
     /// below it, by parent, process group or session. A hosted process that
     /// `own` itself runs below, as every session does below its own holder,
-    /// says nothing about that session's work.
+    /// says nothing about that session's work. Each that is only suspected of
+    /// being hosted is given with the reason.
     #[cfg(any(test, target_os = "macos"))]
-    pub(super) fn apart(&self, table: &[Row], own: [i32; 2]) -> BTreeSet<i32> {
-        let mut apart = BTreeSet::new();
-        for hosted in table.iter().filter(|row| {
-            row.start.is_some_and(|start| {
-                self.includes(&Process {
-                    pid: row.pid,
+    pub(super) fn apart(
+        &self,
+        table: &[Row],
+        own: [i32; 2],
+    ) -> BTreeMap<i32, Option<&'static str>> {
+        use std::collections::BTreeSet;
+        let mut apart = BTreeMap::new();
+        for hosted in table {
+            let Some(spared) = hosted.start.and_then(|start| {
+                self.spares(&Process {
+                    pid: hosted.pid,
                     start,
                 })
-            })
-        }) {
+            }) else {
+                continue;
+            };
             let mut below = BTreeSet::from([hosted.pid]);
             loop {
                 let before = below.len();
@@ -134,7 +161,12 @@ impl HostedWork {
                 }
             }
             if own.iter().all(|pid| !below.contains(pid)) {
-                apart.extend(below);
+                for pid in below {
+                    apart.entry(pid).or_insert(None);
+                }
+                if let Spared::Suspected(reason) = spared {
+                    apart.insert(hosted.pid, Some(reason));
+                }
             }
         }
         apart
@@ -150,6 +182,13 @@ pub fn holders() -> io::Result<Vec<Process>> {
         Err(PlatformError::MissingRuntimeDirectory) => Ok(Vec::new()),
         Err(error) => Err(io::Error::other(error)),
     }
+}
+
+/// Keeps a trace of a process that a finished stop left on suspicion alone.
+pub fn note_left(pid: i32, reason: &'static str) {
+    tracing::warn!(pid, reason, "left a process running that may be hosted");
+    // The helpers that stop a chat's work have no subscriber.
+    crate::diagnostics::record_left_running(pid, reason);
 }
 
 /// One process's place in the process table.
@@ -202,16 +241,16 @@ fn recorded_owner(lock: &File) -> Result<Option<Process>, PlatformError> {
 }
 
 /// Sends SIGKILL to every child of this process but the daemon and the holders
-/// of its sessions, and answers which it left. Only the sole reaper of this
-/// process's children may call it: until it reaps one, that child's pid cannot
-/// name another process.
+/// of its sessions, and answers which it left and why. Only the sole reaper of
+/// this process's children may call it: until it reaps one, that child's pid
+/// cannot name another process.
 ///
 /// # Errors
 ///
 /// A child that cannot be signalled is reported once the others have been.
-pub fn kill_other_children() -> io::Result<BTreeSet<i32>> {
+pub fn kill_other_children() -> io::Result<BTreeMap<i32, Spared>> {
     let children = super::owned_children::direct_children()?;
-    let mut left = BTreeSet::new();
+    let mut left = BTreeMap::new();
     if children.is_empty() {
         return Ok(left);
     }
@@ -221,11 +260,12 @@ pub fn kill_other_children() -> io::Result<BTreeSet<i32>> {
     let mut failure = None;
     for pid in children {
         match Process::read(pid) {
-            Ok(process) if hosted.includes(&process) => {
-                left.insert(pid);
-                continue;
+            Ok(process) => {
+                if let Some(spared) = hosted.spares(&process) {
+                    left.insert(pid, spared);
+                    continue;
+                }
             }
-            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 failure.get_or_insert(error);
@@ -243,9 +283,19 @@ pub fn kill_other_children() -> io::Result<BTreeSet<i32>> {
     failure.map_or(Ok(left), Err)
 }
 
-/// Whether every remaining child of this process is one `left` names.
-pub fn only_children_left(left: &BTreeSet<i32>) -> io::Result<bool> {
-    Ok(super::owned_children::direct_children()?.is_subset(left))
+/// Whether every remaining child of this process is one `left` names, which
+/// ends the stop and notes those of them that were only suspected.
+pub fn only_children_left(left: &BTreeMap<i32, Spared>) -> io::Result<bool> {
+    let children = super::owned_children::direct_children()?;
+    if !children.iter().all(|pid| left.contains_key(pid)) {
+        return Ok(false);
+    }
+    for pid in children {
+        if let Some(Spared::Suspected(reason)) = left.get(&pid) {
+            note_left(pid, reason);
+        }
+    }
+    Ok(true)
 }
 
 /// Stand-ins for a running daemon and a session it hosts.
@@ -354,11 +404,11 @@ mod tests {
             daemon: Daemon::Named(process(30)),
             // The session's own holder is registered as every other is.
             holders: vec![process(10), process(40), process(50)],
-            unlisted: false,
+            ..HostedWork::default()
         };
         assert_eq!(
             hosted.apart(&table, [10, 20]),
-            BTreeSet::from([30, 31, 40, 41, 42, 50, 51])
+            BTreeMap::from([30, 31, 40, 41, 42, 50, 51].map(|pid| (pid, None)))
         );
     }
 
@@ -373,7 +423,7 @@ mod tests {
         let hosted = HostedWork {
             daemon: Daemon::Named(process(30)),
             holders: vec![process(10)],
-            unlisted: false,
+            ..HostedWork::default()
         };
         assert!(hosted.apart(&table, [10, 20]).is_empty());
         // Nor when the daemon itself ends a provider it started.
@@ -384,10 +434,9 @@ mod tests {
     fn a_reused_pid_is_not_hosted() {
         let hosted = HostedWork {
             daemon: Daemon::Named(process(30)),
-            holders: Vec::new(),
-            unlisted: false,
+            ..HostedWork::default()
         };
-        assert!(!hosted.includes(&Process { pid: 30, start: 31 }));
+        assert_eq!(hosted.spares(&Process { pid: 30, start: 31 }), None);
     }
 
     #[test]
@@ -440,13 +489,20 @@ mod tests {
             process
         }
 
-        /// Stops everything, which must end `work` and only that.
-        fn assert_only_work_ends(mut work: Child, spared: impl IntoIterator<Item = Child>) {
+        /// Stops everything, which must end `work` and only that, and spare
+        /// each other process as known or merely suspected.
+        fn assert_only_work_ends<const N: usize>(
+            mut work: Child,
+            spared: [Child; N],
+            known: [bool; N],
+        ) {
             let left = kill_other_children().unwrap();
             assert_eq!(work.wait().unwrap().signal(), Some(libc::SIGKILL));
             assert!(only_children_left(&left).unwrap(), "the stop is finished");
-            for mut process in spared {
-                assert!(left.contains(&(process.id() as i32)));
+            for (mut process, known) in spared.into_iter().zip(known) {
+                let why = left.get(&(process.id() as i32));
+                assert_eq!(why == Some(&Spared::Known), known, "{why:?}");
+                assert!(why.is_some());
                 assert!(process.try_wait().unwrap().is_none(), "it was killed");
                 process.kill().unwrap();
                 process.wait().unwrap();
@@ -464,7 +520,7 @@ mod tests {
             holder.wait().unwrap();
             let paths = RuntimePaths::discover().unwrap();
             std::fs::write(&paths.lock, format!("{{\"pid\":{}}}", exited().pid)).unwrap();
-            assert_only_work_ends(work(), [daemon]);
+            assert_only_work_ends(work(), [daemon], [false]);
         }
 
         #[test]
@@ -476,8 +532,7 @@ mod tests {
             let hosted = test_support::daemon_and_holder();
             let directory = RuntimePaths::discover().unwrap().directory.join("holders");
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(holders().is_err());
-            assert_only_work_ends(work(), hosted);
+            assert_only_work_ends(work(), hosted, [true, false]);
         }
 
         #[test]
@@ -491,7 +546,7 @@ mod tests {
             for entry in std::fs::read_dir(directory).unwrap() {
                 std::fs::write(entry.unwrap().path(), "{").unwrap();
             }
-            assert_only_work_ends(work(), hosted);
+            assert_only_work_ends(work(), hosted, [true, false]);
         }
 
         #[test]
@@ -505,7 +560,7 @@ mod tests {
             let paths = RuntimePaths::discover().unwrap();
             let process = Process::read(root.id() as i32).unwrap();
             test_support::register(&paths.directory, exited(), process);
-            assert_only_work_ends(work(), [daemon, holder, root]);
+            assert_only_work_ends(work(), [daemon, holder, root], [true; 3]);
         }
     }
 }

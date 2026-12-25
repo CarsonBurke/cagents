@@ -438,7 +438,13 @@ impl OwnedChildren {
             if ended {
                 match descendants {
                     Ok(false) => {}
-                    outcome => return outcome,
+                    outcome => {
+                        #[cfg(target_os = "macos")]
+                        if let (Ok(true), Some(tracker)) = (&outcome, &mut self.descendants) {
+                            tracker.get_mut().note_suspected();
+                        }
+                        return outcome;
+                    }
                 }
             }
             if Instant::now() >= deadline {

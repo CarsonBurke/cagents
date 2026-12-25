@@ -71,7 +71,7 @@ use std::{
 use crate::daemon::{
     PinnedProcess,
     holder_registry::Process,
-    hosted_work::HostedWork,
+    hosted_work::{HostedWork, Spared, note_left},
     process_scope::{CommandStop, CommandStopReporter, Killer},
 };
 
@@ -302,11 +302,18 @@ impl Layout {
     /// a look finds none that is new: a killed process starts no other.
     fn end_others(&self, hosted: &HostedWork) -> io::Result<()> {
         let mut signalled = HashSet::new();
+        let mut suspected = HashMap::new();
         let mut failure = None;
         for _ in 0..DEPTH {
             let mut found = false;
             for pid in processes_under(&self.scope)? {
-                if signalled.contains(&pid) || runs_below(pid, hosted) {
+                if signalled.contains(&pid) {
+                    continue;
+                }
+                if runs_below(pid, hosted) {
+                    if let Some(Spared::Suspected(reason)) = spared(pid, hosted) {
+                        suspected.insert(pid, reason);
+                    }
                     continue;
                 }
                 let ended = PinnedProcess::open(pid).and_then(|process| {
@@ -327,6 +334,9 @@ impl Layout {
                 found |= signalled.insert(pid);
             }
             if !found {
+                for (pid, reason) in suspected {
+                    note_left(pid as i32, reason);
+                }
                 return failure.map_or(Ok(()), Err);
             }
         }
@@ -342,7 +352,7 @@ fn runs_below(pid: u32, hosted: &HostedWork) -> bool {
         if current <= 1 || current == std::process::id() {
             return false;
         }
-        if Process::read(current as i32).is_ok_and(|process| hosted.includes(&process)) {
+        if spared(current, hosted).is_some() {
             return true;
         }
         let Ok(next) = parent(current) else {
@@ -351,6 +361,10 @@ fn runs_below(pid: u32, hosted: &HostedWork) -> bool {
         current = next;
     }
     false
+}
+
+fn spared(pid: u32, hosted: &HostedWork) -> Option<Spared> {
+    hosted.spares(&Process::read(pid as i32).ok()?)
 }
 
 /// Every process in the cgroup at `path` and in those below it.
