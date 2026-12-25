@@ -263,9 +263,9 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
         device_service,
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
         terminal_ipc::{
-            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-            SOCKET_FILE_NAME, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
-            write_frame,
+            ChatCapacity, ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError,
+            ProtocolErrorCode, SOCKET_FILE_NAME, ServerEnvelope, ServerMessage, ServerResponse,
+            read_frame, write_frame,
         },
         work::{Column, Request as WorkRequest, Scope},
     };
@@ -342,6 +342,19 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
                                 shell: "/bin/sh".into(),
                                 environment: Default::default(),
                             },
+                        },
+                    },
+                    ClientRequest::ChatCapacityInspect => ServerMessage::Response {
+                        response: ServerResponse::ChatCapacity {
+                            capacity: ChatCapacity {
+                                used: 16,
+                                resident: 16,
+                                spawning: 0,
+                                limit: 16,
+                                residents: vec![],
+                                omitted_residents: 0,
+                            },
+                            persistence_warning: None,
                         },
                     },
                     ClientRequest::Work(operation) => {
@@ -482,6 +495,18 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             format!(
                 "The provider is still starting. Run `{target} resume {PAIRED}` again to restore the paired terminal"
             )
+        );
+        // Pasted as printed, it raises the limit of the computer that is full.
+        let mut capacity = command.clone();
+        capacity.arguments.remove(0); // The fixture defaults to --json.
+        let capacity = fixture.run(capacity.args(["chat", "capacity"]));
+        assert_eq!(capacity.exit_code, Some(0), "{capacity:?}");
+        let capacity = String::from_utf8(capacity.stdout).unwrap();
+        assert!(
+            capacity.contains(&format!(
+                "raise the limit with `{target} chat capacity set N`"
+            )),
+            "{capacity}"
         );
         if device == Some("fixture") {
             for work in [
