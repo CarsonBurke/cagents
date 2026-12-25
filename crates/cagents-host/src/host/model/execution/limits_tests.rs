@@ -1938,7 +1938,7 @@ fn a_run_from_before_stops_were_kept_goes_on_after_an_update_though_its_provider
 
 /// Before it killed a daemon that keeps neither, an update noted that the run
 /// was at work, which nobody had asked it to stop, and in which mode.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
     let (mut registry, directory, spawn) = fixture();
@@ -1965,7 +1965,7 @@ fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
 
 /// It noted of a Codex agent that works on without that daemon that nobody was
 /// seen stopping it. Its turn is known by when it was asked for.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
     for noted in [true, false] {
@@ -2004,7 +2004,7 @@ fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
 }
 
 /// A turn that Codex has a name for keeps it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_codex_turn_that_has_a_name_is_not_told_by_its_time() {
     let (mut registry, _directory, spawn) = fixture();

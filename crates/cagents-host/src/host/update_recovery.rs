@@ -469,7 +469,7 @@ pub(super) fn settle_reopened_model(
 /// were asked is followed to its end. `note` is where the update wrote it all
 /// down. Nothing has opened a chat again yet, or sent it anything. Chats that
 /// nothing else has the windows offer to resume are shown as cut off.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Result<(), String> {
     let hosted = crate::update::Hosted::read(note)
         .map_err(|error| format!("cannot read what the update noted of its chats: {error}"))?;

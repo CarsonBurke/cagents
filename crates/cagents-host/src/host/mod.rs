@@ -1524,12 +1524,14 @@ fn open_workspace(
     unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened =
-        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
-            model::Registry::open()
-        } else {
-            model::Registry::open_or_repair()
-        };
+    let opened = if require_durable_workspace
+        || managed_candidate
+        || unopened != UnopenedWorkspace::Repaired
+    {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
@@ -1541,7 +1543,11 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
-    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+    prepare_workspace(
+        registry,
+        require_durable_workspace,
+        managed_candidate || unopened == UnopenedWorkspace::Refused,
+    )
 }
 
 /// Does a start's own work in `registry` and opens its writers.
@@ -2078,7 +2084,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         UnopenedWorkspace::Repaired
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let unopened = if standby
         .as_ref()
         .is_some_and(|standby| standby.ended().is_some())
@@ -2191,7 +2197,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         unopened,
         notification_application,
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let (Err(error), Some(standby)) = (&initialized, &standby) {
         standby.failed(error);
     }
@@ -2235,7 +2241,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
         && let Err(error) = update_recovery::continue_ended(&host, ended)
     {
