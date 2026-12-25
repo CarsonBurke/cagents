@@ -858,35 +858,7 @@ impl CurrentExchange {
     }
 
     fn swap(&self, with: &Path) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        let from = std::ffi::CString::new(self.next.as_os_str().as_bytes())?;
-        let to = std::ffi::CString::new(with.as_os_str().as_bytes())?;
-        // SAFETY: both paths are NUL-terminated and outlive the call.
-        #[cfg(target_os = "linux")]
-        let exchanged = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        // SAFETY: as above; RENAME_SWAP is Darwin's atomic exchange.
-        #[cfg(target_os = "macos")]
-        let exchanged = unsafe {
-            libc::renameatx_np(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_SWAP,
-            )
-        };
-        if exchanged == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        crate::fs_safety::exchange(&self.next, with)
     }
 
     pub(crate) fn commit(mut self) -> io::Result<()> {

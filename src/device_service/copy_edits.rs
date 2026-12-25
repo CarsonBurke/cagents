@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use super::editor::Loaded;
-use crate::fs_safety::FileRevision;
+use crate::fs_safety::{FileRevision, exchange, lacks_exchange};
 use crate::repository::editor_file::FileFingerprint;
 
 /// What a file holds: text the device's editor saves, itself, or anything
@@ -289,45 +289,6 @@ pub fn replace(copy: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_whole(copy, bytes)
 }
 
-/// Swaps the files `one` and `other` name, in one step.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exchange(one: &Path, other: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let one = std::ffi::CString::new(one.as_os_str().as_bytes())?;
-    let other = std::ffi::CString::new(other.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    #[cfg(target_os = "linux")]
-    let exchanged = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            one.as_ptr(),
-            libc::AT_FDCWD,
-            other.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    // SAFETY: as above; RENAME_SWAP is Darwin's atomic exchange.
-    #[cfg(target_os = "macos")]
-    let exchanged = unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            one.as_ptr(),
-            libc::AT_FDCWD,
-            other.as_ptr(),
-            libc::RENAME_SWAP,
-        )
-    };
-    if exchanged == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
 /// Replaces the copy's content with `bytes` only while it holds what `holds`
 /// accepts, or answers what it holds instead and leaves it be. A save the
 /// app makes up to the moment the copy is replaced is never lost: the copy
@@ -379,12 +340,7 @@ fn swap_holding(
     match exchange(&staged, copy) {
         Ok(()) => {}
         // A file system that can't swap two files: look, then replace.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
+        Err(error) if lacks_exchange(&error) => {
             let now = match Content::read(copy) {
                 Ok(now) => now,
                 Err(error) => return discard(Err(error)),

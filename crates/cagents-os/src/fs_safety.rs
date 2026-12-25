@@ -1566,6 +1566,111 @@ pub fn fixture_no_exclusive_rename() -> impl Drop {
     FaultGuard(std::marker::PhantomData)
 }
 
+/// Swaps the entries two names in already-open directories hold, in one step:
+/// both names always exist, and nothing is replaced.
+///
+/// # Errors
+///
+/// Returns an error, with nothing moved, when either name is missing or not a
+/// single component, or the filesystem refuses; see [`lacks_exchange`].
+pub fn exchange_between(
+    one_directory: &Root,
+    one: &OsStr,
+    other_directory: &Root,
+    other: &OsStr,
+) -> io::Result<()> {
+    exchange_at(
+        one_directory.descriptor(),
+        &c_name(one)?,
+        other_directory.descriptor(),
+        &c_name(other)?,
+    )
+}
+
+/// [`exchange_between`] for two paths the caller trusts.
+///
+/// # Errors
+///
+/// As [`exchange_between`].
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    exchange_at(
+        libc::AT_FDCWD,
+        &CString::new(one.as_os_str().as_bytes())?,
+        libc::AT_FDCWD,
+        &CString::new(other.as_os_str().as_bytes())?,
+    )
+}
+
+fn exchange_at(
+    one_directory: RawFd,
+    one: &CStr,
+    other_directory: RawFd,
+    other: &CStr,
+) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    if NO_EXCHANGE.with(std::cell::Cell::get) {
+        return Err(io::Error::from_raw_os_error(EXCLUSIVE_RENAME_UNSUPPORTED));
+    }
+    // SAFETY: both names are NUL-terminated and outlive the call, and each
+    // descriptor is `AT_FDCWD` or owned by the caller's directory.
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            one_directory,
+            one.as_ptr(),
+            other_directory,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    // SAFETY: as above; `RENAME_SWAP` is Darwin's atomic exchange.
+    #[cfg(target_os = "macos")]
+    let status = unsafe {
+        libc::renameatx_np(
+            one_directory,
+            one.as_ptr(),
+            other_directory,
+            other.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether `error`, from an exchange, says that the filesystem or the kernel
+/// has none, rather than that this one failed.
+#[must_use]
+pub fn lacks_exchange(error: &io::Error) -> bool {
+    // Not a pattern: two of these are the same number on Linux.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until the guard is dropped, this thread's exchanges fail as they do on a
+/// filesystem that has none.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use = "the fault lasts as long as the guard"]
+pub fn fixture_no_exchange() -> impl Drop {
+    struct FaultGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            NO_EXCHANGE.with(|fault| fault.set(false));
+        }
+    }
+    NO_EXCHANGE.with(|fault| fault.set(true));
+    FaultGuard(std::marker::PhantomData)
+}
+
 /// Moves a file or link like [`rename_new_between`], also where the filesystem
 /// can't rename without the risk of replacing an entry. There the entry is
 /// linked at `to`, which refuses anything already there just as atomically,
@@ -2982,6 +3087,38 @@ pub(crate) mod tests {
         let error = metadata_beneath(&root, Path::new("missing.txt")).expect_err("missing");
 
         assert!(error.is_not_found(), "{error:?}");
+    }
+
+    #[test]
+    fn an_exchange_swaps_two_names_or_moves_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(directory.path().join("private")).expect("mkdir");
+        let one = directory.path().join("one");
+        let other = directory.path().join("private/other");
+        fs::write(&one, "one").expect("write");
+        fs::write(&other, "other").expect("write");
+        let root = Root::open(directory.path()).expect("root");
+        let private = Root::open(&directory.path().join("private")).expect("private");
+        let held = || {
+            (
+                fs::read(&one).expect("one"),
+                fs::read(&other).expect("other"),
+            )
+        };
+
+        exchange_between(&root, OsStr::new("one"), &private, OsStr::new("other")).expect("swap");
+        assert_eq!(held(), (b"other".to_vec(), b"one".to_vec()));
+        exchange(&one, &other).expect("swap back");
+        assert_eq!(held(), (b"one".to_vec(), b"other".to_vec()));
+
+        let missing = exchange(&one, &directory.path().join("missing")).expect_err("missing");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!lacks_exchange(&missing));
+        let _fault = fixture_no_exchange();
+        assert!(lacks_exchange(
+            &exchange(&one, &other).expect_err("refused")
+        ));
+        assert_eq!(held(), (b"one".to_vec(), b"other".to_vec()));
     }
 
     #[test]
