@@ -2200,6 +2200,9 @@ pub(crate) struct HostState {
     /// Exact work receipts retained for adopted restarts. Closing a restart
     /// that took no work leaves its agent stopped for a later resume.
     pub(super) idle_adoptions: BTreeMap<TerminalId, super::agent_execution::ChatWork>,
+    /// Chats whose providers ran in the service that an update ended. They open
+    /// again as soon as a window asks for them.
+    pub(super) ended_with_update: BTreeSet<TerminalId>,
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
@@ -2561,6 +2564,7 @@ impl HostState {
             mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
+            ended_with_update: BTreeSet::new(),
             chat_work_instances: BTreeMap::new(),
             stopped_automation_chats: BTreeMap::new(),
             retiring_providers: super::chat::presentation::RetiringProviders::new(

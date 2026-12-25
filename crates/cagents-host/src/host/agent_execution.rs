@@ -59,7 +59,8 @@ mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
 pub(super) use resume::{
-    reopen_ended, resume_after_boot, send_refused_prompt_once_signed_in, stage_stopped_login_prompt,
+    reopen_ended, reopen_for_window, resume_after_boot, send_refused_prompt_once_signed_in,
+    stage_stopped_login_prompt,
 };
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;

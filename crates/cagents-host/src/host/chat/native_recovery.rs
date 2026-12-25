@@ -614,6 +614,21 @@ pub(super) fn lost_daemon_chat(
     .then_some(held)
 }
 
+/// What still names the chat that a lost daemon ran, where [`lost_daemon_chat`]
+/// is `held` for `source`: its agent does, and its pane, which may have the
+/// conversation's name where the agent doesn't.
+pub(super) fn lost_daemon_sources(held: &Session, source: &Session) -> Vec<Session> {
+    let saved = Session {
+        proof: held.proof.clone(),
+        ..source.clone()
+    };
+    if saved == *held {
+        vec![saved]
+    } else {
+        vec![held.clone(), saved]
+    }
+}
+
 fn restore_authenticated(
     host: &SharedHost,
     client: ClientId,
