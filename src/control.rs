@@ -308,15 +308,18 @@ impl ControlError {
         }
     }
 
-    /// Whether the daemon this connection reached is stopping or gone, so what
-    /// was asked can only be asked again of the one that takes over.
-    pub fn is_daemon_gone(&self) -> bool {
+    /// Whether one daemon is taking over from another: the one this connection
+    /// reached is stopping or gone, or is the next and has yet to finish. What
+    /// was asked can be asked again of the one that takes over.
+    pub fn is_daemon_changing(&self) -> bool {
         match self {
             Self::Connect(_) => true,
-            Self::NotSent(error) => error.is_daemon_gone(),
+            Self::NotSent(error) => error.is_daemon_changing(),
             Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
             }
             _ => self.is_connection_closed(),
         }
