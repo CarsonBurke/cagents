@@ -372,7 +372,7 @@ pub fn survivor_refusal(
             "{process} was still running this terminal's conversation when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Unit(unit) => format!(
-            "{process} was running in {unit}, the systemd unit this terminal was launched in, when Cagents checked, {outcome}. If it came from this terminal, stop it, then {next}. Otherwise the pane stays until that process exits."
+            "{process} was running in {unit}, the systemd unit this terminal was launched in, when Cagents checked, {outcome}. If it came from this terminal, stop it if it hasn't exited, then {next}. Otherwise the pane stays until that process exits."
         ),
     }
 }
