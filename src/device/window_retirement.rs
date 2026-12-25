@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     fs_safety::{self, ResolveError, Root},
-    instance::state_claim::CLAIMS_DIRECTORY,
+    instance::state_claim::{self, CLAIMS_DIRECTORY},
 };
 
 pub const ARCHIVE_DIRECTORY: &str = "retired-device-windows";
@@ -225,10 +225,10 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
 
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
-/// respective grace periods. Never touches active windows, named device
-/// windows that still hold a database, windows that hold text the person did
-/// not send, symlinks, foreign-owned entries, or directories containing
-/// unexpected files.
+/// respective grace periods. Never touches active windows, windows a screen
+/// waits to open again, named device windows that still hold a database,
+/// windows that hold text the person did not send, symlinks, foreign-owned
+/// entries, or directories containing unexpected files.
 pub(crate) fn reap_stale_device_windows(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -253,6 +253,8 @@ pub(crate) fn reap_stale_device_windows(
     };
     let now = SystemTime::now();
     let claims_dir = data_dir.join(CLAIMS_DIRECTORY);
+    // As claims record it.
+    let runtime = fs::canonicalize(runtime_dir)?;
     let mut reaped = 0;
     for entry in entries {
         let Ok(entry) = entry else { continue };
@@ -268,17 +270,27 @@ pub(crate) fn reap_stale_device_windows(
         if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
             continue;
         }
-        // Hold the runtime slot lock exclusively (non-blocking) if present, and
-        // never reap while a window holds its runtime lease or .device file.
-        let slot_lock_path = runtime_dir.join(crate::instance::slot_lock_name(slot));
-        let _runtime_lock = match try_lock_if_exists(&slot_lock_path, uid) {
-            Ok(lock) => lock,
-            Err(_) => continue,
+        // Hold every lock that says somebody still has this window, here and
+        // where it was last open.
+        let Ok(_closed) = hold_closed_window(runtime_dir, slot, uid) else {
+            continue;
         };
         let claim_path = claims_dir.join(format!("window.{slot}.lock"));
-        let _claim_lock = match try_lock_if_exists(&claim_path, uid) {
-            Ok(lock) => lock,
-            Err(_) => continue,
+        let Ok(claim) = try_lock_if_exists(&claim_path, uid) else {
+            continue;
+        };
+        let last_runtime = match claim.as_deref().map(state_claim::last_runtime) {
+            Some(Ok(runtime)) => runtime,
+            Some(Err(_)) => continue,
+            None => None,
+        };
+        let _closed_elsewhere = match last_runtime.filter(|last| *last != runtime && last.is_dir())
+        {
+            Some(last) => match hold_closed_window(&last, slot, uid) {
+                Ok(locks) => Some(locks),
+                Err(_) => continue,
+            },
+            None => None,
         };
         let mut modified = Vec::new();
         let Ok(children) = fs::read_dir(&path) else {
@@ -309,13 +321,6 @@ pub(crate) fn reap_stale_device_windows(
             modified.push(child_meta.modified().ok());
         }
         if !safe_children {
-            continue;
-        }
-        let device_file_present = fs::symlink_metadata(
-            runtime_dir.join(crate::instance::device_identity_file_name(slot)),
-        )
-        .is_ok();
-        if device_file_present {
             continue;
         }
         if modified.is_empty() {
@@ -358,6 +363,25 @@ pub(crate) fn reap_stale_device_windows(
         }
     }
     Ok(reaped)
+}
+
+/// Holds what an open window `slot` holds in `runtime`, and what the screen
+/// that waits to open it does. Fails while either is held, or while an update
+/// is to open the window again.
+fn hold_closed_window(
+    runtime: &Path,
+    slot: &str,
+    uid: libc::uid_t,
+) -> io::Result<[Option<crate::instance::OwnedLock>; 2]> {
+    let hold = |name: String| try_lock_if_exists(&runtime.join(name), uid);
+    // The screen's comes first: the window it opens may be taking its own now.
+    let screen = hold(crate::instance::device_reconnect_lock_name(slot))?;
+    let window = hold(crate::instance::slot_lock_name(slot))?;
+    match fs::symlink_metadata(runtime.join(crate::instance::device_identity_file_name(slot))) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok([screen, window]),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    }
 }
 
 /// Whether the window database at `path` holds something typed and not sent,
@@ -589,6 +613,54 @@ mod tests {
         assert!(retire(data.path(), &slot, true, false).is_err());
         assert!(!data.path().join(ARCHIVE_DIRECTORY).exists());
         assert!(data.path().join("windows").join(slot).is_dir());
+    }
+
+    /// However long the screen waits, whichever login session shows it, and
+    /// though the window it opens holds no lock yet.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_waiting_to_reconnect_is_not_reaped() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let other_session = private_tempdir();
+        let windows = data.path().join("windows");
+        let wait_in = |runtime: &Path| {
+            let slot = super::super::fresh_window_slot();
+            seed(data.path(), &slot);
+            let private = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(windows.join(&slot), private.clone()).unwrap();
+            fs::set_permissions(data.path().join(CLAIMS_DIRECTORY), private).unwrap();
+            fs::remove_file(data.path().join(claim_path(&slot))).unwrap();
+            let lease = runtime.join(crate::instance::slot_lock_name(&slot));
+            drop(
+                state_claim::claim_window_state_in(
+                    &data.path().join(CLAIMS_DIRECTORY),
+                    &slot,
+                    &lease,
+                )
+                .unwrap(),
+            );
+            let screen = crate::instance::owned_lock(
+                &runtime.join(crate::instance::device_reconnect_lock_name(&slot)),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap();
+            (windows.join(slot), screen)
+        };
+        let (here, here_screen) = wait_in(runtime.path());
+        let (elsewhere, elsewhere_screen) = wait_in(other_session.path());
+        let reap = || {
+            reap_stale_device_windows(data.path(), runtime.path(), Duration::ZERO, Duration::ZERO)
+                .unwrap()
+        };
+        assert_eq!(reap(), 0);
+        assert!(here.join(WINDOW_DB_FILE).is_file());
+        assert!(elsewhere.join(WINDOW_DB_FILE).is_file());
+
+        drop((here_screen, elsewhere_screen));
+        assert_eq!(reap(), 2);
+        assert!(!here.exists());
+        assert!(!elsewhere.exists());
     }
 
     /// The last place that has what was typed in a window nothing reopens.
