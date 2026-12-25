@@ -6,7 +6,7 @@ against private stand-ins, and counts what it cost the person:
 
     tests/fixtures/factory-day.py run --binaries DIR \\
         [--restart update|crash|killed|reboot] [--surface chat|terminal] \\
-        [--limits CALLER,TOTAL] [--night SECONDS] [--patience SECONDS] \\
+        [--night SECONDS] [--patience SECONDS] \\
         [--root DIR] [--keep]
     tests/fixtures/factory-day.py run --binaries DIR \\
         --accounts one-by-one|at-once [--surface chat|terminal] [--root DIR] [--keep]
@@ -871,9 +871,6 @@ class Day:
                 self.cagents("account", "info", "--account", account["id"], "--refresh", check=False)
         # Whichever account has room takes new work, so name the one that runs out.
         self.cagents("account", "default", "claude", "claude/system")
-        if self.options.limits:
-            caller, total = self.options.limits.split(",")
-            self.cagents("agent", "limits", "--per-caller", caller, "--total", total)
         for thing in (*LIMITED, RESTARTED):
             (self.root / "gates" / thing).touch()
 
@@ -986,7 +983,6 @@ class Day:
         return {"agents": self.read("agent", "list", check=False),
                 "work": self.read("work", "list", "--fresh", "--limit", "0", check=False),
                 "stopped": self.read("resume", "--list", check=False),
-                "limits": self.read("agent", "limits", check=False),
                 "runs": {thing: self.read("agent", "status", thing, check=False)
                          for thing in THINGS},
                 "requests": self.read("agent", "requests", "question", check=False)}
@@ -1255,7 +1251,6 @@ class Spread(Day):
             fail(f"cagents doesn't list the three accounts: {self.ids}")
         self.age_reading()
         self.cagents("account", "default", "claude", "automatic")
-        self.cagents("agent", "limits", "--per-caller", "32", "--total", "32")
         for thing in self.things:
             (self.root / "gates" / thing).touch()
         refused = []
@@ -1769,7 +1764,6 @@ def main():
     parser.add_argument("--out", choices=["one", "every"],
                         help="with --steward, whether one account runs out or every one")
     parser.add_argument("--surface", choices=["chat", "terminal"], default="chat")
-    parser.add_argument("--limits", metavar="CALLER,TOTAL")
     parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
                         help="how long cagents has, at most, before the person looks")
     parser.add_argument("--patience", type=float, default=0, metavar="SECONDS",
@@ -1777,9 +1771,9 @@ def main():
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
-    if options.accounts and (options.restart or options.limits or options.patience):
-        parser.error("--accounts has no restart, limits or patience of its own")
-    if options.steward and (options.accounts or options.limits or options.patience
+    if options.accounts and (options.restart or options.patience):
+        parser.error("--accounts has no restart or patience of its own")
+    if options.steward and (options.accounts or options.patience
                             or options.surface != "chat"):
         parser.error("--steward goes only with --restart, --out and --night")
     if options.out and not options.steward:

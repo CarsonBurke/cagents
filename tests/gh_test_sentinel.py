@@ -20,6 +20,7 @@ def script(name, file):
 reader = script("gh_test_sentinel", "gh-test-sentinel")
 sentinel = script("main_build_sentinel", "main-build-sentinel")
 SHA = "c" * 40
+LIKELY = "```text\nLikely (changed a file or test named below):\n  abcdef1 feat: a change\n  and 2 more\n```\n"
 
 
 class ParseTests(unittest.TestCase):
@@ -30,23 +31,24 @@ class ParseTests(unittest.TestCase):
             verdict = {"sha": SHA, "passed": False, "lanes": {
                 "cli": {"status": 0, "seconds": 3}, "host": {"status": 101, "seconds": 679},
                 "ui": {"status": 101, "seconds": 12}, "browser": {"status": 0, "seconds": 4}}}
-            sentinel.report_tests(state, {"test_issue": 3839}, verdict)
+            sentinel.report_tests(state, {"test_issue": 3839}, verdict, LIKELY)
             body = (state / "test-issue.md").read_text()
         snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "open",
                                        "body": body})
         self.assertEqual(snapshot, {"state": "open", "sha": SHA,
                                     "lanes": {"cli": 0, "host": 101, "ui": 101, "browser": 0},
-                                    "red_lanes": ["host", "ui"]})
+                                    "red_lanes": ["host", "ui"], "failed_at": {}, "unbuilt": [], "likely": ["abcdef1"]})
 
     def test_a_recovered_issue_lists_no_red_lanes(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value=""):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value={}):
             state = Path(directory)
             sentinel.report_tests(state, {"tests_failing": True, "test_issue": 3839},
                                   {"sha": SHA, "passed": True, "lanes": {}})
             body = (state / "test-issue.md").read_text()
         snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
                                        "body": body})
-        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": []})
+        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": [], "failed_at": {},
+                                    "unbuilt": [], "likely": []})
 
     def test_refuses_an_issue_that_is_not_the_sentinels(self):
         parse = reader.issue(3839)
@@ -68,19 +70,48 @@ class ParseTests(unittest.TestCase):
         # subjects in its code block can read like a lane.
         run = {"opening": f"GitHub's [Rust run 9](https://github.example/9) of main failed at `{SHA}`.",
                "detail": "Run 9\n\nRust host: failed in Test\n\nCommits:\n- cli: failed\n- ui: exit 1 in 3 s",
-               "lanes": ["host"], "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
-        for said, red in ((run, {"host": 1}), (run | {"detail": None}, {})):
-            with self.subTest(red=red), tempfile.TemporaryDirectory() as directory:
+               "sha": SHA, "lanes": ["host"], "failed_at": {"host": SHA}, "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
+        # A lane this run has yet to judge comes with the commit it failed at, where that is known.
+        earlier = run | {"lanes": ["cli", "host", "ui"], "failed_at": {"cli": "d" * 40, "host": SHA, "ui": None}}
+        # One that only warns is listed and not red, alone or beside another; one whose tests did not compile says so.
+        warned = run | {"lanes": [], "failed_at": {}, "warned": ["host"]}
+        unbuilt = earlier | {"unbuilt": ["cli", "host"], "warned": ["editor"]}
+        for said, red, failed_at in ((run, {"host": 1}, {}), (run | {"detail": None}, {}, {}), (warned, {}, {}),
+                                     (earlier, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40}),
+                                     (unbuilt, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40})):
+            with self.subTest(said=said), tempfile.TemporaryDirectory() as directory:
                 (Path(directory) / f"github-run-{Path(sentinel.github_runs.RUST).stem}.json").write_text(
                     json.dumps({"error": "Run 8", "reported": False, "github_repository": "o/r", "issue": 9098}
-                               if red else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
+                               if said["detail"] else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
                 with patch.object(sentinel.github_runs, "read", return_value={sentinel.github_runs.RUST: said}), \
-                        patch.object(sentinel, "github", return_value="") as sent:
+                        patch.object(sentinel, "github", return_value={}) as sent:
                     sentinel.report_github_runs(Path(directory), Path(directory), "o/r")
-                [body] = [call.args[-1] for call in sent.call_args_list if call.args[2:4] == ("issue", "edit")]
+                [body] = [call.kwargs["body"] for call in sent.call_args_list if call.args[2:] == ("PATCH", "issues/9098") and "body" in call.kwargs]
                 snapshot = reader.issue(9098, reader.GITHUB_TITLE)(
                     {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
-                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red)})
+                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red), "failed_at": failed_at,
+                                            "unbuilt": said.get("unbuilt", []), "likely": []})
+                for lane in said.get("warned", []):
+                    self.assertIn(f"\n- {lane}: warnings only\n", body)
+
+
+    def read_body(self, body):
+        return reader.issue(9098, reader.GITHUB_TITLE)({"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
+
+    def test_an_issue_edited_by_hand_lists_the_same_lanes(self):
+        body = (f"GitHub's run of main failed at `{SHA}`.\n\n- cli: failed\n  at `{'d' * 40}`; no finished run has judged it since\n"
+                f"  its tests did not compile\n- host: failed\n\n{LIKELY}")
+        as_written = self.read_body(body)
+        self.assertEqual((as_written["red_lanes"], as_written["unbuilt"], as_written["likely"]), (["cli", "host"], ["cli"], ["abcdef1"]))
+        self.assertEqual(self.read_body(body.replace("\n", " \r\n")), as_written)
+
+    def test_reads_the_likely_commits_each_way_they_were_written(self):
+        # One a line, as an older issue has them; two runs in one issue; and one a test's output quotes.
+        body = ("```text\nRun 9\n\nLikely: abcdef1 feat: one\nLikely: abcdef2 feat: two\n\nCommits since 1234567, which passed:\n"
+                "  abcdef3 feat: three\n\nRust host: failed\n  Likely: abcdef4 quoted\n\nRun 8\n\n"
+                "Likely (changed a file or test named below):\n  abcdef2 feat: two\n  abcdef5 feat: five\n\n  abcdef6 later\n```")
+        self.assertEqual(self.read_body(body)["likely"], ["abcdef1", "abcdef2", "abcdef5"])
+        self.assertEqual(self.read_body("- host: failed\n")["likely"], [])
 
 
 class ReadTests(unittest.TestCase):

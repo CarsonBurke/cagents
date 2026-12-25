@@ -1,4 +1,5 @@
-//! Finding text in a browser pane's page, and zooming it.
+//! Finding text in a browser pane's page, zooming it, and what the pane says
+//! of its server.
 
 use super::*;
 use crate::pdf_viewer::PdfAction;
@@ -16,6 +17,8 @@ pub enum Action {
     Case,
     /// One step larger (`1`) or smaller (`-1`), or the page's own size (`0`).
     Zoom(i8),
+    /// Goes on with a page that can't load more: see [`cut_off_notice`].
+    LeaveCutOff,
 }
 
 /// The find bar open over a page.
@@ -50,8 +53,8 @@ fn input_id(card: CardId) -> widget::Id {
 
 impl Cagents {
     pub(super) fn update_browser_view(&mut self, card: CardId, action: Action) -> Task<Message> {
-        // Closing it touches nothing an agent has.
-        if !matches!(action, Action::CloseFind)
+        // Neither touches anything an agent has.
+        if !matches!(action, Action::CloseFind | Action::LeaveCutOff)
             && self.browser_input_waits_for_workspace(card)
             && self.refuse_workspace_write()
         {
@@ -82,6 +85,12 @@ impl Cagents {
             Action::Next { back } => {
                 let search = self.search_browser_page(card, !back, true);
                 Task::batch([search, self.return_to_find_field(card)])
+            }
+            Action::LeaveCutOff => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                    browser.cut_off = false;
+                }
+                Task::none()
             }
             Action::Zoom(step) => {
                 if let Some((generation, _)) = self.browser_pdf(card) {
@@ -167,8 +176,13 @@ impl Cagents {
             return Task::none();
         }
         // A control's focus goes with it, so the page takes the keyboard
-        // back, with the match it was on selected.
-        if browser.typing == Some(ChromeControl::Find) {
+        // back, with the match it was on selected. Closing from one of the
+        // bar's own buttons leaves `Other` until the next frame unless it is
+        // cleared here; the address bar keeps its own focus.
+        if matches!(
+            browser.typing,
+            Some(ChromeControl::Find | ChromeControl::Other)
+        ) {
             browser.typing = None;
         }
         browser_command(
@@ -294,6 +308,42 @@ pub(super) fn zoom_reset(card: CardId, percent: u32) -> Option<Element<'static, 
     })
 }
 
+/// Says, for as long as it shows, that the page's server couldn't be verified.
+pub(super) fn unverified_mark() -> Element<'static, Message> {
+    crate::interaction::tooltip_above(
+        crate::design::caption("Not verified"),
+        crate::interaction::RichTip::new(
+            "You opened this page though its certificate can't be verified",
+        ),
+    )
+}
+
+/// Says that the page can't load more from its server, which was let stand
+/// unverified, and offers to load it again. The page waits on nothing: it
+/// keeps the keyboard, and goes on as well as it can.
+pub(super) fn cut_off_notice(card: CardId) -> Element<'static, Message> {
+    let leave = crate::ui_controls::button::secondary("Not now")
+        .id(card_control_id(card, "browser.cut-off-leave"))
+        .on_press(Message::BrowserView(card, Action::LeaveCutOff));
+    let reload = crate::ui_controls::button::primary("Reload")
+        .id(card_control_id(card, "browser.cut-off-reload"))
+        .name("Reload this page")
+        .on_press(Message::BrowserReload(card));
+    widget::row::with_children(vec![
+        crate::design::body(
+            "This page can't load more, since you went to another server on this computer.",
+        )
+        .width(Length::Fill)
+        .into(),
+        leave.into(),
+        reload.into(),
+    ])
+    .align_y(Alignment::Center)
+    .spacing(space::S)
+    .padding([space::XS, space::S])
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +410,10 @@ mod tests {
         report(
             &mut app,
             card,
-            BrowserEvent::DocumentStarted(DocumentArrival::Other),
+            BrowserEvent::DocumentStarted {
+                arrival: DocumentArrival::Other,
+                unverified: false,
+            },
         );
         assert!(find(&app, card).is_none());
     }
@@ -411,6 +464,46 @@ mod tests {
         drop(app.update_browser_view(card, Action::OpenFind));
         drop(app.update(Message::PaneWidgetFocused(card)));
         assert_eq!(typing(&app, card), None);
+    }
+
+    #[test]
+    fn a_page_that_is_cut_off_says_so_and_keeps_the_keyboard() {
+        use super::super::tests::{app_showing_a_page, draw_focused};
+        use super::super::{dialog_ui::tests::key_control, tests::KeyPress};
+        use crate::browser::{BrowserEvent, DocumentArrival};
+        let (mut app, card) = app_showing_a_page();
+        app.refresh_ui.focused = true;
+        let reload = card_control_id(card, "browser.cut-off-reload");
+        let typing_with = |app: &mut Cagents, control| {
+            draw_focused(app, control);
+            typing(app, card)
+        };
+        assert_eq!(typing_with(&mut app, Some(&reload)), None);
+        report(&mut app, card, BrowserEvent::CutOff(true));
+        assert!(app.page_of(card).is_some());
+        assert_eq!(typing_with(&mut app, None), None);
+        // Its buttons take the page's keys only while they have the keyboard.
+        assert_eq!(
+            typing_with(&mut app, Some(&reload)),
+            Some(ChromeControl::Other)
+        );
+        let enter = KeyPress::named(keyboard::key::Named::Enter).event();
+        let (pressed, _) = key_control(cut_off_notice(card), reload.clone(), enter);
+        assert!(
+            matches!(pressed[..], [Message::BrowserReload(of)] if of == card),
+            "{pressed:?}"
+        );
+
+        // It goes with the page, or when it is put off.
+        let another = BrowserEvent::DocumentStarted {
+            arrival: DocumentArrival::Reload,
+            unverified: true,
+        };
+        report(&mut app, card, another);
+        assert_eq!(typing_with(&mut app, Some(&reload)), None);
+        report(&mut app, card, BrowserEvent::CutOff(true));
+        drop(app.update_browser_view(card, Action::LeaveCutOff));
+        assert_eq!(typing_with(&mut app, Some(&reload)), None);
     }
 
     /// The toggle that keeps the keyboard in other panes is in the page's own
@@ -551,5 +644,61 @@ mod tests {
                 .any(|message| matches!(message, Message::BrowserView(_, Action::CloseFind))),
             "{escape:?}"
         );
+    }
+
+    #[test]
+    fn uncaptured_escape_closes_find_and_returns_typing_to_the_page() {
+        use super::super::tests::KeyPress;
+        use cagents_browser::protocol::{Dialog, DialogKind};
+        use keyboard::key::Named;
+
+        for control in [Some(ChromeControl::Other), None] {
+            let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+            drop(app.update_browser_view(card, Action::OpenFind));
+            drop(app.update(Message::BrowserTyping { card, control }));
+            assert_eq!(typing(&app, card), control);
+            assert!(find(&app, card).is_some());
+
+            drop(app.update(KeyPress::named(Named::Escape).message(false)));
+            assert!(find(&app, card).is_none(), "control: {control:?}");
+            assert_eq!(typing(&app, card), None, "control: {control:?}");
+        }
+
+        // Closing directly from a find-bar button returns typing to the page,
+        // while closing from the address bar leaves its focus intact.
+        for (control, expected) in [
+            (Some(ChromeControl::Other), None),
+            (Some(ChromeControl::Address), Some(ChromeControl::Address)),
+        ] {
+            let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+            drop(app.update_browser_view(card, Action::OpenFind));
+            drop(app.update(Message::BrowserTyping { card, control }));
+            drop(app.update_browser_view(card, Action::CloseFind));
+            assert!(find(&app, card).is_none(), "control: {control:?}");
+            assert_eq!(typing(&app, card), expected, "control: {control:?}");
+        }
+
+        // While the page waits on a dialog, uncaptured Escape does not close
+        // the find bar behind it.
+        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
+        drop(app.update_browser_view(card, Action::OpenFind));
+        drop(app.browser_dialog_changed(
+            card,
+            Some(Dialog {
+                id: 1,
+                kind: DialogKind::Confirm,
+                origin: Some("https://example.test".into()),
+                embedder: None,
+                message: "Confirm?".into(),
+                again: false,
+            }),
+        ));
+        drop(app.update(Message::BrowserTyping {
+            card,
+            control: Some(ChromeControl::Other),
+        }));
+        drop(app.update(KeyPress::named(Named::Escape).message(false)));
+        assert!(find(&app, card).is_some());
+        assert_eq!(typing(&app, card), Some(ChromeControl::Other));
     }
 }

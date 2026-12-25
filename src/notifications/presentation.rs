@@ -35,7 +35,11 @@ fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> M
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
         Kind::Failed if matches!(event.target, Target::Automation { .. }) => {
-            "Scheduled run skipped"
+            if event.evidence.key.ends_with(super::FAILED_RUN) {
+                "Scheduled run failed"
+            } else {
+                "Scheduled run skipped"
+            }
         }
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
@@ -60,8 +64,7 @@ fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> M
         },
         Kind::ReviewRequested => "Review requested",
         Kind::MessageReceived => "Messages waiting",
-        Kind::AutomationPaused => "Automation pause recorded",
-        Kind::AutomationBlocked => "Automation block recorded",
+        Kind::AutomationPaused | Kind::AutomationBlocked => "Automation paused",
         Kind::NotResumed => {
             not_resumed = format!(
                 "Did not resume when {} started",
@@ -115,8 +118,7 @@ fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> M
         action: match event.target {
             Target::PullRequest(_) => "Open review",
             Target::SessionInbox(_) => "Open terminal",
-            Target::Automation { .. } if event.evidence.kind == Kind::Waiting => "Open automation",
-            Target::Automation { .. } => "Open history",
+            Target::Automation { .. } => "Open automation",
             Target::MergedWorktree(_) => "Open worktree",
             // It opens under Automations, which leads on to its conversation.
             Target::AgentRun(_) => "Open run",
@@ -234,10 +236,11 @@ pub fn line_ending_with(text: &str, ending: &str, limit: usize) -> String {
     }
 }
 
-/// Whether [`line`] leaves `character` out of what it shows, or starts a
-/// terminal escape whose text it leaves out with it: a control character
-/// other than a line break or tab, or an invisible one. Text holding one
-/// reads as less than it is.
+/// Whether `character` shows as nothing: a control character other than a line
+/// break or tab, or an invisible one. Text holding one reads as less than it
+/// is. [`line`] keeps some of these, such as the variation selectors that
+/// colour an emoji, and tag characters, which can spell out words. Where
+/// nothing may go unseen, take these out first.
 pub fn hides(character: char) -> bool {
     (character.is_control() && !matches!(character, '\n' | '\t')) || invisible(character)
 }
@@ -584,19 +587,22 @@ mod tests {
         event.validate().unwrap();
         let skipped = message(&event, false);
         assert_eq!(skipped.title, "Scheduled run skipped");
-        assert_eq!(skipped.action, "Open history");
+        assert_eq!(skipped.action, "Open automation");
         assert!(!skipped.needs_input);
+        event.evidence.key += crate::notifications::FAILED_RUN;
+        event.validate().unwrap();
+        assert_eq!(message(&event, false).title, "Scheduled run failed");
         event.evidence.key = format!("automation:{id}:lifecycle:17");
         assert!(event.validate().is_err());
     }
 
     #[test]
-    fn automation_captions_describe_recorded_history_and_never_offer_execution() {
+    fn automation_captions_say_it_paused_and_never_offer_execution() {
         use crate::notifications::{Content, Event, Evidence, Kind, Target};
         let id = uuid::Uuid::new_v4();
         for (kind, caption) in [
-            (Kind::AutomationPaused, "Automation pause recorded"),
-            (Kind::AutomationBlocked, "Automation block recorded"),
+            (Kind::AutomationPaused, "Automation paused"),
+            (Kind::AutomationBlocked, "Automation paused"),
         ] {
             let event = Event {
                 target: Target::Automation { id, sequence: 17 },
@@ -618,13 +624,13 @@ mod tests {
             let private = message(&event, false);
             assert_eq!(private.title, caption);
             assert_eq!(private.body, caption);
-            assert_eq!(private.action, "Open history");
+            assert_eq!(private.action, "Open automation");
             assert!(private.needs_input);
             assert!(!private.title.contains("PRIVATE") && !private.body.contains("Project closed"));
             let rich = message(&event, true);
             assert_eq!(rich.title, "PRIVATE_AUTOMATION");
             assert_eq!(rich.body, format!("{caption}: Project closed"));
-            assert_eq!(rich.action, "Open history");
+            assert_eq!(rich.action, "Open automation");
             assert_eq!(event.evidence.kind.label(), caption);
         }
     }

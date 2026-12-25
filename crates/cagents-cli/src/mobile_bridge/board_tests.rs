@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, path::Path};
 
 use cagents::{
-    agent::Provider,
+    agent::{ActivityState, Provider},
     agent_execution::Lineage,
     github,
     model::TerminalId,
@@ -195,9 +195,9 @@ impl Repository for Computer {
             RepositoryRequest::PushRemote { worktree, branch } => {
                 RepositoryReply::PushRemote(git.push_remote(&worktree, &branch, &never).unwrap())
             }
-            RepositoryRequest::PushPreview { request, commit } => {
-                RepositoryReply::PushPreview(git.push_preview(&request, &commit, &never).unwrap())
-            }
+            RepositoryRequest::PushPreview {
+                request, commit, ..
+            } => RepositoryReply::PushPreview(git.push_preview(&request, &commit, &never).unwrap()),
             RepositoryRequest::Diff(request) => {
                 RepositoryReply::Diff(git.diff(&request, &never).unwrap())
             }
@@ -287,6 +287,7 @@ fn the_list_is_the_candidates_last_touched_first() {
             title: None,
             state: ActivityState::Idle,
             background: None,
+            standing: None,
         }],
         ..computer.item()
     };
@@ -426,6 +427,7 @@ fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     let now = 1_800_000_000_000;
     let with = |change: &dyn Fn(&mut Item, &mut work::PullRequest)| {

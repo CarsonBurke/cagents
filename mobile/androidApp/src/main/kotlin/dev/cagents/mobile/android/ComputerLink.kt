@@ -61,6 +61,7 @@ class ComputerLink(
         scope = scope,
         transport = transport { settings.value },
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
+        ages = SinceBoot,
     )
 
     /** Notifications' registration with the push distributor and the computer. */

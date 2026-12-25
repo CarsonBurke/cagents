@@ -2,7 +2,9 @@
 //! transcripts have been read. A lost write is read again from them.
 use std::{collections::BTreeMap, path::PathBuf};
 
-use rusqlite::{OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{
+    OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
+};
 
 use super::{Store, bytes, failed, millis, path, placeholders, stored};
 use crate::{agent::Provider, agent_execution::Lineage, model::TerminalId, work::Relation};
@@ -30,6 +32,15 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
      CREATE TABLE IF NOT EXISTS conversation_work_times (
          work INTEGER NOT NULL, at_unix_ms INTEGER NOT NULL, by_subagent INTEGER NOT NULL,
          PRIMARY KEY (work, at_unix_ms)) WITHOUT ROWID;";
+
+/// The names of these tables.
+pub(super) const NAMES: [&str; 5] = [
+    "conversations",
+    "conversation_files",
+    "conversation_sources",
+    "conversation_work",
+    "conversation_work_times",
+];
 
 /// A provider's conversation and the session it is open in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,111 +204,247 @@ fn left(row: &Row<'_>) -> rusqlite::Result<Option<Left>> {
     }))
 }
 
+fn keep_conversation_in_tx(
+    tx: &Transaction<'_>,
+    conversation: &Conversation,
+    running: bool,
+) -> Result<(i64, bool), String> {
+    let provider = conversation.provider.executable();
+    let kept = tx
+        .query_row(
+            "SELECT id, session, lineage, title, written_at_unix_ms FROM conversations
+             WHERE provider = ?1 AND conversation = ?2",
+            params![provider, conversation.id],
+            |row| {
+                let kept = || -> rusqlite::Result<Conversation> {
+                    Ok(Conversation {
+                        provider: conversation.provider,
+                        id: conversation.id.clone(),
+                        session: parsed(row, 1)?,
+                        lineage: Lineage(parsed(row, 2)?),
+                        title: row.get(3)?,
+                        written_at_unix_ms: millis(row.get(4)?),
+                    })
+                };
+                Ok((row.get(0)?, kept().ok()))
+            },
+        )
+        .optional()
+        .map_err(failed)?;
+    let conversation = Conversation {
+        title: conversation
+            .title
+            .clone()
+            .or_else(|| kept.as_ref()?.1.as_ref()?.title.clone()),
+        ..conversation.clone()
+    };
+    let taken_over = match &kept {
+        Some((id, Some(kept)))
+            if *kept == conversation || (!running && kept.session != conversation.session) =>
+        {
+            return Ok((*id, false));
+        }
+        Some((_, Some(kept))) => kept.session != conversation.session,
+        // Its work was nobody's.
+        Some((_, None)) => true,
+        None => false,
+    };
+    let id = tx
+        .query_row(
+            "INSERT INTO conversations
+                 (provider, conversation, session, lineage, title, written_at_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (provider, conversation) DO UPDATE SET
+                 session = excluded.session,
+                 lineage = excluded.lineage,
+                 title = excluded.title,
+                 written_at_unix_ms = excluded.written_at_unix_ms
+             RETURNING id",
+            params![
+                provider,
+                conversation.id,
+                conversation.session.to_string(),
+                conversation.lineage.to_string(),
+                conversation.title,
+                stored(conversation.written_at_unix_ms),
+            ],
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
+    Ok((id, taken_over))
+}
+
+fn keep_source_in_tx(
+    tx: &Transaction<'_>,
+    conversation: i64,
+    source: &Source,
+) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT INTO conversation_sources (conversation, transcript, home, directory)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (conversation) DO UPDATE SET
+             transcript = excluded.transcript,
+             home = excluded.home,
+             directory = excluded.directory
+         WHERE (transcript, home, directory)
+             != (excluded.transcript, excluded.home, excluded.directory)",
+    )
+    .map_err(failed)?
+    .execute(params![
+        conversation,
+        bytes(&source.transcript),
+        bytes(&source.home),
+        bytes(&source.directory),
+    ])
+    .map_err(failed)?;
+    Ok(())
+}
+
+fn save_work_in_tx(
+    tx: &Transaction<'_>,
+    conversation: i64,
+    positions: &BTreeMap<String, Position>,
+    work: &[Touch],
+) -> Result<bool, String> {
+    let mut moved = false;
+    let mut place = tx
+        .prepare_cached(
+            "INSERT INTO conversation_files (conversation, file, read_to, before)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (conversation, file) DO UPDATE SET
+                 read_to = excluded.read_to, before = excluded.before",
+        )
+        .map_err(failed)?;
+    for (file, position) in positions {
+        place
+            .execute(params![
+                conversation,
+                file,
+                stored(position.read_to),
+                position.before
+            ])
+            .map_err(failed)?;
+    }
+    let mut worked = tx
+        .prepare_cached(
+            "INSERT INTO conversation_work (conversation, target, relation,
+                 first_at_unix_ms, last_at_unix_ms, by_subagent)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT (conversation, target, relation) DO UPDATE SET
+                 first_at_unix_ms = min(first_at_unix_ms, excluded.first_at_unix_ms),
+                 last_at_unix_ms = max(last_at_unix_ms, excluded.last_at_unix_ms),
+                 by_subagent = by_subagent AND excluded.by_subagent
+             RETURNING id",
+        )
+        .map_err(failed)?;
+    let mut time = tx
+        .prepare_cached(
+            "INSERT INTO conversation_work_times (work, at_unix_ms, by_subagent)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (work, at_unix_ms) DO UPDATE SET
+                 by_subagent = by_subagent AND excluded.by_subagent",
+        )
+        .map_err(failed)?;
+    let mut holder = tx
+        .prepare_cached(&format!(
+            "SELECT conversation FROM conversation_work
+             WHERE target = ?1 AND relation IN ({})
+             ORDER BY last_at_unix_ms DESC, conversation LIMIT 1",
+            holding()
+        ))
+        .map_err(failed)?;
+    let mut holder = |target: &str| {
+        holder
+            .query_row([target], |row| row.get::<_, i64>(0))
+            .optional()
+            .map_err(failed)
+    };
+    let mut held = BTreeMap::new();
+    for one in work {
+        if !held.contains_key(one.target.as_str()) {
+            held.insert(one.target.as_str(), holder(&one.target)?);
+        }
+    }
+    for one in work {
+        let at = stored(one.at_unix_ms);
+        let id = worked
+            .query_row(
+                params![
+                    conversation,
+                    one.target,
+                    one.relation.as_str(),
+                    at,
+                    one.by_subagent,
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(failed)?;
+        time.execute(params![id, at, one.by_subagent])
+            .map_err(failed)?;
+    }
+    for (target, before) in held {
+        moved |= holder(target)? != before;
+    }
+    Ok(moved)
+}
+
 impl Store {
     /// The row that keeps `conversation`, whose work now belongs to its
     /// session, and whether another session had it: one that isn't `running`
     /// can't take it from another. Nothing is written when it is kept
     /// already, as most are when the daemon starts. A damaged row says
     /// nothing of whose it was, and is written anew.
+    #[cfg(test)]
     pub(in crate::host::work) fn keep_conversation(
         &mut self,
         conversation: &Conversation,
         running: bool,
     ) -> Result<(i64, bool), String> {
-        let provider = conversation.provider.executable();
-        let tx = self.0.transaction().map_err(failed)?;
-        let kept = tx
-            .query_row(
-                "SELECT id, session, lineage, title, written_at_unix_ms FROM conversations
-                 WHERE provider = ?1 AND conversation = ?2",
-                params![provider, conversation.id],
-                |row| {
-                    let kept = || -> rusqlite::Result<Conversation> {
-                        Ok(Conversation {
-                            provider: conversation.provider,
-                            id: conversation.id.clone(),
-                            session: parsed(row, 1)?,
-                            lineage: Lineage(parsed(row, 2)?),
-                            title: row.get(3)?,
-                            written_at_unix_ms: millis(row.get(4)?),
-                        })
-                    };
-                    Ok((row.get(0)?, kept().ok()))
-                },
-            )
-            .optional()
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        let conversation = Conversation {
-            title: conversation
-                .title
-                .clone()
-                .or_else(|| kept.as_ref()?.1.as_ref()?.title.clone()),
-            ..conversation.clone()
-        };
-        let taken_over = match &kept {
-            Some((id, Some(kept)))
-                if *kept == conversation || (!running && kept.session != conversation.session) =>
-            {
-                return Ok((*id, false));
-            }
-            Some((_, Some(kept))) => kept.session != conversation.session,
-            // Its work was nobody's.
-            Some((_, None)) => true,
-            None => false,
-        };
-        let id = tx
-            .query_row(
-                "INSERT INTO conversations
-                     (provider, conversation, session, lineage, title, written_at_unix_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (provider, conversation) DO UPDATE SET
-                     session = excluded.session,
-                     lineage = excluded.lineage,
-                     title = excluded.title,
-                     written_at_unix_ms = excluded.written_at_unix_ms
-                 RETURNING id",
-                params![
-                    provider,
-                    conversation.id,
-                    conversation.session.to_string(),
-                    conversation.lineage.to_string(),
-                    conversation.title,
-                    stored(conversation.written_at_unix_ms),
-                ],
-                |row| row.get(0),
-            )
-            .map_err(failed)?;
+        let kept = keep_conversation_in_tx(&tx, conversation, running)?;
         tx.commit().map_err(failed)?;
-        Ok((id, taken_over))
+        Ok(kept)
     }
 
-    /// Saves where the transcripts of `conversation` are. Nothing is written
-    /// when that is known already.
-    pub(in crate::host::work) fn keep_source(
+    /// Keeps `conversation` and where its transcripts are in one transaction.
+    /// Nothing is written when both are kept already.
+    pub(in crate::host::work) fn keep_conversation_with_source(
         &mut self,
-        conversation: i64,
+        conversation: &Conversation,
+        running: bool,
         source: &Source,
-    ) -> Result<(), String> {
-        self.0
-            .prepare_cached(
-                "INSERT INTO conversation_sources (conversation, transcript, home, directory)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (conversation) DO UPDATE SET
-                     transcript = excluded.transcript,
-                     home = excluded.home,
-                     directory = excluded.directory
-                 WHERE (transcript, home, directory)
-                     != (excluded.transcript, excluded.home, excluded.directory)",
-            )
-            .map_err(failed)?
-            .execute(params![
-                conversation,
-                bytes(&source.transcript),
-                bytes(&source.home),
-                bytes(&source.directory),
-            ])
+    ) -> Result<(i64, bool), String> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        Ok(())
+        let kept = keep_conversation_in_tx(&tx, conversation, running)?;
+        keep_source_in_tx(&tx, kept.0, source)?;
+        tx.commit().map_err(failed)?;
+        Ok(kept)
+    }
+
+    /// Keeps `conversation` and saves what a read found in one transaction.
+    /// Returns whether anything gained a new holder or another session took
+    /// over the conversation.
+    pub(in crate::host::work) fn keep_conversation_with_work(
+        &mut self,
+        conversation: &Conversation,
+        running: bool,
+        positions: &BTreeMap<String, Position>,
+        work: &[Touch],
+    ) -> Result<bool, String> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let (row, taken_over) = keep_conversation_in_tx(&tx, conversation, running)?;
+        let moved = save_work_in_tx(&tx, row, positions, work)?;
+        tx.commit().map_err(failed)?;
+        Ok(moved || taken_over)
     }
 
     /// Every conversation whose transcripts it is known where to find. A
@@ -359,88 +506,11 @@ impl Store {
         positions: &BTreeMap<String, Position>,
         work: &[Touch],
     ) -> Result<bool, String> {
-        let tx = self.0.transaction().map_err(failed)?;
-        let mut moved = false;
-        {
-            let mut place = tx
-                .prepare_cached(
-                    "INSERT INTO conversation_files (conversation, file, read_to, before)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (conversation, file) DO UPDATE SET
-                         read_to = excluded.read_to, before = excluded.before",
-                )
-                .map_err(failed)?;
-            for (file, position) in positions {
-                place
-                    .execute(params![
-                        conversation,
-                        file,
-                        stored(position.read_to),
-                        position.before
-                    ])
-                    .map_err(failed)?;
-            }
-            let mut worked = tx
-                .prepare_cached(
-                    "INSERT INTO conversation_work (conversation, target, relation,
-                         first_at_unix_ms, last_at_unix_ms, by_subagent)
-                     VALUES (?1, ?2, ?3, ?4, ?4, ?5)
-                     ON CONFLICT (conversation, target, relation) DO UPDATE SET
-                         first_at_unix_ms = min(first_at_unix_ms, excluded.first_at_unix_ms),
-                         last_at_unix_ms = max(last_at_unix_ms, excluded.last_at_unix_ms),
-                         by_subagent = by_subagent AND excluded.by_subagent
-                     RETURNING id",
-                )
-                .map_err(failed)?;
-            let mut time = tx
-                .prepare_cached(
-                    "INSERT INTO conversation_work_times (work, at_unix_ms, by_subagent)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (work, at_unix_ms) DO UPDATE SET
-                         by_subagent = by_subagent AND excluded.by_subagent",
-                )
-                .map_err(failed)?;
-            let mut holder = tx
-                .prepare_cached(&format!(
-                    "SELECT conversation FROM conversation_work
-                     WHERE target = ?1 AND relation IN ({})
-                     ORDER BY last_at_unix_ms DESC, conversation LIMIT 1",
-                    holding()
-                ))
-                .map_err(failed)?;
-            let mut holder = |target: &str| {
-                holder
-                    .query_row([target], |row| row.get::<_, i64>(0))
-                    .optional()
-                    .map_err(failed)
-            };
-            let mut held = BTreeMap::new();
-            for one in work {
-                if !held.contains_key(one.target.as_str()) {
-                    held.insert(one.target.as_str(), holder(&one.target)?);
-                }
-            }
-            for one in work {
-                let at = stored(one.at_unix_ms);
-                let id = worked
-                    .query_row(
-                        params![
-                            conversation,
-                            one.target,
-                            one.relation.as_str(),
-                            at,
-                            one.by_subagent,
-                        ],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(failed)?;
-                time.execute(params![id, at, one.by_subagent])
-                    .map_err(failed)?;
-            }
-            for (target, before) in held {
-                moved |= holder(target)? != before;
-            }
-        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let moved = save_work_in_tx(&tx, conversation, positions, work)?;
         tx.commit().map_err(failed)?;
         Ok(moved)
     }
@@ -556,7 +626,10 @@ impl Store {
         &mut self,
         before_unix_ms: u64,
     ) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         let before = stored(before_unix_ms);
         tx.execute(
             "DELETE FROM conversation_work_times WHERE work IN
@@ -818,5 +891,120 @@ mod tests {
             .unwrap();
         assert_eq!(times, 6, "those of a forgotten conversation are too");
         assert!(store.read_positions(old).unwrap().is_empty());
+    }
+
+    #[test]
+    fn store_opens_with_full_synchronous_durability() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let synchronous: i64 = store
+            .0
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2);
+    }
+
+    #[test]
+    fn keeping_a_conversation_with_its_source_or_work_is_atomic() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("work.sqlite3");
+        let mut store = Store::open(&file).unwrap();
+        let source = Source {
+            transcript: PathBuf::from("/transcripts/a.jsonl"),
+            home: PathBuf::from("/home"),
+            directory: PathBuf::from("/repo"),
+        };
+        let first = conversation("a", TerminalId::new(), 1);
+        store
+            .0
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_source BEFORE INSERT ON conversation_sources
+                 BEGIN SELECT RAISE(ABORT, 'source write failed'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .keep_conversation_with_source(&first, true, &source)
+                .is_err()
+        );
+        let rows: i64 = store
+            .0
+            .query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(store.conversations_left().unwrap().is_empty());
+
+        store
+            .0
+            .execute_batch("DROP TRIGGER temp.reject_source;")
+            .unwrap();
+        let (row, taken_over) = store
+            .keep_conversation_with_source(&first, true, &source)
+            .unwrap();
+        assert!(!taken_over);
+        let left = store.conversations_left().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].row, &left[0].source), (row, &source));
+
+        let other = rusqlite::Connection::open(&file).unwrap();
+        let writes = || {
+            other
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = writes();
+        assert_eq!(
+            store
+                .keep_conversation_with_source(&first, true, &source)
+                .unwrap(),
+            (row, false)
+        );
+        assert_eq!(writes(), before);
+
+        let second = conversation("b", TerminalId::new(), 2);
+        store
+            .0
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_work BEFORE INSERT ON conversation_work
+                 BEGIN SELECT RAISE(ABORT, 'work write failed'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .keep_conversation_with_work(
+                    &second,
+                    true,
+                    &BTreeMap::new(),
+                    &[touch(Relation::Pushed, 10)],
+                )
+                .is_err()
+        );
+        let rows: i64 = store
+            .0
+            .query_row(
+                "SELECT count(*) FROM conversations WHERE conversation = 'b'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        store
+            .0
+            .execute_batch("DROP TRIGGER temp.reject_work;")
+            .unwrap();
+        assert!(
+            store
+                .keep_conversation_with_work(
+                    &second,
+                    true,
+                    &BTreeMap::new(),
+                    &[touch(Relation::Pushed, 10)],
+                )
+                .unwrap()
+        );
+        let work = store.work_on(&["github.com/me/repo#7".to_owned()]).unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].session, second.session);
     }
 }

@@ -13,13 +13,27 @@ pub(super) enum Unanswered {
     Unfinished,
 }
 
+impl Unanswered {
+    pub(super) fn heading(self) -> &'static str {
+        match self {
+            Self::Untouched => "Your last message wasn't answered.",
+            Self::Unfinished => "The agent stopped partway through your last message.",
+        }
+    }
+}
+
 impl Runtime {
     /// What became of the reader's last message, when a refused sign-in is
     /// what ended its turn and no longer stands in the way.
     pub(super) fn unanswered(&self) -> Option<Unanswered> {
+        self.settled().then(|| self.unanswered_at_rest()).flatten()
+    }
+
+    /// [`Self::unanswered`], also where another message is about to follow.
+    pub(super) fn unanswered_at_rest(&self) -> Option<Unanswered> {
         if self.is_draft()
             || self.selected_subagent.is_some()
-            || !self.settled()
+            || !self.rested()
             || self.auth_error().is_some()
             || self.snapshot.error.is_some()
         {
@@ -103,12 +117,26 @@ impl Runtime {
         cagents_ui_composer::history::last_sent(self.session.launch.provider, &self.snapshot.items)
     }
 
+    /// Whether the sign-in that ended the last turn was mended here since.
+    pub(super) fn signed_in(&self) -> bool {
+        self.signed_in_turn == Some(self.snapshot.turn_generation)
+    }
+
+    pub(super) fn unanswered_heading(&self, unanswered: Unanswered) -> String {
+        let heading = unanswered.heading();
+        if self.signed_in() {
+            format!("Signed in. {heading}")
+        } else {
+            heading.to_owned()
+        }
+    }
+
     /// Says that the message waits for the reader, with what sends it on.
     /// The control is offered only while there is no draft it would set
     /// aside; sending that draft is the other way on.
     pub(super) fn unanswered_notice(&self) -> Option<Element<'static, Message>> {
-        let signed_in = self.signed_in_turn == Some(self.snapshot.turn_generation);
-        let mark = if signed_in {
+        let unanswered = self.unanswered()?;
+        let mark = if self.signed_in() {
             crate::ui_controls::tinted_icon(
                 Icon::Check,
                 design::LEADING_ICON_SIZE,
@@ -121,11 +149,10 @@ impl Runtime {
                 design::warning_color,
             )
         };
-        let (heading, guidance, label, explanation, message) = match self.unanswered()? {
+        let (guidance, label, explanation, message) = match unanswered {
             Unanswered::Untouched => {
                 let whole = self.last_message().is_some();
                 (
-                    "Your last message wasn't answered.",
                     (!whole).then_some("Write it again to continue; its attachments aren't kept."),
                     "Send again",
                     "Send your last message again",
@@ -133,17 +160,11 @@ impl Runtime {
                 )
             }
             Unanswered::Unfinished => (
-                "The agent stopped partway through your last message.",
                 None,
                 view::CHECK_AND_CONTINUE_LABEL,
                 "Ask the agent to check its work, then carry on",
                 Some(Action::CheckAndContinue(self.target)),
             ),
-        };
-        let heading = if signed_in {
-            format!("Signed in. {heading}")
-        } else {
-            heading.to_owned()
         };
         let control = message
             .filter(|_| self.can_repeat_unanswered())
@@ -157,7 +178,7 @@ impl Runtime {
         Some(
             self.failure_card(
                 mark,
-                heading,
+                self.unanswered_heading(unanswered),
                 guidance
                     .into_iter()
                     .map(|text| failure::card_text(text.to_owned()))
@@ -229,6 +250,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::with_text(&prompt.text));
         // On its way again, so not to be given back as well.
         self.chat_ui.kept_messages.remove(&target.card);
-        self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send))
+        let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+        Task::batch([sent, self.key_goes_to_composer(target.card)])
     }
 }

@@ -2962,7 +2962,8 @@ fn adopt_authenticated_terminal_pane_accepts_metadata_and_preserves_learned_obse
 
 /// A pane switched between chat and terminal goes on with its conversation,
 /// so the channel keeps the name that conversation gave it. A chat that
-/// joins a terminal names the channel afresh.
+/// joins a plain shell, or stands left of a terminal's agent, names the
+/// channel afresh; one right of that agent does not.
 #[test]
 fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
     use crate::model::ChannelTitleSource::{Prompt, Provider};
@@ -3000,6 +3001,12 @@ fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
     };
     let mut switch = |from: Vec<Pane>, to: Vec<Pane>| {
         let transaction = registry.db.transaction().unwrap();
+        transaction
+            .execute(
+                "UPDATE channels SET title = 'Fix the parser', title_source = ?2 WHERE id = ?1",
+                rusqlite::params![channel.to_string(), Provider as i64],
+            )
+            .unwrap();
         write_from(
             &transaction,
             &view(1, from),
@@ -3036,5 +3043,43 @@ fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
         "Fix the parser"
     );
     let joining = live_chat_pane(Some("other-thread"));
+    let mut agent = live_source_pane();
+    let CardKind::Terminal(session) = &mut agent.kind else {
+        unreachable!()
+    };
+    session.resume_hint = Some("{}".into());
+    assert_eq!(
+        switch(vec![agent.clone()], vec![agent.clone(), joining.clone()]),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![agent.clone()], vec![joining.clone(), agent]),
+        ""
+    );
+    let mut console = live_source_pane();
+    let CardKind::Terminal(session) = &mut console.kind else {
+        unreachable!()
+    };
+    session.launch.program = "cagents".into();
+    session.launch.arguments = vec![
+        "agent".into(),
+        "console".into(),
+        crate::model::AgentId::new().to_string(),
+    ];
+    session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: session.launch.clone(),
+        last_exit: None,
+    };
+    assert_eq!(
+        switch(
+            vec![console.clone()],
+            vec![console.clone(), joining.clone()]
+        ),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![console.clone()], vec![joining.clone(), console]),
+        ""
+    );
     assert_eq!(switch(vec![terminal.clone()], vec![terminal, joining]), "");
 }

@@ -1,4 +1,5 @@
-//! Lines of code a message is about, folded to one chip each.
+//! What a message is about, folded to one chip each: lines of code, a review
+//! discussion or failed checks.
 //!
 //! A quote is part of the message's text, as `Ask about these lines` writes it: where
 //! the lines are, then the lines in a fence. That text is what is saved,
@@ -6,15 +7,12 @@
 //! shows it. Only the message box and the message as shown take it apart, and
 //! [`Composer::text`] gives back exactly what [`split`] took.
 use super::{attachment_draft, syntax_fences::Highlight};
+use crate::chat::quotation::{self, Fenced, Heading, Quoted};
 use crate::editor_history::TextChange;
 use cosmic::iced::Color;
 use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// The comparison lines an agent reported changing come from. It may not have
-/// said which lines they are, and then a quote names the file alone.
-pub const REPORTED: &str = "a reported edit";
 
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,55 +49,30 @@ impl Eq for Tones {}
 impl Quote {
     /// The quote `text` begins with, up to what is written after it.
     fn leading(text: &str) -> Option<Self> {
-        let place = text.strip_prefix("About ")?;
-        let heading = place.find('\n')?;
-        let start = "About ".len();
-        let (reference, comparison) = place[..heading].strip_suffix(':')?.rsplit_once(", in ")?;
-        let old = reference.strip_suffix(" (old)");
-        let number =
-            |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
-        let (path, lines) = old
-            .unwrap_or(reference)
-            .rsplit_once(':')
-            .filter(|(_, lines)| {
-                let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
-                number(first) && number(last)
-            })
-            .or_else(|| (comparison == REPORTED).then_some((reference, "")))?;
-        if path.is_empty() || comparison.is_empty() {
-            return None;
-        }
+        let heading = text.find('\n')?;
+        let Heading {
+            path,
+            lines,
+            old,
+            comparison,
+        } = Heading::parse(&text[..heading])?;
 
-        let fenced = start + heading + 1;
+        let fenced = heading + 1;
         let opening = text[fenced..].strip_prefix('\n')?;
-        let ticks = opening.bytes().take_while(|byte| *byte == b'`').count();
-        let language = &opening[ticks..ticks + opening[ticks..].find('\n')?];
-        if ticks < 3 || !language.chars().all(char::is_alphanumeric) {
+        let fence = Fenced::leading(opening)?;
+        let language = fence.language;
+        if !language.chars().all(char::is_alphanumeric) {
             return None;
         }
-        let code = fenced + 1 + ticks + language.len() + 1;
-        let fence = &opening[..ticks];
-        let mut at = code;
-        let mut end = loop {
-            let line = text[at..].split('\n').next().unwrap_or_default();
-            if line == fence {
-                break at + line.len();
-            }
-            at += line.len() + 1;
-            if at > text.len() {
-                return None;
-            }
-        };
-        let code = &text[code..at];
+        let code = &opening[fence.code];
         let code = code.strip_suffix('\n').unwrap_or(code).into();
+        let mut end = fenced + 1 + fence.end;
 
         let mut note = end..end;
-        if let Some(after) = text[end..].strip_prefix("\n(The first ") {
-            let line = after.split('\n').next().unwrap_or_default();
-            if line.ends_with(" lines.)") {
-                note = end + 1..end + "\n(The first ".len() + line.len();
-                end = note.end;
-            }
+        let noted = quotation::note(&text[end..]);
+        if noted > 0 {
+            note = end + 1..end + noted;
+            end = note.end;
         }
         // The line break that ends it, and the blank line under it.
         end += text[end..]
@@ -108,16 +81,11 @@ impl Quote {
             .take_while(|byte| *byte == b'\n')
             .count();
 
-        let path = start..start + path.len();
-        // After the colon, where there is one.
-        let first = path.end + usize::from(!lines.is_empty());
-        let lines = first..first + lines.len();
-        let comparison = start + heading - 1 - comparison.len()..start + heading - 1;
         Some(Self {
             raw: text[..end].into(),
             path,
             lines,
-            old: old.is_some(),
+            old,
             comparison,
             code,
             tones: Tones::default(),
@@ -126,12 +94,30 @@ impl Quote {
         })
     }
 
-    /// The file the lines are in.
+    /// What is quoted.
+    pub fn subject(&self) -> Quoted {
+        Quoted::of(&self.raw[self.comparison.clone()])
+    }
+
+    /// Its first line, which the message says before what is quoted.
+    pub fn heading(&self) -> &str {
+        self.raw.lines().next().unwrap_or_default()
+    }
+
+    /// The number of the pull request it is from.
+    pub fn pull_request(&self) -> Option<u64> {
+        let (_, rest) = self.raw[self.comparison.clone()].split_once("pull request #")?;
+        rest.split(' ').next()?.parse().ok()
+    }
+
+    /// The file the lines are in, or how many checks failed.
     pub fn path(&self) -> &str {
         &self.raw[self.path.clone()]
     }
 
-    /// Which lines they are, and of what: `lines 5–10, unstaged`.
+    /// Which lines they are, and of what: `lines 5–10, unstaged`. The number
+    /// of a pull request they are discussed on comes first, where a chip that
+    /// runs out of room keeps it.
     pub fn place(&self) -> String {
         let lines = &self.raw[self.lines.clone()];
         let old = if self.old { "old " } else { "" };
@@ -139,6 +125,16 @@ impl Quote {
             Some((first, last)) => format!("{old}lines {first}–{last}"),
             None => format!("{old}line {lines}"),
         };
+        if let Some(number) = self.pull_request() {
+            match self.subject() {
+                Quoted::Discussion if self.lines.is_empty() => {
+                    return format!("#{number}, discussion");
+                }
+                Quoted::Discussion => return format!("#{number}, {lines}"),
+                Quoted::Checks => return format!("#{number}, failed checks"),
+                Quoted::Lines => {}
+            }
+        }
         let comparison = &self.raw[self.comparison.clone()];
         let comparison = comparison
             .strip_prefix("the ")
@@ -153,7 +149,11 @@ impl Quote {
 
     /// The quote in one line, for a screen reader or a row of the queue.
     pub fn name(&self) -> String {
-        format!("{}, {}", self.path(), self.place())
+        let kind = match self.subject() {
+            Quoted::Discussion => "Discussion on ",
+            Quoted::Lines | Quoted::Checks => "",
+        };
+        format!("{kind}{}, {}", self.path(), self.place())
     }
 
     /// The quoted lines, without a line break after the last.
@@ -251,7 +251,7 @@ impl Composer {
     }
 
     /// The whole message, and where in it the words are.
-    fn joined(&self) -> (String, usize) {
+    pub fn joined(&self) -> (String, usize) {
         let words = self.content.text();
         if self.quotes.is_empty() {
             return (words, 0);
@@ -302,13 +302,19 @@ impl Composer {
         (&mut self.content, &mut self.quotes)
     }
 
-    /// Quotes more lines, after the others. Answers whether `text` held any;
-    /// anything else in it is left to the caller.
+    /// Quotes what `text` holds after the others, unless it is quoted already.
+    /// Answers whether it held anything; what else is in it is left to the
+    /// caller.
     pub fn quote(&mut self, text: &str) -> bool {
         let (quotes, read) = split(text);
         let quoted = read == text.len() && !quotes.is_empty();
         if quoted {
-            self.quotes.extend(quotes);
+            for quote in quotes {
+                let same = |held: &Quote| held.raw.trim_end() == quote.raw.trim_end();
+                if !self.quotes.iter().any(same) {
+                    self.quotes.push(quote);
+                }
+            }
         }
         quoted
     }
@@ -438,15 +444,21 @@ impl From<Content<cosmic::Renderer>> for Composer {
 
 /// Takes `range` out of `content`, whose selection stays with the text it was
 /// in. Cut rather than read again, which could join line endings the rest
-/// keeps apart.
+/// keeps apart. Where `range` ends inside a line break, as when the words
+/// after a quote begin with a carriage return, the whole break goes.
 fn cut(content: &mut Content<cosmic::Renderer>, range: Range<usize>) {
     let whole = excerpt(content);
     let selection = content.selection_span();
+    let [start, end] = [range.start, range.end].map(|offset| whole.position(offset));
+    let (Some(from), Some(to)) = (whole.offset(start), whole.offset(end)) else {
+        return;
+    };
+    let range = from..to;
     attachment_draft::move_to(
         content,
         Cursor {
-            position: whole.position(range.end),
-            selection: Some(whole.position(range.start)),
+            position: end,
+            selection: Some(start),
         },
     );
     content.perform(Action::Edit(Edit::Paste(Arc::new(String::new()))));
@@ -482,8 +494,59 @@ mod tests {
         "About src/retry.rs:5-10, in the unstaged changes:\n\n```diff\n+a\n-b\n```\n\n";
     const TWO: &str = "About a, in b.rs:7 (old), in commit 12ab:\n\n````rs\n```\n````\n(The first 1 of 3 lines.)\n\n";
 
+    const THREAD: &str = "About src/retry.rs:40-42 (old), in a discussion on pull request #7:\n\n```text\nhttps://github.com/o/r/pull/7#discussion_r1\n\nann wrote:\n> Is that meant?\n```\n\n";
+    const FILE_THREAD: &str = "About src/retry.rs, in a discussion on pull request #7:\n\n```text\nann wrote:\n> Why?\n```\n\n";
+    const CHECKS: &str = "About 2 checks that didn't pass, in the failed checks of pull request #7:\n\n```text\nAt commit 1a2b3c4\nCI / test, shard:3: failed\n```\n\n";
+
     fn composer(text: &str) -> Composer {
         Content::with_text(text).into()
+    }
+
+    #[test]
+    fn discussions_and_checks_fold_like_lines() {
+        let text = format!("{ONE}{THREAD}{FILE_THREAD}{CHECKS}Why?");
+        let (quotes, words) = parts(&text);
+        assert_eq!(words, "Why?");
+        let read: Vec<_> = quotes
+            .iter()
+            .map(|quote| (quote.subject(), quote.path(), quote.place()))
+            .collect();
+        let read: Vec<_> = read
+            .iter()
+            .map(|(subject, path, place)| (*subject, *path, place.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Quoted::Lines, "src/retry.rs", "lines 5–10, unstaged"),
+                (Quoted::Discussion, "src/retry.rs", "#7, old lines 40–42"),
+                (Quoted::Discussion, "src/retry.rs", "#7, discussion"),
+                (
+                    Quoted::Checks,
+                    "2 checks that didn't pass",
+                    "#7, failed checks"
+                ),
+            ]
+        );
+        assert_eq!(
+            quotes[1].name(),
+            "Discussion on src/retry.rs, #7, old lines 40–42"
+        );
+        assert_eq!(
+            quotes[2].heading(),
+            "About src/retry.rs, in a discussion on pull request #7:"
+        );
+        let numbers: Vec<_> = quotes.iter().map(Quote::pull_request).collect();
+        assert_eq!(numbers, [None, Some(7), Some(7), Some(7)]);
+        let since = ONE.replace("the unstaged changes", "pull request #12 since commit 1a");
+        assert_eq!(parts(&since).0[0].pull_request(), Some(12));
+    }
+
+    #[test]
+    fn the_same_thing_is_quoted_once() {
+        let mut composer = composer(THREAD.trim_end());
+        assert!(composer.quote(THREAD) && composer.quote(CHECKS) && composer.quote(CHECKS));
+        assert_eq!(composer.quotes().len(), 2);
     }
 
     #[test]
@@ -525,6 +588,8 @@ mod tests {
             format!("{ONE}Why?\n"),
             format!("{ONE}{TWO}Why?"),
             format!("{ONE}\n\n  Why?"),
+            format!("{THREAD}{CHECKS}{FILE_THREAD}Why?"),
+            format!("/review this\n\n{CHECKS}"),
             format!("{trimmed}\nWhy?"),
             format!("Look:\n\n{ONE}"),
             format!("/review this\n\n{ONE}{TWO}"),
@@ -554,6 +619,22 @@ mod tests {
             composer(&format!("/review this\n\n{ONE}{TWO}")).words(),
             "/review this"
         );
+    }
+
+    /// The quote's last line break and the carriage return after it read as
+    /// one break, which no caret can be inside.
+    #[test]
+    fn words_that_begin_with_a_carriage_return_leave_the_quote_folded() {
+        for words in ["\rWhy?", "\r\nWhy?", "\r"] {
+            let mut content = Content::with_text(&format!("{ONE}{words}"));
+            content.perform(Action::Move(Motion::DocumentEnd));
+            let mut composer = Composer::from(content);
+            assert_eq!(composer.quotes().len(), 1, "{words:?}");
+            assert_eq!(composer.words().trim(), words.trim(), "{words:?}");
+            assert!(composer.flat().is_some(), "{words:?}");
+            composer.perform(Action::Edit(Edit::Insert('!')));
+            assert!(composer.words().ends_with('!'), "{words:?}");
+        }
     }
 
     #[test]

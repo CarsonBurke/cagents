@@ -35,13 +35,11 @@ const SAME_ACTION: [&[&str]; 7] = [
 /// Words that mean another command than [`SAME_ACTION`] finds beside them:
 /// the commands they were typed after, the words, and what to run.
 const ELSEWHERE: &[(&str, &[&str], &str)] = &[
-    ("", &["status", "ps", "list"], "sessions"),
+    ("", &["status", "list"], "sessions"),
     ("", &["spawn", "start", "run"], "agent spawn"),
     ("", &["wait"], "agent wait"),
     ("", &["interrupt"], "agent interrupt"),
-    ("", &["limits"], "agent limits"),
     ("", &["read", "show", "log", "logs"], "transcript"),
-    ("", &["message", "tell"], "send"),
     ("", &["version"], "--version"),
     (
         "agent",
@@ -54,17 +52,15 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ("account", &["use", "switch"], "account default"),
     ("automation", &["start", "trigger"], "automation run-now"),
     ("automation", &["log", "logs"], "automation history"),
+    ("automation", &["reject"], "automation decline"),
     ("chat", &["list", "ls", "status"], "sessions"),
     ("command", &["start"], "command run"),
+    ("command", &["decline"], "command reject"),
     ("gh", &["pr", "checks"], "gh pr-status"),
     ("gh", &["issue"], "gh issue-status"),
     ("linear", &["show", "get", "view"], "linear issue"),
     ("pane", &["list", "ls", "show"], "sessions"),
-    (
-        "terminal",
-        &["read", "output", "log", "logs"],
-        "terminal snapshot",
-    ),
+    ("terminal", &["output", "log", "logs"], "terminal snapshot"),
     ("terminal", &["send", "type"], "terminal write"),
     ("work comments", &["list", "ls", "show"], "work comments"),
     ("work steward", &["list", "ls", "show"], "work steward"),
@@ -196,8 +192,6 @@ fn listing(grammar: &Command, path: &[&str], argument: &str) -> Option<String> {
     let argument = argument.to_ascii_lowercase();
     let named = [
         ("firing", "automation history"),
-        ("channel", "channel list"),
-        ("terminal", "terminal list"),
         ("session", "sessions --json --fields id"),
     ];
     if let Some((_, command)) = named.iter().find(|(name, _)| argument.contains(name)) {
@@ -207,13 +201,17 @@ fn listing(grammar: &Command, path: &[&str], argument: &str) -> Option<String> {
     if argument.starts_with('-') {
         return None;
     }
-    let (_, parents) = path.split_last()?;
+    let (verb, parents) = path.split_last()?;
+    let lists = match *verb {
+        "proposals" | "approve" | "decline" | "reject" => "proposals",
+        _ => "list",
+    };
     let parent = parents
         .iter()
         .try_fold(grammar, |command, name| command.find_subcommand(name))?;
     parent
-        .find_subcommand("list")
-        .map(|_| format!("{} list", parents.join(" ")))
+        .find_subcommand(lists)
+        .map(|_| format!("{} {lists}", parents.join(" ")))
 }
 
 #[cfg(test)]
@@ -230,9 +228,9 @@ mod tests {
     #[test]
     fn a_command_by_another_name_is_answered_with_the_one_that_exists() {
         for (typed, tip) in [
-            ("agent start", "`cagents agent spawn`"),
-            ("--json agent start", "`cagents agent spawn`"),
-            ("agent help start", "`cagents agent spawn`"),
+            ("agent launch", "`cagents agent spawn`"),
+            ("--json agent launch", "`cagents agent spawn`"),
+            ("agent help launch", "`cagents agent spawn`"),
             (
                 "agent stop",
                 "`cagents agent interrupt` or `cagents agent close`",
@@ -240,20 +238,22 @@ mod tests {
             ("agent show", "`cagents agent status`"),
             ("agent logs", "`cagents transcript`"),
             ("agents", "`cagents agent`"),
-            ("accounts", "`cagents account`"),
+            ("providers", "`cagents provider`"),
             ("candidate", "`cagents candidates`"),
-            ("ps", "`cagents sessions`"),
+            ("status", "`cagents sessions`"),
             ("account usage", "`cagents account info`"),
-            ("channel create", "`cagents channel spawn`"),
+            ("channel add", "`cagents channel spawn`"),
             ("channel show", "`cagents channel list`"),
             ("candidates file", "`cagents candidates create`"),
-            ("terminal start", "`cagents terminal spawn`"),
-            ("terminal read", "`cagents terminal snapshot`"),
+            ("terminal launch", "`cagents terminal spawn`"),
+            ("terminal logs", "`cagents terminal snapshot`"),
             ("project add", "`cagents project open`"),
             ("provider list", "`cagents provider status`"),
             ("mobile status", "`cagents mobile phones`"),
             ("work delete", "`cagents work rm`"),
             ("work comments list", "`cagents work comments`"),
+            ("automation reject", "`cagents automation decline`"),
+            ("command decline", "`cagents command reject`"),
         ] {
             let error = refusal(typed);
             assert!(
@@ -269,6 +269,33 @@ mod tests {
             "{slip}"
         );
         assert!(!refusal("agent frobnicate").contains("tip: use"));
+    }
+
+    /// The names agents try most run what they mean.
+    #[test]
+    fn a_common_guess_runs_the_command_it_means() {
+        for (typed, command) in [
+            ("message peer hi", "send peer hi"),
+            ("session --all", "sessions --all"),
+            ("accounts list", "account list"),
+            (
+                "agent start --file task.md",
+                "agent spawn --prompt-file task.md",
+            ),
+            (
+                "agent send peer --file -",
+                "agent send peer --prompt-file -",
+            ),
+            ("channel create --title Side", "channel spawn --title Side"),
+            ("terminal start", "terminal spawn"),
+            ("terminal read 1a2b", "terminal snapshot 1a2b"),
+        ] {
+            let parsed = |arguments: &str| {
+                let words = ["cagents"].into_iter().chain(arguments.split(' '));
+                format!("{:?}", Cli::parse_arguments(words).expect(arguments))
+            };
+            assert_eq!(parsed(typed), parsed(command), "{typed}");
+        }
     }
 
     /// Every command a tip can name parses as far as its own arguments.
@@ -291,12 +318,14 @@ mod tests {
     #[test]
     fn a_shortened_id_is_answered_with_what_prints_the_whole_one() {
         for (typed, listing) in [
-            ("candidates show 1a2b", "candidates list"),
             ("automation show 1a2b", "automation list"),
             ("automation run 1a2b", "automation history"),
-            ("channel close 1a2b", "channel list"),
-            ("agent spawn --channel 1a2b hi", "channel list"),
-            ("terminal close 1a2b", "terminal list"),
+            ("automation proposals 1a2b", "automation proposals"),
+            (
+                "automation approve 1a2b --revision 1",
+                "automation proposals",
+            ),
+            ("command reject 1a2b --revision 1", "command proposals"),
         ] {
             let error = refusal(typed);
             let tip = format!("tip: it takes the whole ID, as `cagents {listing}` prints it");

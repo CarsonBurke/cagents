@@ -95,6 +95,54 @@ fn a_ready_pull_request_has_nothing_against_it() {
 }
 
 #[test]
+fn a_failed_check_keeps_its_workflow_and_link() {
+    let mut linked = run("test", "COMPLETED", Some("FAILURE"), 1);
+    linked["detailsUrl"] = "https://merging.invalid/o/r/actions/runs/1/job/2".into();
+    let checks = [
+        linked,
+        run("lint", "COMPLETED", Some("CANCELLED"), 1),
+        run("docs", "IN_PROGRESS", None, 1),
+    ];
+    let read = standing(&repository("UNSTABLE", Some("FAILURE"), &checks));
+    let failed: Vec<_> = read
+        .failed
+        .iter()
+        .map(|check| {
+            (
+                check.workflow.as_str(),
+                check.name.as_str(),
+                check.state.0.as_str(),
+                check.link.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            // One without a page of its own is on the pull request's.
+            (
+                "CI",
+                "lint",
+                "CANCELLED",
+                "https://merging.invalid/o/r/pull/1"
+            ),
+            (
+                "CI",
+                "test",
+                "FAILURE",
+                "https://merging.invalid/o/r/actions/runs/1/job/2"
+            ),
+        ]
+    );
+
+    // Another program reads what it always has.
+    let sent = serde_json::to_value(&read).unwrap();
+    assert!(sent.get("failed").is_none());
+    let received: Standing = serde_json::from_value(sent).unwrap();
+    assert!(received.failed.is_empty() && received.against == read.against);
+}
+
+#[test]
 fn what_github_will_not_merge_is_held_and_says_why() {
     for (status, held) in [
         ("DIRTY", Held::Conflicts),
@@ -185,6 +233,147 @@ fn checks_stand_against_it_by_their_last_run() {
         let read = standing(&repository(status, verdict, &[]));
         assert_eq!(read.against, [Against::Checks], "{status}");
     }
+}
+
+/// GitHub's verdict stays a failure over a cancelled check that was run
+/// again. The row shows that as passed, and the question has nothing to add.
+#[test]
+fn a_cancelled_check_that_passed_when_run_again_does_not_stand_against_it() {
+    let again = [
+        run("test", "COMPLETED", Some("CANCELLED"), 1),
+        run("test", "COMPLETED", Some("SUCCESS"), 2),
+    ];
+    for status in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+        let read = standing(&repository(status, Some("FAILURE"), &again));
+        assert!(read.against.is_empty(), "{status}: {:?}", read.against);
+        assert_eq!(read.held, None, "{status}");
+    }
+
+    // A required check may be missing, or the verdict be over something else.
+    for (status, verdict) in [
+        ("BLOCKED", "FAILURE"),
+        ("UNKNOWN", "FAILURE"),
+        ("UNSTABLE", "ERROR"),
+        ("UNSTABLE", "PENDING"),
+        ("UNSTABLE", "EXPECTED"),
+        ("UNSTABLE", "SOMETHING_NEW"),
+        ("UNSTABLE", "SUCCESS"),
+    ] {
+        let read = standing(&repository(status, Some(verdict), &again));
+        assert_eq!(read.against, [Against::Checks], "{status} {verdict}");
+    }
+    // Another check beside it still speaks for itself.
+    let with = |other: Value| {
+        let checks = [again[0].clone(), again[1].clone(), other];
+        standing(&repository("UNSTABLE", Some("FAILURE"), &checks)).against
+    };
+    assert_eq!(
+        with(run("lint", "COMPLETED", Some("CANCELLED"), 1)),
+        [Against::FailedCheck("lint".into())]
+    );
+    assert_eq!(with(queued("lint")), [Against::RunningCheck("lint".into())]);
+    let unknown = run("lint", "COMPLETED", Some("SOMETHING_NEW"), 1);
+    assert_eq!(with(unknown), [Against::Checks]);
+    // One that wasn't listed may have failed.
+    let mut more = repository("UNSTABLE", Some("FAILURE"), &again);
+    more["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] =
+        json!(3);
+    assert_eq!(standing(&more).against, [Against::UnlistedChecks(1)]);
+}
+
+/// A finished run of the check `name` for `event`.
+fn run_for(event: &str, name: &str, conclusion: &str, started: u8) -> Value {
+    let mut run = run(name, "COMPLETED", Some(conclusion), started);
+    run["checkSuite"]["workflowRun"]["event"] = event.into();
+    run
+}
+
+#[test]
+fn a_run_for_one_event_does_not_hide_how_another_ended() {
+    let against = |checks: &[Value]| {
+        said(&standing(&repository("UNSTABLE", Some("FAILURE"), checks)).against)
+    };
+    for (first, second) in [(1, 2), (2, 1)] {
+        let two = |name: &str, one: &str, other: &str| {
+            [
+                run_for("pull_request", name, one, first),
+                run_for("push", name, other, second),
+            ]
+        };
+        assert_eq!(
+            against(&two("test", "FAILURE", "SUCCESS")),
+            ["1 check didn't pass: test"]
+        );
+        assert_eq!(
+            against(&two("test", "FAILURE", "FAILURE")),
+            ["1 check didn't pass: test"]
+        );
+        // One a workflow skips for an event is judged by its other run.
+        let mut checks = two("lint", "SKIPPED", "SUCCESS").to_vec();
+        checks.extend(two("test", "FAILURE", "SUCCESS"));
+        assert_eq!(against(&checks), ["1 check didn't pass: test"]);
+    }
+    // Run again for the event it failed for, it passed.
+    let again = [
+        run_for("pull_request", "lint", "FAILURE", 1),
+        run_for("push", "lint", "SUCCESS", 2),
+        run_for("pull_request", "lint", "SUCCESS", 3),
+        run_for("push", "test", "FAILURE", 1),
+    ];
+    assert_eq!(against(&again), ["1 check didn't pass: test"]);
+}
+
+#[test]
+fn a_failed_check_is_kept_for_each_event_it_failed_for() {
+    let linked = |event: &str, conclusion: &str, started: u8| {
+        let mut run = run_for(event, "test", conclusion, started);
+        run["detailsUrl"] = format!("https://merging.invalid/{event}/{started}").into();
+        run
+    };
+    let failed = |checks: &[Value]| -> Vec<(String, String)> {
+        standing(&repository("UNSTABLE", Some("FAILURE"), checks))
+            .failed
+            .into_iter()
+            .map(|check| (check.event, check.link.into()))
+            .collect()
+    };
+    let kept = |event: &str, started: u8| {
+        (
+            event.to_owned(),
+            format!("https://merging.invalid/{event}/{started}"),
+        )
+    };
+    // The last run for an event stands for those before it, and for no other
+    // event's.
+    let mut checks = vec![
+        linked("pull_request", "FAILURE", 1),
+        linked("pull_request", "FAILURE", 2),
+        linked("push", "SUCCESS", 3),
+    ];
+    assert_eq!(failed(&checks), [kept("pull_request", 2)]);
+    checks.push(linked("push", "FAILURE", 4));
+    assert_eq!(failed(&checks), [kept("pull_request", 2), kept("push", 4)]);
+    checks.push(linked("pull_request", "SUCCESS", 5));
+    assert_eq!(failed(&checks), [kept("push", 4)]);
+}
+
+/// GitHub lists a required status that has yet to report as expected, or only
+/// lets its verdict tell of it.
+#[test]
+fn a_required_check_that_is_missing_stands_against_it_beside_runs_for_two_events() {
+    let against = |checks: &[Value]| {
+        said(&standing(&repository("BLOCKED", Some("EXPECTED"), checks)).against)
+    };
+    let mut checks = vec![
+        run_for("pull_request", "test", "SKIPPED", 1),
+        run_for("push", "test", "SUCCESS", 2),
+    ];
+    assert_eq!(against(&checks), ["Not every check has passed"]);
+    checks.push(json!({
+        "__typename": "StatusContext", "context": "deploy", "state": "EXPECTED",
+        "targetUrl": null, "createdAt": "2026-11-01T00:00:00Z",
+    }));
+    assert_eq!(against(&checks), ["1 check is still running: deploy"]);
 }
 
 /// Right after a push GitHub lists no checks for a repository that has some,
@@ -279,7 +468,10 @@ fn only_what_was_not_shown_is_new() {
 #[cfg(feature = "host")]
 mod acting {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     /// GitHub, with one pull request it can merge.
     struct Forge {

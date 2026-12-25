@@ -283,12 +283,49 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     projection_oracle::assert_projected(&mut app);
 }
 
+/// A message turned away before its handler projects nothing, and what it
+/// says stands in the window when its own update ends, once. One turned away
+/// without a word says nothing.
+#[test]
+fn a_refused_message_says_why_in_its_own_update() {
+    let (mut app, first, _) = two_pane_app();
+    app.settings_ui.reset_confirm = true;
+    app.notices.clear();
+    let before = projections();
+    let filed = |app: &Cagents| {
+        assert_eq!(app.status, None, "nothing waits for another update");
+        app.notices
+            .recent()
+            .map(|entry| entry.notice.message.clone())
+            .collect::<Vec<_>>()
+    };
+
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(filed(&app), Vec::<String>::new());
+
+    drop(app.update(Message::CloseCard(first)));
+    let said = filed(&app);
+    assert!(
+        matches!(said.as_slice(), [only] if only.contains("open dialog first")),
+        "{said:?}"
+    );
+    assert_eq!(
+        app.notice_control_severity(),
+        Some(NoticeSeverity::Warning),
+        "the window shows it"
+    );
+
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(filed(&app), said);
+    assert_eq!(projections(), before, "a refusal projects nothing");
+}
+
 /// A shortcut is held to the gates of the message it stands for, which its
 /// own key event or command does not pass through: a focus move waits out
 /// a save in the focused editor and an update being prepared.
 #[test]
 fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
-    let (mut app, first, _) = two_pane_app();
+    let (mut app, first, second) = two_pane_app();
     // The first pane becomes an editor whose save is in flight.
     let state = Arc::make_mut(&mut app.durable)
         .cards
@@ -320,6 +357,41 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         drop(app.update(message));
         assert_eq!(app.workspace.focused(), Some(first), "{label}");
         assert!(!app.pane_inspectors.is_open(first), "{label}");
+    }
+    // A save is over before the refusal could be read. A change to many files
+    // may not be, so going to another pane is answered.
+    app.notices.entries.clear();
+    drop(app.update(Message::PaneWidgetFocused(second)));
+    assert!(app.notices.entries.is_empty());
+    let directory = tempfile::tempdir().unwrap();
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&first) else {
+        panic!("the editor pane");
+    };
+    runtime.write_files_for_test(directory.path());
+    let generation = app.workspace_view_generation;
+    let pressed = |card| Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::PointerFocused {
+            card,
+            primary: true,
+        },
+    };
+    drop(app.update(pressed(first)));
+    assert!(
+        app.notices.entries.is_empty(),
+        "a press in the editor goes nowhere"
+    );
+    for message in [Message::PaneWidgetFocused(second), pressed(second)] {
+        app.notices.entries.clear();
+        drop(app.update(message));
+        assert_eq!(app.workspace.focused(), Some(first));
+        assert_eq!(
+            app.notices
+                .entries
+                .back()
+                .map(|entry| entry.notice.message.as_str()),
+            Some("Wait for the files to be changed, then try again.")
+        );
     }
 
     // A command is not itself refused while an update is prepared, but the

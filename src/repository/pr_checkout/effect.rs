@@ -128,7 +128,7 @@ impl PinnedDirectories {
 /// Build a Git lock below an already-open administrative directory. Names in
 /// `.git` are not trusted to remain beneath it through a second path lookup.
 pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFileLock, String> {
-    let (parent, mut name) = match fs_safety::open_parent_beneath(root, relative) {
+    let (parent, name) = match fs_safety::open_parent_beneath(root, relative) {
         Ok(parent) => parent,
         Err(error) if error.is_not_found() && relative.starts_with("refs/heads") => {
             // Packed branches need not have any loose-ref parent directory.
@@ -174,24 +174,7 @@ pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFile
         }
         Err(error) => return Err(error.to_string()),
     };
-    name.push(".lock");
-    let (file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(format!(
-            "Git operation is busy; the existing {} was preserved: {error}",
-            Path::new(&name).display()
-        ));
-    }
-    let version = GitFileLock::version(&file.metadata().map_err(|error| error.to_string())?);
-    Ok(GitFileLock {
-        parent,
-        name,
-        file,
-        version,
-        active: true,
-    })
+    GitFileLock::acquire_beneath(&parent, &name)
 }
 
 #[cfg(test)]
@@ -238,7 +221,7 @@ fn repair_tracking<E: ProcessExecutor>(
     let _head = lock_at(&pinned.roots[1], Path::new("HEAD"))?;
     let _branch = lock_at(&pinned.roots[2], Path::new(&plan.request.branch.full_ref()))?;
     let _index = lock_at(&pinned.roots[1], Path::new("index"))?;
-    let mut config = lock_at(&pinned.roots[2], Path::new("config"))?;
+    let config = lock_at(&pinned.roots[2], Path::new("config"))?;
     pinned.check(plan)?;
     if service
         .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
@@ -262,7 +245,7 @@ fn repair_tracking<E: ProcessExecutor>(
         return Err("Clone configuration is too large; it was preserved".into());
     }
     // Freeze metadata beside the captured bytes inside the private0700
-    // operation directory. The externally named config.lock stays0600.
+    // operation directory. What is beside config stays0600 until then.
     // Never copy live source ACL/ownership after validating this snapshot.
     let metadata_snapshot =
         fs::File::create(private.join("config.metadata")).map_err(|error| error.to_string())?;
@@ -314,33 +297,25 @@ fn repair_tracking<E: ProcessExecutor>(
         return Err("Updated clone configuration is too large; the original was preserved".into());
     }
     config.check()?;
-    // Recheck the source before making the lock visible under its old mode.
+    let mut new = config.replacement()?;
+    // Recheck the source before a file here gets its mode.
     // All transferred metadata comes from the coherent private snapshot.
     unchanged_source(&source, &original, &pinned.roots[2])?;
-    fs_safety::copy_ownership(&metadata_snapshot, &config.file)
-        .map_err(|error| error.to_string())?;
-    fs_safety::copy_access_acl(&metadata_snapshot, &config.file)
-        .map_err(|error| error.to_string())?;
-    let uncopied = fs_safety::copy_extended_attributes(&metadata_snapshot, &config.file);
+    fs_safety::copy_ownership(&metadata_snapshot, &new.file).map_err(|error| error.to_string())?;
+    fs_safety::copy_access_acl(&metadata_snapshot, &new.file).map_err(|error| error.to_string())?;
+    let uncopied = fs_safety::copy_extended_attributes(&metadata_snapshot, &new.file);
     if !uncopied.is_empty() {
         return Err(format!(
             "Configuration metadata could not be preserved: {}",
             uncopied[0]
         ));
     }
-    config
-        .file
+    new.file
         .set_permissions(original.permissions())
         .map_err(|error| error.to_string())?;
-    config
-        .file
+    new.file
         .write_all(&bytes)
-        .and_then(|()| config.file.sync_all())
         .map_err(|error| error.to_string())?;
-    // Only this operation wrote the retained lock. Adopt its new version,
-    // then verify both the held fd and its directory entry before publishing.
-    config.version =
-        GitFileLock::version(&config.file.metadata().map_err(|error| error.to_string())?);
     config.check()?;
     pinned.check(plan)?;
     unchanged_source(&source, &original, &pinned.roots[2])?;
@@ -354,9 +329,7 @@ fn repair_tracking<E: ProcessExecutor>(
         );
     }
     *changed = true;
-    fs_safety::rename_within(&config.parent, &config.name, OsStr::new("config"))
-        .map_err(|error| error.to_string())?;
-    config.active = false;
+    new.publish()?;
     fs_safety::sync_directory(&config.parent).map_err(|error| {
         format!("Tracking was published, but configuration durability is unknown: {error}")
     })
@@ -407,6 +380,11 @@ fn transaction<E: ProcessExecutor>(
         fs::write(
             private.join("check-new-paths"),
             include_bytes!("check_new_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
     }
@@ -512,7 +490,7 @@ fn transaction<E: ProcessExecutor>(
         .map_err(|error| error.to_string())?;
     let result = service
         .run_checked(&command, cancellation)
-        .map_err(|error| error.reported_detail());
+        .map_err(hook_refusal);
     drop(command);
     result?;
     if fs::read(private.join(if probe { "probe" } else { "effect-prepared" }))
@@ -531,6 +509,20 @@ fn transaction<E: ProcessExecutor>(
         );
     }
     Ok(())
+}
+
+/// Why a transaction failed. When its hook refuses, Git's own line says only
+/// that it did, below what the hook said about why.
+fn hook_refusal(mut failure: ProcessFailure) -> String {
+    let said = String::from_utf8_lossy(&failure.stderr)
+        .lines()
+        .take_while(|line| !(line.starts_with("fatal:") && line.contains("aborted by")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !said.trim().is_empty() {
+        failure.stderr = said.into_bytes();
+    }
+    failure.reported_detail()
 }
 
 /// Keep accepted-operation ownership until every holder has closed the original
@@ -596,6 +588,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
@@ -935,7 +929,8 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     if let Err(detail) = attempt.and(lease_settlement) {
         let current = state();
         let detail = format!(
-            "{detail}. {current}. Operation evidence: {}",
+            "{}. {current}. Operation evidence: {}",
+            detail.trim_end_matches('.'),
             retained_directory.display()
         );
         let _retained_path = private.keep();

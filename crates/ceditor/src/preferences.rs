@@ -304,13 +304,60 @@ impl Session {
     }
 }
 
-pub fn load_session(settings: &Path) -> Result<Session, String> {
+/// Why the saved session couldn't be loaded, for a person to read.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The file couldn't be read, and may hold a good session.
+    Unreadable(String),
+    /// What the file holds isn't a session.
+    Invalid(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unreadable(message) | Self::Invalid(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+pub fn load_session(settings: &Path) -> Result<Session, SessionError> {
     let path = settings.with_file_name("session.json");
     match std::fs::File::open(&path) {
-        Ok(file) => serde_json::from_reader(file.take(4 * 1024 * 1024))
-            .map_err(|error| format!("{}: {error}", path.display())),
+        Ok(file) => serde_json::from_reader(file.take(4 * 1024 * 1024)).map_err(|error| {
+            let message = format!("{}: {error}", path.display());
+            if error.is_io() {
+                SessionError::Unreadable(message)
+            } else {
+                SessionError::Invalid(message)
+            }
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Session::default()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+        Err(error) => Err(SessionError::Unreadable(format!(
+            "{}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Moves a session file that isn't a session out of the way of the next
+/// save, and returns where it is kept. No file already there is replaced.
+pub fn set_aside_session(settings: &Path) -> std::io::Result<PathBuf> {
+    let path = settings.with_file_name("session.json");
+    let mut copy = 1;
+    loop {
+        let kept = settings.with_file_name(match copy {
+            1 => "session.unreadable.json".to_owned(),
+            _ => format!("session.unreadable-{copy}.json"),
+        });
+        // Unlike a rename, a hard link refuses an existing name.
+        match std::fs::hard_link(&path, &kept) {
+            Ok(()) => {
+                std::fs::remove_file(&path)?;
+                return Ok(kept);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => copy += 1,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -364,14 +411,13 @@ fn save_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct EditorShortcuts {
     pub new_tab: String,
     pub open_file: String,
     pub open_folder: String,
     pub save_file: String,
     pub close_tab: String,
-    #[serde(alias = "search_files")]
     pub find_in_file: String,
     pub replace_in_file: String,
     pub filter_files: String,
@@ -425,26 +471,60 @@ impl Default for EditorShortcuts {
     }
 }
 
-pub fn load_shortcuts(settings: &Path) -> Result<EditorShortcuts, String> {
+/// The shortcuts saved beside `settings`, and what to tell the reader when
+/// some of the file's entries were ignored.
+pub fn load_shortcuts(settings: &Path) -> Result<(EditorShortcuts, Option<String>), String> {
     let path = settings.with_file_name("shortcuts.toml");
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => {
-            parse_shortcuts(&contents).map_err(|error| format!("{}: {error}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(EditorShortcuts::default())
-        }
-        Err(error) => Err(format!("{}: {error}", path.display())),
+    let (shortcuts, ignored) = parse_shortcuts(read_shortcut_table(&path)?.unwrap_or_default())
+        .map_err(|error| error.to_string())?;
+    let notice = (!ignored.is_empty()).then(|| {
+        format!(
+            "{}: ignored {}. Each entry needs an action this version has and a shortcut in quotes.",
+            path.display(),
+            ignored.join(", ")
+        )
+    });
+    Ok((shortcuts, notice))
+}
+
+/// The entries of the shortcut file at `path`, or `None` without a file.
+fn read_shortcut_table(path: &Path) -> Result<Option<toml::Table>, String> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut table: toml::Table =
+        toml::from_str(&contents).map_err(|error| format!("{}: {error}", path.display()))?;
+    // What find_in_file was called in older tables.
+    if !table.contains_key("find_in_file")
+        && let Some(value) = table.remove("search_files")
+    {
+        table.insert("find_in_file".into(), value);
     }
+    Ok(Some(table))
 }
 
 /// Reads a shortcut table, giving actions the table predates their defaults
 /// unless an action the table does bind already owns that chord; then the
 /// new action stays unbound rather than making the whole table conflict,
 /// which would wedge the shortcut settings until the pair was found.
-fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
-    let table: toml::Table = toml::from_str(contents)?;
-    let mut shortcuts: EditorShortcuts = toml::from_str(contents)?;
+///
+/// An entry for an unknown action, or without a text value, counts as absent
+/// and its key is returned beside the shortcuts.
+fn parse_shortcuts(
+    mut table: toml::Table,
+) -> Result<(EditorShortcuts, Vec<String>), toml::de::Error> {
+    let known = shortcut_entries(&EditorShortcuts::default());
+    let mut ignored = Vec::new();
+    table.retain(|key, value| {
+        let usable = value.is_str() && known.contains_key(key);
+        if !usable {
+            ignored.push(key.to_owned());
+        }
+        usable
+    });
+    let mut shortcuts: EditorShortcuts = table.clone().try_into()?;
     let mut taken: Vec<String> = [
         &shortcuts.new_tab,
         &shortcuts.open_file,
@@ -497,7 +577,11 @@ fn parse_shortcuts(contents: &str) -> Result<EditorShortcuts, toml::de::Error> {
             taken.push(chord);
         }
     }
-    Ok(shortcuts)
+    Ok((shortcuts, ignored))
+}
+
+fn shortcut_entries(shortcuts: &EditorShortcuts) -> toml::Table {
+    toml::Table::try_from(shortcuts).expect("every shortcut is text")
 }
 
 /// A chord in the form two spellings of the same binding share.
@@ -508,60 +592,79 @@ fn canonical_chord(value: &str) -> String {
     )
 }
 
-pub fn save_shortcuts(settings: &Path, shortcuts: &EditorShortcuts) -> Result<(), String> {
-    let contents = toml::to_string_pretty(shortcuts).map_err(|error| error.to_string())?;
-    save_atomic(
-        &settings.with_file_name("shortcuts.toml"),
-        contents.as_bytes(),
-    )
+/// Saves the shortcuts that differ from `base`, what this window last read or
+/// wrote, leaving the file's other entries as they are: another window's
+/// changes, or ones made by hand since. A file that cannot be read is left
+/// alone, since what it binds would be lost. Without a `base` the file is
+/// replaced whatever it holds.
+pub fn save_shortcuts(
+    settings: &Path,
+    base: Option<&EditorShortcuts>,
+    shortcuts: &EditorShortcuts,
+) -> Result<(), String> {
+    let path = settings.with_file_name("shortcuts.toml");
+    let mut table = shortcut_entries(shortcuts);
+    if let Some(base) = base {
+        let base = shortcut_entries(base);
+        let current = read_shortcut_table(&path).map_err(|error| {
+            format!("Shortcuts weren't saved. Fix the file, or reset all settings to replace it.\n{error}")
+        })?;
+        // A file deleted since says nothing about any shortcut, so none goes
+        // back to its default.
+        if let Some(mut current) = current {
+            table.retain(|key, value| base.get(key) != Some(&*value));
+            current.extend(table);
+            table = current;
+        }
+    }
+    let contents = toml::to_string_pretty(&table).map_err(|error| error.to_string())?;
+    save_atomic(&path, contents.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
+    fn parsed(contents: &str) -> EditorShortcuts {
+        let (shortcuts, ignored) = parse_shortcuts(toml::from_str(contents).unwrap()).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        shortcuts
+    }
+
     #[test]
     fn navigation_defaults_yield_to_existing_file_and_review_bindings() {
-        let shortcuts = super::parse_shortcuts(
+        let shortcuts = parsed(
             r#"quick_open = "alt+left"
                review_previous_file = "Alt+Right""#,
-        )
-        .unwrap();
+        );
         assert!(shortcuts.back.is_empty());
         assert!(shortcuts.forward.is_empty());
         assert_eq!(shortcuts.quick_open, "alt+left");
         assert_eq!(shortcuts.review_previous_file, "Alt+Right");
         let saved = toml::to_string(&shortcuts).unwrap();
-        assert_eq!(super::parse_shortcuts(&saved).unwrap(), shortcuts);
+        assert_eq!(parsed(&saved), shortcuts);
     }
 
     #[test]
     fn tab_defaults_yield_to_chords_an_older_table_binds() {
-        let shortcuts =
-            super::parse_shortcuts("open_folder = \"Ctrl+Shift+T\"\nback = \"ctrl+pagedown\"\n")
-                .unwrap();
+        let shortcuts = parsed("open_folder = \"Ctrl+Shift+T\"\nback = \"ctrl+pagedown\"\n");
         assert!(shortcuts.reopen_closed_tab.is_empty());
         assert!(shortcuts.next_tab.is_empty());
         assert_eq!(shortcuts.previous_tab, "Ctrl+PageUp");
-        assert_eq!(
-            super::parse_shortcuts("").unwrap(),
-            EditorShortcuts::default()
-        );
+        assert_eq!(parsed(""), EditorShortcuts::default());
     }
 
     #[test]
     fn replace_in_file_default_yields_to_a_table_that_already_uses_ctrl_h() {
-        let shortcuts = super::parse_shortcuts("toggle_sidebar = \"ctrl+h\"\n").unwrap();
+        let shortcuts = parsed("toggle_sidebar = \"ctrl+h\"\n");
         assert!(shortcuts.replace_in_file.is_empty());
         assert_eq!(shortcuts.toggle_sidebar, "ctrl+h");
 
-        let older = super::parse_shortcuts("quick_open = \"Ctrl+P\"\n").unwrap();
+        let older = parsed("quick_open = \"Ctrl+P\"\n");
         assert_eq!(older.replace_in_file, "Ctrl+H");
     }
 
     #[test]
     fn new_review_navigation_defaults_do_not_steal_existing_chords() {
-        let shortcuts =
-            super::parse_shortcuts("quick_open = \"Alt+J\"\nfilter_files = \"Alt+Shift+Down\"\n")
-                .unwrap();
+        let shortcuts = parsed("quick_open = \"Alt+J\"\nfilter_files = \"Alt+Shift+Down\"\n");
         assert!(shortcuts.review_next_change.is_empty());
         assert!(shortcuts.review_next_unviewed.is_empty());
         assert_eq!(shortcuts.review_previous_change, "Alt+K");
@@ -569,11 +672,11 @@ mod tests {
 
     #[test]
     fn tab_focus_default_yields_to_a_table_that_already_uses_ctrl_m() {
-        let shortcuts = super::parse_shortcuts("go_to_line = \"ctrl+m\"\n").unwrap();
+        let shortcuts = parsed("go_to_line = \"ctrl+m\"\n");
         assert!(shortcuts.toggle_tab_focus.is_empty());
         assert_eq!(shortcuts.go_to_line, "ctrl+m");
 
-        let older = super::parse_shortcuts("quick_open = \"Ctrl+P\"\n").unwrap();
+        let older = parsed("quick_open = \"Ctrl+P\"\n");
         assert_eq!(older.toggle_tab_focus, "Ctrl+M");
     }
     use super::*;
@@ -591,7 +694,7 @@ mod tests {
         )
         .unwrap();
 
-        let shortcuts = load_shortcuts(&settings).unwrap();
+        let shortcuts = load_shortcuts(&settings).unwrap().0;
 
         assert_eq!(shortcuts.quick_open, "alt+v");
         assert_eq!(shortcuts.review_toggle_viewed, "", "Alt+V is quick open's");
@@ -609,7 +712,7 @@ mod tests {
             "quick_open = \"Alt+V\"\nreview_toggle_viewed = \"Alt+V\"\nreview_previous_file = \"Alt+Down\"\n",
         )
         .unwrap();
-        let shortcuts = load_shortcuts(&settings).unwrap();
+        let shortcuts = load_shortcuts(&settings).unwrap().0;
         assert_eq!(shortcuts.review_toggle_viewed, "Alt+V");
         assert_eq!(shortcuts.review_previous_file, "Alt+Down");
         assert_eq!(shortcuts.review_next_file, "", "Alt+Down was claimed");
@@ -626,7 +729,7 @@ mod tests {
             "find_in_file = \"ctrl+g\"\n",
         )
         .unwrap();
-        let shortcuts = load_shortcuts(&settings).unwrap();
+        let shortcuts = load_shortcuts(&settings).unwrap().0;
         assert_eq!(shortcuts.find_in_file, "ctrl+g");
         assert_eq!(shortcuts.go_to_line, "");
 
@@ -635,7 +738,7 @@ mod tests {
             "find_in_file = \"Ctrl+F\"\n",
         )
         .unwrap();
-        assert_eq!(load_shortcuts(&settings).unwrap().go_to_line, "Ctrl+G");
+        assert_eq!(load_shortcuts(&settings).unwrap().0.go_to_line, "Ctrl+G");
     }
 
     #[test]

@@ -10,7 +10,6 @@ use super::*;
 use crate::terminal_ipc::named::{
     LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits, LimitWaitsReply,
 };
-use iced_accessibility::accesskit::Live;
 
 /// The daemon's answer, as this window last heard it.
 #[derive(Debug, Default)]
@@ -20,17 +19,88 @@ pub(super) struct Waits {
     asked: Option<Arc<()>>,
     /// Whether that question carries what the person just pressed.
     changing: bool,
+    /// Whether what they pressed was to leave a chat stopped that was cut off.
+    stops_cut: bool,
     /// Why the daemon refused what they pressed.
     refused: Option<String>,
     /// Whether `view` is the daemon's answer, also where that is none.
     read: bool,
+    /// Set from when a limit is reported until the daemon says that the
+    /// conversation waits for it, for [`ANSWER_PATIENCE`] at most.
+    awaited: Option<Arc<()>>,
+    /// What of the line was last heard.
+    heard: std::cell::RefCell<Heard>,
 }
+
+/// What the line above the composer has for a screen reader, from when it
+/// comes until it goes.
+#[derive(Debug, Default)]
+struct Heard {
+    what: String,
+    next: String,
+    words: Option<String>,
+}
+
+impl Heard {
+    /// What to say of a line that reads `what` and then `next`: only as much
+    /// of it as is new. `known` says that something else told of the limit
+    /// before the line came. `called` is the chat's name, where the reader
+    /// can't tell which it is.
+    fn say(&mut self, what: &str, next: &str, known: bool, called: Option<&str>) -> String {
+        if let Some(words) = &self.words
+            && self.what == what
+            && self.next == next
+        {
+            return words.clone();
+        }
+        let comes = self.words.is_none();
+        let told = |now: &str, before: &str| if comes { known } else { now == before };
+        let mut words = called.map_or_else(String::new, |called| format!("{called}: "));
+        if !told(what, &self.what) {
+            words.push_str(what);
+            words.push(' ');
+        }
+        if comes || self.next != next {
+            words.push_str(next);
+        }
+        let words = words.trim_end().to_owned();
+        what.clone_into(&mut self.what);
+        next.clone_into(&mut self.next);
+        self.words = Some(words.clone());
+        words
+    }
+}
+
+/// How long what a usage limit did is left unsaid for the line above the
+/// composer to say it.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(3);
 
 impl Waits {
     /// Whether the daemon said that the conversation waits for nothing, and
     /// so doesn't have it go on by itself.
     pub(super) fn left_alone(&self) -> bool {
         self.read && self.view.is_none() && self.asked.is_none()
+    }
+
+    /// The pane is another target now, which an answer to a question still
+    /// out doesn't reach. It is asked again, and pressed again.
+    pub(super) fn retarget(&mut self) {
+        if self.asked.take().is_some() {
+            self.read = false;
+        }
+        self.changing = false;
+        self.refused = None;
+        // Nor does word that the answer is late.
+        self.awaited = None;
+    }
+
+    /// Whether the daemon has yet to answer what the person pressed.
+    pub(super) fn is_changing(&self) -> bool {
+        self.changing
+    }
+
+    pub(super) fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     #[cfg(test)]
@@ -40,6 +110,25 @@ impl Waits {
             ..Self::default()
         };
     }
+}
+
+/// The person had the stopped turn finished, so the daemon's request goes ahead
+/// of what is queued in this window.
+#[derive(Debug)]
+pub(super) struct StartFirst {
+    /// The process and the last turn it had when they did.
+    chat: TerminalId,
+    turn: u64,
+    /// When the queue goes all the same.
+    until: Instant,
+    /// The pane that already looks again then.
+    looking: Option<Target>,
+}
+
+impl StartFirst {
+    /// How long the daemon is given to begin the turn. It may move the
+    /// conversation to another account first.
+    const PATIENCE: Duration = Duration::from_secs(60);
 }
 
 /// Which accounts the line above the composer says are out of usage.
@@ -141,14 +230,17 @@ fn said(
         }
         LimitWaitState::Ended if back => (
             "Usage is due back.".into(),
-            "This chat stays stopped until you start it.".into(),
+            "This chat stays stopped until you or another agent writes to it, or you start it."
+                .into(),
             vec![start],
         ),
         LimitWaitState::Ended => {
             let resets = when.map_or_else(String::new, |when| format!("Usage resets {when}. "));
             (
                 out,
-                format!("{resets}This chat won’t continue by itself."),
+                format!(
+                    "{resets}This chat won’t continue by itself, but a message from another agent can start it."
+                ),
                 vec![("Continue by itself again", LimitWaitChange::Again)],
             )
         }
@@ -157,7 +249,7 @@ fn said(
                 || "Usage has been back for more than a day.".into(),
                 |when| format!("Usage came back {when}."),
             ),
-            "This chat waits for you to start it.".into(),
+            "This chat waits for you to start it, or for a message.".into(),
             vec![start],
         ),
         LimitWaitState::Unsure => (
@@ -204,11 +296,21 @@ impl Runtime {
         }
     }
 
+    /// Has the line heard from its start again by whoever comes back to it.
+    pub(super) fn forget_heard_limit(&mut self) {
+        *self.limit_wait.heard.get_mut() = Heard::default();
+    }
+
     /// Whether the line above the composer says what this conversation waits
     /// for. It then says all there is of the limit that stopped it, and the
     /// transcript leaves that out.
     pub(super) fn limit_wait_shown(&self) -> bool {
         self.limit_wait.view.is_some() && !self.is_draft() && !self.snapshot.busy
+    }
+
+    /// Whether that line may be about to say a limit that was just reported.
+    pub(super) fn awaits_limit_answer(&self) -> bool {
+        self.limit_wait.awaited.is_some()
     }
 
     /// Whether that line is drawn: not while a subagent's transcript is in
@@ -320,7 +422,8 @@ impl Runtime {
             incident.current(),
             calendar,
         );
-        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit);
+        let model = chat::failure::named_limit(name).is_some_and(chat::failure::model_limit)
+            || chat::failure::counts_models_apart(self.session.launch.provider);
         let ways = self.limit_ways.borrow();
         let guidance = match &resets {
             _ if ways.next_message_moves => {
@@ -403,7 +506,10 @@ impl Runtime {
         &self,
         resets: Option<&crate::app::account_ui::resets::Controls>,
     ) -> Option<Element<'static, Message>> {
-        self.limit_wait.view.as_ref()?;
+        if !self.limit_wait_shown() {
+            self.limit_wait.heard.take();
+            return None;
+        }
         self.limit_wait_notice(resets, &crate::ui_controls::Calendar::now())
     }
 
@@ -443,6 +549,12 @@ impl Runtime {
             .refused
             .iter()
             .fold(said.next, |next, refused| format!("{next} {refused}"));
+        let heard = waits.heard.borrow_mut().say(
+            &said.what,
+            &next,
+            incident.is_some_and(|incident| self.limit_was_said(incident)),
+            self.called.borrow().as_deref(),
+        );
         let ways = self.limit_ways.borrow();
         let offer = ways.offer.as_ref();
         // An account with room answers it now, so it comes first.
@@ -482,16 +594,23 @@ impl Runtime {
                 ),
                 widget::column::with_children(vec![
                     design::body(said.what)
-                        .live(Live::Polite)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill)
                         .into(),
-                    design::caption(next)
-                        .live(Live::Polite)
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill)
-                        .into(),
+                    // Beside its text, where it takes no room.
+                    widget::column::with_children(vec![
+                        design::caption(next)
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
+                        crate::interaction::said(
+                            card_control_id(self.target.card, "chat-limit-said"),
+                            Some(heard),
+                        ),
+                    ])
+                    .width(Length::Fill)
+                    .into(),
                 ])
                 .spacing(space::XXS)
                 .width(Length::Fill)
@@ -529,6 +648,90 @@ impl Runtime {
 }
 
 impl Cagents {
+    /// The person had `card`'s stopped turn finished. What is queued here waits
+    /// for that turn to begin.
+    pub(in crate::app) fn start_goes_first(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        let start = StartFirst {
+            chat: runtime.session.id,
+            turn: runtime.latest_snapshot().turn_generation,
+            until: Instant::now() + StartFirst::PATIENCE,
+            looking: None,
+        };
+        self.chat_ui.start_first.insert(card, start);
+    }
+
+    /// The daemon won't finish `card`'s stopped turn, so what is queued here
+    /// waits for it no longer.
+    pub(in crate::app) fn start_was_refused(&mut self, card: CardId) -> Task<Message> {
+        if self.chat_ui.start_first.remove(&card).is_none() {
+            return Task::none();
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let target = runtime.target;
+        self.dispatch_queued(target)
+    }
+
+    /// The look again at `target`'s queue while it waits for the turn the
+    /// person had finished, which `chat` hasn't begun as of `latest`.
+    pub(super) fn queue_waits_for_start(
+        &mut self,
+        target: Target,
+        chat: TerminalId,
+        latest: &Snapshot,
+    ) -> Option<Task<Message>> {
+        let start = self.chat_ui.start_first.get_mut(&target.card)?;
+        // Another process counts its turns anew.
+        let begun = latest.busy || (start.chat == chat && start.turn != latest.turn_generation);
+        let left = start.until.saturating_duration_since(Instant::now());
+        if begun || left.is_zero() {
+            self.chat_ui.start_first.remove(&target.card);
+            return None;
+        }
+        if start.looking.replace(target) == Some(target) {
+            return Some(Task::none());
+        }
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            Message::ChatUi(Action::DispatchQueued(target))
+        }))
+    }
+
+    /// Leaves it to the line above the composer to say the limit `target`
+    /// just reported, until the daemon has answered or is late to.
+    pub(super) fn await_limit_answer(&mut self, target: Target) -> Task<Message> {
+        if self.card_device(target.card) != crate::device::DeviceKey::Primary {
+            return Task::none();
+        }
+        let Some(runtime) = self.chat_runtime_mut(target).filter(|runtime| {
+            matches!(
+                runtime.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            )
+        }) else {
+            return Task::none();
+        };
+        let awaited = Arc::new(());
+        runtime.limit_wait.awaited = Some(awaited.clone());
+        cosmic::task::future(async move {
+            tokio::time::sleep(ANSWER_PATIENCE).await;
+            Message::ChatUi(Action::LimitAnswerLate(target, awaited))
+        })
+    }
+
+    pub(super) fn limit_answer_late(&mut self, target: Target, awaited: &Arc<()>) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime
+                .limit_wait
+                .awaited
+                .take_if(|latest| Arc::ptr_eq(latest, awaited));
+        }
+    }
+
     /// Asks what `target`'s conversation waits for. One a daemon elsewhere
     /// holds is asked about by a window there.
     pub(super) fn ask_limit_wait(&mut self, target: Target) -> Task<Message> {
@@ -560,10 +763,12 @@ impl Cagents {
             return Task::none();
         };
         if runtime.is_draft()
-            || !matches!(
-                runtime.session.launch.provider,
-                Provider::Claude | Provider::Codex
-            )
+            // Only these wait for usage, but any can have been cut off.
+            || change.is_none()
+                && !matches!(
+                    runtime.session.launch.provider,
+                    Provider::Claude | Provider::Codex
+                )
             // What the person pressed is answered before anything else.
             || change.is_none() && runtime.limit_wait.changing
         {
@@ -574,11 +779,20 @@ impl Cagents {
         runtime.limit_wait.changing = change.is_some();
         if change.is_some() {
             runtime.limit_wait.refused = None;
+            runtime.limit_wait.stops_cut =
+                change == Some(LimitWaitChange::Stop) && runtime.cut_off_waits();
         }
         let request = LimitWaits {
             chats: vec![runtime.session.id],
             change,
         };
+        match change {
+            Some(LimitWaitChange::Start) => self.start_goes_first(target.card),
+            Some(LimitWaitChange::Stop | LimitWaitChange::Again) => {
+                self.chat_ui.start_first.remove(&target.card);
+            }
+            None => {}
+        }
         cosmic::task::future(async move {
             let answer = tokio::task::spawn_blocking(move || ask(&mut connect()?, request))
                 .await
@@ -611,7 +825,16 @@ impl Cagents {
             return Task::none();
         }
         waits.asked = None;
+        // The daemon tells of a limit before it has decided to wait, so an
+        // answer without a wait may be followed by one with it.
+        let none_yet = answer
+            .as_ref()
+            .is_ok_and(|reply| reply.as_ref().is_none_or(|reply| reply.waits.is_empty()));
+        if !none_yet {
+            waits.awaited = None;
+        }
         let changed = std::mem::take(&mut waits.changing);
+        let stopped_cut = std::mem::take(&mut waits.stops_cut) && answer.is_ok();
         match answer {
             Ok(reply) => {
                 // None from a daemon that has nothing go on by itself.
@@ -619,18 +842,31 @@ impl Cagents {
                 let shown = waits.view.is_some();
                 waits.view.clone_from(&view);
                 waits.read = true;
+                if view.is_none() && !runtime.cut_off_waits() {
+                    // What was refused was about a wait that is over.
+                    runtime.limit_wait.refused = None;
+                }
+                if stopped_cut {
+                    let provider = runtime.session.launch.provider.label();
+                    runtime.note_attempt(format!("{provider} won’t continue by itself."));
+                }
+                let stopped = stopped_cut.then(|| runtime.session.clone());
                 if shown != view.is_some() {
                     // The transcript and this line take turns to say it.
                     runtime.refresh_failure_ui();
                 }
                 let chat = runtime.session.id;
                 self.limit_wait_told(chat, view);
+                if let Some(session) = stopped {
+                    self.waits_no_more_after_cut(&session);
+                }
                 Task::none()
             }
             Err(error) if changed => {
                 waits.refused = Some(error);
                 // What was refused may be why the answer it had is old.
-                self.ask_limit_wait(target)
+                let asked = self.ask_limit_wait(target);
+                Task::batch([asked, self.start_was_refused(target.card)])
             }
             Err(error) => {
                 tracing::warn!(%error, "couldn't read what a limited chat waits for");

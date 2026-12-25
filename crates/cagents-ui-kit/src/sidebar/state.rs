@@ -98,6 +98,9 @@ impl<'a> ChatPlaces<'a> {
     }
 }
 
+/// How many worktrees' views are kept for going back to.
+const PARKED_VIEWS: usize = 64;
+
 impl SidebarState {
     /// Clears the count of attention rebuilds, so two states compare by
     /// what they hold rather than by how often they were rebuilt.
@@ -196,6 +199,12 @@ impl SidebarState {
     /// checkouts to hide: its header is its root.
     pub fn lists_panes(&self, project: &SidebarProject) -> bool {
         self.nav.lists_panes(project)
+    }
+
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold.
+    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        self.nav.listed_under(project)
     }
 
     /// Whether any project's pane rows may be drawn, and so which of them
@@ -378,27 +387,51 @@ impl SidebarState {
             collapsed_projects: self.nav.collapsed_projects.clone(),
             expanded_worktree_groups: self.nav.expanded_worktree_groups.clone(),
             selection: self.nav.selection,
-            expanded_directories: self.expanded_directories.clone(),
+            expanded_directories: self.worktree_view.expanded_directories.clone(),
             collapsed_change_directories: self
+                .worktree_view
                 .collapsed_change_directories
                 .iter()
                 .map(|(scope, paths)| (*scope, paths.iter().cloned().collect()))
                 .collect(),
             in_progress_open: self.nav.in_progress_open,
             filter: self.nav.filter,
-            toggled_sections: self.toggled_sections.clone(),
+            toggled_sections: self.worktree_view.toggled_sections.clone(),
             panel_open: self.panel_open,
-            files_query: self.files_query.clone(),
-            files_filter_open: self.files_filter_open,
+            files_query: self.worktree_view.files_query.clone(),
+            files_filter_open: self.worktree_view.files_filter_open,
             change_list_mode: self.change_list_mode,
             change_list_mode_chosen: Some(self.change_list_mode_chosen),
-            changes_tab: if self.changes_tab_chosen {
-                self.changes_tab
+            changes_tab: if self.worktree_view.changes_tab_chosen {
+                self.worktree_view.changes_tab
             } else {
                 ChangesTab::default()
             },
-            changes_tab_chosen: self.changes_tab_chosen,
+            changes_tab_chosen: self.worktree_view.changes_tab_chosen,
         }
+    }
+
+    /// Hashes everything [`Self::saved_view`] is made of.
+    pub fn hash_saved_view(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let nav = &*self.nav;
+        nav.query.hash(state);
+        nav.controls_expanded.hash(state);
+        nav.collapsed_projects.hash(state);
+        nav.expanded_worktree_groups.hash(state);
+        nav.selection.hash(state);
+        self.worktree_view.expanded_directories.hash(state);
+        self.worktree_view.collapsed_change_directories.hash(state);
+        nav.in_progress_open.hash(state);
+        nav.filter.hash(state);
+        self.worktree_view.toggled_sections.hash(state);
+        self.panel_open.hash(state);
+        self.worktree_view.files_query.hash(state);
+        self.worktree_view.files_filter_open.hash(state);
+        self.change_list_mode.hash(state);
+        self.change_list_mode_chosen.hash(state);
+        self.worktree_view.changes_tab.hash(state);
+        self.worktree_view.changes_tab_chosen.hash(state);
     }
 
     /// How changed files are arranged: the user's choice, or flat until they
@@ -428,24 +461,24 @@ impl SidebarState {
             nav.selection = view.selection;
             nav.in_progress_open = view.in_progress_open;
         }
-        self.toggled_sections = view.toggled_sections;
+        self.worktree_view.toggled_sections = view.toggled_sections;
         self.panel_open = view.panel_open;
-        self.files_query = view.files_query;
-        self.files_filter_open = view.files_filter_open;
+        self.worktree_view.files_query = view.files_query;
+        self.worktree_view.files_filter_open = view.files_filter_open;
         self.change_list_mode = view.change_list_mode;
         // A view saved before the choice was recorded wrote tree, the old
         // default, whether or not anyone chose it; flat was always chosen.
         self.change_list_mode_chosen = view
             .change_list_mode_chosen
             .unwrap_or(view.change_list_mode == FileListMode::Flat);
-        self.changes_tab = view.changes_tab;
+        self.worktree_view.changes_tab = view.changes_tab;
         // A view saved before this was recorded kept any tab but Changes
         // only because someone chose it.
-        self.changes_tab_chosen =
+        self.worktree_view.changes_tab_chosen =
             view.changes_tab_chosen || view.changes_tab != ChangesTab::default();
-        self.changes_tab_settled = self.changes_tab_chosen;
-        self.expanded_directories = view.expanded_directories;
-        self.collapsed_change_directories = view
+        self.worktree_view.changes_tab_settled = self.worktree_view.changes_tab_chosen;
+        self.worktree_view.expanded_directories = view.expanded_directories;
+        self.worktree_view.collapsed_change_directories = view
             .collapsed_change_directories
             .into_iter()
             .map(|(scope, paths)| (scope, paths.into_iter().collect()))
@@ -455,7 +488,8 @@ impl SidebarState {
 
     /// Folders the user opened, as display paths, for session persistence.
     pub fn expanded_display_paths(&self) -> Vec<String> {
-        self.expanded_directories
+        self.worktree_view
+            .expanded_directories
             .iter()
             .map(|path| path.display().into_owned())
             .collect()
@@ -465,7 +499,7 @@ impl SidebarState {
     /// paths are skipped: the tree still renders, just collapsed.
     pub fn restore_expanded_display_paths(&mut self, paths: &[String]) {
         use std::ffi::OsStr;
-        self.expanded_directories = paths
+        self.worktree_view.expanded_directories = paths
             .iter()
             .filter_map(|path| crate::repository::RepoPath::parse(OsStr::new(path)).ok())
             .collect();
@@ -477,7 +511,7 @@ impl SidebarState {
     }
 
     pub fn files_filter_open(&self) -> bool {
-        self.files_filter_open
+        self.worktree_view.files_filter_open
     }
 
     /// Unfolds `project`, leaving the search and filter as they are.
@@ -648,7 +682,9 @@ impl SidebarState {
             || self.update_concerns.contains_key(&card)
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
+            || self.page_dialogs.contains(&card)
             || self.usage_waits.contains(&card)
+            || self.stopping.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -656,7 +692,9 @@ impl SidebarState {
                 state.update_concerns.remove(&card);
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
+                state.page_dialogs.remove(&card);
                 state.usage_waits.remove(&card);
+                state.stopping.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -850,6 +888,7 @@ impl SidebarState {
             limited: entry.is_some_and(|entry| entry.limited)
                 || self.usage_waits.contains(&card)
                     && activity != Some(crate::agent::ActivityState::Working),
+            stopping: self.stopping.contains(&card),
             ..Evidence::default()
         }
     }
@@ -860,6 +899,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .page_asking(self.page_dialogs.contains(&card))
     }
 
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
@@ -940,6 +980,27 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// Replaces the browser panes out of view whose page waits for the user to
+    /// answer it. Returns whether any card's attention changed.
+    pub fn set_page_dialogs(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .page_dialogs
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.page_dialogs.insert(card);
+                } else {
+                    state.page_dialogs.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
+    }
+
     /// The requests of `project` that wait for the user's approval with no
     /// open pane to show them.
     pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
@@ -978,6 +1039,24 @@ impl SidebarState {
             });
         }
         !changed.is_empty()
+    }
+
+    /// Replaces the cards whose agent was asked to stop the turn it works on.
+    pub fn set_stopping(&mut self, cards: BTreeSet<CardId>) {
+        let changed: Vec<_> = self
+            .stopping
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.stopping.insert(card);
+                } else {
+                    state.stopping.remove(&card);
+                }
+            });
+        }
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -1800,11 +1879,12 @@ impl SidebarState {
             return;
         }
         let current = self
+            .worktree_view
             .panel_selection
             .as_ref()
             .map(|selection| (selection.path.as_path(), selection.basis.as_ref()));
         if current != selected {
-            self.panel_selection = selected.and_then(|(path, basis)| {
+            self.worktree_view.panel_selection = selected.and_then(|(path, basis)| {
                 Some(PanelSelection {
                     path: RepoPath::parse(path).ok()?,
                     basis: basis.cloned(),
@@ -1813,12 +1893,28 @@ impl SidebarState {
         }
     }
 
+    /// Marks what was just opened in `key`, unless the panel shows another
+    /// worktree, whose file of the same name it is not.
+    fn select_opened(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        path: &RepoPath,
+        basis: Option<DiffBasis>,
+    ) {
+        if self.is_primary_worktree(key) {
+            self.worktree_view.panel_selection = Some(PanelSelection {
+                path: path.clone(),
+                basis,
+            });
+        }
+    }
+
     pub fn directory_is_expanded(&self, path: &RepoPath) -> bool {
-        self.expanded_directories.contains(path)
+        self.worktree_view.expanded_directories.contains(path)
     }
 
     pub fn expanded_directory_paths(&self) -> impl Iterator<Item = &RepoPath> {
-        self.expanded_directories.iter()
+        self.worktree_view.expanded_directories.iter()
     }
 
     pub fn query(&self) -> &str {
@@ -1899,7 +1995,7 @@ impl SidebarState {
     }
 
     pub fn files_query(&self) -> &str {
-        &self.files_query
+        &self.worktree_view.files_query
     }
 
     pub fn commit_message(&self) -> &str {
@@ -1919,10 +2015,13 @@ impl SidebarState {
     pub(super) fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
         match self.active_worktree.as_ref() {
             Some(active) => active.canonical_path == key.canonical_path,
-            None => !self
-                .secondary_worktrees
-                .iter()
-                .any(|secondary| secondary.canonical_path == key.canonical_path),
+            None => {
+                !self.parked_commit_drafts.contains_key(&key.canonical_path)
+                    && !self
+                        .secondary_worktrees
+                        .iter()
+                        .any(|secondary| secondary.canonical_path == key.canonical_path)
+            }
         }
     }
 
@@ -2139,22 +2238,19 @@ impl SidebarState {
         }
     }
 
-    /// Drops the commit message written for the worktree at `path`, which was
+    /// Drops what was written and opened for the worktree at `path`, which was
     /// deleted with the changes it was about.
-    pub fn forget_unsent_commit(&mut self, path: &Path) {
+    pub fn forget_worktree(&mut self, path: &Path) {
         self.parked_commit_drafts.remove(path);
+        self.parked_views.retain(|(parked, _)| parked != path);
         if self
             .active_worktree
             .as_ref()
             .is_some_and(|key| key.canonical_path == path)
         {
             self.commit_draft = CommitDraft::default();
+            self.worktree_view = WorktreeView::default();
         }
-    }
-
-    pub(super) fn revise_commit_draft(&mut self) {
-        self.commit_generation = self.commit_generation.wrapping_add(1);
-        self.commit_draft.revision = self.commit_generation;
     }
 
     pub(super) fn revise_commit_draft_for(&mut self, key: &ActiveWorktreeKey) {
@@ -2165,11 +2261,6 @@ impl SidebarState {
 
     /// Replaces the draft with `message`: its first line the subject, the
     /// rest the description.
-    pub(super) fn fill_commit_draft(&mut self, message: &str) {
-        self.revise_commit_draft();
-        fill_commit_draft_entry(&mut self.commit_draft, message);
-    }
-
     pub(super) fn fill_commit_draft_for(&mut self, key: &ActiveWorktreeKey, message: &str) {
         self.revise_commit_draft_for(key);
         fill_commit_draft_entry(self.commit_draft_mut_for(key), message);
@@ -2178,7 +2269,7 @@ impl SidebarState {
     /// Fills an empty commit draft with the message Git prepared for the
     /// merge, cherry-pick or revert in progress, which is the message
     /// `git commit` would have opened its editor on. Called once a read of
-    /// the bound worktree is in.
+    /// a worktree the panel or an inspector shows is in.
     ///
     /// The message is adopted once per operation: a draft the user emptied
     /// stays empty. A draft still holding exactly the adopted text is
@@ -2186,37 +2277,37 @@ impl SidebarState {
     /// this application, so a finished merge's message is not left behind
     /// for an unrelated commit.
     pub fn adopt_operation_message(&mut self, source: &SourceControlModel) {
-        if !matches!(source.data_state, SidebarDataState::Ready)
-            || self.active_worktree.as_ref() != Some(&source.key)
-        {
+        let key = &source.key;
+        if !matches!(source.data_state, SidebarDataState::Ready) || !self.is_active_worktree(key) {
             return;
         }
         if source.operation.is_some() {
             // Read for an amend, which isn't on offer now. The next commit is
             // the operation's.
-            self.release_amended_message(&source.key);
+            self.release_amended_message(key);
         }
         let prepared = source
             .operation
             .as_ref()
             .and_then(|operation| operation.message.as_deref());
-        let draft = &self.commit_draft;
+        let draft = self.commit_draft_for(key);
         let adopted = draft.adopted.as_ref();
         let untouched = adopted.is_some_and(|(_, revision)| *revision == draft.revision);
         if untouched && adopted.map(|(message, _)| message.as_str()) != prepared {
-            self.commit_draft = CommitDraft::default();
+            *self.commit_draft_mut_for(key) = CommitDraft::default();
         }
-        let draft = &self.commit_draft;
         let Some(prepared) = prepared else {
             return;
         };
+        let draft = self.commit_draft_for(key);
         // Amend is hidden while an operation is stopped, so a tick left
         // from before does not keep the prepared message out.
         if draft.message.is_empty()
             && draft.adopted.as_ref().map(|(message, _)| message.as_str()) != Some(prepared)
         {
-            self.fill_commit_draft(prepared);
-            self.commit_draft.adopted = Some((prepared.to_owned(), self.commit_draft.revision));
+            self.fill_commit_draft_for(key, prepared);
+            let draft = self.commit_draft_mut_for(key);
+            draft.adopted = Some((prepared.to_owned(), draft.revision));
         }
     }
 
@@ -2383,37 +2474,60 @@ impl SidebarState {
             .as_ref()
             .and_then(|key| self.parked_commit_drafts.remove(&key.canonical_path))
             .unwrap_or_default();
+        self.switch_worktree_view(next.as_ref());
         self.active_worktree = next;
-        // Every panel-local draft belongs to the worktree it was typed for.
-        self.files_query.clear();
-        self.files_filter_open = false;
-        self.expanded_directories.clear();
-        self.collapsed_change_directories.clear();
-        self.change_pages.clear();
-        self.files_page = 0;
-        // Every section is one worktree's change area now, not a view of the
-        // panel, so none of their disclosures carry to the next worktree.
-        self.toggled_sections.clear();
-        self.changes_tab = ChangesTab::default();
-        self.changes_tab_settled = false;
-        self.changes_tab_chosen = false;
         self.publish = None;
         self.pull_choice = None;
         self.discard = None;
         // A confirmation names the worktree it was raised for, so it never
         // carries to another one, where it would act on what is not shown.
         self.git_confirmation = None;
-        self.panel_selection = None;
+        self.change_selection = None;
         true
     }
 
-    /// Which Git view the panel is showing.
+    /// Parks how the panel shows the worktree it is leaving, and shows `next`
+    /// as it was left.
+    fn switch_worktree_view(&mut self, next: Option<&ActiveWorktreeKey>) {
+        let mut left = std::mem::take(&mut self.worktree_view);
+        // A tab picked from a read is picked again from the next one.
+        if !left.changes_tab_chosen {
+            left.changes_tab = ChangesTab::default();
+            left.changes_tab_settled = false;
+        }
+        if let Some(previous) = &self.active_worktree
+            && left != WorktreeView::default()
+        {
+            if self.parked_views.len() == PARKED_VIEWS {
+                self.parked_views.pop_front();
+            }
+            self.parked_views
+                .push_back((previous.canonical_path.clone(), left));
+        }
+        if let Some(next) = next
+            && let Some(index) = self
+                .parked_views
+                .iter()
+                .position(|(path, _)| *path == next.canonical_path)
+            && let Some((_, view)) = self.parked_views.remove(index)
+        {
+            self.worktree_view = view;
+        }
+    }
+
+    /// The Git view chosen for the panel, or picked for it.
     ///
-    /// Public because opening `History` is the only request that view makes:
-    /// the application asks for the first page when this becomes
-    /// [`ChangesTab::History`], and nothing else in the panel asks for one.
+    /// Public because showing `History` is the only request that view makes:
+    /// see [`Self::shows_history`].
     pub fn changes_tab(&self) -> ChangesTab {
-        self.changes_tab
+        self.worktree_view.changes_tab
+    }
+
+    /// Whether the panel shows `source` as History, chosen or in place of a
+    /// Branch view it isn't offered.
+    pub fn shows_history(&self, source: &SourceControlModel) -> bool {
+        PanelView::Git(self.worktree_view.changes_tab).shown(source)
+            == PanelView::Git(ChangesTab::History)
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its
@@ -2422,20 +2536,21 @@ impl SidebarState {
     /// once per binding and never over the user's choice, so a view does
     /// not switch under the reader as files change.
     pub fn settle_changes_tab(&mut self, source: &SourceControlModel) {
-        if self.changes_tab_settled
+        if self.worktree_view.changes_tab_settled
             || !matches!(source.data_state, SidebarDataState::Ready)
             || self.active_worktree.as_ref() != Some(&source.key)
         {
             return;
         }
-        self.changes_tab_settled = true;
+        self.worktree_view.changes_tab_settled = true;
         // An operation in progress is shown in Changes, even one whose
         // resolution left nothing to list.
-        self.changes_tab = if source.has_uncommitted_changes() || source.operation.is_some() {
-            ChangesTab::Changes
-        } else {
-            ChangesTab::Branch
-        };
+        self.worktree_view.changes_tab =
+            if source.has_uncommitted_changes() || source.operation.is_some() {
+                ChangesTab::Changes
+            } else {
+                ChangesTab::Branch
+            };
     }
 
     /// Moves off a Branch view this picked itself once it has nothing to show
@@ -2443,8 +2558,8 @@ impl SidebarState {
     /// worktree. A view with rows, or one the user chose, stays. Call it
     /// once the branch comparison is known: a model just read has none yet.
     pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
-        if !self.changes_tab_chosen
-            && self.changes_tab == ChangesTab::Branch
+        if !self.worktree_view.changes_tab_chosen
+            && self.worktree_view.changes_tab == ChangesTab::Branch
             && self.active_worktree.as_ref() == Some(&source.key)
             && source.has_uncommitted_changes()
             && match &source.branch_changes {
@@ -2453,7 +2568,7 @@ impl SidebarState {
                 BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
             }
         {
-            self.changes_tab = ChangesTab::Changes;
+            self.worktree_view.changes_tab = ChangesTab::Changes;
         }
     }
 
@@ -2463,7 +2578,7 @@ impl SidebarState {
     /// group is not worth the untracked walk, so the application reloads when
     /// this changes.
     pub fn section_expanded(&self, section: PanelSection) -> bool {
-        self.toggled_sections.contains(&section) != section.expanded_by_default()
+        self.worktree_view.toggled_sections.contains(&section) != section.expanded_by_default()
     }
 
     pub fn select_checkout_row(&mut self, row: SelectionRow) {
@@ -2576,20 +2691,20 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleSection { section, .. } => {
-                toggle_membership(&mut self.toggled_sections, *section);
+                toggle_membership(&mut self.worktree_view.toggled_sections, *section);
             }
             SidebarAction::ToggleSourceControlPanel { .. } => self.panel_open = !self.panel_open,
-            SidebarAction::FilesPage { page, .. } => self.files_page = *page,
+            SidebarAction::FilesPage { page, .. } => self.worktree_view.files_page = *page,
             SidebarAction::FilesQueryChanged { query, .. } => {
-                self.files_page = 0;
-                self.files_query.clone_from(query);
-                self.files_filter_open = true;
+                self.worktree_view.files_page = 0;
+                self.worktree_view.files_query.clone_from(query);
+                self.worktree_view.files_filter_open = true;
             }
             SidebarAction::ToggleFilesFilter { .. } => {
-                self.files_page = 0;
-                self.files_filter_open = !self.files_filter_open;
-                if !self.files_filter_open {
-                    self.files_query.clear();
+                self.worktree_view.files_page = 0;
+                self.worktree_view.files_filter_open = !self.worktree_view.files_filter_open;
+                if !self.worktree_view.files_filter_open {
+                    self.worktree_view.files_query.clear();
                 }
             }
             SidebarAction::SetChangeListMode { mode, .. } => {
@@ -2597,14 +2712,14 @@ impl SidebarState {
                 self.change_list_mode_chosen = true;
             }
             SidebarAction::SetChangesTab { tab, .. } => {
-                self.changes_tab = *tab;
-                self.changes_tab_settled = true;
-                self.changes_tab_chosen = true;
+                self.worktree_view.changes_tab = *tab;
+                self.worktree_view.changes_tab_settled = true;
+                self.worktree_view.changes_tab_chosen = true;
             }
             SidebarAction::SetWorktreePanel { .. } => {}
             SidebarAction::ToggleDirectory { path, .. } => {
-                if !self.expanded_directories.remove(path) {
-                    self.expanded_directories.insert(path.clone());
+                if !self.worktree_view.expanded_directories.remove(path) {
+                    self.worktree_view.expanded_directories.insert(path.clone());
                 }
             }
             SidebarAction::ToggleChangeDirectory {
@@ -2613,50 +2728,44 @@ impl SidebarState {
                 innermost,
                 ..
             } => {
-                self.change_pages.remove(scope);
-                let collapsed = self.collapsed_change_directories.entry(*scope).or_default();
+                self.worktree_view.change_pages.remove(scope);
+                let collapsed = self
+                    .worktree_view
+                    .collapsed_change_directories
+                    .entry(*scope)
+                    .or_default();
                 toggle_folded(collapsed, path, innermost);
             }
-            SidebarAction::OpenFile { path, .. } => {
-                self.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: None,
-                });
-            }
-            SidebarAction::OpenChange { path, area, .. } => {
-                self.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(if *area == ChangeArea::Staged {
-                        DiffBasis::HeadToIndex
-                    } else {
-                        DiffBasis::IndexToWorktree
-                    }),
-                });
+            SidebarAction::OpenFile { key, path } => self.select_opened(key, path, None),
+            SidebarAction::OpenChange { key, path, area } => {
+                let basis = if *area == ChangeArea::Staged {
+                    DiffBasis::HeadToIndex
+                } else {
+                    DiffBasis::IndexToWorktree
+                };
+                self.select_opened(key, path, Some(basis));
             }
             SidebarAction::OpenBranchFile {
+                key,
                 path,
                 base_ref,
                 head,
                 merge_base,
                 ..
             } => {
-                self.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(DiffBasis::MergeBaseToHead {
-                        base_ref: base_ref.clone(),
-                        head: head.clone(),
-                        merge_base: merge_base.clone(),
-                    }),
-                });
+                let basis = DiffBasis::MergeBaseToHead {
+                    base_ref: base_ref.clone(),
+                    head: head.clone(),
+                    merge_base: merge_base.clone(),
+                };
+                self.select_opened(key, path, Some(basis));
             }
-            SidebarAction::OpenCommitFile { oid, path, .. } => {
-                self.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(DiffBasis::CommitToParent {
-                        oid: oid.clone(),
-                        parent: None,
-                    }),
-                });
+            SidebarAction::OpenCommitFile { key, oid, path } => {
+                let basis = DiffBasis::CommitToParent {
+                    oid: oid.clone(),
+                    parent: None,
+                };
+                self.select_opened(key, path, Some(basis));
             }
             SidebarAction::CommitMessageChanged { key, message } => {
                 self.fill_commit_draft_for(key, message);
@@ -2739,7 +2848,11 @@ impl SidebarState {
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {
-                self.change_pages.insert(*scope, *page);
+                self.worktree_view.change_pages.insert(*scope, *page);
+            }
+            SidebarAction::ClearPickedChanges { key } => {
+                self.change_selection
+                    .take_if(|selection| selection.is_in(key));
             }
             SidebarAction::RequestDiscard { key, request } => {
                 self.discard = Some(DiscardConfirmation {
@@ -2788,7 +2901,9 @@ impl SidebarState {
             }
             // Its new row shows where the changes went.
             SidebarAction::Stash { .. } => {
-                self.toggled_sections.insert(PanelSection::Stashes);
+                self.worktree_view
+                    .toggled_sections
+                    .insert(PanelSection::Stashes);
             }
             SidebarAction::RequestDropStash { key, stash } => {
                 if !self.is_active_worktree(key) {
@@ -2825,7 +2940,7 @@ impl SidebarState {
             SidebarAction::ToggleGitOutput { .. } => {
                 self.git_output_shown = !self.git_output_shown;
             }
-            SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
+            SidebarAction::CancelPublish { .. } | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::TogglePullChoice { key } => {
                 self.pull_choice = match self.pull_choice.take() {
                     Some(shown) if shown == *key => None,
@@ -2838,6 +2953,7 @@ impl SidebarState {
             | SidebarAction::Fetch { .. }
             | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
+            | SidebarAction::CopyCommand { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
@@ -2882,6 +2998,8 @@ impl SidebarState {
             | SidebarAction::SkipOperation { .. }
             | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }

@@ -8,15 +8,15 @@ use super::Registry;
 use crate::{
     agent_execution::{
         AcceptanceError, Lineage,
-        mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
+        mailbox::{FrameEvidence, Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
-    model::{MessageId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
 use rusqlite::{
     Connection, Row, TransactionBehavior, params,
     types::{ToSql, ToSqlOutput},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Preserve SQLite's primary error class before its diagnostic becomes text.
 // Busy snapshots and shared-cache locks have extended codes in these classes.
@@ -80,6 +80,133 @@ pub(super) fn return_run_message_in(
     .map_err(Into::into)
 }
 
+/// Counts the message `run` was made of as read, in the transaction that ends
+/// the run for good: [`return_run_message_in`] then returns it to no queue.
+pub(super) fn read_run_message_in(
+    db: &Connection,
+    run: crate::model::RunId,
+) -> Result<(), super::ExecutionError> {
+    db.execute(
+        "UPDATE messages SET state = 'read'
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
+             SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
+             WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        params![run.to_string(), MESSAGE_RUN_KEY],
+    )
+    .map(|_| ())
+    .map_err(Into::into)
+}
+
+/// Records the removal notice for a dropped waiting message run inside the
+/// same transaction that cancels the run.
+///
+/// Returns `(local_posted, cross_device)`:
+/// - `local_posted` is `true` when a local `pending` reply was inserted and
+///   `mail_posted` should be notified after commit.
+/// - `cross_device` is `Some(device)` when a durable cross-device reply blob
+///   was stored on the original `state = 'read'` row and that device's relay
+///   watcher should be woken after commit.
+pub(super) fn record_removed_run_reply_in(
+    tx: &rusqlite::Transaction<'_>,
+    run_key: &str,
+    agent_label: &str,
+    agent_title: Option<&str>,
+    agent_session: Option<TerminalId>,
+    now_ms: u64,
+) -> Result<(bool, Option<String>), String> {
+    use rusqlite::OptionalExtension;
+    let Some(orig_id) = run_key
+        .strip_prefix(MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse::<MessageId>().ok())
+    else {
+        return Ok((false, None));
+    };
+    let row: Option<(Message, Option<String>)> = tx
+        .query_row(
+            &format!("SELECT {COLUMNS}, carried_from FROM messages WHERE id = ?1"),
+            [orig_id.to_string()],
+            |row| Ok((message(row)?, row.get::<_, Option<String>>(12)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((orig, carried_from)) = row else {
+        return Ok((false, None));
+    };
+    let awaited = orig.wait_until_ms.is_some_and(|until| until > now_ms);
+    if orig.from.is_cagents() || (orig.from.is_user() && !awaited) {
+        return Ok((false, None));
+    }
+    let reply_id = removal_reply_id(orig_id);
+    // Named, since a reply passed on to another computer loses which message
+    // it answers.
+    let body = format!(
+        "The person removed your message {} from the queue of {agent_label}'s chat before it was sent, so the agent won't get it.",
+        crate::agent_execution::mailbox::short(orig_id),
+    );
+    let Some(device) = carried_from else {
+        let cagents = Party::cagents();
+        let inserted = tx
+            .execute(
+                "INSERT INTO messages(id, sender_lineage, sender_session, sender_title,
+                     recipient_lineage, reply_to, body, wait_until_ms, state, created_ms,
+                     exact_recipient, sender_device, carried_from)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'pending', ?8, NULL, NULL, NULL)
+                 ON CONFLICT(id) DO NOTHING",
+                params![
+                    reply_id.to_string(),
+                    Recipient(cagents.lineage),
+                    cagents.session.map(|id| id.to_string()),
+                    cagents.title,
+                    Recipient(orig.from.lineage),
+                    orig_id.to_string(),
+                    body,
+                    now_ms as i64,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if inserted > 0
+            && let Some(lineage) = orig.from.lineage
+        {
+            tx.execute(
+                "INSERT INTO mailbox_attention_heads(lineage, message)
+                 SELECT ?1, ?2 WHERE NOT EXISTS(SELECT 1 FROM messages asked
+                     WHERE asked.id = ?3 AND asked.wait_until_ms > ?4)
+                 ON CONFLICT(lineage) DO UPDATE SET message = excluded.message",
+                params![
+                    lineage.to_string(),
+                    reply_id.to_string(),
+                    orig_id.to_string(),
+                    now_ms as i64,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        return Ok((inserted > 0, None));
+    };
+    // A device takes an answer only from the session it wrote to.
+    let Some(lineage) = orig.to.lineage else {
+        return Ok((false, None));
+    };
+    let pending = PendingDeviceRemovalReply {
+        reply_id,
+        original_id: orig_id,
+        lineage,
+        session: agent_session,
+        title: agent_title.map(str::to_owned),
+        body,
+        claim_blob: Vec::new(),
+    };
+    let blob = encode_device_removal_reply(&pending)?;
+    let updated = tx
+        .execute(
+            "UPDATE messages SET state = 'read', delivery_claim = ?2
+             WHERE id = ?1 AND state IN ('delivered', 'read')",
+            params![orig_id.to_string(), blob],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok((false, (updated > 0).then_some(device)))
+}
+
 /// Marks message `?1` read by session `?2` at `?3`. One still pending is
 /// settled by the read; one already handed to a conversation keeps where and
 /// when it was given, and is read there: should that hand-over be refused
@@ -124,11 +251,195 @@ pub(crate) struct Withdrawn {
     pub(crate) runs: usize,
 }
 
+const DISPATCHED_LOCAL_TAG: u8 = 0x01;
+const DISPATCHED_RETAINED_TAG: u8 = 0x02;
+
+/// Prefix of a durable cross-device removal reply stored in `messages.delivery_claim`
+/// on the `state = 'read'` original message row.
+pub(in crate::host) const REMOVED_DEVICE_REPLY_PREFIX: &[u8] = b"removed-device-reply:v1:";
+
+/// Fixed namespace for deterministic removal-reply message IDs so repeated
+/// local or cross-device delivery attempts keep the reply once.
+const REMOVAL_REPLY_NS: [u8; 16] = [
+    0x6f, 0x1c, 0x9a, 0x2e, 0x3b, 0x47, 0x4d, 0x8a, 0x9c, 0x5e, 0x2e, 0x7f, 0x4a, 0x1d, 0x8b, 0x30,
+];
+
+/// Deterministic non-v4 message ID for cagents' removal notice answering `original`.
+pub(crate) fn removal_reply_id(original: MessageId) -> MessageId {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"cagents removal reply v1\0");
+    hash.update(REMOVAL_REPLY_NS);
+    hash.update(original.as_uuid().as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    MessageId::from_uuid(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+}
+
+/// Durable cross-device removal reply stored on a `state = 'read'` carried
+/// message until the relay watcher delivers it to the originating device.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::host) struct PendingDeviceRemovalReply {
+    pub(in crate::host) reply_id: MessageId,
+    pub(in crate::host) original_id: MessageId,
+    pub(in crate::host) lineage: Lineage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::host) session: Option<TerminalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::host) title: Option<String>,
+    pub(in crate::host) body: String,
+    /// Raw `messages.delivery_claim` bytes read from SQLite, used for exact
+    /// compare-and-clear once the remote device accepts or permanently refuses.
+    #[serde(skip)]
+    pub(in crate::host) claim_blob: Vec<u8>,
+}
+
+fn encode_device_removal_reply(reply: &PendingDeviceRemovalReply) -> Result<Vec<u8>, String> {
+    let mut blob = Vec::from(REMOVED_DEVICE_REPLY_PREFIX);
+    serde_json::to_writer(&mut blob, reply).map_err(|error| error.to_string())?;
+    Ok(blob)
+}
+
+fn decode_device_removal_reply(blob: &[u8]) -> Option<PendingDeviceRemovalReply> {
+    let json = blob.strip_prefix(REMOVED_DEVICE_REPLY_PREFIX)?;
+    let mut reply: PendingDeviceRemovalReply = serde_json::from_slice(json).ok()?;
+    reply.claim_blob = blob.to_vec();
+    Some(reply)
+}
+
+/// The durable `delivery_claim` blob held by a claimed mailbox hand-over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimToken {
+    /// `[epoch(16) | nonce(16)]`: claimed before reaching any provider or socket.
+    PreDispatch([u8; 32]),
+    /// `[epoch(16) | nonce(16) | 0x01]`: dispatched to an actor that cannot
+    /// deduplicate a replay across a daemon restart (local/Codex/legacy).
+    DispatchedLocal([u8; 33]),
+    /// `[epoch(16) | nonce(16) | 0x02 | actor_instance(16)]`: dispatched to a
+    /// retained `takes_once` helper whose `Once` journal deduplicates replays.
+    DispatchedRetained([u8; 49]),
+}
+
+impl ClaimToken {
+    fn pre_dispatch(epoch: uuid::Uuid) -> Self {
+        let mut token = [0u8; 32];
+        token[..16].copy_from_slice(epoch.as_bytes());
+        token[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        Self::PreDispatch(token)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::PreDispatch(bytes) => bytes,
+            Self::DispatchedLocal(bytes) => bytes,
+            Self::DispatchedRetained(bytes) => bytes,
+        }
+    }
+
+    fn dispatched(&self, target: DispatchTarget) -> Option<Self> {
+        let Self::PreDispatch(pre) = self else {
+            return None;
+        };
+        Some(match target {
+            DispatchTarget::Irrevocable => {
+                let mut token = [0u8; 33];
+                token[..32].copy_from_slice(pre);
+                token[32] = DISPATCHED_LOCAL_TAG;
+                Self::DispatchedLocal(token)
+            }
+            DispatchTarget::Retained(actor_instance) => {
+                let mut token = [0u8; 49];
+                token[..32].copy_from_slice(pre);
+                token[32] = DISPATCHED_RETAINED_TAG;
+                token[33..49].copy_from_slice(actor_instance.as_bytes());
+                Self::DispatchedRetained(token)
+            }
+        })
+    }
+}
+
+/// What kind of actor is about to receive a claimed courier prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchTarget {
+    /// Local actor (Codex, unit tests) or legacy remote actor without `takes_once`.
+    Irrevocable,
+    /// Retained remote helper that supports `Once` deduplication under this instance ID.
+    Retained(uuid::Uuid),
+}
+
+/// A surviving 49-byte `DispatchedRetained` claim whose exact helper
+/// `(session, actor_instance)` is live and must be queried via
+/// `taken_and_pending` outside the registry lock before settling or resetting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::host) struct LiveRetainedClaim {
+    pub(in crate::host) id: MessageId,
+    pub(in crate::host) claim: Vec<u8>,
+    pub(in crate::host) session: TerminalId,
+    pub(in crate::host) actor_instance: uuid::Uuid,
+}
+
+/// Outcome of recovering unfinished mailbox delivery claims from earlier
+/// daemon epochs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::host) struct RecoveryResult {
+    /// Whether at least one claim belongs to a deferred session (still being
+    /// adopted or deferred by Pass 1) and must be rechecked on retry.
+    pub(in crate::host) deferred: bool,
+    /// Surviving 49-byte `DispatchedRetained` claims left untouched in SQLite
+    /// (`state = 'delivered'`) for the caller to classify via
+    /// `handle.taken_and_pending(&names)` outside the registry lock and then
+    /// settle with [`Registry::settle_live_retained_claims`].
+    pub(in crate::host) live_retained: Vec<LiveRetainedClaim>,
+}
+
+/// Outcome of [`Registry::claim_messages_for_hook`].
+#[derive(Debug)]
+pub(in crate::host) enum HookClaim {
+    /// No eligible messages remained, or the hook stopped listening and any
+    /// committed claim was rolled back cleanly.
+    None,
+    /// Eligible messages were claimed and the hook is still listening.
+    Claimed(ConversationClaim),
+    /// The hook stopped listening after the claim committed and the immediate
+    /// rollback failed (for example `SQLITE_BUSY`); the caller must route this
+    /// claim to `settle_hook_claim(..., ReturnPending)`.
+    Abandoned(ConversationClaim),
+}
+
 /// The messages actually claimed by one conversation hand-over.
+#[derive(Debug)]
 pub(crate) struct ConversationClaim {
     pub(crate) ids: Vec<MessageId>,
     pub(crate) session: TerminalId,
-    token: [u8; 32],
+    token: ClaimToken,
+}
+
+/// An unsettled ordinary conversation hand-over left by an earlier courier.
+pub(crate) struct OrphanedConversationClaim {
+    pub(crate) claim: ConversationClaim,
+    pub(crate) settled_ms: u64,
+    pub(crate) messages: Vec<Message>,
+    /// When siblings from the same `(session, settled_ms)` batch were already
+    /// settled or read before recovery, the full batch in delivery order
+    /// (normalized to pending state) for `delivered_frames` lookup.
+    pub(crate) settled_batch: Vec<Message>,
+}
+
+const ORPHANED_CLAIM: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
+     AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
+
+impl ConversationClaim {
+    /// The claim of those among `ids`, and that of the others.
+    pub(crate) fn partition(self, ids: &[MessageId]) -> (Self, Self) {
+        let (among, others) = self.ids.into_iter().partition(|id| ids.contains(id));
+        let claim = |ids| Self {
+            ids,
+            session: self.session,
+            token: self.token,
+        };
+        (claim(among), claim(others))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +488,19 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
                  AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
         ),
         rusqlite::named_params! {":id": id.to_string(), ":now": now as i64},
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a session waits for the answer to a message that its recipient,
+/// who is also that of `id`, has yet to be given.
+fn recipient_is_awaited(db: &Connection, id: MessageId, now: u64) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages given JOIN messages m
+             ON m.recipient_lineage = given.recipient_lineage
+         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2)",
+        params![id.to_string(), now as i64],
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
@@ -276,31 +600,57 @@ impl ToSql for Recipient {
 /// Counts the messages left through a registry and the connections opened
 /// from it, so a thread can wait for the next without holding the registry.
 /// Anything else that should end such a wait, such as a peer being
-/// forgotten or the daemon stopping, notifies it too.
+/// forgotten or the daemon stopping, notifies it too. Changes to the live
+/// sessions are counted apart, for a relay that lists them.
 #[derive(Default)]
 pub(crate) struct MailPosted {
-    generation: std::sync::Mutex<u64>,
+    generations: std::sync::Mutex<Generations>,
     changed: std::sync::Condvar,
 }
 
+/// How many notifications there have been of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Generations {
+    pub(crate) mail: u64,
+    pub(crate) sessions: u64,
+}
+
 impl MailPosted {
+    fn locked(&self) -> std::sync::MutexGuard<'_, Generations> {
+        self.generations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(crate) fn notify(&self) {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.locked().mail += 1;
         self.changed.notify_all();
     }
 
-    /// How many notifications there have been.
-    pub(crate) fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
+    /// A session started, ended or changed what a listing says of it.
+    pub(crate) fn notify_sessions(&self) {
+        self.locked().sessions += 1;
+        self.changed.notify_all();
     }
 
-    /// Waits until a notification after `seen`, or `deadline`.
+    pub(crate) fn generations(&self) -> Generations {
+        *self.locked()
+    }
+
+    /// Waits until a notification of mail after `seen`, or `deadline`.
     pub(crate) fn wait_past(&self, seen: u64, deadline: std::time::Instant) {
-        let generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        self.wait_while(deadline, |now| now.mail == seen);
+    }
+
+    /// Waits until a notification of either kind after `seen`, or
+    /// `deadline`.
+    pub(crate) fn wait_past_either(&self, seen: Generations, deadline: std::time::Instant) {
+        self.wait_while(deadline, |now| now == seen);
+    }
+
+    fn wait_while(&self, deadline: std::time::Instant, unchanged: impl Fn(Generations) -> bool) {
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         drop(
             self.changed
-                .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+                .wait_timeout_while(self.locked(), timeout, |now| unchanged(*now))
                 .unwrap_or_else(|p| p.into_inner()),
         );
     }
@@ -311,8 +661,8 @@ impl MailPosted {
 enum Posting<'a> {
     /// Left here, and recorded as a new message.
     New,
-    /// Left by a linked computer's session, which may send it again.
-    Relayed,
+    /// Named by whoever left it, who may leave it again.
+    Once,
     /// Carried from the linked device it names, which may give it again.
     Carried(&'a str),
 }
@@ -483,7 +833,7 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     let existing = db
         .query_row(
             "SELECT recipient_lineage IS ?2
-                 AND sender_lineage IS NULL AND body = ?3
+                 AND sender_lineage IS NULL AND sender_device IS NULL AND body = ?3
              FROM messages WHERE id = ?1",
             params![
                 message.id.to_string(),
@@ -501,12 +851,46 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     }
 }
 
+/// The database of delivered messages that belongs to the one at `registry`.
+pub(in crate::host) fn delivered_frames_beside(registry: &std::path::Path) -> std::path::PathBuf {
+    registry.with_extension("mailbox-frames.sqlite3")
+}
+
+fn open_delivered_frames(path: &std::path::Path) -> Result<DeliveredFrames, String> {
+    super::schema::prepare_file(path)?;
+    DeliveredFrames::open(path, super::BUSY_TIMEOUT).map_err(|error| error.to_string())
+}
+
+/// Opens the copy at `path` as a start does.
+pub(in crate::host) fn try_delivered_frames(path: &std::path::Path) -> Result<(), String> {
+    open_delivered_frames(path).map(drop)
+}
+
+/// Writes to the copy at `path` as deliveries do, which never change a row.
+pub(in crate::host) fn try_writing_delivered_frames(path: &std::path::Path) -> Result<(), String> {
+    let frames = open_delivered_frames(path)?;
+    let (first, second) = (TerminalId::new(), TerminalId::new());
+    let rows = [(first, [1; 32]), (first, [2; 32]), (second, [1; 32])];
+    for (recipient, digest) in rows {
+        let evidence = FrameEvidence {
+            digest,
+            lengths: vec![1],
+        };
+        if !frames.record(recipient, &evidence)? {
+            return Err("a delivery isn't recorded".into());
+        }
+    }
+    for (recipient, digest) in rows {
+        frames.forget(recipient, digest)?;
+    }
+    Ok(())
+}
+
 impl Registry {
     pub(crate) fn open_delivered_frames(&self) -> Result<DeliveredFrames, String> {
-        let path = std::path::absolute(self.path.with_extension("mailbox-frames.sqlite3"))
+        let path = std::path::absolute(delivered_frames_beside(&self.path))
             .map_err(|error| error.to_string())?;
-        super::schema::prepare_file(&path)?;
-        DeliveredFrames::open(&path, super::BUSY_TIMEOUT).map_err(|e| e.to_string())
+        open_delivered_frames(&path)
     }
 
     /// The key that seals delivered messages, made when the store was.
@@ -528,25 +912,25 @@ impl Registry {
     /// everyone's.
     pub(crate) fn post_message(&mut self, message: &Message) -> Result<(), AcceptanceError> {
         self.post_routed_message(message, None, Posting::New)
+            .map(drop)
     }
 
-    /// Records a reply a linked computer's session sent here, unless it was
-    /// kept already: that computer sends it again when it did not hear it was.
-    pub(crate) fn keep_relayed_message(
-        &mut self,
-        message: &Message,
-    ) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, None, Posting::Relayed)
+    /// Records a message whose ID its sender chose, unless it was kept already:
+    /// a sender that did not hear it was leaves it again.
+    pub(crate) fn keep_message_once(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Once)
+            .map(drop)
     }
 
     /// Records mail `device` carried here for a session of this computer,
     /// unless it was kept already: the device gives it again until it hears
-    /// it was kept. A reply to it goes back to the device.
+    /// it was kept. A reply to it goes back to the device. Returns whether it
+    /// was new here.
     pub(crate) fn keep_carried_message(
         &mut self,
         message: &Message,
         device: &str,
-    ) -> Result<(), AcceptanceError> {
+    ) -> Result<bool, AcceptanceError> {
         self.post_routed_message(message, None, Posting::Carried(device))
     }
 
@@ -558,6 +942,7 @@ impl Registry {
         session: TerminalId,
     ) -> Result<(), AcceptanceError> {
         self.post_routed_message(message, Some(session), Posting::New)
+            .map(drop)
     }
 
     #[cfg(test)]
@@ -565,18 +950,19 @@ impl Registry {
         has_user_message(&self.db, message)
     }
 
+    /// Returns whether `message` was recorded now rather than before.
     fn post_routed_message(
         &mut self,
         message: &Message,
         exact_recipient: Option<TerminalId>,
         posting: Posting<'_>,
-    ) -> Result<(), AcceptanceError> {
+    ) -> Result<bool, AcceptanceError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         if exact_recipient.is_some() && has_user_message(&tx, message)? {
-            return Ok(());
+            return Ok(false);
         }
         if posting != Posting::New
             && tx
@@ -587,7 +973,7 @@ impl Registry {
                 )
                 .map_err(store_error)?
         {
-            return Ok(());
+            return Ok(false);
         }
         let pending: i64 = tx
             .query_row(
@@ -635,7 +1021,7 @@ impl Registry {
                 message.from.device,
                 match posting {
                     Posting::Carried(device) => Some(device),
-                    Posting::New | Posting::Relayed => None,
+                    Posting::New | Posting::Once => None,
                 },
             ],
         )
@@ -659,7 +1045,7 @@ impl Registry {
         }
         tx.commit().map_err(store_error)?;
         self.mail_posted.notify();
-        Ok(())
+        Ok(true)
     }
 
     /// Has this connection tell `posted`'s waiters of the mail it leaves, so
@@ -826,10 +1212,12 @@ impl Registry {
         session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
-        let handle = handle.to_ascii_lowercase();
-        if !handle.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(format!("No message {handle} was left for you").into());
-        }
+        let Some(handle) = id_prefix(handle) else {
+            return Err(format!(
+                "No message {handle} was left for you; name one by at least {MIN_ID_PREFIX} characters of its ID"
+            )
+            .into());
+        };
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -877,6 +1265,8 @@ impl Registry {
         ))
     }
 
+    /// What cagents itself sent is in a line of its own: it can have to wait
+    /// for a turn to end that another's message may join.
     pub(crate) fn delivery_heads(
         &self,
         now: u64,
@@ -887,7 +1277,9 @@ impl Registry {
                 "SELECT {COLUMNS}, exact_recipient FROM messages WHERE rowid IN (
                      SELECT message_rowid FROM (
                          SELECT m.rowid AS message_rowid, row_number() OVER (
-                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED}
+                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED},
+                                 m.sender_lineage IS NULL AND m.sender_session IS NULL
+                                     AND m.sender_title IS ?2
                              ORDER BY m.created_ms, m.rowid
                          ) AS position
                          FROM messages m INDEXED BY messages_pending
@@ -900,7 +1292,7 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?;
         let messages = statement
-            .query_map([now as i64], |row| {
+            .query_map(params![now as i64, Party::cagents().title], |row| {
                 let exact = row
                     .get::<_, Option<String>>(12)?
                     .map(|id| {
@@ -962,7 +1354,6 @@ impl Registry {
 
     /// Settles a message as given to `session`. False when it was already
     /// settled, by another delivery or by its recipient reading it.
-    #[cfg(test)]
     pub(crate) fn deliver_message(
         &mut self,
         id: MessageId,
@@ -1019,9 +1410,7 @@ impl Registry {
     ) -> Result<ConversationClaim, String> {
         // A courier's identity followed by the hand-over's identity. Legacy
         // tokens were a single UUID, even for acknowledged deliveries.
-        let mut token = [0; 32];
-        token[..16].copy_from_slice(courier.as_bytes());
-        token[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let token = ClaimToken::pre_dispatch(courier);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1034,7 +1423,7 @@ impl Registry {
                 if update
                     .execute(rusqlite::named_params! {
                         ":id": id.to_string(), ":session": session, ":now": now as i64,
-                    ":claim": token.as_slice(),
+                        ":claim": token.as_bytes(),
                     })
                     .map_err(|error| error.to_string())?
                     == 1
@@ -1051,21 +1440,77 @@ impl Registry {
         })
     }
 
-    /// Settles the eligible `ids` as given to `session` at once, with no
-    /// claim left to answer for, and returns them in the order given. A
-    /// provider's hook hands what it is given to its agent with no answer to
-    /// wait for, so a message it took is never given again, even if the
-    /// daemon stops meanwhile.
-    pub(crate) fn hand_messages_to_hook(
+    /// Promotes a `PreDispatch` (32-byte) claim to `DispatchedLocal` (33-byte)
+    /// or `DispatchedRetained` (49-byte) immediately before handing the prompt
+    /// to the provider. Updates `claim.token` and `claim.ids` in place to the
+    /// subset still claimed (excluding any marked `'read'` by a racing inbox
+    /// read) and returns that subset. On SQLite error, leaves `claim` at its
+    /// 32-byte `PreDispatch` token so the caller can release it back to pending.
+    pub(crate) fn mark_claim_dispatched(
+        &mut self,
+        claim: &mut ConversationClaim,
+        target: DispatchTarget,
+    ) -> Result<Vec<MessageId>, AcceptanceError> {
+        let Some(next) = claim.token.dispatched(target) else {
+            return Err(AcceptanceError::Invalid(
+                "Only a pre-dispatch claim can be marked dispatched".into(),
+            ));
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let mut still_claimed = Vec::with_capacity(claim.ids.len());
+        {
+            let mut update = tx
+                .prepare_cached(
+                    "UPDATE messages SET delivery_claim = ?3
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
+                )
+                .map_err(store_error)?;
+            for &id in &claim.ids {
+                if update
+                    .execute(params![
+                        id.to_string(),
+                        claim.token.as_bytes(),
+                        next.as_bytes(),
+                    ])
+                    .map_err(store_error)?
+                    == 1
+                {
+                    still_claimed.push(id);
+                }
+            }
+        }
+        tx.commit().map_err(store_error)?;
+        claim.token = next;
+        claim.ids = still_claimed.clone();
+        Ok(still_claimed)
+    }
+
+    /// Atomically claims the eligible `ids` for `session`'s terminal hook with
+    /// a 32-byte `PreDispatch` token so a daemon crash or dropped socket before
+    /// the reply flushes leaves them recoverable. Storage can be busy for
+    /// longer than the hook `listens`: nothing is kept claimed for one that
+    /// has stopped. If `!listens()` trips after commit and immediate rollback
+    /// fails (for example `SQLITE_BUSY`), returns [`HookClaim::Abandoned`] so
+    /// the caller can queue a retry through `settle_hook_claim`.
+    pub(in crate::host) fn claim_messages_for_hook(
         &mut self,
         ids: &[MessageId],
         session: TerminalId,
         now: u64,
-    ) -> Result<Vec<MessageId>, String> {
+        claim_epoch: uuid::Uuid,
+        listens: impl Fn() -> bool,
+    ) -> Result<HookClaim, String> {
+        let token = ClaimToken::pre_dispatch(claim_epoch);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if !listens() {
+            return Ok(HookClaim::None);
+        }
         let mut settled = Vec::with_capacity(ids.len());
         {
             let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
@@ -1074,7 +1519,7 @@ impl Registry {
                 if update
                     .execute(rusqlite::named_params! {
                         ":id": id.to_string(), ":session": session, ":now": now as i64,
-                        ":claim": rusqlite::types::Null,
+                        ":claim": token.as_bytes(),
                     })
                     .map_err(|error| error.to_string())?
                     == 1
@@ -1084,7 +1529,46 @@ impl Registry {
             }
         }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(settled)
+        if settled.is_empty() {
+            return Ok(HookClaim::None);
+        }
+        let claim = ConversationClaim {
+            ids: settled,
+            session,
+            token,
+        };
+        if listens() {
+            return Ok(HookClaim::Claimed(claim));
+        }
+        // The commit itself outlasted the hook, which dropped them: return our
+        // exact claim back to pending, or return `Abandoned(claim)` if rollback
+        // fails so the courier's claim-retry queue releases it without waiting
+        // for a daemon restart.
+        let rolled_back = (|| -> rusqlite::Result<()> {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for id in &claim.ids {
+                tx.execute(
+                    "UPDATE messages SET state = 'pending', delivered_session = NULL,
+                         settled_ms = NULL, delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
+                    params![id.to_string(), claim.token.as_bytes()],
+                )?;
+            }
+            tx.commit()
+        })();
+        match rolled_back {
+            Ok(()) => Ok(HookClaim::None),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    session = %claim.session,
+                    "cannot immediately roll back abandoned hook claim; deferring release"
+                );
+                Ok(HookClaim::Abandoned(claim))
+            }
+        }
     }
 
     /// Settles this hand-over alone. An inbox receipt or a newer hand-over
@@ -1094,7 +1578,7 @@ impl Registry {
         claim: &ConversationClaim,
         outcome: ClaimOutcome,
     ) -> Result<(), AcceptanceError> {
-        self.try_claim_write(|db| {
+        self.try_claim_op(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut failed_row = None;
             {
@@ -1111,7 +1595,7 @@ impl Registry {
                 };
                 let mut update = tx.prepare_cached(sql)?;
                 for id in &claim.ids {
-                    match update.execute(params![id.to_string(), claim.token.as_slice()]) {
+                    match update.execute(params![id.to_string(), claim.token.as_bytes()]) {
                         Ok(_) => {}
                         // Keep valid rows settled even when one message keeps
                         // failing. Retrying the claim only touches rows that
@@ -1128,40 +1612,205 @@ impl Registry {
         })
     }
 
-    /// Recover hand-overs whose answers were never durably settled by a
-    /// previous courier. Legacy tokens cannot tell those apart from settled
-    /// deliveries. The current courier may claim messages during recovery.
-    /// Exact-session feedback has no provider-side frame to reconcile after
-    /// interruption. Keep an ambiguous receipt settled so the person does
-    /// not give that session the same instruction twice.
-    pub(crate) fn recover_conversation_claims(
+    /// Unsettled ordinary conversation hand-overs left by earlier couriers,
+    /// grouped by claim token, delivered session and claim timestamp, with
+    /// each batch ordered as `deliverable_to` delivered it.
+    pub(crate) fn orphaned_conversation_claims(
         &mut self,
         courier: uuid::Uuid,
-    ) -> Result<(), AcceptanceError> {
-        const ORPHANED: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
-             AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
-        const RESET: &str = "UPDATE messages SET delivery_claim = NULL,
-             state = CASE WHEN exact_recipient IS NULL THEN 'pending' ELSE state END,
-             delivered_session = CASE WHEN exact_recipient IS NOT NULL THEN delivered_session END,
-             settled_ms = CASE WHEN exact_recipient IS NOT NULL THEN settled_ms END";
+    ) -> Result<Vec<OrphanedConversationClaim>, AcceptanceError> {
         let epoch = courier.as_bytes().as_slice();
-        self.try_claim_write(|db| {
-            match db.execute(&format!("{RESET} WHERE {ORPHANED}"), [epoch]) {
-                Ok(_) => return Ok(()),
-                Err(error) if row_constraint(&error) => {}
-                Err(error) => return Err(error),
+        self.try_claim_op(|db| {
+            let mut grouped: BTreeMap<_, Vec<Message>> = BTreeMap::new();
+            {
+                let mut query = db.prepare_cached(&format!(
+                    "SELECT {COLUMNS}, delivery_claim, settled_ms FROM messages
+                     WHERE {ORPHANED_CLAIM} AND exact_recipient IS NULL
+                     ORDER BY created_ms, rowid"
+                ))?;
+                let rows = query.query_map([epoch], |row| {
+                    let msg = message(row)?;
+                    let raw_token: Vec<u8> = row.get(12)?;
+                    let token = <[u8; 32]>::try_from(raw_token).map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            12,
+                            rusqlite::types::Type::Blob,
+                            "stored delivery claim is not 32 bytes".into(),
+                        )
+                    })?;
+                    let settled_ms: Option<i64> = row.get(13)?;
+                    Ok((msg, token, settled_ms))
+                })?;
+                for row in rows {
+                    let (mut msg, token, settled_ms) = row?;
+                    let (Some(session), Some(settled_ms)) =
+                        (msg.to.session, settled_ms.map(|ms| ms as u64))
+                    else {
+                        continue;
+                    };
+                    msg.state = State::Pending;
+                    grouped
+                        .entry((token, session, settled_ms))
+                        .or_default()
+                        .push(msg);
+                }
             }
+            if grouped.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut siblings = db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM messages
+                 WHERE delivered_session = ?1 AND settled_ms = ?2
+                   AND exact_recipient IS NULL AND state IN ('delivered', 'read')
+                   AND (delivery_claim IS NULL OR delivery_claim = ?3)
+                   AND recipient_lineage IS ?4
+                 ORDER BY created_ms, rowid"
+            ))?;
+            let mut claims = Vec::with_capacity(grouped.len());
+            for ((token, session, settled_ms), messages) in grouped {
+                let ids = messages.iter().map(|msg| msg.id).collect();
+                let is_cagents = messages.first().is_some_and(|msg| msg.from.is_cagents());
+                let recipient_lineage = messages.first().and_then(|msg| msg.to.lineage);
+                let mut batch: Vec<Message> = siblings
+                    .query_map(
+                        params![
+                            session.to_string(),
+                            settled_ms as i64,
+                            token.as_slice(),
+                            Recipient(recipient_lineage),
+                        ],
+                        message,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|msg| msg.from.is_cagents() == is_cagents)
+                    .collect();
+                let settled_batch = if batch.len() > messages.len() {
+                    for msg in &mut batch {
+                        msg.state = State::Pending;
+                    }
+                    batch
+                } else {
+                    Vec::new()
+                };
+                claims.push(OrphanedConversationClaim {
+                    claim: ConversationClaim {
+                        ids,
+                        session,
+                        token: ClaimToken::PreDispatch(token),
+                    },
+                    settled_ms,
+                    messages,
+                    settled_batch,
+                });
+            }
+            Ok(claims)
+        })
+    }
 
-            // A row-specific write error must leave the other old claims
-            // recoverable. Recheck the predicate for every individual write.
+    /// Recover hand-overs whose answers were never durably settled by a
+    /// previous daemon epoch:
+    /// - 32-byte `PreDispatch` claims (both ordinary and exact-recipient) never
+    ///   reached a provider or hook socket and return to `pending`, except
+    ///   ordinary (`exact_recipient IS NULL`) claims whose `delivered_session`
+    ///   is in `deferred_sessions` (deferred during Pass 1 or still being
+    ///   adopted), which stay untouched and report `deferred = true`.
+    /// - 33-byte `DispatchedLocal` claims reached an actor with no surviving
+    ///   `Once` journal and stay `delivered` to prevent double-sends.
+    /// - 49-byte `DispatchedRetained` claims defer while their session is in
+    ///   `deferred_sessions`; when that exact `actor_instance` is live in
+    ///   `live_takes_once_actors`, they stay untouched in SQLite and are
+    ///   returned in [`RecoveryResult::live_retained`] so the caller can query
+    ///   `handle.taken_and_pending` outside the registry lock and settle them
+    ///   via [`Self::settle_live_retained_claims`]; if that helper exited or was
+    ///   replaced, they stay `delivered` with `delivery_claim = NULL`.
+    pub(in crate::host) fn recover_conversation_claims(
+        &mut self,
+        courier: uuid::Uuid,
+        live_takes_once_actors: &BTreeMap<TerminalId, uuid::Uuid>,
+        deferred_sessions: &BTreeSet<TerminalId>,
+    ) -> Result<RecoveryResult, AcceptanceError> {
+        const CANDIDATES: &str =
+            "SELECT rowid, id, delivered_session, exact_recipient, delivery_claim FROM messages
+             WHERE state = 'delivered' AND typeof(delivery_claim) = 'blob'
+               AND length(delivery_claim) IN (32, 33, 49)
+               AND substr(delivery_claim, 1, 16) <> ?1
+             ORDER BY rowid";
+        const RESET_ROW: &str = "UPDATE messages
+             SET state = 'pending', delivered_session = NULL, settled_ms = NULL,
+                 delivery_claim = NULL
+             WHERE rowid = ?1 AND state = 'delivered' AND delivery_claim = ?2";
+        const KEEP_ROW: &str = "UPDATE messages
+             SET delivery_claim = NULL
+             WHERE rowid = ?1 AND state = 'delivered' AND delivery_claim = ?2";
+        let epoch = courier.as_bytes().as_slice();
+        let mut deferred = false;
+        let mut live_retained = Vec::new();
+        self.try_claim_op(|db| {
             let rows = db
-                .prepare(&format!("SELECT rowid FROM messages WHERE {ORPHANED}"))?
-                .query_map([epoch], |row| row.get::<_, i64>(0))?
+                .prepare(CANDIDATES)?
+                .query_map([epoch], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                    ))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut reset = db.prepare(&format!("{RESET} WHERE {ORPHANED} AND rowid = ?2"))?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let mut reset = db.prepare(RESET_ROW)?;
+            let mut keep = db.prepare(KEEP_ROW)?;
             let mut failure = None;
-            for rowid in rows {
-                match reset.execute(params![epoch, rowid]) {
+            for (rowid, id_text, delivered_session, exact_recipient, claim) in rows {
+                let session = delivered_session
+                    .as_deref()
+                    .and_then(|id| id.parse::<TerminalId>().ok());
+                let reset_to_pending = match claim.as_slice() {
+                    bytes if bytes.len() == 32 => {
+                        if exact_recipient.is_none()
+                            && session.is_some_and(|id| deferred_sessions.contains(&id))
+                        {
+                            deferred = true;
+                            continue;
+                        }
+                        true
+                    }
+                    bytes if bytes.len() == 33 && bytes[32] == DISPATCHED_LOCAL_TAG => false,
+                    bytes if bytes.len() == 49 && bytes[32] == DISPATCHED_RETAINED_TAG => {
+                        if session.is_some_and(|id| deferred_sessions.contains(&id)) {
+                            deferred = true;
+                            continue;
+                        }
+                        let instance: [u8; 16] = bytes[33..49]
+                            .try_into()
+                            .expect("49-byte claim carries a 16-byte actor instance");
+                        let instance = uuid::Uuid::from_bytes(instance);
+                        if let Some(session) = session
+                            && live_takes_once_actors.get(&session) == Some(&instance)
+                            && let Ok(id) = id_text.parse::<MessageId>()
+                        {
+                            live_retained.push(LiveRetainedClaim {
+                                id,
+                                claim,
+                                session,
+                                actor_instance: instance,
+                            });
+                            continue;
+                        }
+                        false
+                    }
+                    _ => continue,
+                };
+                let statement = if reset_to_pending {
+                    &mut reset
+                } else {
+                    &mut keep
+                };
+                match statement.execute(params![rowid, claim.as_slice()]) {
                     Ok(_) => {}
                     Err(error) if row_constraint(&error) => {
                         failure.get_or_insert(error);
@@ -1170,20 +1819,127 @@ impl Registry {
                 }
             }
             failure.map_or(Ok(()), Err)
+        })?;
+        Ok(RecoveryResult {
+            deferred,
+            live_retained,
         })
+    }
+
+    /// Completes phase 2 of surviving 49-byte `DispatchedRetained` recovery
+    /// inside a single `BEGIN IMMEDIATE` transaction, compare-and-updating on
+    /// each row's exact 49-byte `delivery_claim` blob:
+    /// - `taken` entries settle directly as `delivered` (`delivery_claim = NULL`)
+    ///   without ever passing through `pending`.
+    /// - `untaken` entries return to `pending` so the courier redelivers them.
+    ///
+    /// Returns whether at least one row transitioned back to `pending`.
+    pub(in crate::host) fn settle_live_retained_claims(
+        &mut self,
+        taken: &[LiveRetainedClaim],
+        untaken: &[LiveRetainedClaim],
+    ) -> Result<bool, AcceptanceError> {
+        if taken.is_empty() && untaken.is_empty() {
+            return Ok(false);
+        }
+        let mut returned_pending = false;
+        self.try_claim_op(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut failed_row = None;
+            {
+                let mut keep = tx.prepare_cached(
+                    "UPDATE messages SET delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
+                )?;
+                for entry in taken {
+                    match keep.execute(params![entry.id.to_string(), entry.claim.as_slice()]) {
+                        Ok(_) => {}
+                        Err(error) if row_constraint(&error) && !tx.is_autocommit() => {
+                            failed_row.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let mut reset = tx.prepare_cached(
+                    "UPDATE messages
+                     SET state = 'pending', delivered_session = NULL, settled_ms = NULL,
+                         delivery_claim = NULL
+                     WHERE id = ?1 AND state = 'delivered' AND delivery_claim = ?2",
+                )?;
+                for entry in untaken {
+                    match reset.execute(params![entry.id.to_string(), entry.claim.as_slice()]) {
+                        Ok(changed) => {
+                            returned_pending |= changed > 0;
+                        }
+                        Err(error) if row_constraint(&error) && !tx.is_autocommit() => {
+                            failed_row.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            tx.commit()?;
+            failed_row.map_or(Ok(()), Err)
+        })?;
+        Ok(returned_pending)
+    }
+
+    /// Durable removal replies waiting to be sent back to `device` over its
+    /// relay connection, oldest original message first.
+    pub(in crate::host) fn pending_device_removal_replies(
+        &self,
+        device: &str,
+    ) -> Result<Vec<PendingDeviceRemovalReply>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT delivery_claim FROM messages
+                 WHERE state = 'read' AND carried_from = ?1
+                   AND typeof(delivery_claim) = 'blob'
+                 ORDER BY created_ms, rowid",
+            )
+            .map_err(|error| error.to_string())?;
+        let blobs = statement
+            .query_map([device], |row| row.get::<_, Vec<u8>>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        Ok(blobs
+            .into_iter()
+            .filter_map(|blob| decode_device_removal_reply(&blob))
+            .collect())
+    }
+
+    /// Clears a durable cross-device removal reply once the remote device has
+    /// accepted it or permanently refused it, matching its exact stored blob.
+    pub(in crate::host) fn clear_device_removal_reply(
+        &mut self,
+        original_id: MessageId,
+        claim_blob: &[u8],
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE messages SET delivery_claim = NULL
+                 WHERE id = ?1 AND state = 'read' AND delivery_claim = ?2",
+                params![original_id.to_string(), claim_blob],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// A conversation has already answered. Queue a retry on contention so
     /// the registry and the sender need not wait out the normal busy timeout.
-    fn try_claim_write(
+    fn try_claim_op<T>(
         &mut self,
-        write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
-    ) -> Result<(), AcceptanceError> {
+        op: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, AcceptanceError> {
         let mut db =
             super::PragmaOverride::set(&mut self.db, "busy_timeout", 0).map_err(store_error)?;
-        let result = write(&mut db);
+        let result = op(&mut db);
         let restored = db.restore();
-        result.and(restored).map_err(store_error)
+        match (result, restored) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(store_error(error)),
+        }
     }
 
     /// Settles a pending message as given to its recipient agent and accepts
@@ -1192,6 +1948,11 @@ impl Registry {
     /// A message that must wait, behind an earlier one or for room, stays
     /// pending. One a follow-up goes behind `waits_for_slot` as a run instead,
     /// as the follow-up does.
+    ///
+    /// While a session waits for the recipient's answer, the recipient takes
+    /// its messages past the agent limit: the asker holds a slot itself, and
+    /// with every slot held by askers none of them would get an answer. This
+    /// only starts agents that are already open, one run each.
     pub(crate) fn hand_message_to_agent(
         &mut self,
         id: MessageId,
@@ -1203,7 +1964,7 @@ impl Registry {
     ) -> Result<MessageHandoff, String> {
         use super::execution::QUEUE_FULL;
         use crate::agent_execution::AcceptanceError;
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1211,6 +1972,11 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
+        let slots = if recipient_is_awaited(&tx, id, now)? {
+            usize::MAX
+        } else {
+            slots
+        };
         let claimed = prepare_delivery_claim(&tx)
             .and_then(|mut update| {
                 update.execute(rusqlite::named_params! {
@@ -1225,15 +1991,15 @@ impl Registry {
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
-        let accepted =
-            match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, limits) {
-                Ok(accepted) => accepted,
-                Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
-                Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
-                    return Ok(MessageHandoff::QueueFull);
-                }
-                Err(error) => return Err(error.into()),
-            };
+        let accepted = match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, slots)
+        {
+            Ok(accepted) => accepted,
+            Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
+            Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
+                return Ok(MessageHandoff::QueueFull);
+            }
+            Err(error) => return Err(error.into()),
+        };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(MessageHandoff::Accepted(Box::new(accepted)))
     }
@@ -1259,7 +2025,8 @@ impl Registry {
                 "UPDATE messages SET state = 'read', delivery_claim = NULL,
                      settled_ms = coalesce(settled_ms, ?3)
                  WHERE recipient_lineage = ?1 AND state IN ('pending', 'delivered')
-                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
+                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2
+                   AND sender_device IS NULL",
                 params![recipient, cagents, now as i64],
             )
             .map_err(|error| error.to_string())?;
@@ -1271,7 +2038,8 @@ impl Registry {
                      ON r.idempotency_key GLOB 'cagents-message:*'
                     AND r.idempotency_key = 'cagents-message:' || m.id
                  WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
-                   AND m.sender_session IS NULL AND m.sender_title = ?2 AND r.state = 'accepted'",
+                   AND m.sender_session IS NULL AND m.sender_title = ?2
+                   AND m.sender_device IS NULL AND r.state = 'accepted'",
             )
             .and_then(|mut statement| {
                 statement
@@ -1311,6 +2079,36 @@ impl Registry {
         query: &Inbox,
     ) -> Result<Vec<Message>, AcceptanceError> {
         select_messages(&self.db, recipient, session, query)
+    }
+
+    /// The messages [`Self::post_exact_user_message`] last left for
+    /// `session`, oldest first, each with when it was given to it.
+    pub(crate) fn exact_user_messages(
+        &self,
+        lineage: Lineage,
+        session: TerminalId,
+    ) -> Result<Vec<(Message, Option<u64>)>, String> {
+        let mut messages = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS}, settled_ms FROM messages
+                 WHERE recipient_lineage = ?1 AND exact_recipient = ?2
+                 ORDER BY created_ms DESC, rowid DESC LIMIT ?3"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map(
+                        params![lineage.to_string(), session.to_string(), RECENT as i64],
+                        |row| {
+                            let settled: Option<i64> = row.get(12)?;
+                            Ok((message(row)?, settled.map(|ms| ms as u64)))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        messages.reverse();
+        Ok(messages)
     }
 
     /// Atomically validates the whole receipt against its recipient before
@@ -1474,6 +2272,13 @@ mod tests {
         };
         assert_eq!(ids(exact), [feedback.id, ordinary.id]);
         assert_eq!(ids(successor), [ordinary.id]);
+        // Only the person's own client leaves one that way.
+        let theirs = |session| store.exact_user_messages(lineage, session).unwrap();
+        let [(left, None)] = <[_; 1]>::try_from(theirs(exact)).unwrap() else {
+            panic!("it was given to no session yet");
+        };
+        assert_eq!((left.id, left.state), (feedback.id, State::Pending));
+        assert!(theirs(successor).is_empty());
         assert!(
             store
                 .deliver_messages(&[feedback.id], successor, 3, uuid::Uuid::new_v4())
@@ -1495,20 +2300,61 @@ mod tests {
                 )
                 .is_err()
         );
-        let claim = store
+        let mut claim = store
             .deliver_messages(&[feedback.id, ordinary.id], exact, 4, uuid::Uuid::new_v4())
             .unwrap();
         assert_eq!(claim.ids, [feedback.id, ordinary.id]);
-        store
-            .recover_conversation_claims(uuid::Uuid::new_v4())
-            .unwrap();
-        let delivered = store.message(feedback.id).unwrap().unwrap();
-        assert_eq!(delivered.state, State::Delivered);
-        assert_eq!(delivered.to.session, Some(exact));
+        // PreDispatch (32B) recovers BOTH exact-recipient and ordinary rows so
+        // an exact-recipient message is never lost on a crash before dispatch.
+        assert_eq!(
+            store
+                .recover_conversation_claims(
+                    uuid::Uuid::new_v4(),
+                    &BTreeMap::new(),
+                    &BTreeSet::new(),
+                )
+                .unwrap(),
+            RecoveryResult::default()
+        );
+        assert_eq!(
+            store.message(feedback.id).unwrap().unwrap().state,
+            State::Pending
+        );
         assert_eq!(
             store.message(ordinary.id).unwrap().unwrap().state,
             State::Pending
         );
+        assert!(store.exact_feedback_waits(lineage, exact).unwrap());
+        assert!(!store.exact_feedback_waits(lineage, successor).unwrap());
+
+        // Re-claim and promote to DispatchedLocal (33B): recovery must keep
+        // BOTH delivered and clear `delivery_claim` so local/Codex actors
+        // never double-send on daemon restart.
+        claim = store
+            .deliver_messages(&[feedback.id, ordinary.id], exact, 5, uuid::Uuid::new_v4())
+            .unwrap();
+        assert_eq!(
+            store
+                .mark_claim_dispatched(&mut claim, DispatchTarget::Irrevocable)
+                .unwrap(),
+            [feedback.id, ordinary.id]
+        );
+        assert_eq!(claim.token.as_bytes().len(), 33);
+        assert_eq!(
+            store
+                .recover_conversation_claims(
+                    uuid::Uuid::new_v4(),
+                    &BTreeMap::new(),
+                    &BTreeSet::new(),
+                )
+                .unwrap(),
+            RecoveryResult::default()
+        );
+        for id in [feedback.id, ordinary.id] {
+            let delivered = store.message(id).unwrap().unwrap();
+            assert_eq!(delivered.state, State::Delivered);
+            assert_eq!(delivered.to.session, Some(exact));
+        }
         store
             .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
             .unwrap();
@@ -1537,24 +2383,350 @@ mod tests {
         store.post_message(&first).unwrap();
         store.post_message(&second).unwrap();
         let ids = [first.id, second.id];
-        assert_eq!(store.hand_messages_to_hook(&ids, session, 3).unwrap(), ids);
+        let epoch = uuid::Uuid::new_v4();
+        let HookClaim::Claimed(claim) = store
+            .claim_messages_for_hook(&ids, session, 3, epoch, || true)
+            .unwrap()
+        else {
+            panic!("hook claims waiting messages");
+        };
+        assert_eq!(claim.ids, ids);
+        assert_eq!(claim.token.as_bytes().len(), 32);
         // A second hook, or the courier, finds nothing left to give.
-        assert!(
+        assert!(matches!(
             store
-                .hand_messages_to_hook(&ids, session, 4)
-                .unwrap()
-                .is_empty()
-        );
+                .claim_messages_for_hook(&ids, session, 4, epoch, || true)
+                .unwrap(),
+            HookClaim::None
+        ));
         assert!(store.deliverable_to(lineage, 4).unwrap().is_empty());
-        // Nothing claims them, so a daemon's restart leaves them given.
+        // If the daemon crashes before the hook reply flushes, restart
+        // recovery returns the unsettled 32-byte claim to pending.
         store
-            .recover_conversation_claims(uuid::Uuid::new_v4())
+            .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        for id in ids {
+            assert_eq!(store.message(id).unwrap().unwrap().state, State::Pending);
+        }
+        // A failed or disconnected flush returns the claim to pending immediately.
+        let HookClaim::Claimed(claim) = store
+            .claim_messages_for_hook(&ids, session, 5, epoch, || true)
+            .unwrap()
+        else {
+            panic!("reclaimed after crash recovery");
+        };
+        store
+            .settle_conversation_claim(&claim, ClaimOutcome::ReturnPending)
+            .unwrap();
+        for id in ids {
+            assert_eq!(store.message(id).unwrap().unwrap().state, State::Pending);
+        }
+        // Once the hook reply flushes, KeepDelivered clears delivery_claim so
+        // a later daemon restart leaves them delivered.
+        let HookClaim::Claimed(claim) = store
+            .claim_messages_for_hook(&ids, session, 6, epoch, || true)
+            .unwrap()
+        else {
+            panic!("reclaimed after flush failure");
+        };
+        store
+            .settle_conversation_claim(&claim, ClaimOutcome::KeepDelivered)
+            .unwrap();
+        store
+            .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
             .unwrap();
         for id in ids {
             let delivered = store.message(id).unwrap().unwrap();
             assert_eq!(delivered.state, State::Delivered);
             assert_eq!(delivered.to.session, Some(session));
         }
+    }
+
+    #[test]
+    fn a_hook_that_stopped_listening_leaves_its_messages_waiting() {
+        let (mut store, _directory) = registry();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let waiting = message(Party::user(), party(lineage), 1);
+        store.post_message(&waiting).unwrap();
+        let epoch = uuid::Uuid::new_v4();
+        // It gave up while the write waited its turn, or during the commit.
+        for answers in [0, 1] {
+            let asked = std::cell::Cell::new(0);
+            let given = store
+                .claim_messages_for_hook(&[waiting.id], session, 3, epoch, || {
+                    asked.set(asked.get() + 1);
+                    asked.get() <= answers
+                })
+                .unwrap();
+            assert!(matches!(given, HookClaim::None));
+            assert_eq!(asked.get(), answers + 1);
+            let left = store.message(waiting.id).unwrap().unwrap();
+            assert_eq!(left.state, State::Pending);
+            let deliverable = store.deliverable_to(lineage, 4).unwrap();
+            assert_eq!(deliverable.len(), 1);
+            assert_eq!(deliverable[0].id, waiting.id);
+        }
+        // If post-commit rollback fails (for example SQLITE_BUSY), the claim is
+        // returned as `HookClaim::Abandoned` so the caller can queue retries
+        // instead of stranding the message until daemon restart.
+        store
+            .db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER block_hook_rollback BEFORE UPDATE OF state ON messages
+                 WHEN OLD.id = '{}' AND NEW.state = 'pending'
+                 BEGIN SELECT RAISE(ABORT, 'simulated rollback failure'); END;",
+                waiting.id
+            ))
+            .unwrap();
+        let asked = std::cell::Cell::new(0);
+        let abandoned = store
+            .claim_messages_for_hook(&[waiting.id], session, 4, epoch, || {
+                asked.set(asked.get() + 1);
+                asked.get() <= 1
+            })
+            .unwrap();
+        let HookClaim::Abandoned(abandoned_claim) = abandoned else {
+            panic!("expected HookClaim::Abandoned when post-commit rollback fails");
+        };
+        assert_eq!(abandoned_claim.ids, [waiting.id]);
+        store
+            .db
+            .execute_batch("DROP TRIGGER block_hook_rollback")
+            .unwrap();
+        store
+            .settle_conversation_claim(&abandoned_claim, ClaimOutcome::ReturnPending)
+            .unwrap();
+        assert_eq!(
+            store.message(waiting.id).unwrap().unwrap().state,
+            State::Pending
+        );
+
+        let HookClaim::Claimed(claim) = store
+            .claim_messages_for_hook(&[waiting.id], session, 5, epoch, || true)
+            .unwrap()
+        else {
+            panic!("listening hook receives claim");
+        };
+        assert_eq!(claim.ids, [waiting.id]);
+    }
+
+    #[test]
+    fn dispatched_retained_claims_defer_during_adoption_and_recover_only_for_live_instance() {
+        let (mut store, _directory) = registry();
+        let old_epoch = uuid::Uuid::new_v4();
+        let new_epoch = uuid::Uuid::new_v4();
+
+        let live_session = TerminalId::new();
+        let live_lineage = Lineage(live_session);
+        let live_instance = uuid::Uuid::new_v4();
+        let live_ordinary = message(Party::user(), party(live_lineage), 1);
+        let live_exact = message(Party::user(), party(live_lineage), 2);
+        let live_read = message(Party::user(), party(live_lineage), 3);
+        store.post_message(&live_ordinary).unwrap();
+        store
+            .post_exact_user_message(&live_exact, live_session)
+            .unwrap();
+        store.post_message(&live_read).unwrap();
+        let mut live_claim = store
+            .deliver_messages(
+                &[live_ordinary.id, live_exact.id, live_read.id],
+                live_session,
+                10,
+                old_epoch,
+            )
+            .unwrap();
+        // A racing inbox read marks `live_read` read before mark_claim_dispatched;
+        // promotion narrows `live_claim.ids` to the still-claimed subset.
+        store
+            .acknowledge_messages(
+                Some(live_lineage),
+                Some(live_session),
+                &Receipt {
+                    ids: vec![live_read.id],
+                },
+                11,
+            )
+            .unwrap();
+        let promoted = store
+            .mark_claim_dispatched(&mut live_claim, DispatchTarget::Retained(live_instance))
+            .unwrap();
+        assert_eq!(promoted, [live_ordinary.id, live_exact.id]);
+        assert_eq!(live_claim.ids, [live_ordinary.id, live_exact.id]);
+        assert_eq!(live_claim.token.as_bytes().len(), 49);
+
+        let restarted_session = TerminalId::new();
+        let restarted_lineage = Lineage(restarted_session);
+        let dead_instance = uuid::Uuid::new_v4();
+        let replacement_instance = uuid::Uuid::new_v4();
+        let restarted_msg = message(Party::user(), party(restarted_lineage), 4);
+        store.post_message(&restarted_msg).unwrap();
+        let mut restarted_claim = store
+            .deliver_messages(&[restarted_msg.id], restarted_session, 12, old_epoch)
+            .unwrap();
+        store
+            .mark_claim_dispatched(
+                &mut restarted_claim,
+                DispatchTarget::Retained(dead_instance),
+            )
+            .unwrap();
+
+        let adopting_session = TerminalId::new();
+        let adopting_lineage = Lineage(adopting_session);
+        let adopting_instance = uuid::Uuid::new_v4();
+        let adopting_msg = message(Party::user(), party(adopting_lineage), 5);
+        store.post_message(&adopting_msg).unwrap();
+        let mut adopting_claim = store
+            .deliver_messages(&[adopting_msg.id], adopting_session, 13, old_epoch)
+            .unwrap();
+        store
+            .mark_claim_dispatched(
+                &mut adopting_claim,
+                DispatchTarget::Retained(adopting_instance),
+            )
+            .unwrap();
+
+        // Phase 1: while `adopting_session` is still being adopted, recovery
+        // defers it, keeps `restarted_session` (replaced instance) delivered
+        // with cleared claim, and leaves `live_session` (matching instance)
+        // untouched in `delivered` while returning it in `live_retained` so the
+        // caller can query `already_taken` before deciding its fate.
+        let mut live_actors = BTreeMap::from([
+            (live_session, live_instance),
+            (restarted_session, replacement_instance),
+        ]);
+        let still_taking_up = BTreeSet::from([adopting_session]);
+        let first_pass = store
+            .recover_conversation_claims(new_epoch, &live_actors, &still_taking_up)
+            .unwrap();
+        assert!(first_pass.deferred);
+        assert_eq!(
+            first_pass.live_retained,
+            vec![
+                LiveRetainedClaim {
+                    id: live_ordinary.id,
+                    claim: live_claim.token.as_bytes().to_vec(),
+                    session: live_session,
+                    actor_instance: live_instance,
+                },
+                LiveRetainedClaim {
+                    id: live_exact.id,
+                    claim: live_claim.token.as_bytes().to_vec(),
+                    session: live_session,
+                    actor_instance: live_instance,
+                },
+            ]
+        );
+        // Neither live candidate bounced to pending before `already_taken`.
+        assert_eq!(
+            store.message(live_ordinary.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(
+            store.message(live_exact.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(
+            store.message(live_read.id).unwrap().unwrap().state,
+            State::Read
+        );
+        assert_eq!(
+            store.message(restarted_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        let stored_claim = |store: &Registry, id: MessageId| -> Option<Vec<u8>> {
+            store
+                .db
+                .query_row(
+                    "SELECT delivery_claim FROM messages WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(stored_claim(&store, restarted_msg.id), None);
+        assert_eq!(
+            store.message(adopting_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(
+            stored_claim(&store, adopting_msg.id).as_deref(),
+            Some(adopting_claim.token.as_bytes())
+        );
+
+        // Phase 2: `live_ordinary` was already taken by the helper (settles
+        // directly to `delivered` with `delivery_claim = NULL`, NEVER passing
+        // through `pending`), while `live_exact` was not taken (resets to
+        // `pending` and stays bound to `live_session`).
+        store
+            .db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER forbid_taken_pending BEFORE UPDATE OF state ON messages
+                 WHEN OLD.id = '{}' AND NEW.state = 'pending'
+                 BEGIN SELECT RAISE(ABORT, 'taken row must never bounce to pending'); END;",
+                live_ordinary.id
+            ))
+            .unwrap();
+        let returned = store
+            .settle_live_retained_claims(
+                &first_pass.live_retained[..1],
+                &first_pass.live_retained[1..],
+            )
+            .unwrap();
+        assert!(returned);
+        assert_eq!(
+            store.message(live_ordinary.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(&store, live_ordinary.id), None);
+        assert_eq!(
+            store.message(live_exact.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(stored_claim(&store, live_exact.id), None);
+        assert!(
+            store
+                .exact_feedback_waits(live_lineage, live_session)
+                .unwrap()
+        );
+
+        // Once adoption finishes with the exact surviving instance, phase 1
+        // returns `adopting_msg` in `live_retained` with `deferred: false`, and
+        // phase 2 resets it to pending when untaken.
+        live_actors.insert(adopting_session, adopting_instance);
+        let second_pass = store
+            .recover_conversation_claims(new_epoch, &live_actors, &BTreeSet::new())
+            .unwrap();
+        assert!(!second_pass.deferred);
+        assert_eq!(second_pass.live_retained.len(), 1);
+        assert_eq!(second_pass.live_retained[0].id, adopting_msg.id);
+        assert!(
+            store
+                .settle_live_retained_claims(&[], &second_pass.live_retained)
+                .unwrap()
+        );
+        assert_eq!(
+            store.message(adopting_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
+
+        // Explicit refusal while alive still releases a 49-byte claim to pending.
+        let mut active_claim = store
+            .deliver_messages(&[adopting_msg.id], adopting_session, 20, new_epoch)
+            .unwrap();
+        store
+            .mark_claim_dispatched(
+                &mut active_claim,
+                DispatchTarget::Retained(adopting_instance),
+            )
+            .unwrap();
+        store
+            .settle_conversation_claim(&active_claim, ClaimOutcome::ReturnPending)
+            .unwrap();
+        assert_eq!(
+            store.message(adopting_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
     }
 
     #[test]
@@ -1636,8 +2808,14 @@ mod tests {
         let given = message(Party::cagents(), party(recipient), 2);
         let theirs = message(Party::user(), party(recipient), 3);
         let elsewhere = message(Party::cagents(), party(other), 4);
-        for message in [&waiting, &given, &theirs, &elsewhere] {
-            store.keep_relayed_message(message).unwrap();
+        // As kept from a device before its mail always named a session.
+        let from_device = Party {
+            device: Some("desktop".into()),
+            ..Party::cagents()
+        };
+        let carried = message(from_device, party(recipient), 4);
+        for message in [&waiting, &given, &theirs, &elsewhere, &carried] {
+            store.keep_message_once(message).unwrap();
         }
         assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
 
@@ -1645,11 +2823,17 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 6)
             .unwrap();
         assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
-        let states = [&waiting, &given, &theirs, &elsewhere]
+        let states = [&waiting, &given, &theirs, &elsewhere, &carried]
             .map(|message| store.message(message.id).unwrap().unwrap().state);
         assert_eq!(
             states,
-            [State::Read, State::Read, State::Pending, State::Pending]
+            [
+                State::Read,
+                State::Read,
+                State::Pending,
+                State::Pending,
+                State::Pending
+            ]
         );
         let again = store
             .withdraw_cagents_messages(recipient, "Stopped", 7)
@@ -2663,7 +3847,7 @@ mod tests {
             };
             assert_eq!(
                 stored_claim(&registry, blocked.id),
-                Some(claim.token.to_vec())
+                Some(claim.token.as_bytes().to_vec())
             );
             assert_eq!(stored_claim(&registry, sibling.id), None);
             assert_eq!(
@@ -2717,7 +3901,11 @@ mod tests {
             ))
             .unwrap();
 
-        assert!(registry.recover_conversation_claims(courier).is_err());
+        assert!(
+            registry
+                .recover_conversation_claims(courier, &BTreeMap::new(), &BTreeSet::new())
+                .is_err()
+        );
         assert_eq!(
             registry.message(blocked.id).unwrap().unwrap().state,
             State::Delivered
@@ -2735,7 +3923,9 @@ mod tests {
             .db
             .execute_batch("DROP TRIGGER fail_recovery")
             .unwrap();
-        registry.recover_conversation_claims(courier).unwrap();
+        registry
+            .recover_conversation_claims(courier, &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
         assert_eq!(
             registry.message(blocked.id).unwrap().unwrap().state,
             State::Pending
@@ -2744,6 +3934,91 @@ mod tests {
             registry.message(live.id).unwrap().unwrap().state,
             State::Delivered
         );
+    }
+
+    #[test]
+    fn orphaned_conversation_claims_groups_batches_and_captures_settled_siblings() {
+        let (mut store, _directory) = registry();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let other_lineage = Lineage(TerminalId::new());
+        let recipient = party(lineage);
+        let first = message(Party::user(), recipient.clone(), 10);
+        let second = message(Party::user(), recipient.clone(), 10);
+        let other = message(Party::user(), party(other_lineage), 10);
+        let third = message(Party::user(), recipient.clone(), 20);
+        let exact = message(Party::user(), recipient.clone(), 30);
+        let live = message(Party::user(), recipient.clone(), 40);
+        let legacy = message(Party::user(), recipient, 50);
+        for entry in [&first, &second, &other, &third, &live, &legacy] {
+            store.post_message(entry).unwrap();
+        }
+        store.post_exact_user_message(&exact, session).unwrap();
+
+        let old_epoch = uuid::Uuid::new_v4();
+        let current_epoch = uuid::Uuid::new_v4();
+        store
+            .deliver_messages(&[first.id, second.id], session, 100, old_epoch)
+            .unwrap();
+        assert!(store.deliver_message(other.id, session, 100).unwrap());
+        store
+            .deliver_messages(&[third.id], session, 200, old_epoch)
+            .unwrap();
+        store
+            .deliver_messages(&[exact.id], session, 300, old_epoch)
+            .unwrap();
+        store
+            .deliver_messages(&[live.id], session, 400, current_epoch)
+            .unwrap();
+        assert!(store.deliver_message(legacy.id, session, 500).unwrap());
+        store
+            .db
+            .execute(
+                "UPDATE messages SET delivery_claim = randomblob(16) WHERE id = ?1",
+                [legacy.id.to_string()],
+            )
+            .unwrap();
+        // Reading one message of the first batch clears its claim while keeping
+        // its original delivery timestamp and session.
+        store
+            .acknowledge_messages(
+                Some(lineage),
+                Some(session),
+                &Receipt {
+                    ids: vec![second.id],
+                },
+                150,
+            )
+            .unwrap();
+
+        let mut orphaned = store.orphaned_conversation_claims(current_epoch).unwrap();
+        orphaned.sort_by_key(|entry| entry.settled_ms);
+        assert_eq!(orphaned.len(), 2);
+
+        assert_eq!(orphaned[0].claim.session, session);
+        assert_eq!(orphaned[0].claim.ids, [first.id]);
+        assert_eq!(orphaned[0].settled_ms, 100);
+        assert_eq!(
+            orphaned[0]
+                .messages
+                .iter()
+                .map(|msg| (msg.id, msg.state))
+                .collect::<Vec<_>>(),
+            [(first.id, State::Pending)]
+        );
+        assert_eq!(
+            orphaned[0]
+                .settled_batch
+                .iter()
+                .map(|msg| (msg.id, msg.state))
+                .collect::<Vec<_>>(),
+            [(first.id, State::Pending), (second.id, State::Pending)]
+        );
+
+        assert_eq!(orphaned[1].claim.session, session);
+        assert_eq!(orphaned[1].claim.ids, [third.id]);
+        assert_eq!(orphaned[1].settled_ms, 200);
+        assert!(orphaned[1].settled_batch.is_empty());
     }
 
     #[test]
@@ -2958,7 +4233,10 @@ mod tests {
         // Another lineage, the user, and a pattern are refused.
         assert!(registry.received_message(Some(a), prefix).is_err());
         assert!(registry.received_message(None, prefix).is_err());
-        assert!(registry.received_message(Some(b), "%").is_err());
+        // So is too little of the ID to mean that message.
+        for handle in ["%", "", &prefix[..1], &prefix[..3]] {
+            assert!(registry.received_message(Some(b), handle).is_err());
+        }
     }
 
     #[test]

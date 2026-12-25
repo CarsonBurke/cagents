@@ -20,6 +20,9 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// How soon it is retried once what held it back is gone. A draft cleared to
+/// be written again gets this long before its pane is replaced.
+const RECONCILIATION_SOON: Duration = Duration::from_secs(1);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -42,6 +45,9 @@ const UNTRACKED_BACKOFF_MEMORY: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub(super) struct SourceReload {
     due: Option<Instant>,
+    /// The bound worktree is owed the read, not only the other worktrees
+    /// and panes on screen.
+    bound: bool,
     /// A change since the last read began touched what the index or `HEAD`
     /// describes, not only untracked paths.
     tracked: bool,
@@ -54,10 +60,18 @@ pub(super) struct SourceReload {
 }
 
 impl SourceReload {
-    /// The watcher saw a change. The first change of a burst sets the
-    /// deadline and the rest join it, so a stream of writes still reads at
-    /// most once per [`SOURCE_RELOAD_DELAY`] plus the read itself.
+    /// The watcher saw the bound worktree change. The first change of a
+    /// burst sets the deadline and the rest join it, so a stream of writes
+    /// still reads at most once per [`SOURCE_RELOAD_DELAY`] plus the read
+    /// itself.
     pub(super) fn owe(&mut self, now: Instant, untracked_only: bool) {
+        self.owe_others(now, untracked_only);
+        self.bound = true;
+    }
+
+    /// As [`Self::owe`], for what else is on screen: the bound worktree is
+    /// not read along.
+    pub(super) fn owe_others(&mut self, now: Instant, untracked_only: bool) {
         if self
             .quiet_at
             .is_some_and(|at| now.saturating_duration_since(at) >= UNTRACKED_BACKOFF_MEMORY)
@@ -79,16 +93,23 @@ impl SourceReload {
         self.due
     }
 
+    pub(super) fn owes_bound(&self) -> bool {
+        self.bound
+    }
+
     /// Owes a read at `at` with no change seen, unless one is owed already:
-    /// how a checkout with no watcher, on a device, is kept current.
+    /// how a device's checkout is kept current until the device reports its
+    /// changes.
     pub(super) fn poll(&mut self, at: Instant) {
         self.due.get_or_insert(at);
+        self.bound = true;
     }
 
     /// Owes a read at `at` in place of any owed sooner, so each change to a
     /// device folder's filter waits out the typing that follows it.
     pub(super) fn settle(&mut self, at: Instant) {
         self.due = Some(at);
+        self.bound = true;
     }
 
     /// Brings a previously scheduled poll forward without starting an
@@ -102,8 +123,7 @@ impl SourceReload {
     /// A read began, after every change reported so far.
     pub(super) fn read_started(&mut self) {
         self.reading_untracked = self.due.is_some() && !self.tracked;
-        self.due = None;
-        self.tracked = false;
+        self.forget();
     }
 
     /// A read finished, and `changed` says whether it found anything the
@@ -125,7 +145,26 @@ impl SourceReload {
     /// The owed read is moot: the panel is hidden or a mutation will read.
     pub(super) fn forget(&mut self) {
         self.due = None;
+        self.bound = false;
         self.tracked = false;
+    }
+}
+
+/// What a watched change says of one checkout's index, `HEAD` and tracked
+/// files: `None` when it did not touch them, otherwise whether it reached
+/// only untracked paths.
+pub(super) fn checkout_change(
+    change: &crate::git_watch::Change,
+    worktree: crate::model::WorktreeId,
+) -> Option<bool> {
+    if change.worktrees.contains(&worktree)
+        || change.references
+        || change.configuration
+        || change.rescan
+    {
+        Some(false)
+    } else {
+        change.untracked.contains(&worktree).then_some(true)
     }
 }
 
@@ -142,7 +181,12 @@ pub(super) struct State {
     pub(super) source_cancel: Option<CancellationToken>,
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
+    pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
+    /// This computer's unreadable projects whose folder is not there, each
+    /// with whether a look for it is out. Nothing else reads them until it is
+    /// back, or until someone presses Try again.
+    pub(super) gone: HashMap<ProjectId, bool>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
@@ -179,6 +223,14 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
+    /// Repository panes whose checkout changed since they last read it. One
+    /// out of view waits here until it is shown.
+    pub(super) changed_panes: HashSet<CardId>,
+    /// Whether the bound worktree changed while nothing on screen showed its
+    /// changes, which are read once something does.
+    pub(super) source_missed: bool,
+    /// The diffs on screen after the last update.
+    shown_diffs: Vec<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
@@ -321,10 +373,8 @@ impl ProjectSchedule {
                 .get(&project)
                 .is_none_or(|&(known, deadline)| known != ready_at || deadline <= now)
             {
-                self.host_ready.insert(
-                    project,
-                    (ready_at, now + Duration::from_secs(ready_at - wall_now)),
-                );
+                let wait = crate::github::polling::wait_for(ready_at, wall_now);
+                self.host_ready.insert(project, (ready_at, now + wait));
             }
         }
         self.host_ready
@@ -393,6 +443,7 @@ impl ProjectSchedule {
 impl State {
     pub(super) fn forget_project(&mut self, project: ProjectId) {
         self.schedule.forget(project);
+        self.gone.remove(&project);
     }
 
     /// Request a one-shot reconciliation wake. Hooks which run outside the
@@ -400,6 +451,13 @@ impl State {
     /// event to deliver it.
     pub(super) fn arm_reconciliation(&mut self) {
         self.reconciliation_due.get_or_insert_with(Instant::now);
+    }
+
+    /// Brings the reconciliation wake forward, now that what held it back is
+    /// gone.
+    pub(super) fn hasten_reconciliation(&mut self) {
+        let soon = Instant::now() + RECONCILIATION_SOON;
+        self.reconciliation_due = Some(self.reconciliation_due.map_or(soon, |due| due.min(soon)));
     }
 
     fn reconcile_deadline(&mut self, needed: bool) {
@@ -433,6 +491,19 @@ impl State {
     /// refused, makes the project wait longer before the next.
     pub(super) fn finished(&mut self, project: ProjectId, succeeded: bool) {
         self.schedule.finished(project, succeeded);
+    }
+
+    /// A read of GitHub finished with what `availability` says. Without a
+    /// connection it cost GitHub nothing, so the next keeps its time: the rows
+    /// are then current again soon after the network is back.
+    pub(super) fn finished_github(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+    ) {
+        if !availability.is_out_of_reach() {
+            self.finished(project, availability.refresh_succeeded());
+        }
     }
 
     /// Records that a read answered with `project`'s pull requests at `at`
@@ -483,11 +554,33 @@ pub enum Action {
     Occluded(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
+    /// The device was told what the panels in view show, by the watch with
+    /// this id.
+    DeviceSourceWatched(uuid::Uuid),
+    /// It said that some of that changed.
+    DeviceSourceChanged(uuid::Uuid),
     /// A device project that lost the connection is due to be read again.
     ProbeLost,
     /// A pull request link's state stopped holding. Every update relabels
     /// what its time says; this one only makes an idle window have one.
     LabelsLapsed,
+    /// Whether the folder of a project that could not be read is there.
+    RootChecked {
+        project: ProjectId,
+        present: bool,
+    },
+}
+
+/// Looks for the folder an unreadable project is registered by.
+fn root_check_task(project: ProjectId, repository: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let present = tokio::task::spawn_blocking(move || {
+            repository_load::missing_root(&repository).is_none()
+        })
+        .await
+        .unwrap_or(true);
+        Message::RefreshUi(Action::RootChecked { project, present })
+    })
 }
 
 /// The exact refresh deadline is the subscription identity, so replacing it
@@ -562,9 +655,11 @@ impl Cagents {
                 self.sidebar_model.project(*id).is_some_and(|project| {
                     // The selected row is also the recovery path for an
                     // unreadable checkout.  It must remain eligible after a
-                    // mount or device reconnects.
+                    // mount or device reconnects.  One whose folder is gone
+                    // is read once that is back.
                     project.kind == ProjectKind::Git && self.github_project_polling_ready(*id)
                 }) && !self.project_elsewhere(*id)
+                    && !self.refresh_ui.gone.contains_key(id)
             }),
             self.sidebar_model
                 .projects
@@ -602,6 +697,7 @@ impl Cagents {
             .map_or_else(Subscription::none, |due| {
                 Subscription::run_with(SourceReloadDeadline(due), source_reload_stream)
             });
+        let watched = self.refresh_ui.device_source_watch.subscription();
         // A lost device is looked for even while the window is in the
         // background, where its rows may still be in view.
         let probe = self
@@ -619,14 +715,14 @@ impl Cagents {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
         if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
-            return Subscription::batch([source, probe, lapse]);
+            return Subscription::batch([source, watched, probe, lapse]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, probe, lapse, refresh])
+        Subscription::batch([source, watched, probe, lapse, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -638,54 +734,83 @@ impl Cagents {
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let source = self
             .sidebar_model
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        let worktree = source.key.worktree_id;
-        if change.worktrees.contains(&worktree)
-            || change.references
-            || change.configuration
-            || change.rescan
-        {
-            Some(false)
-        } else {
-            change.untracked.contains(&worktree).then_some(true)
-        }
+        checkout_change(change, source.key.worktree_id)
     }
 
-    /// Marks any open secondary inspector's worktree in `project` whose
-    /// watched state changed so the next reload tick refreshes it once.
+    /// Marks any other worktree in `project` that an inspector or a diff
+    /// shows whose watched state changed so the next reload tick refreshes it once.
     pub(super) fn mark_secondary_inspector_watch_changes(
         &mut self,
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let mut untracked_only: Option<bool> = None;
         for (key, entry) in &mut self.inspector_sources.entries {
             if key.project_id != project {
                 continue;
             }
-            let worktree = key.worktree_id;
-            let hit = if change.worktrees.contains(&worktree)
-                || change.references
-                || change.configuration
-                || change.rescan
-            {
-                Some(false)
-            } else {
-                change.untracked.contains(&worktree).then_some(true)
-            };
-            if let Some(only_untracked) = hit {
+            if let Some(only_untracked) = checkout_change(change, key.worktree_id) {
                 entry.dirty = true;
                 untracked_only =
                     Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
             }
         }
         untracked_only
+    }
+
+    /// Owes a read to every repository pane on a checkout that `changed`
+    /// names, and says whether one of them is in view.
+    pub(super) fn mark_changed_panes(
+        &mut self,
+        changed: impl Fn(&sidebar::ActiveWorktreeKey) -> bool,
+    ) -> bool {
+        let mut visible = false;
+        for (&card, runtime) in &self.cards {
+            if let CardRuntime::Repository(runtime) = runtime
+                && self
+                    .sidebar_model
+                    .worktree_at(&runtime.descriptor.worktree)
+                    .is_some_and(|key| changed(&key))
+            {
+                self.refresh_ui.changed_panes.insert(card);
+                visible |= self.workspace.stays_visible(card);
+            }
+        }
+        visible
+    }
+
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked. The
+    /// others look again for the change on screen if that is owed, which on a
+    /// device no other tick asks for.
+    pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let cards = &mut self.cards;
+        let workspace = &self.workspace;
+        self.refresh_ui.changed_panes.retain(|&card| {
+            let Some(CardRuntime::Repository(runtime)) = cards.get_mut(&card) else {
+                return false;
+            };
+            // A read under way may have missed the change.
+            if !workspace.stays_visible(card) || runtime.file_list_read_outstanding() {
+                return true;
+            }
+            tasks.push(repository_task(runtime.refresh_changed(card)));
+            false
+        });
+        for (&card, runtime) in cards.iter_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && workspace.stays_visible(card)
+                && !runtime.file_list_read_outstanding()
+            {
+                tasks.push(repository_task(runtime.recheck_change(card)));
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// Whether the panel's read lists untracked files, and so whether their
@@ -701,51 +826,62 @@ impl Cagents {
         if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
+        let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
-        let shown = self.workspace_view_shown();
-        let secondary = if shown.is_some() {
-            self.reload_dirty_secondary_sources()
-        } else {
-            Task::none()
-        };
-        if self.refresh_ui.source_cancel.is_some() {
-            return secondary;
+        if remote {
+            self.refresh_ui.device_source_poll.started();
+            let reports = self.refresh_ui.device_source_watch.reports();
+            for entry in self.inspector_sources.entries.values_mut() {
+                entry.dirty |=
+                    entry.cancel.is_none() && (!reports || entry.model.failure().is_some());
+            }
         }
+        let secondary = self.reload_dirty_secondary_sources();
+        if self.refresh_ui.source_cancel.is_some() {
+            return Task::batch([panes, secondary]);
+        }
+        let shown = self.source_control_on_screen();
+        let owed = self.refresh_ui.source_reload.owes_bound();
+        self.refresh_ui.source_missed |= owed && !shown;
         let key = self
             .sidebar_model
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| !source.busy())
-            .map(|source| source.key.clone())
-            .filter(|_| shown.is_some());
+            .filter(|source| owed && shown && !source.busy())
+            .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
-            Some(key) => {
-                if remote {
-                    self.refresh_ui.device_source_poll.started();
-                }
-                self.source_control_snapshot_task(key)
-            }
+            Some(key) => self.source_control_snapshot_task(key),
             None => {
-                self.refresh_ui.source_reload.forget();
+                self.refresh_ui.source_reload.read_started();
+                if !shown {
+                    // The other worktrees' reads are all there is to catch
+                    // up with what the device watches.
+                    self.refresh_ui.device_source_watch.read_started();
+                }
                 // A filter's search owed when the panel went away is not
                 // under way, so the panel must not say it is.
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.set_reloading(false);
                 }
-                Task::none()
+                // No read of it ends to owe its next poll.
+                if remote && shown {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                }
             }
         };
-        Task::batch([primary, secondary])
+        Task::batch([panes, primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of
     /// an interval: a quiet workspace has no subscription at all, while a
     /// GitHub backoff or failed watch wakes exactly when it can do work again.
-    fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
         let mut deadline = None;
         let mut include = |candidate: Option<Instant>| {
             if let Some(candidate) = candidate {
@@ -756,6 +892,7 @@ impl Cagents {
 
         include(self.refresh_ui.reconciliation_due);
         include(self.refresh_ui.pull_requests_due);
+        include(self.first_send_reason_due());
 
         if crate::device::is_remote() {
             include(self.project_refresh_deadline(now, true));
@@ -774,6 +911,7 @@ impl Cagents {
     /// this set once their handoff has settled.
     fn reconciliation_refresh_needed(&self) -> bool {
         self.document_tone.is_stale()
+            || !self.refresh_ui.gone.is_empty()
             || !self.terminal_recovery.pending_handoffs.is_empty()
             || self.shared_views.blocked.iter().any(|scope| {
                 !self
@@ -795,7 +933,68 @@ impl Cagents {
                     .sidebar_model
                     .source_control
                     .as_ref()
-                    .is_some_and(|source| !source.busy()))
+                    .is_some_and(|source| self.source_control_reloads(source)))
+    }
+
+    /// Whether the Changes panel keeps itself current by reading again: not
+    /// while it is at work, nor while its project's folder is gone.
+    fn source_control_reloads(&self, source: &sidebar::SourceControlModel) -> bool {
+        !source.busy() && !self.refresh_ui.gone.contains_key(&source.key.project_id)
+    }
+
+    /// Looks whether a project whose read just failed is one whose folder is
+    /// gone, which then comes back by itself.
+    pub(super) fn look_for_unread_project(&self, project: ProjectId) -> Task<Message> {
+        if crate::device::is_remote() || self.project_elsewhere(project) {
+            return Task::none();
+        }
+        self.sidebar_model
+            .project(project)
+            .map_or_else(Task::none, |row| {
+                root_check_task(project, row.repository.clone())
+            })
+    }
+
+    /// Looks for the folder of every project known to have lost its own.
+    fn look_for_gone_projects(&mut self) -> Task<Message> {
+        let model = &self.sidebar_model;
+        let mut looks = Vec::new();
+        self.refresh_ui.gone.retain(|&id, looking| {
+            let Some(row) = model
+                .project(id)
+                .filter(|project| project.unreachable.is_some())
+            else {
+                return false;
+            };
+            if !std::mem::replace(looking, true) {
+                looks.push(root_check_task(id, row.repository.clone()));
+            }
+            true
+        });
+        Task::batch(looks)
+    }
+
+    fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {
+        let was_gone = self.refresh_ui.gone.remove(&project).is_some();
+        // A read under way, or one that has succeeded since, settles it.
+        let Some(row) = self
+            .sidebar_model
+            .project(project)
+            .filter(|row| row.unreachable.is_some() && !row.reloading)
+        else {
+            return Task::none();
+        };
+        if !present {
+            self.refresh_ui.gone.insert(project, false);
+            return Task::none();
+        }
+        if !was_gone {
+            // The folder was there all along, so the read failed for a reason
+            // that reading it again at once would only meet again.
+            return Task::none();
+        }
+        let (repository, kind) = (row.repository.clone(), row.kind);
+        self.project_load_task(repository, Some(project), false, Some(kind))
     }
 
     pub(super) fn sync_refresh_reconciliation_deadline(&mut self) {
@@ -885,7 +1084,11 @@ impl Cagents {
             return None;
         }
         let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
-            .filter(|project| remote || project.kind == ProjectKind::Git)
+            .filter(|project| {
+                remote
+                    || (project.kind == ProjectKind::Git
+                        && !self.refresh_ui.gone.contains_key(&project.id))
+            })
             .map(|project| project.id);
         let project_deadline = |project: &SidebarProject, interval| {
             let due = self
@@ -945,10 +1148,16 @@ impl Cagents {
             }
             Action::Occluded(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
+            Action::DeviceSourceWatched(id) => self.device_sources_watched(id),
+            Action::DeviceSourceChanged(id) => {
+                self.device_sources_changed(id);
+                Task::none()
+            }
             Action::ProbeLost => self
                 .probe_lost_projects(Instant::now())
                 .unwrap_or_else(Task::none),
             Action::LabelsLapsed => Task::none(),
+            Action::RootChecked { project, present } => self.project_root_checked(project, present),
         }
     }
 
@@ -1002,8 +1211,15 @@ impl Cagents {
         }
         if regained_watching {
             tasks.push(self.catch_up_watching());
-        } else if agents_listed {
-            tasks.push(self.accounts_watching_regained());
+        } else {
+            if agents_listed {
+                tasks.push(self.accounts_watching_regained());
+            }
+            // So may GitHub, which an open pull request form waits on. A
+            // window still out of view reads it once it is seen again.
+            if regained_focus && now_watching && !self.window_exit.update_prepared {
+                tasks.push(self.read_pull_request_project());
+            }
         }
         Task::batch(tasks)
     }
@@ -1020,10 +1236,13 @@ impl Cagents {
             self.work_ui.watch_detached();
         }
         crate::ui_controls::animate_activity(now_watching);
+        // Not part of catching up, which regained focus also does and hiding
+        // doesn't.
+        let load = self.sync_device_load_watch();
         if now_watching && !was_watching {
-            self.catch_up_watching()
+            Task::batch([load, self.catch_up_watching()])
         } else {
-            Task::none()
+            load
         }
     }
 
@@ -1108,6 +1327,52 @@ impl Cagents {
         Some(Task::batch(tasks))
     }
 
+    /// Owes a read to what is on screen and went without one, because it was
+    /// out of view as its checkout changed or was being read already. Moving
+    /// the workspace projects nothing, so a diff that this brings into view
+    /// has its worktree's changes read here, and new files watched for if it
+    /// lists them.
+    pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
+        let visible = |card| self.workspace.stays_visible(card);
+        let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
+            visible(card)
+                && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if !runtime.file_list_read_outstanding())
+        });
+        let source = self.refresh_ui.source_missed && self.source_control_on_screen();
+        let diffs: Vec<CardId> = (self.cards.iter())
+            .filter(|(card, runtime)| {
+                matches!(runtime, CardRuntime::Repository(runtime) if runtime.shows_diff())
+                    && visible(**card)
+            })
+            .map(|(&card, _)| card)
+            .collect();
+        if source {
+            self.refresh_ui.source_missed = false;
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        if pane {
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
+        }
+        let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
+        (self.refresh_ui.shown_diffs.iter())
+            .any(|card| !shown.contains(card))
+            .then(|| {
+                let sources = self.sync_inspector_sources();
+                let sources = Task::batch([sources, self.refresh_git_interest()]);
+                if crate::device::is_remote() {
+                    let read = self.schedule_device_source_read();
+                    // The read already owed may be a rare one.
+                    self.expedite_device_search();
+                    Task::batch([sources, read])
+                } else {
+                    sources
+                }
+            })
+    }
+
     /// Catches up pull request panes after computer sleep or device reconnect:
     /// visible panes refresh immediately if their host's GitHub budget admits
     /// it, while hidden or unfocused panes mark themselves owed so they read as
@@ -1181,8 +1446,17 @@ impl Cagents {
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
+        if !self.refresh_ui.watching() || self.window_exit.update_prepared {
             return Task::none();
+        }
+        if self.modal_is_open() {
+            // Someone back from signing in to GitHub finds that their pull
+            // request can be created.
+            return if regained_focus {
+                self.read_pull_request_project()
+            } else {
+                Task::none()
+            };
         }
         // Focus return may race a deadline which became due while unfocused.
         // This refresh performs the same reconciliation, so consume it rather
@@ -1227,6 +1501,7 @@ impl Cagents {
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
+        tasks.push(self.look_for_gone_projects());
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {
@@ -1242,12 +1517,15 @@ impl Cagents {
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .filter(|source| !source.busy())
+                .filter(|source| self.source_control_reloads(source))
                 .map(|source| source.key.clone())
         {
             tasks.push(self.reload_source_control(&key));
         }
         tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
+        if regained_focus {
+            tasks.push(self.check_project_folders());
+        }
         let projects = &self.sidebar_model.projects;
         self.refresh_ui
             .schedule
@@ -1332,6 +1610,7 @@ impl Cagents {
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
+        self.refresh_ui.gone.remove(&project_id);
         let cancellation = CancellationToken::default();
         if let Some(previous) = self
             .refresh_ui
@@ -1342,41 +1621,41 @@ impl Cagents {
         }
         // The picker can use an alias for a project registered as a Folder.
         // Resolve its path once, in the loader, before consulting these rows.
-        let known = kind.is_none().then(|| {
-            self.sidebar_model
-                .projects
-                .iter()
-                .map(|project| (Some(project.id), project.repository.clone(), project.kind))
-                .chain(
-                    self.workspace_model
-                        .projects
-                        .iter()
-                        .map(|project| (None, project.repository.clone(), project.kind)),
-                )
-                .collect::<Vec<_>>()
-        });
+        let mut known = self.known_projects();
+        if let (Some(key), Some(kind)) = (self.project_ui.resolved_picks.get(&project_id), kind) {
+            known.push((key.clone(), kind));
+        }
+        let kind = kind.or_else(|| self.sidebar_model.project(project_id).map(|row| row.kind));
         let shared = self
             .shared_project_recovery
             .reserve_read(project_id)
             .map(|request| (path.clone(), request));
+        // A main checkout kept apart from its Git directory may be named by
+        // nothing there, so a read of the project starts from the one known.
+        let checkout = self
+            .sidebar_model
+            .project(project_id)
+            .filter(|project| project.is_relocated() && project.repository == path)
+            .and_then(|project| project.primary.clone());
         // Shared adoption publishes the local checkout even when GitHub is
         // slow. The ordinary focused refresh reads its pull requests later.
         let read_github = shared.is_none();
         cosmic::task::future(async move {
             let read_cancel = cancellation.clone();
             let read = move || {
-                load_project(
+                let from = checkout
+                    .filter(|checkout| {
+                        crate::project_location::is_primary_checkout(checkout, &path)
+                    })
+                    .unwrap_or_else(|| path.clone());
+                load_known_project(
                     &path,
-                    Some(project_id),
+                    &from,
+                    project_id,
                     read_cancel,
                     read_github,
                     kind,
-                    |canonical| {
-                        known?.into_iter().find_map(|(id, repository, kind)| {
-                            (id == Some(project_id) || repository.as_path() == canonical)
-                                .then_some(kind)
-                        })
-                    },
+                    &known,
                 )
             };
             let result = if let Some((path, request)) = shared {
@@ -1422,6 +1701,8 @@ fn identity_task(path: PathBuf, project_id: ProjectId) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn projects<const N: usize>() -> [ProjectId; N] {
         std::array::from_fn(|_| ProjectId::new())
@@ -1496,9 +1777,7 @@ mod tests {
             CardKind::Terminal(terminal) => terminal,
             _ => unreachable!("test terminal card has a terminal session"),
         };
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal);
+        app.terminal_recovery.owe_handoff(&terminal);
         app.sync_refresh_reconciliation_deadline();
         assert_ne!(app.refresh_subscription().units(), 0);
     }
@@ -1512,6 +1791,26 @@ mod tests {
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);
+    }
+
+    #[test]
+    fn a_blocked_scope_set_free_is_reconciled_sooner_than_its_retry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.shared_views
+            .blocked
+            .insert(crate::workspace_model::views::Scope::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        app.sync_refresh_reconciliation_deadline();
+        let retry = app.refresh_ui.reconciliation_due.unwrap();
+
+        app.refresh_ui.hasten_reconciliation();
+        app.sync_refresh_reconciliation_deadline();
+        let soon = app.refresh_ui.reconciliation_due.unwrap();
+        assert!(soon < retry);
+        // Asking again doesn't put it off.
+        app.refresh_ui.hasten_reconciliation();
+        assert_eq!(app.refresh_ui.reconciliation_due, Some(soon));
     }
 
     #[test]
@@ -1796,6 +2095,29 @@ mod tests {
                 .is_some_and(|due| due >= finished + SOURCE_RELOAD_DELAY)
         );
         assert_ne!(app.refresh_subscription().units(), 0);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish_read(&mut app, SourceControlRead::Unchanged { digest: None });
+
+        // Another worktree on screen is read without the panel's.
+        let other = ActiveWorktreeKey {
+            worktree_id: WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let mut model = SourceControlModel::loading(other.clone());
+        model.data_state = sidebar::SidebarDataState::Ready;
+        app.inspector_sources
+            .store_demoted(other.clone(), model, false);
+        assert!(!app.inspector_sources.entries[&other].dirty);
+        app.apply_git_changes([(other.project_id, change(other.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert!(!app.refresh_ui.source_missed);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
     }
 
     #[test]
@@ -1805,26 +2127,32 @@ mod tests {
         assert_eq!(poll.delay(false), Duration::from_secs(15));
         for seconds in [3, 6, 12, 24, 30, 30] {
             poll.started();
-            poll.finished(false);
+            poll.finished(Some(false));
             assert_eq!(poll.delay(true), Duration::from_secs(seconds));
         }
         assert_eq!(poll.delay(false), Duration::from_secs(30));
         poll.started();
-        poll.finished(true);
+        poll.finished(Some(true));
         assert_eq!(poll.delay(true), Duration::from_secs(3));
         assert_eq!(poll.delay(false), Duration::from_secs(15));
+        // One failure is tried again as soon; the next ones wait longer.
+        for seconds in [3, 30, 30] {
+            poll.started();
+            poll.finished(None);
+            assert_eq!(poll.delay(true), Duration::from_secs(seconds));
+        }
+        poll.finished(Some(false));
+        assert_eq!(poll.delay(true), Duration::from_secs(3));
     }
 
-    #[test]
-    fn device_changes_activity_replaces_an_idle_deadline_without_double_reading() {
-        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
-
+    /// Whether this process is `test` in a window of a device, which only a
+    /// process of its own can be. The first call runs that process.
+    fn in_a_device_window(test: &str) -> bool {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_POLL";
-        const TEST: &str = "app::refresh_ui::tests::device_changes_activity_replaces_an_idle_deadline_without_double_reading";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
+                .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
                 .env("XDG_CONFIG_HOME", root.path().join("config"))
                 .env("XDG_DATA_HOME", root.path().join("data"))
@@ -1837,9 +2165,8 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
+            return false;
         }
-
         crate::device::save(crate::device::Device {
             name: "poll-test".into(),
             host: "fixture-device".into(),
@@ -1847,6 +2174,15 @@ mod tests {
         })
         .unwrap();
         crate::device::select(Some("poll-test")).unwrap();
+        true
+    }
+
+    /// A window that shows the Changes of a device's checkout, which a read
+    /// with `digest` found empty.
+    fn showing_device_changes(
+        digest: crate::repository::SnapshotDigest,
+    ) -> (Cagents, CardId, ActiveWorktreeKey) {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
 
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
@@ -1870,12 +2206,210 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         });
-        let digest = crate::repository::SnapshotDigest::fixture(1);
         app.sidebar_model.source_control = Some(
             SourceControlModel::ready(key.clone(), &snapshot).built_from(snapshot, Some(digest)),
         );
+        (app, card, key)
+    }
+
+    /// A device that reports a change each time `version` moves.
+    fn a_reporting_device(version: &Arc<AtomicU64>) -> Arc<DeviceWatches> {
+        let version = Arc::clone(version);
+        DeviceWatches::asking(move |request, cancel| {
+            loop {
+                let observed = Observed::At(version.load(Ordering::SeqCst).to_string());
+                if cancel.is_cancelled()
+                    || request
+                        .targets
+                        .iter()
+                        .any(|watched| watched.seen.as_ref() != Some(&observed))
+                {
+                    let observed = vec![observed; request.targets.len()];
+                    return Ok(Reply { observed });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    }
+
+    /// The panel's read ends and found what it shows.
+    fn finish_unchanged(
+        app: &mut Cagents,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(
+            key.clone(),
+            request,
+            Ok(SourceControlRead::Unchanged {
+                digest: Some(digest),
+            }),
+        ));
+    }
+
+    /// Has `watch` report what the panel shows, which is then left to it.
+    fn rely_on_reports(
+        app: &mut Cagents,
+        watch: &FileWatch,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        finish_unchanged(app, key, digest);
+        app.refresh_ui.device_source_watch =
+            device_source_watch::DeviceSourceWatch::through(watch.clone());
+        let wanted = app.device_source_targets();
+        assert!(wanted.contains(&Target::Checkout(key.canonical_path.clone())));
+        let arming = app.refresh_ui.device_source_watch.follow(wanted).unwrap();
+        drop(app.update_refresh(Action::DeviceSourceWatched(arming.run())));
+        // The panel's rows are from before the device watched, so they are
+        // read once more, and then stand.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+        drop(app.update_refresh(Action::SourceReload(due)));
+        finish_unchanged(app, key, digest);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+    }
+
+    /// While Git can't be asked about a commit in view, a quiet device that
+    /// reports its changes is read at the pace of one that doesn't, then once
+    /// the pane may ask again, whichever of the read and the search ends first.
+    #[test]
+    fn a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        app.workspace.resize_viewport(2400.0);
+        assert!(app.workspace.stays_visible(card));
+        let watches = a_reporting_device(&Arc::new(AtomicU64::new(1)));
+        rely_on_reports(&mut app, &FileWatch::through(&watches), &key, digest);
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: key.project_id,
+            repository: key.canonical_path.join(".git"),
+            worktree: key.canonical_path.clone(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        move_head(&mut runtime, "3");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+
+        let end_search = |app: &mut Cagents, found| {
+            let runtime = super::super::tests::repository_runtime_mut(app, card);
+            let answer = search_answer(runtime, card, found);
+            drop(app.update_repository(answer));
+        };
+        let wait = |app: &Cagents| {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            due.saturating_duration_since(Instant::now())
+        };
+        let (rare, soon) = (Duration::from_secs(4 * 60), Duration::from_secs(30));
+        for (search_first, at_least, at_most) in [
+            (true, Duration::ZERO, soon),
+            (false, Duration::ZERO, soon),
+            (false, soon, Duration::from_secs(60)),
+        ] {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+            if search_first {
+                end_search(&mut app, false);
+                finish_unchanged(&mut app, &key, digest);
+            } else {
+                finish_unchanged(&mut app, &key, digest);
+                assert!(wait(&app) > rare, "nothing is owed while it is looked for");
+                end_search(&mut app, false);
+            }
+            assert!((at_least..=at_most).contains(&wait(&app)));
+        }
+
+        // A pane that comes into view brings the rare read forward, once.
+        let mut catch_up_with_a_rare_read_owed = || {
+            app.refresh_ui.source_reload = SourceReload::default();
+            let at = Instant::now() + Duration::from_secs(5 * 60);
+            app.refresh_ui.source_reload.poll(at);
+            let shown = app.catch_up_shown_changes().is_some();
+            (shown, wait(&app) > rare)
+        };
+        assert_eq!(catch_up_with_a_rare_read_owed(), (true, false));
+        assert_eq!(catch_up_with_a_rare_read_owed(), (false, true));
+
+        // Once Git answers, the device is left alone again.
+        move_head(
+            super::super::tests::repository_runtime_mut(&mut app, card),
+            "4",
+        );
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        end_search(&mut app, true);
+        finish_unchanged(&mut app, &key, digest);
+        assert!(wait(&app) > rare);
+    }
+
+    /// A device that reports changes is read when it does and otherwise
+    /// left alone, until the panel goes away and takes its watch along.
+    #[test]
+    fn a_device_that_reports_changes_is_not_polled() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        let version = Arc::new(AtomicU64::new(1));
+        let watches = a_reporting_device(&version);
+        let watch = FileWatch::through(&watches);
+        rely_on_reports(&mut app, &watch, &key, digest);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        app.device_source_activity(true);
+        assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+
+        version.store(2, Ordering::SeqCst);
+        watch.receiver().recv_blocking().unwrap();
+        drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish_unchanged(&mut app, &key, digest);
+
+        // A read that failed is tried again without waiting for a change.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+
+        drop(app.set_pane_inspector_open(card, false));
+        app.settle_pane_inspectors();
+        drop(app.load_deferred_files());
+        drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        assert!(!app.refresh_ui.device_source_watch.reports());
+    }
+
+    #[test]
+    fn device_changes_activity_replaces_an_idle_deadline_without_double_reading() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::device_changes_activity_replaces_an_idle_deadline_without_double_reading",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
         let finish_with = |app: &mut Cagents, digest| {
             let request = app.refresh_ui.source_generation;
             drop(app.source_control_loaded(
@@ -1950,6 +2484,35 @@ mod tests {
         let after_reopen = app.refresh_ui.source_reload.due().unwrap();
         assert!(after_reopen >= start + Duration::from_secs(3));
         assert!(after_reopen <= Instant::now() + Duration::from_secs(3));
+
+        // A diff's worktree that the panel doesn't show is read along.
+        let other = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let unread = SourceControlModel::loading(other.clone());
+        (app.inspector_sources).store_demoted(other.clone(), unread, false);
+        app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
+        drop(app.update_refresh(Action::SourceReload(after_reopen)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+
+        // A change found there restores the pace of an idle panel.
+        for _ in 0..4 {
+            finish_with(&mut app, newer);
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+        }
+        finish_with(&mut app, newer);
+        let idle = app.refresh_ui.source_reload.due().unwrap();
+        assert!(idle > Instant::now() + Duration::from_secs(10));
+        let request = app.inspector_sources.entries[&other].generation;
+        let read = SourceControlRead::Unchanged {
+            digest: Some(newer),
+        };
+        drop(app.secondary_source_control_loaded(other, request, Ok(read)));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(3));
     }
 
     /// A path written over and over that no read finds anything new in, such
@@ -2054,6 +2617,80 @@ mod tests {
             Some(project)
         );
         assert_eq!(app.project_refresh_deadline(now, false), Some(now));
+    }
+
+    /// A project whose folder is gone, whether it went or was missing at the
+    /// start, is only looked for, and is read once the folder is back (#1114).
+    #[test]
+    fn a_gone_project_is_read_again_once_its_folder_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().join("repo");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Moved".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("No folder found".into());
+        app.sidebar_model.projects.push(row);
+        let deliver = |app: &mut Cagents, look: Task<Message>| {
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+        };
+
+        let look = app.look_for_unread_project(project);
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.contains_key(&project));
+        assert!(app.reconciliation_refresh_needed(), "no tick looks for it");
+        let now = Instant::now();
+        assert_eq!(app.next_github_project(Some(project), true, now), None);
+
+        // One look at a time, and a folder still missing starts no read.
+        let look = app.look_for_gone_projects();
+        assert_eq!(app.look_for_gone_projects().units(), 0);
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.contains_key(&project));
+        assert!(!app.sidebar_model.project(project).unwrap().reloading);
+
+        std::fs::create_dir(&repository).unwrap();
+        let look = app.look_for_gone_projects();
+        deliver(&mut app, look);
+        assert!(app.refresh_ui.gone.is_empty());
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+    }
+
+    /// A folder that is there and could not be read waits for Try again, as
+    /// it did, rather than being read over and over.
+    #[test]
+    fn an_unreadable_project_whose_folder_is_there_is_not_taken_for_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let mut row = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Broken".into(),
+            directory.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+        );
+        row.unreachable = Some("Could not read Git metadata".into());
+        app.sidebar_model.projects.push(row);
+        let look = app.look_for_unread_project(project);
+        let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+            panic!("expected a look for the folder");
+        };
+        drop(app.update_refresh(action));
+        assert!(app.refresh_ui.gone.is_empty());
+        assert!(!app.sidebar_model.project(project).unwrap().reloading);
     }
 
     #[test]
@@ -2227,6 +2864,26 @@ mod tests {
     }
 
     #[test]
+    fn a_project_read_without_a_connection_keeps_its_pace() {
+        let [project] = projects();
+        let mut state = State::default();
+        let offline = GitHubAvailability::Failed {
+            detail: "gh: error connecting to api.github.com".into(),
+        };
+        for _ in 0..40 {
+            state.finished_github(project, &offline);
+        }
+        assert!(state.schedule.failures.is_empty());
+        let refused = GitHubAvailability::Failed {
+            detail: "gh: Bad Gateway (HTTP 502)".into(),
+        };
+        state.finished_github(project, &refused);
+        assert_eq!(state.schedule.failures.get(&project), Some(&1));
+        state.finished_github(project, &GitHubAvailability::NotAssociated);
+        assert!(state.schedule.failures.is_empty());
+    }
+
+    #[test]
     fn failed_reads_back_off_until_one_succeeds() {
         let [project] = projects();
         let start = Instant::now();
@@ -2384,6 +3041,7 @@ mod tests {
                     kind: ProjectKind::Git,
                 },
                 repository: None,
+                primary: None,
                 worktrees: Vec::new(),
                 canonical_paths: HashMap::new(),
                 github: availability(),
@@ -2498,6 +3156,19 @@ mod tests {
             Some(reached + Duration::from_secs(1)),
             "the same past deadline would never fire again"
         );
+    }
+
+    #[test]
+    fn a_host_pause_no_clock_can_hold_still_wakes_the_window() {
+        let mut schedule = ProjectSchedule::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        schedule.observe_host_ready([(project, Some(u64::MAX))], 1_000, start);
+        let first = schedule.host_ready_at(project).unwrap();
+        assert!(first > start);
+        // Still paused when that wait is over: wait again.
+        schedule.observe_host_ready([(project, Some(u64::MAX))], 100_000, first);
+        assert!(schedule.host_ready_at(project).unwrap() > first);
     }
 
     #[test]

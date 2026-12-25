@@ -18,7 +18,7 @@ use memory::can_label_links;
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
 pub(super) use conversation::copy_menu;
-pub(super) use conversation::watch_retry_delay;
+pub(super) use conversation::refusal_delay;
 pub(super) use copy::{CopyAs, Copying};
 
 /// How long the Work header's copy button says it copied.
@@ -216,6 +216,8 @@ impl Action {
                 | Self::MemoryLoaded(..)
                 | Self::SaveMemory
                 | Self::MemorySaved(..)
+                // A timer that fires once.
+                | Self::CopySettled { .. }
         )
     }
 }
@@ -380,6 +382,7 @@ impl Cagents {
             return false;
         }
         let seen = &self.pull_request_observations;
+        let forgot = self.merge_pull_request.forget_merged(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
@@ -400,6 +403,10 @@ impl Cagents {
                 }
                 _ => {}
             }
+        }
+        // Else a restart would bring back the edit of one that has merged.
+        if forgot {
+            self.save_snapshot();
         }
         true
     }
@@ -607,9 +614,12 @@ impl Cagents {
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
-                match self.reviewable_project(&repository) {
-                    Some(project) => self.review_pull_request(project, number, changes),
-                    None => self.open_clicked_link(url),
+                if self.clicked_link_gesture().is_none()
+                    && let Some(project) = self.reviewable_project(&repository)
+                {
+                    self.review_pull_request(project, number, changes)
+                } else {
+                    self.open_clicked_link(url)
                 }
             }
         }
@@ -617,7 +627,7 @@ impl Cagents {
 
     /// The open project whose review pane opens `repository`'s pull requests,
     /// open or not, when the settings send them there and gh can read them.
-    fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
+    pub(super) fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
         if self.settings.pull_request_open_target != PullRequestOpenTarget::Review {
             return None;
         }
@@ -627,8 +637,10 @@ impl Cagents {
             .iter()
             .map(|project| project.id)
             .find(|project| {
-                load.read_repository(*project)
-                    .is_some_and(|own| own.same_repository(repository))
+                !self.project_elsewhere(*project)
+                    && load
+                        .read_repository(*project)
+                        .is_some_and(|own| own.same_repository(repository))
                     && !load.github_availability.get(project).is_some_and(|github| {
                         // A host gh isn't signed in to counts as not
                         // associated, whatever the remotes name. One gh
@@ -889,12 +901,27 @@ impl Cagents {
     /// Scrolls `card`'s inspector to its source control, with the keyboard
     /// on its header when the keyboard asked.
     fn reveal_source_control(&self, card: CardId) -> Task<Message> {
-        crate::ui_controls::reveal_at_top(
-            context_sections::section_header_id(card, context_sections::Section::Workspace),
-            super::pane_inspector::card_sections_id(card),
-            !crate::interaction::pointer_pressed_last(),
-        )
-        .map(cosmic::Action::App)
+        let header =
+            context_sections::section_header_id(card, context_sections::Section::Workspace);
+        let list = super::pane_inspector::card_sections_id(card);
+        let focus = !crate::interaction::pointer_pressed_last();
+        if self.workspace_heads(card) {
+            // Its header stays above the list, which its changes start.
+            let start = iced::widget::scrollable::scroll_to(
+                list,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App);
+            if !focus {
+                return start;
+            }
+            let focus = iced::widget::operation::focus(header).map(cosmic::Action::App);
+            return Task::batch([start, focus]);
+        }
+        crate::ui_controls::reveal_at_top(header, list, focus).map(cosmic::Action::App)
     }
 
     /// The conversation a chat pane holds.
@@ -1091,13 +1118,56 @@ impl Cagents {
     pub(super) fn work_summary(&self, card: CardId) -> WorkSummary {
         let mut summary = self.conversation_work_summary(card);
         // A pane whose channel's worktree was removed runs in another
-        // checkout; it has no worktree of its own to show.
+        // checkout; it has no worktree of its own to show. An editor on a
+        // worktree that is still there does.
         if summary.scope == WorkScope::Focus
             && let Some(missing) = self.card_missing_checkout(card)
+            && !self.edits_listed_worktree(card, &missing.path)
         {
             summary.scope = WorkScope::Removed(Box::new(missing));
         }
         summary
+    }
+
+    /// Whether `card` is an editor on a file in a worktree Projects lists,
+    /// other than the one its channel is `missing`: a channel held in this
+    /// window is missing a worktree that may still be listed.
+    fn edits_listed_worktree(&self, card: CardId, missing: &Path) -> bool {
+        let Some(CardKind::Repository(view)) = self.card_state(card).map(|card| &card.kind) else {
+            return false;
+        };
+        let Some(checkout) = self.editor_checkout(view) else {
+            return false;
+        };
+        // The missing worktree may be nested in the listed one.
+        !view
+            .worktree
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(checkout))
+            .any(|ancestor| {
+                ancestor == missing || self.known_worktree_roots.is_alias(missing, ancestor)
+            })
+    }
+
+    /// The listed checkout holding an editor's file. An editor opened on one
+    /// file names the file's folder, which may be anywhere in its worktree.
+    fn editor_checkout(&self, view: &RepositoryView) -> Option<&Path> {
+        self.worktree_paths
+            .checkout_holding(&view.worktree, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
+    }
+
+    /// The directory whose worktree `card`'s inspector shows and acts on: the
+    /// checkout holding an editor's file, and otherwise the pane's own.
+    pub(super) fn inspected_directory(&self, card: CardId) -> Option<&Path> {
+        let state = self.card_state(card)?;
+        if let CardKind::Repository(view) = &state.kind
+            && let Some(checkout) = self.editor_checkout(view)
+        {
+            return Some(checkout);
+        }
+        super::worktree_ui::card_directory(state)
     }
 
     fn conversation_work_summary(&self, card: CardId) -> WorkSummary {
@@ -1137,23 +1207,51 @@ impl Cagents {
     }
 
     /// The worktree the source-control and file panels are pinned to, in
-    /// place of the focused card's: the one the inspector that draws them
-    /// shows of its conversation's work, or that inspector's pane's own
-    /// worktree while the pane is not the focused one or is an editor. An
-    /// editor names the worktree it shows, which need not be its channel's:
-    /// its file may be from another worktree's changes, and the focused
-    /// card's worktree is the channel's first. Only a worktree Projects lists
-    /// is pinned, so the panels never show one thing under another's name.
+    /// place of the focused card's: a focused repository pane's own listed Git
+    /// worktree so its diff review stays bound while another pane's open
+    /// inspector keeps its worktree in `inspector_sources`; otherwise the
+    /// worktree the inspector that draws them shows of its conversation's
+    /// work, or that inspector's pane's own worktree while the pane is not
+    /// the focused one or is an editor. An editor names the worktree it
+    /// shows, which need not be its channel's: its file may be from another
+    /// worktree's changes, and the focused card's worktree is the channel's
+    /// first. Only a worktree Projects lists is pinned, so the panels never
+    /// show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
-        let owner = self.pane_inspectors.source_control()?;
         // Another device's work isn't this computer's checkout, and while
         // another device's channel is open the panel shows none.
-        if self.card_elsewhere(owner)
-            || self
+        if !self.slots_shown()
+            && self
                 .durable
                 .active_channel
                 .is_some_and(|channel| self.channel_elsewhere(channel))
         {
+            return None;
+        }
+        let slot_channel_elsewhere = |card: CardId| {
+            self.slots_shown()
+                && channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_some_and(|channel| self.channel_elsewhere(channel.id))
+        };
+        if let Some(focused) = self.workspace.focused()
+            && !self.card_elsewhere(focused)
+            && !slot_channel_elsewhere(focused)
+            && matches!(
+                self.card_state(focused).map(|card| &card.kind),
+                Some(CardKind::Repository(_))
+            )
+            && self.work_summary(focused).scope == WorkScope::Focus
+            && let Some(directory) = self.inspected_directory(focused)
+            && self
+                .sidebar_model
+                .worktree_at(directory)
+                .is_some_and(|key| !self.folder_scope(&key))
+        {
+            return Some(directory.to_path_buf());
+        }
+        let owner = self.pane_inspectors.source_control()?;
+        if self.card_elsewhere(owner) || slot_channel_elsewhere(owner) {
             return None;
         }
         let editor = matches!(
@@ -1162,10 +1260,9 @@ impl Cagents {
         );
         match self.work_summary(owner).scope {
             WorkScope::Worktree { path, .. } => Some(path),
-            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => self
-                .card_state(owner)
-                .and_then(super::worktree_ui::card_directory)
-                .map(Path::to_path_buf),
+            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => {
+                self.inspected_directory(owner).map(Path::to_path_buf)
+            }
             WorkScope::Focus | WorkScope::Removed(_) => None,
         }
     }
@@ -1564,7 +1661,12 @@ pub(super) mod tests {
             at: at - Duration::from_millis(1),
         }));
         assert!(app.work_copied(chat), "an earlier copy's timer leaves it");
-        drop(app.handle_pull_request_ui(Action::CopySettled { card: chat, at }));
+        // The timer fires once, also under a dialog opened since.
+        app.settings_ui.reset_confirm = true;
+        drop(app.update(Message::PullRequestUi(Action::CopySettled {
+            card: chat,
+            at,
+        })));
         assert!(!app.work_copied(chat));
     }
 
@@ -1970,8 +2072,9 @@ pub(super) mod tests {
             path: fix.canonical_path.clone(),
         };
         drop(app.handle_pull_request_ui(open()));
-        app.sidebar_model.source_control =
-            Some(SourceControlModel::failed(fix.clone(), "No such device"));
+        let mut unread = SourceControlModel::loading(fix.clone());
+        unread.read_failed("No such device");
+        app.sidebar_model.source_control = Some(unread);
         let failed = app.review_read_changes(&fix);
         assert_eq!(opened_change(failed, chat), None);
         assert_eq!(app.pull_request_inspector.unread_review, None);
@@ -2415,6 +2518,69 @@ pub(super) mod tests {
         app.open_pane_inspector_now(terminal);
         assert!(app.pane_shows_source_control(terminal));
         assert_eq!(app.inspector_panel_pin(), None);
+    }
+
+    /// Focusing a repository pane on a listed non-Git folder project (with its
+    /// inspector closed) must not hijack the primary source-control pin away
+    /// from another pane's open Git inspector; opening the folder pane's own
+    /// inspector still pins it as usual.
+    #[test]
+    fn a_closed_folder_repository_pane_keeps_an_open_git_inspectors_pin() {
+        let (mut app, Panes { chat, terminal, .. }) = conversation_app();
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        let folder_path = PathBuf::from("/notes");
+        let folder_project = crate::model::ProjectId::new();
+        app.sidebar_model.projects.push(
+            crate::sidebar::SidebarProject::new(
+                folder_project,
+                crate::repository::RepositoryId::new(),
+                "Notes".into(),
+                folder_path.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(crate::model::ProjectKind::Folder),
+        );
+        let folder_key = app.sidebar_model.worktree_at(&folder_path).unwrap();
+        assert!(app.folder_scope(&folder_key));
+        if let Some(card) = Arc::make_mut(&mut app.durable)
+            .cards
+            .iter_mut()
+            .find(|card| card.id == chat)
+            && let CardKind::Chat(session) = &mut card.kind
+        {
+            session.launch.recipe.working_directory = PathBuf::from("/repo/main");
+        }
+        if let Some(card) = Arc::make_mut(&mut app.durable)
+            .cards
+            .iter_mut()
+            .find(|card| card.id == terminal)
+        {
+            card.kind = CardKind::Repository(RepositoryView {
+                project: folder_project,
+                repository: folder_path.clone(),
+                worktree: folder_path.clone(),
+                selected_file: None,
+                reveal: None,
+            });
+        }
+        app.index_cards();
+        drop(app.refresh_sidebar_worktree_panes());
+        app.sync_pull_request_inspector();
+        assert!(app.pane_shows_source_control(chat));
+
+        // Focus moves to the folder repository pane whose inspector is closed:
+        // the open Git inspector keeps the pin on `/repo/main`.
+        drop(app.workspace.focus(terminal));
+        app.sync_pane_inspectors();
+        assert!(app.pane_shows_source_control(chat));
+        assert!(!app.pane_inspectors.is_open(terminal));
+        assert_eq!(app.inspector_panel_pin(), Some(PathBuf::from("/repo/main")));
+
+        // Opening the folder pane's own inspector pins it via `owner == focused`.
+        app.open_pane_inspector_now(terminal);
+        assert!(app.pane_shows_source_control(terminal));
+        assert_eq!(app.inspector_panel_pin(), Some(folder_path));
     }
 
     /// Escape closing an inspector that covers a narrow chat pane, while it

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use alloc::vec::Vec;
-use unicode_bidi::{bidi_class, BidiClass, BidiInfo, ParagraphInfo};
+use unicode_bidi::{bidi_class, BidiClass, ParagraphInfo};
 
 /// An iterator over the paragraphs in the input text.
 /// It is equivalent to [`core::str::Lines`] but follows `unicode-bidi` behaviour.
@@ -13,7 +13,7 @@ pub struct BidiParagraphs<'text> {
 
 impl<'text> BidiParagraphs<'text> {
     /// Create an iterator with optimized paragraph detection.
-    /// This version avoids `BidiInfo` allocation for simple ASCII text.
+    /// This version avoids `BidiInfo` allocation.
     pub fn new(text: &'text str) -> Self {
         // Fast path for simple ASCII text - just split on newlines
         if text.is_ascii()
@@ -47,9 +47,29 @@ impl<'text> BidiParagraphs<'text> {
             let info = paragraphs.into_iter();
             Self { text, info }
         } else {
-            // Complex text - fall back to full `BidiInfo` analysis
-            let info = BidiInfo::new(text, None);
-            let info = info.paragraphs.into_iter();
+            // cagents: a paragraph ends with its separator, which is all that
+            // is asked of `BidiInfo` here. Its analysis of the whole text ran
+            // where `FontSystem::contain` could not catch a panic in it.
+            let mut paragraphs = Vec::new();
+            let mut start = 0;
+            for (i, c) in text.char_indices() {
+                if bidi_class(c) == BidiClass::B {
+                    let end = i + c.len_utf8();
+                    paragraphs.push(ParagraphInfo {
+                        range: start..end,
+                        level: unicode_bidi::Level::ltr(),
+                    });
+                    start = end;
+                }
+            }
+            if start < text.len() {
+                paragraphs.push(ParagraphInfo {
+                    range: start..text.len(),
+                    level: unicode_bidi::Level::ltr(),
+                });
+            }
+
+            let info = paragraphs.into_iter();
             Self { text, info }
         }
     }

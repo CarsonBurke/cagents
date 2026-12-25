@@ -28,6 +28,9 @@ const SIGNED_OUT: &str =
 const REFUSED: &str =
     "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
 
+const AWAITING_ANSWER: &str =
+    "The run before it was waiting for your answer. Open the automation to find that run.";
+
 const FAILED: &str = "Its run failed before its agent started. Its history says why.";
 
 /// What a notice says of a run that was skipped for `reason`.
@@ -132,6 +135,10 @@ impl Transfer {
                 .forget_wait_notice(untold.automation)?;
             self.over.retain(|over| *over != previous);
         }
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .telling_of_wait(&untold)?;
         let receipt = notifications.record_committed(event(&untold, &name))?;
         self.sent = Some((untold, receipt));
         Ok(Some(RECEIPT_POLL))
@@ -139,7 +146,7 @@ impl Transfer {
 }
 
 fn event(untold: &Untold, name: &str) -> Event {
-    let conversation = presentation::title(name);
+    let conversation = presentation::title(&crate::hidden_text::shown_line(name));
     Event {
         target: Target::Automation {
             id: untold.automation,
@@ -161,6 +168,7 @@ fn event(untold: &Untold, name: &str) -> Event {
             conversation,
             preview: presentation::plain_preview(&match &untold.missed {
                 Some(Missed::Skipped(reason)) => skipped(reason),
+                Some(Missed::AwaitingAnswer) => AWAITING_ANSWER.into(),
                 Some(Missed::Failed) => FAILED.into(),
                 None if untold.is_refused_start() => REFUSED.into(),
                 None => SIGNED_OUT.into(),

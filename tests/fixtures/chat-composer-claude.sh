@@ -5,7 +5,8 @@
 # While fixture-first-turn-seconds holds a whole number of seconds, the first
 # turn instead finishes by itself that long after it starts, as real work
 # does, unless it is interrupted first. While fixture-turn-seconds holds one,
-# every turn does so.
+# every turn does so. While fixture-hold-turn exists, such a turn whose time is
+# up goes on until the file is removed.
 set -eu
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR
@@ -89,6 +90,9 @@ launch_model=
 mcp_config=
 # The mode the session reports, as Claude Code reports the one it launched in.
 launch_mode=default
+# Whether the launch lets the session go over to bypassPermissions, as only
+# one launched in that mode does.
+allows_bypass=false
 # The app's account check starts the provider without keeping a session. It
 # is not a conversation, so the launch and stop switches leave it alone.
 probe=false
@@ -103,6 +107,7 @@ while [ "$#" -gt 0 ]; do
         --model=*) launch_model=${1#*=} ;;
         --permission-mode) shift; launch_mode=$1 ;;
         --permission-mode=*) launch_mode=${1#*=} ;;
+        --dangerously-skip-permissions) launch_mode=bypassPermissions ;;
         --mcp-config) shift; mcp_config=$1 ;;
         --mcp-config=*) mcp_config=${1#*=} ;;
     esac
@@ -110,6 +115,7 @@ while [ "$#" -gt 0 ]; do
 done
 # The mode the session is in: the launch's, then each one set or approved.
 current_mode=$launch_mode
+[ "$launch_mode" != bypassPermissions ] || allows_bypass=true
 # The cagents scheduling server the launch names, which answers its tools.
 cagents_server=$(jq -r '.mcpServers.cagents.command // empty' <<< "${mcp_config:-null}" 2>/dev/null)
 mapfile -t cagents_server_arguments < <(jq -r '.mcpServers.cagents.args[]?' <<< "${mcp_config:-null}" 2>/dev/null)
@@ -153,18 +159,27 @@ fi
 mkdir -p "$(dirname "$history")"
 parent=null
 turn=0
-records='[]'
 if [ -f "$history" ]; then
     # As Claude Code does, skip a line that isn't a record, such as one a
-    # crash cut short, rather than refusing the whole transcript.
-    records=$(jq -cnR '[inputs | fromjson? | objects]' "$history")
-    parent=$(printf '%s' "$records" | jq -r 'last.uuid // null')
-    # Count the prompts handled, not assistant records: a failed turn
-    # writes none and a delivered one writes two.
-    turn=$(printf '%s' "$records" | jq '[.[] | select(.type == "user" and (.origin.kind // "") != "task-notification"
-        and (.isMeta // .isCompactSummary // .repeatsCompactSummary // false) != true
-        and ((.message.content | type) == "string" or ((.message.content | type) == "array"
-            and any(.message.content[]; .type != "tool_result"))))] | length')
+    # crash cut short, rather than refusing the whole transcript. Read as a
+    # stream, since a long transcript is over a hundred megabytes.
+    #
+    # The next record follows the last one of the conversation; a title or a
+    # queue entry, which has no UUID, is none. Count the prompts handled, not
+    # assistant records: a failed turn writes none and a delivered one writes
+    # two.
+    { read -r parent && read -r turn; } < <(jq -nrR '
+        reduce (inputs | fromjson? | objects) as $record ({parent: null, turn: 0};
+            .parent = ($record.uuid // .parent)
+            | if $record | .type == "user" and (.origin.kind // "") != "task-notification"
+                and (.isMeta // .isCompactSummary // .repeatsCompactSummary // false) != true
+                and ((.message.content | type) == "string" or ((.message.content | type) == "array"
+                    and any(.message.content[]; .type != "tool_result")))
+              then .turn += 1 else . end)
+        | .parent, .turn' "$history") || {
+        printf '%s\n' 'fixture: could not read the saved conversation' >&2
+        exit 2
+    }
     # A line cut short has no newline, and the next record must not join it.
     # Counted in bytes: a crash can leave NULs, which a shell string drops.
     # A fixture with a separate writer can leave the line for it to finish.
@@ -178,7 +193,9 @@ fi
 # later generated record IDs remain distinct on every branch.
 if [ "$probe" = false ] && [ -n "$resumed" ] && [ -f "$config/fixture-resume-parent" ]; then
     resume_parent=$(cat "$config/fixture-resume-parent")
-    if ! printf '%s' "$records" | jq -e --arg uuid "$resume_parent"         'any(.[]; .uuid == $uuid and (.isSidechain // false) != true and (.teamName // "") == "")' >/dev/null; then
+    if ! jq -enR --arg uuid "$resume_parent" \
+        'any(inputs | fromjson? | objects; .uuid == $uuid and (.isSidechain // false) != true and (.teamName // "") == "")' \
+        "$history" >/dev/null; then
         printf '%s\n' 'Invalid fixture-resume-parent: expected an existing main record UUID' >&2
         exit 2
     fi
@@ -349,6 +366,7 @@ subagents_turn() {
     started planner 'Plan a retry that fits the time limit'
     jq -cn --arg turn "$turn" '{type:"stream_event",parent_tool_use_id:("planner-"+$turn),event:{type:"error",error:{type:"rate_limit_error",message:"Waiting for the rate limit to reset"}}}'
     agent builder '{"name":"Builder","subagent_type":"general-purpose","description":"Rebuild the submission archive"}'
+    emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-builder-answer-"+$turn),parent_tool_use_id:("builder-"+$turn),message:{id:("fixture-builder-answer-"+$turn),role:"assistant",content:[{type:"text",text:"Packing the submission archive."}]}}')"
     settle builder 'The archive step failed: disk quota exceeded.' true
     agent explore-history '{"subagent_type":"Explore","description":"Compare with the last successful version"}'
     settle explore-history 'The last good run used a smaller model.' false
@@ -579,6 +597,9 @@ plan_answered() {
 # the turn at its next line, as Claude Code takes it at the turn's next step;
 # "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
+# The last background_tasks_changed the frames sent, which a Stop for one of
+# its tasks sends again without that task.
+running_tasks=
 frames_ended=0
 # Keep IDs as JSON strings so all characters survive shell handling.
 open_controls=()
@@ -739,10 +760,17 @@ frames_turn() {
             fi
         fi
         kind=$(jq -r '.type' <<< "$frame")
+        # A status that names another permission mode puts the session in it.
+        if [ "$kind" = system ]; then
+            current_mode=$(jq -r --arg mode "$current_mode" '.permissionMode // $mode' <<< "$frame")
+        fi
         case $kind in
             control_request) track_open_control "$frame" ;;
             control_cancel_request) settle_control "$(jq -c '.request_id' <<< "$frame")" ;;
             result) open_controls=() ;;
+            system)
+                [ "$(jq -r '.subtype' <<< "$frame")" != background_tasks_changed ] || running_tasks=$frame
+                ;;
         esac
         if [ "$(printf '%s' "$frame" | jq -r '._live // false')" = true ]; then
             printf '%s\n' "$frame" | jq -c 'del(._live)'
@@ -775,13 +803,13 @@ frames_turn() {
 # Optional real work: while the config directory holds an executable
 # fixture-work, each turn is that program's. It runs in the conversation's
 # directory with the transcript's path, the turn number and the step number as
-# arguments, the prompt on its input, and in FIXTURE_ANSWER the last answer the
-# turn got to a permission or question request, and prints frames as
-# fixture-frames.jsonl holds them. They are played, and it runs again for the
-# next step, until a frame ends the turn or it prints nothing. So a scene's
-# agents can really edit, commit and push, and wait for something with a short
-# `_sleep` each step, which leaves the turn open to a stop, an answer or the
-# provider's end.
+# arguments, the prompt on its input, in FIXTURE_ANSWER the last answer the turn
+# got to a permission or question request and in FIXTURE_MODE the permission mode
+# the session is in, and prints frames as fixture-frames.jsonl holds them. They
+# are played, and it runs again for the next step, until a frame ends the turn
+# or it prints nothing. So a scene's agents can really edit, commit and push,
+# and wait for something with a short `_sleep` each step, which leaves the turn
+# open to a stop, an answer or the provider's end.
 work_file=$config/fixture-work
 control_answer=
 work_turn() {
@@ -790,7 +818,7 @@ work_turn() {
     frames_ended=0
     while [ "$frames_ended" = 0 ]; do
         step=$((step + 1))
-        printf '%s' "$prompt" | FIXTURE_ANSWER=$control_answer \
+        printf '%s' "$prompt" | FIXTURE_ANSWER=$control_answer FIXTURE_MODE=$current_mode \
             "$work_file" "$history" "$turn" "$step" 3<&- >"$frames" || {
             printf '%s\n' "fixture: $work_file failed at step $step" >&2
             rm -f -- "$frames"
@@ -883,9 +911,11 @@ fi
 # advertises interrupt_send_now_v1, as Claude Code 2.1.296 does, and an
 # interrupt asking to send the queue now hands the messages queued during the
 # busy turn to it rather than stopping it. The file's first line is the answer
-# (delivering, the default; stopped; or nothing_waiting) and its second the
-# seconds to wait after answering before the turn makes way, so the state in
-# between can be seen.
+# (delivering, the default; stopped; nothing_waiting; or lost) and its second
+# the seconds to wait after answering before the turn makes way, so the state
+# in between can be seen. With lost, the turn makes way as for delivering, and
+# then nothing starts: the fixture goes idle without the queued messages, and
+# refuses to give one back as Claude Code does one it no longer has.
 send_now=0
 send_now_answer=delivering
 send_now_delay=0
@@ -898,9 +928,9 @@ if [ -e "$config/fixture-send-now" ]; then
         send_now_delay=${send_now_delay:-0}
     fi
     case $send_now_answer in
-        delivering | stopped | nothing_waiting) ;;
+        delivering | stopped | nothing_waiting | lost) ;;
         *)
-            printf '%s\n' "fixture: fixture-send-now must answer delivering, stopped or nothing_waiting, not '$send_now_answer'" >&2
+            printf '%s\n' "fixture: fixture-send-now must answer delivering, stopped, nothing_waiting or lost, not '$send_now_answer'" >&2
             exit 2
             ;;
     esac
@@ -911,6 +941,8 @@ if [ -e "$config/fixture-send-now" ]; then
 fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
+# The UUIDs a Send now answered as lost has dropped, one per line.
+lost_uuids=
 
 # Optional turn log: while fixture-turns.jsonl exists, each turn appends a line
 # when it starts and one when it ends, with the time, this provider's process,
@@ -1089,7 +1121,10 @@ handle_control() {
     # Optional: while fixture-keep-queued exists, every take-back is refused
     # the way Claude Code refuses one for a message it has already picked up,
     # and the message stays queued.
-    if [ "$subtype" = cancel_async_message ] && [ -e "$config/fixture-keep-queued" ]; then
+    # A message a lost Send now dropped is refused the same way.
+    if [ "$subtype" = cancel_async_message ] &&
+        { [ -e "$config/fixture-keep-queued" ] ||
+            grep -qxF -- "$(printf '%s' "$frame" | jq -r '.request.message_uuid')" <<< "$lost_uuids"; }; then
         jq -cn --arg id "$id" \
             '{type:"control_response",response:{subtype:"error",request_id:$id,error:"Message not found in queue"}}'
         return 0
@@ -1108,7 +1143,8 @@ handle_control() {
             cancel_open_controls
             answer=stopped
         fi
-        metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
+        # Claude Code says delivering whatever becomes of them.
+        metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "${answer/#lost/delivering}" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = interrupt ]; then
         cancel_open_controls
@@ -1198,7 +1234,8 @@ handle_control() {
         # model's whole window comes from a result's modelUsage.
         metadata=$(jq -c . "$config/fixture-context-usage.json")
     elif [ "$subtype" = set_permission_mode ]; then
-        current_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
+        requested_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
+        [ "$requested_mode/$allows_bypass" = bypassPermissions/false ] || current_mode=$requested_mode
     elif [ "$subtype" = set_model ]; then
         model=$(printf '%s' "$frame" | jq -r '.request.model // "haiku"')
     elif [ "$subtype" = apply_flag_settings ] && [ "$fast_fixture" = 1 ]; then
@@ -1214,6 +1251,10 @@ handle_control() {
         response=$(jq -cn --arg id "$id" --rawfile error "$refused_usage" \
             '{type:"control_response",response:{subtype:"error",request_id:$id,error:($error | sub("\\s+$"; ""))}}')
     fi
+    if [ "$subtype" = set_permission_mode ] && [ "$requested_mode/$allows_bypass" = bypassPermissions/false ]; then
+        response=$(jq -cn --arg id "$id" \
+            '{type:"control_response",response:{subtype:"error",request_id:$id,error:"Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions",error_code:"bypass_not_launched"}}')
+    fi
     [ -n "$late" ] || printf '%s\n' "$response"
     case $subtype in
         cancel_async_message)
@@ -1224,6 +1265,17 @@ handle_control() {
             ;;
         stop_task)
             task=$(printf '%s' "$frame" | jq -r '.request.task_id')
+            # Optional slow end: while fixture-stop-task-seconds holds
+            # seconds, the task ends only that long after the answer, as a
+            # command slow to exit does. Nothing else is read meanwhile.
+            if [ -s "$config/fixture-stop-task-seconds" ]; then
+                late=$(head -n 1 "$config/fixture-stop-task-seconds")
+                if ! [[ $late =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                    printf '%s\n' "fixture: fixture-stop-task-seconds must hold seconds, such as 4 or 2.5, not '$late'" >&2
+                    exit 2
+                fi
+                sleep "$late"
+            fi
             case " $background_agents " in
                 *" ${task#fixture-task-} "*) stop_agent "${task#fixture-task-}" ;;
                 # Any other task, such as one fixture-frames.jsonl
@@ -1232,7 +1284,14 @@ handle_control() {
                 # own background work by patching it killed, with no
                 # further notice.
                 *) jq -cn --arg task "$task" \
-                    '{type:"system",subtype:"task_updated",uuid:("fixture-"+$task+"-killed"),task_id:$task,patch:{status:"killed"}}' ;;
+                    '{type:"system",subtype:"task_updated",uuid:("fixture-"+$task+"-killed"),task_id:$task,patch:{status:"killed"}}'
+                    # A command also leaves the list of what still runs.
+                    if [ -n "$running_tasks" ]; then
+                        running_tasks=$(jq -c --arg task "$task" \
+                            '.uuid += "-stopped" | .tasks |= map(select(.task_id != $task))' <<< "$running_tasks")
+                        printf '%s\n' "$running_tasks"
+                    fi
+                    ;;
             esac
             ;;
         interrupt)
@@ -1283,6 +1342,14 @@ handle_control() {
                     '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,
                       terminal_reason:"aborted_streaming",stop_reason:"tool_use",session_id:$session}'
                 session_idle
+            fi
+            if [ "$answer" = lost ]; then
+                lost_uuids+=$(printf '%s\n' "${queued_frames[@]}" | jq -r '.uuid')$'\n'
+                queued_frames=()
+                # Said even without fixture-session-idle: it is the only word
+                # that nothing more is coming.
+                [ -e "$config/fixture-session-idle" ] || emit_idle
+                return 0
             fi
             deliver_queued send_now
             ;;
@@ -1368,6 +1435,10 @@ deliver_queued() {
 # the session_state_changed idle frame Claude Code 2.1 sends once it is idle.
 session_idle() {
     [ -e "$config/fixture-session-idle" ] || return 0
+    emit_idle
+}
+
+emit_idle() {
     jq -cn --arg session "$session" \
         '{type:"system",subtype:"session_state_changed",state:"idle",session_id:$session}'
 }
@@ -1533,6 +1604,11 @@ next_frame() {
     while [ -n "$settle_at" ]; do
         now=${EPOCHREALTIME/./}
         remaining=$((settle_at - now))
+        if [ "$remaining" -le 0 ] && [ -e "$config/fixture-hold-turn" ]; then
+            # Held until whoever made the file has seen what it waits for.
+            settle_at=$((now + 50000))
+            continue
+        fi
         if [ "$remaining" -le 0 ]; then
             settle_first_turn
             break

@@ -9,6 +9,11 @@ use cagents::{
 };
 use serde_json::Value;
 
+/// The state of an agent as `cagents ls --json` spells it.
+pub(super) fn state_json(state: Standing) -> String {
+    state.label().replace(' ', "_")
+}
+
 /// A session that worked on a card as a compact row: its ID, provider, title
 /// and state, the usage limit that stopped it, its prompt cache as a session
 /// row reports it, the last thing it did to the card's pull request or
@@ -23,7 +28,7 @@ pub(super) fn holder_json(holder: &Contributor, now_ms: u64, detail: Detail) -> 
             holder.provider.map(|provider| provider.executable()),
         )
         .put("title", &holder.title)
-        .put("state", holder.state.label())
+        .put("state", state_json(holder.state))
         .put("moved_on", holder.moved_on)
         .put(
             "limit",
@@ -99,9 +104,7 @@ pub(super) fn doing(contributor: &Contributor, now_ms: u64) -> Option<String> {
 /// saying: one at work keeps its cache warm, one that cannot answer for now
 /// has no use for it, and one that moved on has another conversation's.
 pub(super) fn met_cache(contributor: &Contributor) -> Option<&PromptCache> {
-    let met = contributor.takes_messages()
-        && !contributor.moved_on
-        && contributor.state != Standing::Working;
+    let met = contributor.takes_messages() && !contributor.moved_on && !contributor.state.at_work();
     contributor.cache.as_ref().filter(|_| met)
 }
 

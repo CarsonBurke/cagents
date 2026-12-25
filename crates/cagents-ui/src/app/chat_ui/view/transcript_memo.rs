@@ -149,7 +149,10 @@ struct SuffixKey {
     unexplained_failure: Option<(failed_reply::FailedReply, bool, Option<String>)>,
     /// How the chat was cut off, and whether the composer leaves room to have
     /// the agent go on, and when the chat runs again by itself.
-    cut_off: Option<(cut_off::CutOff, bool, Option<String>)>,
+    cut_off: Option<(cut_off::CutOff, bool, bool, Option<String>)>,
+    /// Whether what the person pressed about one that waits to go on is yet to
+    /// be answered, and why it was refused.
+    cut_off_press: Option<(bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -264,6 +267,7 @@ pub(in crate::app::chat_ui) struct TranscriptMemo {
     prose_layout_id: WeakArcIdentity<logical_prose::Layout>,
     prose_layout_had_continuations: bool,
     agent_addresses_id: WeakArcIdentity<BTreeMap<String, String>>,
+    activity_id: WeakArcIdentity<crate::app::chat_activity::Listing>,
     global: Option<GlobalKey>,
     turns: Vec<TurnMemoEntry>,
     item_to_turns: HashMap<usize, Vec<usize>>,
@@ -292,6 +296,7 @@ impl Default for TranscriptMemo {
             prose_layout_id: WeakArcIdentity::default(),
             prose_layout_had_continuations: false,
             agent_addresses_id: WeakArcIdentity::default(),
+            activity_id: WeakArcIdentity::default(),
             global: None,
             turns: Vec::new(),
             item_to_turns: HashMap::new(),
@@ -423,6 +428,9 @@ impl Runtime {
         for agent in &self.snapshot.subagents {
             (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
             self.hash_agent_state(agent, &mut hasher);
+        }
+        for child in &self.activity.children {
+            (child.agent, &child.name, &child.task).hash(&mut hasher);
         }
         Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
         hasher.finish()
@@ -872,24 +880,44 @@ impl Runtime {
         }
         let mut specs = Vec::new();
         let closing_caption_raw = self.closing();
-        let unanswered = self.unanswered().map(|unanswered| {
+        // It says how the last turn ended, and what comes of it.
+        let waits_after_cut = self.cut_off_waits();
+        let cut_off_press = waits_after_cut.then(|| {
             (
-                unanswered,
-                self.can_repeat_unanswered(),
-                self.signed_in_turn == Some(self.snapshot.turn_generation),
+                self.limit_wait.is_changing(),
+                self.limit_wait.refused().map(str::to_owned),
             )
         });
-        let unexplained_failure = self.unexplained_failure().map(|failed| {
+        let unanswered = self
+            .unanswered()
+            .filter(|_| !waits_after_cut)
+            .map(|unanswered| {
+                (
+                    unanswered,
+                    self.can_repeat_unanswered(),
+                    self.signed_in_turn == Some(self.snapshot.turn_generation),
+                )
+            });
+        let unexplained_failure =
+            self.unexplained_failure()
+                .filter(|_| !waits_after_cut)
+                .map(|failed| {
+                    (
+                        failed,
+                        self.composer_is_untouched(),
+                        self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+                    )
+                });
+        let cut_off = self.cut_off().map(|cut_off| {
             (
-                failed,
+                cut_off,
                 self.composer_is_untouched(),
-                self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+                self.cut_off_request_beside_draft().is_some(),
+                self.runs_again(),
             )
         });
-        let cut_off = self
-            .cut_off()
-            .map(|cut_off| (cut_off, self.composer_is_untouched(), self.runs_again()));
-        let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
+        let unknown_outcome = (!waits_after_cut
+            && self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
         .then(|| {
@@ -994,7 +1022,7 @@ impl Runtime {
             queued
                 .admission
                 .as_ref()
-                .map(|hold| hold.waiting())
+                .map(|hold| (hold.waiting(), hold.reason()))
                 .hash(&mut hasher);
             self.is_draft().hash(&mut hasher);
             self.snapshot.ready.hash(&mut hasher);
@@ -1100,6 +1128,7 @@ impl Runtime {
                     self.agents_beside.get().hash(&mut hasher);
                     self.work_shown(None).hash(&mut hasher);
                     activity_label(&self.snapshot).hash(&mut hasher);
+                    self.turn_began.hash(&mut hasher);
                     failed.len().hash(&mut hasher);
                     for agent in &failed {
                         (&agent.id, &agent.kind, &agent.description, &agent.detail)
@@ -1123,6 +1152,7 @@ impl Runtime {
             unanswered,
             unexplained_failure,
             cut_off,
+            cut_off_press,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -1280,6 +1310,7 @@ impl Runtime {
             && memo.snapshot_id.matches(&self.snapshot)
             && memo.prose_layout_id.matches(&self.prose_layout)
             && memo.agent_addresses_id.matches(&self.agent_addresses)
+            && memo.activity_id.matches(&self.activity)
         {
             #[cfg(test)]
             {
@@ -1301,6 +1332,7 @@ impl Runtime {
             prev_key.is_none() || !memo.prose_layout_id.matches(&self.prose_layout);
         let agent_addresses_changed =
             prev_key.is_none() || !memo.agent_addresses_id.matches(&self.agent_addresses);
+        let activity_changed = prev_key.is_none() || !memo.activity_id.matches(&self.activity);
         let has_continuations = !self.prose_layout.continuations.is_empty();
 
         // Any disclosure/cache/snapshot mutation not accounted for by a synced
@@ -1335,15 +1367,16 @@ impl Runtime {
         let prefix_changed = prev_key.is_none_or(|prev| prev.prefix != key.prefix);
         let suffix_changed = prev_key.is_none_or(|prev| prev.suffix != key.suffix);
 
-        let new_subagents_fp = if rebuild_all || snapshot_changed || agent_addresses_changed {
-            if self.snapshot.subagents.is_empty() {
-                hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
+        let new_subagents_fp =
+            if rebuild_all || snapshot_changed || agent_addresses_changed || activity_changed {
+                if self.snapshot.subagents.is_empty() && self.activity.children.is_empty() {
+                    hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
+                } else {
+                    self.subagents_fingerprint()
+                }
             } else {
-                self.subagents_fingerprint()
-            }
-        } else {
-            memo.last_subagents_fp
-        };
+                memo.last_subagents_fp
+            };
 
         if rebuild_all {
             memo.turns.clear();
@@ -1516,7 +1549,7 @@ impl Runtime {
                         text_copy::CopyKey::Item(id) | text_copy::CopyKey::Block(id, _) => {
                             Some(id.as_str())
                         }
-                        text_copy::CopyKey::Failure(_) => None,
+                        text_copy::CopyKey::Failure(_) | text_copy::CopyKey::SideAnswer(_) => None,
                     };
                     if let Some(id) = target_id {
                         for (index, item) in self.snapshot.items.iter().enumerate() {
@@ -1581,6 +1614,7 @@ impl Runtime {
                 memo.prose_layout_id.record(&self.prose_layout);
                 memo.prose_layout_had_continuations = has_continuations;
                 memo.agent_addresses_id.record(&self.agent_addresses);
+                memo.activity_id.record(&self.activity);
                 memo.last_subagents_fp = new_subagents_fp;
                 return TranscriptBuild {
                     descriptors: Rc::clone(&memo.descriptors),
@@ -1842,6 +1876,7 @@ impl Runtime {
         memo.prose_layout_id.record(&self.prose_layout);
         memo.prose_layout_had_continuations = has_continuations;
         memo.agent_addresses_id.record(&self.agent_addresses);
+        memo.activity_id.record(&self.activity);
 
         memo.key = Some(key);
         self.mark_snapshot_synced();
@@ -2127,6 +2162,27 @@ mod tests {
             scans_before,
             "steady idle frames must skip Anchored::layout's full ItemBounds scan"
         );
+    }
+
+    #[test]
+    fn a_pass_that_changes_nothing_keeps_the_fast_path() {
+        fn draw(runtime: &Runtime) -> (usize, usize) {
+            let shortcuts = crate::settings::KeyboardShortcuts::default();
+            let renderer = crate::app::tests::headless_renderer();
+            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&element);
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let memo = runtime.transcript_memo.borrow();
+            (memo.turn_rebuilds, memo.fast_hits)
+        }
+        let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
+        let (rebuilds, hits) = draw(&runtime);
+        let snapshot = runtime.snapshot.clone();
+        drop(runtime.prepare_transcript_cache(&snapshot));
+        assert_eq!(draw(&runtime), (rebuilds, hits + 1));
     }
 
     #[test]
@@ -3384,6 +3440,7 @@ mod tests {
                 resets,
                 true,
                 None,
+                MissingCliAction::OpenAccounts,
                 false,
                 false,
                 None,
@@ -3543,6 +3600,31 @@ mod tests {
             super::transcript_subtree_retained_builds() - before,
             1,
             "replacing queued LocalPrompt must invalidate RetainedSubtree"
+        );
+
+        // A held message comes to say why it waits, and nothing else moves.
+        let hold = |runtime: &Runtime, reason| {
+            super::super::super::held_first_send::Hold::for_test(runtime.session.clone(), reason)
+        };
+        let waiting = hold(&runtime, None);
+        runtime.queued.as_mut().unwrap().admission = Some(waiting);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        let before = super::transcript_subtree_retained_builds();
+        let explained = hold(&runtime, Some("This channel is taking a while to load."));
+        runtime.queued.as_mut().unwrap().admission = Some(explained);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "a held message's new reason must invalidate RetainedSubtree"
         );
     }
 

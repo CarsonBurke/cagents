@@ -8,6 +8,7 @@ use super::request_failure::{self, Activity};
 use super::*;
 use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, Request, Response, Summary};
+use crate::model::AgentId;
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -162,17 +163,26 @@ impl Cagents {
                     action,
                     crate::command_ui::Action::New
                         | crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::EditSaved(_)
                         | crate::command_ui::Action::Select(_)
                 ) {
                     self.refresh_command_choices();
                 }
+                let settles = matches!(
+                    action,
+                    crate::command_ui::Action::Save | crate::command_ui::Action::Received { .. }
+                );
                 let effect = self.commands.pane.update(action);
-                self.command_pane_effect(effect)
+                if settles {
+                    self.save_unsent_text();
+                }
+                let saved = self.save_unsent_text_soon();
+                Task::batch([self.command_pane_effect(effect), saved])
             }
         }
     }
 
-    fn refresh_command_choices(&mut self) {
+    pub(super) fn refresh_command_choices(&mut self) {
         self.commands.pane.set_choices(
             self.automation_account_choices(),
             self.automation_models(),
@@ -200,6 +210,7 @@ impl Cagents {
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
+            Some(Effect::OpenAgent(id)) => self.open_command_agent(id),
             Some(Effect::Show(section)) => self.update_automation_ui(section.enter()),
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;
@@ -217,6 +228,35 @@ impl Cagents {
             }
             Some(Effect::Focus(id)) => iced::widget::operation::focus(id).map(cosmic::Action::App),
         }
+    }
+
+    /// Opens the agent of a past run, bringing back its chat if that was
+    /// closed since.
+    fn open_command_agent(&mut self, id: AgentId) -> Task<Message> {
+        const REMAINS: &str = " Its run stays in the command's history.";
+        let agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned();
+        // An agent that was closed has no pane but the one kept here.
+        if agent.as_ref().is_none_or(|agent| agent.closed)
+            && let Some(closed) = self.closed_pane(CardId::from_uuid(id.as_uuid())).cloned()
+        {
+            return self
+                .reopen_closed_chat(&closed, REMAINS)
+                .unwrap_or_else(Task::none);
+        }
+        let Some(agent) = agent else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This run's agent was closed, and this window has no record of its chat.",
+            ));
+            return Task::none();
+        };
+        self.open_agent_pane(&agent, REMAINS)
+            .unwrap_or_else(Task::none)
     }
 
     /// Shows the Automations pane on its Commands view, opening the pane if
@@ -251,10 +291,10 @@ impl Cagents {
         Task::batch([show, self.command_pane_effect(effect)])
     }
 
-    /// Opens the Commands view on one command's page.
+    /// Opens the Commands view on one command's editor.
     pub(super) fn edit_command(&mut self, id: uuid::Uuid) -> Task<Message> {
         let show = self.show_commands();
-        let effect = self.commands.pane.select(id);
+        let effect = self.commands.pane.edit_saved(id);
         Task::batch([show, self.command_pane_effect(effect)])
     }
 

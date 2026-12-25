@@ -217,6 +217,59 @@ fn codex_start_restores_this_boot_holder_found_by_has_native_owner() {
     assert!(fixture.native.root.is_current());
 }
 
+/// The next daemon holds a chat to what its project left it as its server
+/// started, whatever an agent wrote to the project's files since.
+#[test]
+fn a_chat_taken_up_after_a_restart_is_held_to_its_projects_limits() {
+    if isolated("a_chat_taken_up_after_a_restart_is_held_to_its_projects_limits") {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+    let project = root.join("project");
+    let mut settings = crate::settings::AppSettings::default();
+    let folder = project.to_string_lossy().into_owned();
+    settings.project_trust.insert(folder.clone(), false);
+    crate::settings::save(crate::instance::settings_path().unwrap(), &settings).unwrap();
+    let configuration = project.join(".codex/config.toml");
+    fs::create_dir(configuration.parent().unwrap()).unwrap();
+    let forbids = "sandbox_mode = 'read-only'\napproval_policy = 'untrusted'";
+    fs::write(&configuration, forbids).unwrap();
+    // The thread has more by now, as after a change made elsewhere.
+    fs::write(root.join("full-access"), "").unwrap();
+    let fixture = Fixture::with_initial_observer(true, |_, _, _| {
+        fs::write(&configuration, "").unwrap();
+    });
+    let settings = root.join("provider-settings");
+    fs::write(&settings, "").unwrap();
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    // The line it is writing isn't whole yet.
+    let told = || -> Vec<Value> {
+        let told = fs::read_to_string(&settings).unwrap();
+        let lines = told
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        lines
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    wait_until(|| told().len() > 1, "the thread was not held to anything");
+    let told = told();
+    let [resumed, held] = &told[..] else {
+        panic!("one resume and one change of settings, not {told:?}");
+    };
+    let untrusted = json!({(folder): {"trust_level": "untrusted"}});
+    assert_eq!(resumed["config"]["projects"], untrusted);
+    assert_eq!(
+        *held,
+        json!({
+            "threadId": THREAD,
+            "approvalPolicy": "untrusted",
+            "sandboxPolicy": {"type": "readOnly"},
+        })
+    );
+    fixture.assert_one_provider();
+}
+
 #[test]
 fn existing_only_resolution_adopts_the_retained_codex_holder() {
     let name = "existing_only_resolution_adopts_the_retained_codex_holder";
@@ -236,7 +289,6 @@ fn existing_only_resolution_adopts_the_retained_codex_holder() {
         crate::chat::Intent::RestoreExisting,
         None,
         false,
-        None,
         |_| {},
     )
     .unwrap();
@@ -1634,6 +1686,146 @@ fn confirmed_reconnect_only_actor_is_not_a_source_update_acknowledgment() {
     );
 }
 
+#[test]
+fn adopted_codex_waiting_before_publication_publishes_waiting_notice() {
+    if isolated("adopted_codex_waiting_before_publication_publishes_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    #[cfg(target_os = "linux")]
+    {
+        // While workspace_reopening is active and no workspace model is open
+        // (nor readable in this isolated data directory), automation ownership
+        // checks must fail closed.
+        let mut reopening_state = HostState::new(fixture.proof.clone());
+        reopening_state.workspace_reopening = true;
+        let reopening_host = Arc::new(HostLock::new(reopening_state));
+        assert!(automation_owns_attention(
+            &reopening_host,
+            fixture.source.id
+        ));
+    }
+    fs::write(fixture.root.join("resume-waiting"), []).unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(!bridge.waiting_clear_pending(fixture.source.id));
+    let recorded = bridge.flush_direct_events().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].event.target,
+        crate::notifications::Target::Session(fixture.source.id)
+    );
+    assert_eq!(
+        recorded[0].event.evidence.kind,
+        crate::notifications::Kind::Waiting
+    );
+    assert!(
+        recorded[0]
+            .event
+            .evidence
+            .key
+            .starts_with("adopted-waiting:status:")
+    );
+    assert!(recorded[0].event.evidence.key.contains(THREAD));
+    assert!(recorded[0].event.content.is_some());
+    assert!(!recorded[0].acknowledged);
+
+    // Dismissing the status-only Waiting notice and re-adopting the same
+    // retained server process under a new execution_instance must not
+    // resurrect or duplicate the notice.
+    bridge.acknowledge(recorded[0].id).unwrap();
+    let (published, actor) = {
+        let state = fixture.host.lock().unwrap();
+        let record = &state.chats[&fixture.source.id];
+        (record.session(), record.handle())
+    };
+    actor.preserve_for_restart().unwrap();
+    bridge.flush_waiting_clears().unwrap();
+
+    restore(&fixture.host, CLIENT, &published).unwrap();
+    assert!(!bridge.waiting_clear_pending(fixture.source.id));
+    assert!(bridge.flush_direct_events().unwrap().is_empty());
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
+#[test]
+fn adopted_codex_idle_clears_pre_crash_waiting_notice() {
+    if isolated("adopted_codex_idle_clears_pre_crash_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    notifications.record(crate::notifications::Event::session(
+        fixture.source.id,
+        Provider::Codex,
+        fixture.source.launch.recipe.working_directory.clone(),
+        crate::notifications::Evidence {
+            key: "pre-crash-turn:waiting:1".into(),
+            kind: crate::notifications::Kind::Waiting,
+        },
+    ));
+    let initial = bridge.flush_direct_events().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(!initial[0].acknowledged);
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(bridge.waiting_clear_pending(fixture.source.id));
+    bridge.flush_waiting_clears().unwrap();
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
+#[test]
+fn adopted_codex_working_before_publication_clears_pre_crash_waiting_notice() {
+    if isolated("adopted_codex_working_before_publication_clears_pre_crash_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("resume-working"), []).unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    notifications.record(crate::notifications::Event::session(
+        fixture.source.id,
+        Provider::Codex,
+        fixture.source.launch.recipe.working_directory.clone(),
+        crate::notifications::Evidence {
+            key: "pre-crash-turn:waiting:2".into(),
+            kind: crate::notifications::Kind::Waiting,
+        },
+    ));
+    let initial = bridge.flush_direct_events().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(!initial[0].acknowledged);
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(bridge.waiting_clear_pending(fixture.source.id));
+    bridge.flush_waiting_clears().unwrap();
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
 struct ConstructionCleanup {
     host: SharedHost,
     actor: Option<Handle>,
@@ -2123,7 +2315,8 @@ fn isolated(name: &str) -> bool {
         process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     };
 
-    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
+    let directory =
+        crate::test_fixture::KeptOnFailure::new(fixture_test::root(".tmp", Path::new("/var/tmp")));
     let root = directory.path();
     for path in ["home/.codex", "project", "bin", "tmp"] {
         fs::create_dir_all(root.join(path)).unwrap();
@@ -2151,16 +2344,12 @@ fn isolated(name: &str) -> bool {
     };
     fs::write(root.join("child-stdout"), out).unwrap();
     fs::write(root.join("child-stderr"), err).unwrap();
-    let retained = directory.keep();
     let output = result.unwrap_or_else(|error| {
         panic!(
             "bounded paired projection child failed at {}: {error}",
-            retained.display()
+            root.display()
         )
     });
-    if !output.success {
-        eprintln!("paired projection evidence at {}", retained.display());
-    }
     fixture_test::assert_passed(&command, output.success, &output.stdout, &output.stderr);
     true
 }
@@ -2247,14 +2436,64 @@ fn provider() {
                 .open(root.join("provider-requests"))
                 .unwrap();
             writeln!(log, "{method}").unwrap();
+            if matches!(method, "thread/resume" | "thread/settings/update") {
+                let mut log = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("provider-settings"))
+                    .unwrap();
+                writeln!(log, "{}", frame["params"]).unwrap();
+            }
             let result = match method {
                 "initialize" => {
                     json!({"userAgent":"cagents/0.157.1 (Linux)", "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
                 "thread/start" | "thread/resume" => {
-                    json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
+                    let status = if method == "thread/start" {
+                        json!({"type":"idle"})
+                    } else if root.join("resume-waiting").exists() {
+                        json!({"type":"active","activeFlags":["waitingOnApproval"]})
+                    } else if root.join("resume-working").exists() {
+                        json!({"type":"active","activeFlags":[]})
+                    } else {
+                        json!({"type":"idle"})
+                    };
+                    let mut opened = json!({
+                        "thread": {
+                            "id": THREAD,
+                            "canAcceptDirectInput": true,
+                            "status": status,
+                        },
+                        "model": "fixture-model",
+                    });
+                    if root.join("full-access").exists() {
+                        opened["approvalPolicy"] = "never".into();
+                        opened["sandbox"] = json!({"type":"dangerFullAccess"});
+                    }
+                    opened
                 }
-                "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
+                "thread/settings/update" => json!({}),
+                "thread/read" => {
+                    if root.join("resume-waiting").exists() {
+                        json!({
+                            "thread": {
+                                "id": THREAD,
+                                "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+                                "turns": [],
+                            }
+                        })
+                    } else if root.join("resume-working").exists() {
+                        json!({
+                            "thread": {
+                                "id": THREAD,
+                                "status": {"type": "active", "activeFlags": []},
+                                "turns": [],
+                            }
+                        })
+                    } else {
+                        json!({"thread":{"id":THREAD,"turns":[]}})
+                    }
+                }
                 "thread/turns/list"
                 | "thread/queue/list"
                 | "thread/backgroundTerminals/list"
@@ -2262,7 +2501,8 @@ fn provider() {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 _ => panic!("unexpected provider request {method}"),
             };

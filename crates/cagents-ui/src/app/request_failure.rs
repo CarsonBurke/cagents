@@ -160,6 +160,12 @@ impl Failure {
     /// connection to a store error the daemon passed on as an invalid
     /// request, says what didn't happen and keeps the raw report beneath it.
     pub(super) fn control(error: ControlError, activity: Activity, scoped: bool) -> Self {
+        if let ControlError::ReceiptUnread(cause) = &error {
+            return Self {
+                message: error.to_string(),
+                details: Some(cause.reason()),
+            };
+        }
         if let Some(refusal) = Self::permission_denied(&error, activity, scoped) {
             return refusal;
         }
@@ -204,14 +210,6 @@ impl Failure {
 
     pub(super) fn remote(activity: Activity) -> String {
         activity.refusal(true, true)
-    }
-
-    pub(super) fn into_notice(self, raised: Raised) -> TransientNotice {
-        let notice = TransientNotice::error(raised, self.message);
-        match self.details {
-            Some(details) => notice.with_details(details),
-            None => notice,
-        }
     }
 }
 
@@ -363,15 +361,24 @@ mod tests {
             assert_eq!(failure.message, expected);
             assert!(!failure.message.contains("PermissionDenied"));
             assert!(!failure.message.contains("Invalid agent session authority"));
-            let notice = failure.into_notice(Raised::Asked);
-            assert_eq!(notice.message, expected);
             assert!(
-                notice
+                failure
                     .details
                     .unwrap()
                     .contains("Invalid agent session authority")
             );
         }
+    }
+
+    /// Only the read of its receipt was refused, not the decision.
+    #[test]
+    fn a_decision_that_was_saved_is_not_said_to_have_failed() {
+        let error = ControlError::ReceiptUnread(Box::new(refused()));
+        assert_eq!(
+            message(error, Activity::DecideApproval, true),
+            "Your decision was saved, but its receipt couldn't be read.\n\
+             Invalid agent session authority"
+        );
     }
 
     #[test]
@@ -491,7 +498,7 @@ mod tests {
     /// arrives the same way, but a one-message surface still shows them.
     #[test]
     fn guidance_the_daemon_wrote_stays_visible_beneath_the_sentence() {
-        let guidance = "Confirm unattended execution before enabling this automation";
+        let guidance = crate::automations::CONFIRM_ENABLING;
         let text = message(
             ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,

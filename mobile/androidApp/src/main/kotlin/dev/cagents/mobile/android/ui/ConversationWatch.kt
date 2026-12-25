@@ -3,7 +3,6 @@ package dev.cagents.mobile.android.ui
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -30,7 +29,7 @@ import kotlinx.coroutines.withContext
 internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
     /** The computer it was opened on, whose draft this stays even if the phone shows another meanwhile. */
     private val computer = vm.settings.value.computer
-    private val written = ChatDraft(vm.outgoing, vm.drafts, computer, session, viewModelScope)
+    private val written = vm.chatDrafts.open(computer, session)
 
     var input by written::input
     val text: String get() = written.text
@@ -42,7 +41,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     val restored: Boolean get() = written.restored
 
     /** See [ChatDraft.onReplace]. */
-    var onReplace by written::onReplace
+    var onReplace: () -> Unit = {}
+    private val replacing = { onReplace() }
 
     /** Whether a message is on its way, from here or from another screen of this conversation. */
     val sending: Boolean get() = vm.outgoing.going(session) != null
@@ -61,17 +61,22 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     init {
         vm.openConversation(session)
         vm.openDrafts += keeping
+        written.onReplace += replacing
     }
 
     /** What the message box has opened, while it is open. */
     var sheet by mutableStateOf<ChatSheet?>(null)
 
-    /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
-    var focusRequests by mutableIntStateOf(0)
+    /** Whether the composer's field is to take focus, as after choosing "Commands" or a photo, until it has. */
+    var wantsFocus by mutableStateOf(false)
         private set
 
     fun focusField() {
-        focusRequests++
+        wantsFocus = true
+    }
+
+    fun focused() {
+        wantsFocus = false
     }
 
     /** Whether the draft is to show although a decision waits, since something was just added to it. */
@@ -142,7 +147,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     fun keep() = written.keep()
 
     override fun onCleared() {
-        written.close()
+        written.onReplace -= replacing
+        vm.chatDrafts.close(computer, session)
         vm.openDrafts -= keeping
         vm.closeConversation(session)
     }

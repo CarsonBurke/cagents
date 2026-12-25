@@ -67,6 +67,29 @@ pub fn style<App: cosmic::Application>(
 }
 use iced_winit::winit::error::EventLoopError;
 
+/// Lets SIGUSR2 take this process's graphics device away, to see that its
+/// windows survive a driver reset without causing one. See "Losing the
+/// graphics device" in docs/development.md.
+#[cfg(feature = "development")]
+pub fn lose_graphics_on_signal() -> std::io::Result<()> {
+    extern "C" fn lose(_signal: libc::c_int) {
+        iced_winit::graphics::compositor::request_device_loss();
+    }
+
+    // SAFETY: zero initialization plus an empty mask forms a valid sigaction,
+    // and the handler only stores into a lock-free atomic.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_sigaction = lose as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        if libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Why the event loop stopped a window that had opened, as a clause a person
 /// can read after "stopped: ". Anything other than an event loop error keeps
 /// its own message.

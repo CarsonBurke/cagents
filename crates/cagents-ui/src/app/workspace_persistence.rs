@@ -36,6 +36,10 @@ impl Cagents {
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
             pull_requests: self.dialogs.unsent_pull_requests.clone(),
+            merges: self.merge_pull_request.unsent_messages(),
+            answers: self.unsent_answers(),
+            automations: self.automation_ui.unsent(),
+            commands: self.commands.pane.unsent(),
             chat,
             chat_picture,
         }
@@ -49,14 +53,27 @@ impl Cagents {
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
         self.dialogs.unsent_pull_requests = unsent.pull_requests;
+        self.merge_pull_request
+            .restore_unsent_messages(unsent.merges);
+        self.chat_ui.unsent_answers = unsent.answers;
+        self.automation_ui.restore_unsent(unsent.automations);
+        self.commands.pane.restore_unsent(unsent.commands);
     }
 
     /// Saves what was typed outside the chats, when it changed.
     pub(super) fn save_unsent_text_soon(&mut self) -> Task<Message> {
-        if self.unsent_text() == self.durable.unsent_text {
-            Task::none()
-        } else {
+        if self.note_unsent_text() {
             self.save_snapshot_soon()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
+    /// sent, and once it is answered, so that it doesn't come back.
+    pub(super) fn save_unsent_text(&mut self) {
+        if self.note_unsent_text() {
+            self.persist();
         }
     }
 
@@ -512,9 +529,7 @@ impl Cagents {
             let accepted = writer.offer_conversion(offer).is_ok();
             self.snapshot_offer_answered(accepted);
         }
-        self.terminal_recovery
-            .pending_handoffs
-            .insert(session.id, session.clone());
+        self.terminal_recovery.owe_handoff(&session);
         self.terminal_recovery
             .unsaved_chat_returns
             .insert(session.id, card);
@@ -564,8 +579,8 @@ impl Cagents {
         let terminals = self
             .terminal_recovery
             .pending_handoffs
-            .values()
-            .cloned()
+            .iter()
+            .map(|(&terminal, host)| (terminal, host.clone()))
             .collect::<Vec<_>>();
         self.terminal_recovery.handoff_commit_inflight = true;
         cosmic::task::future(async move {
@@ -574,7 +589,11 @@ impl Cagents {
                     .recv_timeout(Duration::from_secs(30))
                     .map_err(|error| format!("session flush: {error}"))??;
                 let results = crate::chat::client::acknowledge_terminal_handoffs(&terminals);
-                Ok(terminals.into_iter().zip(results).collect())
+                Ok(terminals
+                    .into_iter()
+                    .map(|(terminal, _)| terminal)
+                    .zip(results)
+                    .collect())
             })
             .await;
             let result = joined
@@ -778,7 +797,7 @@ impl Cagents {
         let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
-        let (transcript, read) = if self.workspace.focused() == Some(id) {
+        let (transcript, read, written) = if self.workspace.focused() == Some(id) {
             self.input_focus.hover_focus = None;
             let parent = match self.cards.get(&id) {
                 Some(CardRuntime::Chat(runtime)) => Some(runtime.target),
@@ -787,11 +806,14 @@ impl Cagents {
             let transcript = parent.map_or_else(Task::none, |target| {
                 self.handle_chat_ui(chat_ui::Action::SelectSubagent(target, None))
             });
-            (transcript, self.mark_cards_read(vec![id]))
+            // What was written for it in a pane since closed comes with it, by
+            // whichever way the person goes back.
+            let written = self.return_kept_text(id);
+            (transcript, self.mark_cards_read(vec![id]), written)
         } else {
-            (Task::none(), Task::none())
+            (Task::none(), Task::none(), Task::none())
         };
-        Task::batch([scope, focus, transcript, read])
+        Task::batch([scope, focus, transcript, read, written])
     }
 
     /// The user has read `card`'s update.

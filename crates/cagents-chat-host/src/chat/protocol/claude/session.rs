@@ -12,6 +12,32 @@ impl Claude {
         }
     }
 
+    /// Whether a project that is off has `rule` among what it forbids.
+    pub(super) fn limits_with(&self, behavior: chat::PermissionBehavior, rule: &str) -> bool {
+        self.limits
+            .get("permissions")
+            .and_then(|permissions| permissions[behavior.as_str()].as_array())
+            .is_some_and(|rules| rules.iter().any(|known| known == rule))
+    }
+
+    /// The permission settings as the chat shows them. What a project that is
+    /// off forbids is the project's there, though Claude Code has it from the
+    /// launch, as it has the chat's own rules.
+    pub(super) fn shown_permissions(
+        &self,
+        settings: &chat::PermissionSettings,
+    ) -> chat::PermissionSettings {
+        let mut settings = settings.clone();
+        for rule in &mut settings.rules {
+            if rule.source == super::super::claude_permissions::FLAG_SOURCE
+                && self.limits_with(rule.behavior, &rule.rule)
+            {
+                rule.source = "projectSettings".into();
+            }
+        }
+        settings
+    }
+
     /// Replayed history comes from before this process started, so a step
     /// it leaves running ended with an earlier process, such as one the
     /// system stopped. A background agent stays running: another process on
@@ -83,6 +109,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove(restart::CHOSEN);
         wire.remove(login::CHECKS);
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
@@ -94,8 +121,8 @@ impl Claude {
     /// Claude. One unanswered past [`PERMISSION_READ_GRACE`] is retired, so a
     /// lost reply cannot hold the settings back for good; should it come
     /// after all, its request is no longer known and it is passed over.
-    /// A change the retired request carried is reported as unconfirmed in
-    /// `step`, rather than dropped unsaid.
+    /// A change goes on waiting while Claude has yet to answer for
+    /// [`BYPASS`], which must not be entered without it.
     pub(super) fn asking_permissions(&mut self, step: &mut Step) -> bool {
         if !self.controls.values().any(permission_control) {
             return false;
@@ -103,25 +130,92 @@ impl Claude {
         if self
             .permissions_asked
             .is_some_and(|at| at.elapsed() < PERMISSION_READ_GRACE)
+            || (self.bypass_asked() && self.controls.values().any(changes_permissions))
         {
             return true;
         }
+        self.retire_permission_requests(step);
+        false
+    }
+
+    /// Gives up on the answer to a permission settings read or change. A
+    /// change it carried is reported as unconfirmed in `step`, rather than
+    /// dropped unsaid.
+    pub(super) fn retire_permission_requests(&mut self, step: &mut Step) {
         let mut changed = false;
         self.controls.retain(|_, request| {
             let retired = permission_control(request);
-            changed |= retired
-                && (request.get("_cagents_permission_update").is_some()
-                    || request.get("_cagents_deferred_update").is_some());
+            if retired {
+                changed |= changes_permissions(request);
+                self.unconfirmed_permissions
+                    .extend(sent_permission_change(request));
+            }
             !retired
         });
+        self.permissions_asked = None;
         if changed {
+            // Claude may have made the change all the same, so the next one
+            // starts from a fresh read.
+            self.permissions = None;
             step.events.push(Event::Error {
-                message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
+                message: chat::failure::permission::change_unconfirmed(),
                 fatal: false,
             });
         }
+        if changed || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
+    }
+
+    /// Whether the settings the chat was saved with may still have to go back
+    /// to Claude, as from its start on. The settings are read and changed
+    /// only once those are back.
+    pub(super) fn restoring_settings(&self) -> bool {
+        !self.restore_settings.is_empty()
+            || self.controls.values().any(|request| {
+                string(request, "subtype") == "initialize"
+                    || request["_cagents_restore_setting"] == true
+            })
+    }
+
+    /// Settles a permission settings read or change that Claude answered with
+    /// a failure. What the last read reported stays in the panel.
+    pub(super) fn permission_request_failed(
+        &mut self,
+        request: &Value,
+        reason: &str,
+        step: &mut Step,
+    ) {
         self.permissions_asked = None;
-        false
+        // Claude had taken a change it was asked to confirm.
+        if string(request, "subtype") == "get_settings" {
+            self.unconfirmed_permissions
+                .extend(sent_permission_change(request));
+        }
+        step.events.push(Event::Error {
+            message: permission_failure(request, reason),
+            fatal: false,
+        });
+        if changes_permissions(request) || !self.unconfirmed_permissions.is_empty() {
+            self.withdraw_unconfirmed(step);
+        }
+    }
+
+    /// Keeps a change that `snapshot` shows, so that the chat has it when it
+    /// comes back.
+    pub(super) fn keep_permission_change(
+        &mut self,
+        snapshot: &super::super::claude_permissions::Snapshot,
+        update: &chat::PermissionSettingsUpdate,
+    ) {
+        let (key, value) = snapshot.flag_setting(update);
+        self.settings.flags.insert(key.into(), value);
+        // One that a project that is off forbids too is now also the chat's.
+        if let chat::PermissionSettingsUpdate::AddRule { behavior, rule } = update
+            && self.limits_with(*behavior, rule)
+        {
+            self.added_rules.push((*behavior, rule.clone()));
+        }
     }
 
     pub(super) fn ask_permissions(&mut self, request: Value) -> Result<Step, String> {
@@ -131,21 +225,33 @@ impl Claude {
     }
 
     pub(super) fn restore_next_setting(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.restore_settings.is_empty() && self.chosen_mode_asked() {
+            // Nothing is sent before Claude answers for the mode it is to run
+            // in; see [`Self::chosen_mode_answered`].
+            return Ok(());
+        }
         if let Some(mut request) = self.restore_settings.pop_front() {
             request["_cagents_restore_setting"] = json!(true);
             step.writes.extend(self.control(request)?.writes);
         } else {
             self.ready = true;
             step.events.push(Event::Ready(true));
+            if std::mem::take(&mut self.permissions_wanted) {
+                let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
+                step.writes.extend(read.writes);
+            }
+            // The initialize reply proves --resume loaded this exact
+            // conversation, or --session-id took the ID of one that is gone.
+            // Publish it after restoring its settings.
+            if (self.resumed || self.begins_anew)
+                && let Some(id) = &self.session_id
+            {
+                step.events.push(Event::Session {
+                    id: id.clone(),
+                    title: None,
+                });
+            }
             if self.resumed {
-                // The initialize reply proves --resume loaded this exact
-                // conversation. Publish it after restoring its settings.
-                if let Some(id) = &self.session_id {
-                    step.events.push(Event::Session {
-                        id: id.clone(),
-                        title: None,
-                    });
-                }
                 self.observe_title(step);
             } else {
                 step.events.push(Event::OpeningHistoryComplete);
@@ -326,7 +432,7 @@ impl Claude {
     /// Whether what waits does so for the reader: a Stop took it out of Claude
     /// Code's queue, or is taking it out of there before the turn ends.
     pub(super) fn holds_for_reader(&self) -> bool {
-        !self.held.is_empty()
+        (!self.held.is_empty() && !self.held_for_restart)
             || (self.activity.is_busy()
                 && self
                     .submissions
@@ -359,12 +465,24 @@ impl Claude {
                 submission.hold = Some(Hold::ForReader);
             }
         }
+        self.held_for_restart = false;
+        self.take_from_queue(Hold::ForReader, |_| true)
+    }
+
+    /// Asks Claude Code for the queued messages `wanted` names, to `hold`
+    /// them here once it lets go of them.
+    pub(super) fn take_from_queue(
+        &mut self,
+        hold: Hold,
+        wanted: impl Fn(&Submission) -> bool,
+    ) -> Result<Vec<Value>, String> {
         let mut writes = Vec::new();
         for id in self
             .queued
             .iter()
             .map(|message| message.id.clone())
             .filter(|id| !self.taking_back(id))
+            .filter(|id| self.submissions.get(id).is_none_or(&wanted))
             .collect::<Vec<_>>()
         {
             // One per queued message, which the queue itself bounds.
@@ -373,10 +491,18 @@ impl Claude {
             }))?;
             writes.extend(request.writes);
             if let Some(submission) = self.submissions.get_mut(&id) {
-                submission.hold = Some(Hold::ForReader);
+                submission.hold = Some(hold);
             }
         }
         Ok(writes)
+    }
+
+    /// Keeps a message Claude Code let go of. Beside one that waits for the
+    /// reader, it does too.
+    pub(super) fn keep_held(&mut self, input: QueuedInput, bytes: usize, hold: Hold) {
+        self.held_for_restart =
+            hold == Hold::ForRestart && (self.held.is_empty() || self.held_for_restart);
+        self.held.push(Held { input, bytes });
     }
 
     /// The reader asks for a message a Stop is taking out of the queue. It
@@ -413,6 +539,7 @@ impl Claude {
             self.publish_hold_change(held, step);
             return;
         }
+        self.held_for_restart = false;
         for held in std::mem::take(&mut self.held) {
             let chat::QueuedMessage {
                 text, attachments, ..
@@ -469,7 +596,10 @@ impl Claude {
             self.set_send_now(None, &mut step);
             return Ok(step);
         }
+        // One left unanswered is replaced: Claude Code finds what it names by
+        // ID, so a message the first request sent is not there for the second.
         self.send_now_request = None;
+        self.send_now_ask_again = Some(Instant::now() + SEND_NOW_ANSWER_GRACE);
         self.set_send_now(Some(chat::SendNow::Requested), &mut step);
         self.release_send_now(&mut step);
         Ok(step)
@@ -520,6 +650,34 @@ impl Claude {
             }
         }
     }
+    /// Whether Claude Code may still act on a Send now, as it may on one it
+    /// was slow to answer.
+    pub(super) fn send_now_may_act(&self) -> bool {
+        self.send_now
+            .map_or(self.send_now_request.is_some(), chat::SendNow::in_flight)
+    }
+
+    /// When a Send now Claude Code hasn't answered can be asked for again.
+    pub(super) fn send_now_deadline(&self) -> Option<Instant> {
+        self.send_now_ask_again
+            .filter(|_| self.send_now == Some(chat::SendNow::Requested))
+    }
+
+    /// Lets the person ask again once Claude Code has left a Send now
+    /// unanswered. The messages stay queued, and a late answer still counts.
+    /// A compaction is a wait the person is told of, so the request
+    /// stands through one.
+    pub(super) fn expire_send_now(&mut self, now: Instant) -> Option<Step> {
+        self.send_now_deadline().filter(|at| *at <= now)?;
+        if self.activity.is_compacting() {
+            self.send_now_ask_again = Some(now + SEND_NOW_ANSWER_GRACE);
+            return None;
+        }
+        let mut step = Step::default();
+        self.set_send_now(None, &mut step);
+        Some(step)
+    }
+
     /// Whether the queued message `id` has been asked back and not yet left.
     pub(super) fn taking_back(&self, id: &str) -> bool {
         self.controls.values().any(|request| {
@@ -696,23 +854,64 @@ impl Claude {
             return None;
         }
         let id = self.turn_prompt.clone()?;
+        let native_stop = std::mem::take(&mut self.stop_marked);
+        // The recorded stop is the person's Send now taking effect, unless
+        // they pressed Stop.
+        let made_way = native_stop && self.making_way();
+        let stopped =
+            !made_way && (native_stop || self.interruption == Some(StopProgress::Accepted));
         let mut step = Step::default();
         self.retire_turn_submission(&mut step);
+        self.settle_stop_drawn(made_way, &mut step);
         self.send_now_request = None;
-        self.set_send_now(None, &mut step);
+        let handing_over = made_way && !self.queued.is_empty();
+        self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
         if self
             .tracked_compaction
             .as_ref()
             .is_some_and(|compact| compact.prompt == id)
         {
+            use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
             self.tracked_compaction = None;
-            step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
-                "Claude went idle without confirming compaction".into(),
-            ));
+            step.compaction = Some(if stopped || made_way {
+                Failed("Claude compaction was interrupted".into())
+            } else {
+                Unconfirmed("Claude went idle without confirming compaction".into())
+            });
         }
         self.end_stream("", &mut step);
-        if self.interruption == Some(StopProgress::Accepted { reader: true }) {
-            step.events.push(Event::ReaderStopAccepted);
+        if made_way {
+            // As after a result that says so: the messages it made way for
+            // are still Claude Code's to start, and their turn carries the
+            // run on.
+            TurnBoundary::Settled.publish(&mut step.events);
+            self.hand_over = Some(format!("claude:{id}"));
+            self.advance_attention_generation();
+            self.activity.end_turn();
+            self.turn_carriers = Default::default();
+            self.ended_interrupted = false;
+            if handing_over {
+                self.status(true, "Claude is starting the queued messages", &mut step);
+            } else {
+                self.finish_hand_over(&mut step);
+            }
+            return Some(step);
+        }
+        if stopped {
+            // Claude Code confirmed the Stop, or recorded it, and is at rest:
+            // the turn ended as one whose result says it was stopped.
+            let carriers = std::mem::take(&mut self.turn_carriers);
+            let stop = carriers.finish(format!("{id}:stopped"), Some(&id));
+            self.settle_stopped_turn(native_stop, &stop, &mut step);
+            self.ended_interrupted = true;
+            self.finish_without_result(
+                &id,
+                crate::notifications::Kind::Cancelled,
+                None,
+                chat::TURN_INTERRUPTED.into(),
+                &mut step,
+            );
+            return Some(step);
         }
         self.finish_without_result(
             &id,
@@ -728,12 +927,51 @@ impl Claude {
     /// Send now rather than an ending of its own: Claude Code stopped it, or
     /// cut it short to start the messages as a new turn. A Stop the person
     /// pressed meanwhile makes it their stop, and a failure with its own
-    /// account of itself is still that failure.
+    /// account of itself is still that failure. A request Claude Code was slow
+    /// to answer may have cut the turn short all the same.
     pub(super) fn result_made_way(&self, frame: &Value) -> bool {
+        self.making_way() && cut_short(frame)
+    }
+
+    /// Whether a stop of the turn now is its making way for the person's
+    /// Send now rather than a Stop they pressed.
+    pub(super) fn making_way(&self) -> bool {
         self.send_now_request.is_some()
-            && self.send_now.is_some_and(chat::SendNow::in_flight)
+            && self.send_now.is_none_or(chat::SendNow::in_flight)
             && self.interruption.is_none()
-            && cut_short(frame)
+    }
+
+    /// Has the marker of the turn that just ended say what stopped it. A Stop
+    /// pressed after the record was drawn makes it the person's, and one
+    /// Claude Code refused does not. Without one, a reply cut short for a
+    /// Send now stays that, though its messages started or were taken back
+    /// first, or the turn failed. The transcript keeps only the record, so
+    /// that is noted beside it.
+    pub(super) fn settle_stop_drawn(&mut self, made_way: bool, step: &mut Step) {
+        let Some((mut marker, record)) = self.stop_drawn.take() else {
+            return;
+        };
+        let drawn_cut_short = matches!(
+            &marker.content,
+            ItemContent::Delivery { summary, .. } if summary == chat::CUT_SHORT_NOTICE
+        );
+        let cut_short = made_way || (drawn_cut_short && self.interruption.is_none());
+        let notice = if cut_short {
+            chat::CUT_SHORT_NOTICE
+        } else {
+            chat::STOPPED_NOTICE
+        };
+        if chat::explain_stop(&mut marker, notice) {
+            step.events.push(Event::Item(marker));
+        }
+        if cut_short {
+            let receipt = StopReceipt {
+                id: record,
+                anchors: Vec::new(),
+                made_way: true,
+            };
+            self.save_stop(self.session_id.as_deref(), &receipt);
+        }
     }
     /// Settles a courier steer Claude Code dropped, which goes back to the
     /// courier to deliver after the turn. Only one a reset cleared after
@@ -893,18 +1131,19 @@ impl Claude {
     pub(super) fn start_turn(&mut self, step: &mut Step) {
         self.idle_result = None;
         self.ended_interrupted = false;
+        if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
+            // A between-turn Stop may still answer for a courier
+            // message, but it cannot settle this turn.
+            self.clear_between_turn_interrupts();
+        }
         if self.turn_start.begin() {
-            if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
-                // A between-turn Stop may still answer for a courier
-                // message, but it cannot settle this turn.
-                self.clear_between_turn_interrupts();
-            }
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
             self.stop_marked = false;
+            self.stop_drawn = None;
             TurnBoundary::Started.publish(&mut step.events);
         }
     }
@@ -995,10 +1234,12 @@ impl Claude {
     }
     /// Whether the turn is being stopped: Claude Code accepted a Stop, or
     /// the person pressed one while the turn ran, and the turn has not ended.
+    /// One pressed between turns has none to stop.
     pub(super) fn stopping(&self) -> bool {
         self.activity.is_busy()
+            && self.between_turn_stop_generation != Some(self.attention_generation)
             && match self.interruption {
-                Some(StopProgress::Accepted { .. }) => true,
+                Some(StopProgress::Accepted) => true,
                 Some(StopProgress::Pending) => self.turn_start.is_started(),
                 None => false,
             }
@@ -1015,6 +1256,7 @@ impl Claude {
     /// a queued message's progress, waits beneath them. A request that is made
     /// again holds up either work.
     pub(super) fn turn_status(&self) -> Event {
+        let restart = self.restart_wait();
         let detail = if self.stopping() {
             chat::TURN_STOPPING
         } else if let Some(again) = &self.trying_again {
@@ -1023,6 +1265,11 @@ impl Claude {
             COMPACTING
         } else if self.compaction_failed {
             COMPACTION_FAILED
+        } else if let Some(restart) = restart
+            .as_deref()
+            .filter(|_| self.reported.is_empty() || self.reported == WORKING)
+        {
+            restart
         } else if self.reported.is_empty() {
             // Nothing was reported yet: the turn is at work.
             WORKING
@@ -1189,7 +1436,7 @@ impl Claude {
         let generation = self.attention_generation;
         // Either of two attempts can confirm Stop. Further presses
         // leave room for other controls if Claude never answers.
-        if matches!(self.interruption, Some(StopProgress::Accepted { .. }))
+        if self.interruption == Some(StopProgress::Accepted)
             || self
                 .controls
                 .values()
@@ -1215,6 +1462,16 @@ impl Claude {
         if self.spares_background && by != (StopBy::Owner { subagents: true }) {
             request["spare_background_tasks"] = json!(true);
         }
+        // Only a question a background agent asked keeps the conversation
+        // busy: no turn runs, and none is about to. A message a stopped turn
+        // took in, or one being withdrawn for the reader, starts none.
+        let only_a_question = !self.pending.is_empty()
+            && !self.turn_start.needs_result()
+            && self.hand_over.is_none()
+            && self
+                .submissions
+                .values()
+                .all(|submission| submission.released || submission.hold == Some(Hold::ForReader));
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
         let mut step = self.write_control(request)?;
@@ -1224,7 +1481,7 @@ impl Claude {
             step.writes.splice(0..0, withdrawn);
         }
         let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
-        if in_courier_gap || !self.activity.is_busy() {
+        if in_courier_gap || !self.activity.is_busy() || only_a_question {
             self.between_turn_stop_generation = Some(generation);
         }
         let held_message = self
@@ -1235,7 +1492,6 @@ impl Claude {
         self.stop_requests.push_back(StopRequest {
             request_id: stop,
             generation,
-            reader: by == StopBy::Reader,
             in_courier_gap,
             held_message,
         });
@@ -1308,6 +1564,26 @@ impl Claude {
         self.controls
             .retain(|_, request| interrupt_generation(request) != Some(self.attention_generation));
     }
+    /// Ends the calls of the parent turn a Stop ended, and marks the stop in
+    /// the conversation where Claude Code's own record, `native`, didn't.
+    pub(super) fn settle_stopped_turn(
+        &mut self,
+        native: bool,
+        stop: &StopReceipt,
+        step: &mut Step,
+    ) {
+        self.settle_stopped_calls(None, step);
+        if native {
+            let generation = self.attention_generation;
+            self.controls
+                .retain(|_, request| interrupt_generation(request) != Some(generation));
+        } else {
+            self.save_stop(self.session_id.as_deref(), stop);
+            step.events
+                .push(Event::Item(chat::stopped_notice(stop.id.clone())));
+        }
+    }
+
     pub(super) fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
             && let Err(error) = stop_markers::save(root, session, stop, self.saved_source.as_ref())
@@ -1316,11 +1592,11 @@ impl Claude {
         }
     }
 
-    pub(super) fn interrupt_accepted(&mut self, generation: u64, reader: bool, step: &mut Step) {
+    pub(super) fn interrupt_accepted(&mut self, generation: u64, step: &mut Step) {
         if let Some(ended) = self.deferred_attention.remove(&generation) {
             self.finish_deferred(generation, ended, true, step);
         } else if generation == self.attention_generation && self.interruption.is_some() {
-            self.interruption = Some(StopProgress::Accepted { reader });
+            self.interruption = Some(StopProgress::Accepted);
             if matches!(self.idle_result, Some(IdleResult::AwaitingStop)) {
                 self.idle_result = None;
                 if self.can_recover_idle_prompt() {

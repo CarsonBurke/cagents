@@ -269,16 +269,20 @@ impl Cagents {
     }
 
     /// Opens the bar's popup on the account `card` runs on, or on all of
-    /// them where that isn't known. `None` while the bar is hidden.
+    /// them where that isn't known; dismissing it returns the keyboard to the
+    /// pane. `None` while the bar is hidden.
     pub(in crate::app) fn show_account_of(&mut self, card: CardId) -> Option<Task<Message>> {
         if !self.settings.show_status_bar {
             return None;
         }
         let account = self.agent_account(card).map(|account| account.id.clone());
-        Some(self.dispatch(Message::AccountUi(match account {
+        let task = self.dispatch(Message::AccountUi(match account {
             Some(id) => Action::Popover(Some(id)),
             None => Action::AccountList,
-        })))
+        }));
+        self.chrome_ui
+            .note_opened_for(chrome_ui::Popup::Accounts, card);
+        Some(task)
     }
 
     /// The agent pane the bar speaks for: the one in front, else the last
@@ -578,7 +582,7 @@ impl Cagents {
         }
         let open = self.accounts_popup_is_open() && !self.modal_is_open();
         let press = match sole {
-            _ if open => Action::Popover(None),
+            _ if open => Action::Dismiss(widget::Id::new(BAR_CONTROL_ID)),
             // A list of one is that one's details.
             Some(id) => Action::Popover(Some(id)),
             None => Action::AccountList,

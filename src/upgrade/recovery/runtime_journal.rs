@@ -3,7 +3,7 @@
 use super::{Authority, ReadyClaim, read_checkpoint, ready_evidence_path, validate_lock};
 use crate::daemon::{
     lease_handoff::{decode_owner, read_owner_bytes},
-    lock_owner_bytes, write_lock_owner_bytes,
+    write_lock_owner_bytes,
 };
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io, os::unix::fs::MetadataExt};
@@ -96,14 +96,15 @@ impl OwnerWrite {
             .successor_proof
             .as_ref()
             .ok_or("The Ready claim has no successor proof")?;
-        let expected = lock_owner_bytes(claimant.successor.pid as u32, proof)
-            .map_err(|error| error.to_string())?;
+        let (successor, successor_pid) =
+            decode_owner(&self.after).map_err(|error| error.to_string())?;
         if self.version != 1
             || self.claim != claim_digest
             || self.inode != inode(lock).map_err(|error| error.to_string())?
             || source != authority.source
             || source_pid <= 1
-            || self.after != expected
+            || successor != *proof
+            || successor_pid != claimant.successor.pid as u32
             || current.len() >= self.after.len()
             || !self.after.starts_with(current)
         {
@@ -117,8 +118,8 @@ impl OwnerWrite {
 mod tests {
     use super::*;
     use crate::{
-        daemon::holder_registry::Process,
-        model::{HostIncarnation, HostSessionId},
+        daemon::{holder_registry::Process, lock_owner_bytes},
+        model::{DaemonTurn, HostIncarnation, HostSessionId},
     };
 
     #[test]
@@ -143,8 +144,8 @@ mod tests {
             version: 1,
             claim: "original claim".into(),
             inode: inode(lock).unwrap(),
-            before: lock_owner_bytes(10, &authority.source).unwrap(),
-            after: lock_owner_bytes(20, &successor).unwrap(),
+            before: lock_owner_bytes(10, &authority.source, DaemonTurn::FIRST).unwrap(),
+            after: lock_owner_bytes(20, &successor, DaemonTurn::FIRST.next()).unwrap(),
         };
         for current in [b"".as_slice(), &journal.after[..journal.after.len() / 2]] {
             write_lock_owner_bytes(lock, current).unwrap();

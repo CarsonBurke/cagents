@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,20 +27,22 @@ use url::Url;
 
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
-    github::{PullRequest, PullRequestCheck},
-    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
+    github::PullRequest,
+    model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
+        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
+        build_file_tree_with_directories, force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
+    work::CheckOutcome,
 };
-use row_interaction::{RowInteraction, RowKeys};
+use row_interaction::{RowInteraction, RowKeys, RowSelect};
 
 mod attention;
 mod digest;
@@ -51,7 +53,7 @@ pub use attention::{
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
+    changes_summary, conflicts_label,
 };
 
 mod attention_inputs;
@@ -99,9 +101,9 @@ pub use project_list::{
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
-    in_progress_focus_id, in_progress_holds_focus, is_primary_worktree, opaque_row_fill,
+    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, pane_attention_indicator,
     publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
-    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
@@ -117,21 +119,25 @@ pub use worktree_panel::{
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
     git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, worktree_sidebar, worktree_sidebar_with_body,
-    worktree_sidebar_with_footer,
+    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
+    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+};
+use worktree_panel::{
+    PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 #[cfg(test)]
 use worktree_panel::{
-    PanelView, change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
+    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
-};
-use worktree_panel::{
-    compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
+
+mod change_selection;
+use change_selection::PickedChanges;
+pub use change_selection::{ChangeGesture, ChangeSelection, focus_picked_row};
 
 mod selection;
 pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
@@ -139,10 +145,16 @@ pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
 pub fn selection_row_focus_id(row: SelectionRow) -> Id {
     match row {
         SelectionRow::Project(id) => entity_id("project.open", id),
-        SelectionRow::Worktree(_, id) => entity_id("worktree.open", id),
+        SelectionRow::Worktree(project, id) => worktree_row_id("worktree.open", project, id),
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
     }
+}
+
+/// Two projects can list one worktree: Git keeps the record of a directory that
+/// was deleted and then made again by another repository.
+fn worktree_row_id(kind: &str, project: ProjectId, worktree: WorktreeId) -> Id {
+    entity_id(kind, format_args!("{project}.{worktree}"))
 }
 
 fn card_open_id(card: CardId) -> Id {
@@ -253,7 +265,9 @@ impl SidebarMode {
 /// Coarse filters which can be combined with the free-text query. A view
 /// saved by a build that had a pull request filter restores as `All`; its
 /// list now lives in the Worktrees pane (see `known_or_default`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SidebarFilter {
     #[default]
     All,
@@ -535,6 +549,8 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            known_pull_request: false,
+            unborn: false,
             steward: self.steward_queue,
         }
     }
@@ -550,7 +566,9 @@ impl SidebarModel {
             .find(|project| project.id == project_id)
     }
 
-    /// The worktree whose path is exactly `path`.
+    /// The worktree whose path is exactly `path`, or the main checkout when
+    /// `path` is the Git directory that stood for it before it was found; see
+    /// [`SidebarProject::is_relocated`].
     ///
     /// Equality is exact rather than a prefix or a canonicalizing comparison:
     /// a terminal running in a subdirectory of a worktree is not the worktree,
@@ -559,10 +577,15 @@ impl SidebarModel {
         // Asked for each pane and row, among every worktree of every project.
         let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if is_path(&project.repository)
-                && let Some(key) = project.folder_key()
-            {
-                return Some(key);
+            if is_path(&project.repository) {
+                let main = if project.is_relocated() {
+                    project.main_key()
+                } else {
+                    project.folder_key()
+                };
+                if main.is_some() {
+                    return main;
+                }
             }
             project
                 .worktrees
@@ -845,9 +868,11 @@ pub struct SidebarProject {
     pub kind: ProjectKind,
     pub navigation_order: Vec<crate::workspace_model::NavigationItem>,
     pub worktrees: Vec<SidebarWorktree>,
-    /// The device's resolved main row, or the project key when it could
-    /// only list linked worktrees. Saved checkout rows have no Git order.
-    pub device_primary: Option<PathBuf>,
+    /// The main checkout, where the key can't be relied on to name it: a
+    /// device's always, and here a submodule's or a `--separate-git-dir`
+    /// checkout's. The project key when only linked worktrees could be found.
+    /// Saved checkout rows have no Git order.
+    pub primary: Option<PathBuf>,
     pub channels: Vec<SidebarChannel>,
     /// The open panes outside every channel, one per conversation, in
     /// workspace order: the rows the Attention list names, and the rows that
@@ -857,6 +882,9 @@ pub struct SidebarProject {
     pub pull_requests: Vec<SidebarPullRequest>,
     pub github_status: String,
     pub github_ready: bool,
+    /// Why new pull requests can't be opened, where the project is on GitHub
+    /// and the person can fix it or wait it out.
+    pub github_refusal: Option<&'static str>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -899,10 +927,11 @@ impl SidebarProject {
             kind,
             navigation_order,
             worktrees,
-            device_primary,
+            primary,
             channels,
             panes,
             github_ready,
+            github_refusal,
             operations,
             avatar,
             unreachable,
@@ -922,8 +951,9 @@ impl SidebarProject {
             && *repository == other.repository
             && *kind == other.kind
             && *navigation_order == other.navigation_order
-            && *device_primary == other.device_primary
+            && *primary == other.primary
             && *github_ready == other.github_ready
+            && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -937,6 +967,27 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// What a project's menus make of its GitHub commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubOffer {
+    /// It isn't on GitHub, or nothing has said so yet.
+    Absent,
+    /// It is, but nothing can be opened there now, for this reason.
+    Refused(&'static str),
+    Ready,
+}
+
+impl GitHubOffer {
+    /// The reason for a refusal, naming the `device` it is to be fixed on.
+    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+        match (self, device) {
+            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
+            (Self::Refused(reason), None) => Some(reason.to_owned()),
+            (Self::Absent | Self::Ready, _) => None,
+        }
     }
 }
 
@@ -1421,13 +1472,29 @@ impl SidebarProject {
     /// shows that, as any other project does: the window's banner names the
     /// outage once, and the listing comes up to date by itself once the
     /// device answers. Only one with nothing to show says it waits.
+    ///
+    /// Likewise a project that could not be read but still holds channels or
+    /// open panes lists them, under its [`Self::read_failure`]: they are the
+    /// person's work, whatever became of the folder. Its checkouts alone keep
+    /// nothing worth listing, since they are what could not be read.
     pub fn stand_in(&self) -> Option<StandIn<'_>> {
         if let Some(device) = self.awaiting.as_deref() {
             let listed =
                 !self.worktrees.is_empty() || !self.channels.is_empty() || !self.panes.is_empty();
             return (!listed).then_some(StandIn::Waiting(device));
         }
-        self.unreachable.as_deref().map(StandIn::Unreadable)
+        if !self.channels.is_empty() || !self.panes.is_empty() {
+            return None;
+        }
+        self.read_failure().map(StandIn::Unreadable)
+    }
+
+    /// Why the project's own read failed, which its row says with the way to
+    /// read it again. `None` during an outage the window's banner names.
+    pub fn read_failure(&self) -> Option<&str> {
+        self.unreachable
+            .as_deref()
+            .filter(|_| self.awaiting.is_none())
     }
 
     pub fn new(
@@ -1454,12 +1521,13 @@ impl SidebarProject {
             kind: ProjectKind::Git,
             navigation_order: Vec::new(),
             worktrees,
-            device_primary: None,
+            primary: None,
             channels: Vec::new(),
             panes: Vec::new(),
             pull_requests,
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
+            github_refusal: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -1470,22 +1538,6 @@ impl SidebarProject {
             pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
-    }
-
-    pub fn from_repository(
-        project: &ProjectState,
-        repository: &RepositoryInfo,
-        worktrees: Vec<SidebarWorktree>,
-        pull_requests: Vec<SidebarPullRequest>,
-    ) -> Self {
-        Self::new(
-            project.id,
-            repository.id,
-            project.name.clone(),
-            project.repository.clone(),
-            worktrees,
-            pull_requests,
-        )
     }
 
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
@@ -1503,17 +1555,34 @@ impl SidebarProject {
     /// Whether a device has yet to say where this project's checkouts are. One
     /// that couldn't says so in `unreachable`.
     pub fn awaits_device_checkouts(&self) -> bool {
-        self.kind == ProjectKind::Git && self.device_primary.is_none()
+        self.kind == ProjectKind::Git && self.primary.is_none()
     }
 
     pub fn primary_worktree(&self) -> &Path {
-        self.device_primary
+        self.primary
             .as_deref()
             .unwrap_or_else(|| crate::workspace_model::primary_checkout(&self.repository))
     }
 
     pub fn is_primary_worktree(&self, path: &Path) -> bool {
         self.primary_worktree() == path
+    }
+
+    /// Whether the main checkout was found away from the Git directory that
+    /// keys this project. Panes and rows saved before then name the key, which
+    /// goes on standing for the main checkout.
+    pub fn is_relocated(&self) -> bool {
+        let repository = self.repository.as_path();
+        self.primary
+            .as_deref()
+            .is_some_and(|primary| primary != repository)
+            && crate::workspace_model::primary_checkout(repository) == repository
+    }
+
+    /// Whether this project's main checkout was looked for and not found, so
+    /// all there is to name it is the directory holding Git's own data.
+    pub fn lacks_main_checkout(&self) -> bool {
+        self.kind == ProjectKind::Git && self.primary.as_ref() == Some(&self.repository)
     }
 
     /// The folder a person knows this project by, to show and copy in place
@@ -1528,14 +1597,16 @@ impl SidebarProject {
     /// own key.
     pub fn folder(&self) -> &Path {
         let checkout = self.primary_worktree();
-        if self.device_primary.is_some()
-            || self.kind == ProjectKind::Folder
-            || checkout != self.repository
+        if self.primary.is_some() || self.kind == ProjectKind::Folder || checkout != self.repository
         {
             return checkout;
         }
+        // Saved rows have no Git order, so one at the key itself, as of a
+        // folder that became a repository, is looked for first.
         self.worktrees
-            .first()
+            .iter()
+            .find(|worktree| worktree.path == checkout)
+            .or_else(|| self.worktrees.first())
             .map_or(checkout, |worktree| worktree.path.as_path())
     }
 
@@ -1565,15 +1636,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -1818,6 +1898,15 @@ impl SidebarProject {
         self.kind == ProjectKind::Git && self.github_ready && self.unreachable.is_none()
     }
 
+    /// Whether its menus offer its GitHub commands, and why not.
+    pub fn github_offer(&self) -> GitHubOffer {
+        match self.github_refusal {
+            _ if self.github_ready => GitHubOffer::Ready,
+            Some(reason) => GitHubOffer::Refused(reason),
+            None => GitHubOffer::Absent,
+        }
+    }
+
     /// How many of the pull requests it lists wait for the user's review;
     /// none when it lists none, since nothing would lead the user to them.
     pub fn reviews_requested(&self) -> usize {
@@ -1953,6 +2042,9 @@ pub struct SidebarWorktree {
     pub branch: Option<String>,
     pub head_repository: Option<crate::github::GitHubRepoKey>,
     pub detached: bool,
+    /// Confirmed unborn `HEAD` (zero commits on the checked-out branch), set
+    /// only from an observed [`HeadState::Unborn`] status snapshot.
+    pub unborn: bool,
     pub locked: bool,
     pub dirty: Option<DirtyState>,
     pub untracked_omitted: bool,
@@ -1987,6 +2079,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn,
             locked,
             dirty,
             untracked_omitted,
@@ -2012,15 +2105,15 @@ impl SidebarWorktree {
             folded_label: _,
             folded_branch: _,
             folded_path: _,
-            open_id: _,
-            delete_id: _,
             delete_name: _,
             paneless_accessible_name: _,
+            description: _,
         } = chrome;
         *id == other.id
             && *path == other.path
             && *branch == other.branch
             && *detached == other.detached
+            && *unborn == other.unborn
             && *created_at_unix_ms == other.created_at_unix_ms
             && *checkout_birth_time == other.checkout_birth_time
             && *deletion == other.deletion
@@ -2066,8 +2159,6 @@ impl SidebarWorktree {
             folded_branch: branch.as_deref().map(fold),
             folded_path: fold(&path.to_string_lossy()),
             folded_pr_title: None,
-            open_id: entity_id("worktree.open", id),
-            delete_id: entity_id("worktree.delete", id),
             delete_name: format!("Delete merged worktree {label}").into_boxed_str(),
             paneless_accessible_name: paneless_name(&accessible_name),
             accessible_name: accessible_name.into_boxed_str(),
@@ -2080,6 +2171,10 @@ impl SidebarWorktree {
                 .as_ref()
                 .filter(|dirty| dirty.is_dirty())
                 .map(|dirty| dirty_label(dirty, false).into_boxed_str()),
+            // With no branch to name, the name has the path.
+            description: branch
+                .as_ref()
+                .map_or_else(Box::default, |_| path_label.into_boxed_str()),
             label: label.into_boxed_str(),
             pull_request: None,
         };
@@ -2089,6 +2184,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn: false,
             locked,
             dirty,
             untracked_omitted: false,
@@ -2138,6 +2234,7 @@ impl SidebarWorktree {
             ahead,
             behind,
         );
+        row.unborn = status.is_some_and(|status| matches!(status.head, HeadState::Unborn { .. }));
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
@@ -2166,14 +2263,18 @@ impl SidebarWorktree {
             self.behind = None;
             self.branch = branch;
             self.detached = record.detached;
+            self.unborn = false;
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
+        }
+        if record.head_oid.is_some() {
+            self.unborn = false;
         }
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
         self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
-                .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
+                .filter(|inspected| !inspected.untracked_omitted)
                 .unwrap_or(status);
             self.apply_status_parts(status, changes);
         }
@@ -2188,25 +2289,39 @@ impl SidebarWorktree {
     /// Whether the row already shows what [`Self::apply_status`] would.
     pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
         let (ahead, behind) = compared(&status.tracking);
-        self.shows(status, ahead, behind)
+        self.shows(
+            status,
+            ahead,
+            behind,
+            matches!(status.head, HeadState::Unborn { .. }),
+        )
     }
 
-    fn shows(&self, changes: &StatusSnapshot, ahead: Option<u64>, behind: Option<u64>) -> bool {
+    fn shows(
+        &self,
+        changes: &StatusSnapshot,
+        ahead: Option<u64>,
+        behind: Option<u64>,
+        unborn: bool,
+    ) -> bool {
         self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
+            && self.unborn == unborn
     }
 
     fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
         let (ahead, behind) = compared(&status.tracking);
-        if self.shows(changes, ahead, behind) {
+        let unborn = matches!(status.head, HeadState::Unborn { .. });
+        if self.shows(changes, ahead, behind, unborn) {
             return;
         }
         self.dirty = Some(changes.dirty.clone());
         self.untracked_omitted = changes.untracked_omitted;
         self.ahead = ahead;
         self.behind = behind;
+        self.unborn = unborn;
         self.refresh_status_chrome();
     }
 
@@ -2335,11 +2450,14 @@ impl SidebarWorktree {
             self.chrome.label,
             self.path.display()
         );
+        let mut description = self.path.display().to_string();
         if let Some(pr) = &self.chrome.pull_request {
-            use std::fmt::Write as _;
-            let _ = write!(tooltip, "\nPull request #{}: {}", pr.number, pr.title);
+            let line = format!("\nPull request #{}: {}", pr.number, pr.title);
+            tooltip.push_str(&line);
+            description.push_str(&line);
         }
         self.chrome.tooltip = tooltip.into_boxed_str();
+        self.chrome.description = description.into_boxed_str();
     }
 }
 
@@ -2383,16 +2501,13 @@ pub fn matching_pull_request<'a>(
     matching.next().is_none().then_some(first)
 }
 
-/// Presentation strings and widget identities a worktree determines, built
-/// once in `SidebarWorktree::new`.
+/// Presentation strings a worktree determines, built once in `SidebarWorktree::new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorktreeChrome {
     folded_label: Box<str>,
     folded_branch: Option<Box<str>>,
     folded_path: Box<str>,
     folded_pr_title: Option<Box<str>>,
-    open_id: Id,
-    delete_id: Id,
     delete_name: Box<str>,
     label: Box<str>,
     accessible_name: Box<str>,
@@ -2400,6 +2515,9 @@ struct WorktreeChrome {
     /// a long list, built once so naming them allocates nothing per frame.
     paneless_accessible_name: Box<str>,
     tooltip: Box<str>,
+    /// What `tooltip` says that `accessible_name` doesn't: where the worktree
+    /// is and what its pull request is called.
+    description: Box<str>,
     dirty_badge: Option<Box<str>>,
     pull_request: Option<SidebarPullRequest>,
 }
@@ -2414,32 +2532,15 @@ pub enum CheckStatus {
 }
 
 impl CheckStatus {
-    pub fn from_checks(checks: &[PullRequestCheck]) -> Self {
-        if checks.is_empty() {
-            return Self::Unknown;
-        }
-
-        let mut pending = false;
-        let mut unknown = false;
-        for check in checks {
-            let bucket = check.bucket.0.to_ascii_lowercase();
-            let state = check.state.0.to_ascii_lowercase();
-            if is_check_failure(&bucket) || is_check_failure(&state) {
-                return Self::Failing;
-            }
-            if is_check_pending(&bucket) || is_check_pending(&state) {
-                pending = true;
-            } else if !is_check_success(&bucket) && !is_check_success(&state) {
-                unknown = true;
-            }
-        }
-
-        if pending {
-            Self::Pending
-        } else if unknown {
-            Self::Unknown
-        } else {
-            Self::Passing
+    /// What a pull request's checks come to, as the board counts them. A row
+    /// has no words for one that was cancelled, which has not passed, or for
+    /// checks that were all skipped, which hold nothing back.
+    pub fn of(pull_request: &PullRequest) -> Self {
+        match pull_request.check_outcome() {
+            Some(CheckOutcome::Failing | CheckOutcome::Cancelled) => Self::Failing,
+            Some(CheckOutcome::Pending) => Self::Pending,
+            Some(CheckOutcome::Passing | CheckOutcome::Skipped) => Self::Passing,
+            None => Self::Unknown,
         }
     }
 }
@@ -2498,7 +2599,8 @@ pub struct SidebarPullRequest {
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
     /// When this row's own GitHub read occurred (Unix ms), which vouches for
-    /// the checks and review details this row carries.
+    /// the checks and review details this row carries. Its checks can come
+    /// from an earlier read than the rest, which this is then.
     pub read_at: Option<u64>,
     /// When any credential-scoped read last confirmed this pull request's
     /// lifecycle state (Unix ms), which may be newer than `read_at`.
@@ -2580,11 +2682,11 @@ impl SidebarPullRequest {
 impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
-        let read_at = read.map(|read| read.at_unix_ms);
+        let confirmed_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
-            read_at,
-            confirmed_at: read_at,
+            read_at: confirmed_at.map(|at| self.read_at.map_or(at, |checks| checks.min(at))),
+            confirmed_at,
             ..self
         }
     }
@@ -2628,11 +2730,7 @@ impl SidebarPullRequest {
         }
     }
 
-    pub fn from_github(
-        project_id: ProjectId,
-        pull_request: &PullRequest,
-        checks: &[PullRequestCheck],
-    ) -> Self {
+    pub fn from_github(project_id: ProjectId, pull_request: &PullRequest) -> Self {
         let mut row = Self::new(
             project_id,
             pull_request.number,
@@ -2644,11 +2742,7 @@ impl SidebarPullRequest {
                 .as_ref()
                 .map(|author| author.login.clone()),
             pull_request.is_draft,
-            if checks.is_empty() {
-                CheckStatus::from_checks(&pull_request.check_summaries())
-            } else {
-                CheckStatus::from_checks(checks)
-            },
+            CheckStatus::of(pull_request),
         );
         row.state = WorktreePullRequestState::from_github(pull_request);
         row.head_repository = pull_request.head_repository_key();
@@ -2659,6 +2753,7 @@ impl SidebarPullRequest {
             .parse::<jiff::Timestamp>()
             .ok()
             .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.read_at = pull_request.checks_read_at;
         row.review = pull_request.work_review();
         row.merges_cleanly = pull_request.merges_cleanly();
         row.size = pull_request.work_diff().map(|diff| PullRequestSize {
@@ -3096,8 +3191,10 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
-    /// Undoing a discard.
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    /// Keeping one side of a conflicted file.
+    ResolveConflict,
     Commit,
     Push,
     /// Reading what the remote holds, without changing the branch.
@@ -3125,6 +3222,7 @@ impl MutationKind {
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
             Self::RestoreDiscarded => "Restoring…",
+            Self::ResolveConflict => "Resolving…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Fetch => "Fetching…",
@@ -3153,7 +3251,11 @@ impl MutationKind {
     pub fn rewrites_files(self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+            Self::Discard
+                | Self::RestoreDiscarded
+                | Self::ResolveConflict
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 
@@ -3316,7 +3418,7 @@ pub use source_control_model::{
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SidebarSelection {
     Project(ProjectId),
     Worktree {
@@ -3336,7 +3438,9 @@ struct PanelSelection {
     basis: Option<DiffBasis>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FileListMode {
     #[default]
     Tree,
@@ -3344,7 +3448,7 @@ pub enum FileListMode {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChangeTreeScope {
     Branch,
@@ -3768,6 +3872,20 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold. A
+    /// repository's open pane always has a row there, its own or its
+    /// checkout's. A folder's has one only where the Attention list names it.
+    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        navigation::Listed {
+            search: self.has_search_query(),
+            checkouts: self.shows_checkouts(project.id),
+            panes: project.kind == ProjectKind::Git
+                || (self.filter == SidebarFilter::Attention
+                    && project.panes.iter().any(|card| self.lists_card(card))),
+        }
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     fn draws_pane_rows(&self) -> bool {
@@ -4159,6 +4277,34 @@ impl HeldDecisionBar {
     }
 }
 
+/// What the user opened, folded and picked in the panel for one worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WorktreeView {
+    /// Sections toggled away from their default. Storing the toggles rather
+    /// than the open set keeps `default()` meaningful: `Changes` starts open
+    /// and the rest start closed.
+    toggled_sections: BTreeSet<PanelSection>,
+    files_query: String,
+    files_filter_open: bool,
+    files_page: usize,
+    /// File-tree folders the user opened. Everything else renders collapsed,
+    /// so a fresh worktree shows its top level and loading a whole project
+    /// tree stays cheap.
+    expanded_directories: BTreeSet<RepoPath>,
+    /// Which view of the Git panel is showing.
+    changes_tab: ChangesTab,
+    /// Whether `changes_tab` is settled: chosen by the user, or picked once
+    /// from the first read. Until then the first read picks it; see
+    /// [`SidebarState::settle_changes_tab`].
+    changes_tab_settled: bool,
+    /// Whether the user chose `changes_tab`, which is the only pick kept.
+    changes_tab_chosen: bool,
+    /// Change review starts open; only folders the user folded are stored.
+    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
+    change_pages: BTreeMap<ChangeTreeScope, usize>,
+    panel_selection: Option<PanelSelection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
     nav: SharedRevisioned<NavigationListState>,
@@ -4176,10 +4322,14 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
     usage_waits: BTreeSet<CardId>,
+    /// Cards whose agent was asked to stop the turn it works on.
+    stopping: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Whether the pointer is over the list, as the list last heard. Outside
@@ -4202,33 +4352,22 @@ pub struct SidebarState {
     /// focused pane's conversation, when the last projection gave it one.
     followed_card: Option<CardId>,
     active_worktree: Option<ActiveWorktreeKey>,
+    /// How the panel shows `active_worktree`.
+    worktree_view: WorktreeView,
+    /// How the worktrees shown before it were left, latest last, so going
+    /// back to one finds it the same.
+    parked_views: VecDeque<(PathBuf, WorktreeView)>,
     /// A worktree the panel shows in place of the one focus names, such as
     /// the one chosen in the context inspector.
     panel_pin: Option<PathBuf>,
-    /// Sections toggled away from their default. Storing the toggles rather
-    /// than the open set keeps `default()` meaningful: `Changes` starts open
-    /// and the rest start closed.
-    toggled_sections: BTreeSet<PanelSection>,
     /// Compact mode only: whether the source-control popover is showing.
     panel_open: bool,
-    files_query: String,
-    files_filter_open: bool,
     /// Whether a failed Git command's whole output is spelled out beneath it.
     git_output_shown: bool,
     /// The tree/flat arrangement the user chose for changed files; read
     /// through [`Self::change_list_mode`], which is flat until they choose.
     change_list_mode: FileListMode,
     change_list_mode_chosen: bool,
-    /// Which view of the Git panel is showing. Local to the surface, like
-    /// every other draft here, so a worktree switch resets it.
-    changes_tab: ChangesTab,
-    /// Whether `changes_tab` is settled for the bound worktree: chosen by
-    /// the user, or picked once from its first read. Until then the first
-    /// read picks it; see [`Self::settle_changes_tab`].
-    changes_tab_settled: bool,
-    /// Whether the user chose `changes_tab`, which is the only pick a saved
-    /// view keeps.
-    changes_tab_chosen: bool,
     attention_projection: Option<AttentionProjection>,
     #[cfg(any(test, feature = "test-support"))]
     attention_projection_rebuilds: usize,
@@ -4256,14 +4395,6 @@ pub struct SidebarState {
     /// Worktrees currently displayed in secondary open inspectors so git
     /// confirmations (conflict markers, abort) are accepted for them too.
     secondary_worktrees: HashSet<ActiveWorktreeKey>,
-    /// File-tree folders the user opened. Everything else renders collapsed,
-    /// so a fresh worktree shows its top level and loading a whole project
-    /// tree stays cheap.
-    expanded_directories: BTreeSet<RepoPath>,
-    /// Change review starts open; only folders the user folded are stored.
-    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
-    files_page: usize,
     publish: Option<PublishDraft>,
     /// The worktree whose panel asks how to pull.
     pull_choice: Option<ActiveWorktreeKey>,
@@ -4275,7 +4406,9 @@ pub struct SidebarState {
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
-    panel_selection: Option<PanelSelection>,
+    /// The changed files picked for one command on them all; read through
+    /// [`Self::picked_changes`].
+    change_selection: Option<ChangeSelection>,
 }
 
 /// File operations offered by hosts that enable file management.
@@ -4310,6 +4443,26 @@ pub enum SidebarAction {
     ChangeGroup {
         key: ActiveWorktreeKey,
         area: ChangeArea,
+        command: ChangeGroupCommand,
+    },
+    /// A click or a key on a changed file's row picks files; see
+    /// [`SidebarState::select_changes`].
+    SelectChanges {
+        key: ActiveWorktreeKey,
+        area: ChangeArea,
+        path: RepoPath,
+        gesture: ChangeGesture,
+        /// The file drawn as open when it was made, for
+        /// [`ChangeGesture::Join`].
+        open: Option<RepoPath>,
+    },
+    /// Picks none.
+    ClearPickedChanges {
+        key: ActiveWorktreeKey,
+    },
+    /// A command on every picked file the list shows.
+    ChangePicked {
+        key: ActiveWorktreeKey,
         command: ChangeGroupCommand,
     },
     ChangePage {
@@ -4762,6 +4915,11 @@ pub enum SidebarAction {
     CopyGitOutput {
         key: ActiveWorktreeKey,
     },
+    /// Copies a command the panel gives to run in a terminal.
+    CopyCommand {
+        key: ActiveWorktreeKey,
+        command: String,
+    },
     /// Opens the remote picker for a branch with no upstream.
     ///
     /// The configured remotes travel with the intent so the draft can choose
@@ -4779,7 +4937,9 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         remote_branch: String,
     },
-    CancelPublish,
+    CancelPublish {
+        key: ActiveWorktreeKey,
+    },
     LoadMoreHistory {
         key: ActiveWorktreeKey,
         page: u32,
@@ -4855,11 +5015,11 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
-/// Focuses and reveals the row `next` as the rows of the channels `leaving`
-/// go, while one of them has the keyboard or nothing does any more. A control
-/// elsewhere that has it by then, such as the message being typed, keeps it.
-pub fn hand_on_from_channels<T: Send + 'static>(
-    leaving: impl IntoIterator<Item = ChannelId>,
+/// Focuses and reveals the row `next` as the rows `leaving` go, while one of
+/// them has the keyboard or nothing does any more. A control elsewhere that
+/// has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_rows<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = SelectionRow>,
     next: SelectionRow,
 ) -> cosmic::iced::Task<T> {
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -4902,11 +5062,15 @@ pub fn hand_on_from_channels<T: Send + 'static>(
         // close.
         leaving: leaving
             .into_iter()
-            .flat_map(|id| {
-                [
-                    selection_row_focus_id(SelectionRow::Channel(id)),
-                    entity_id("channel.delete", id),
-                ]
+            .flat_map(|row| {
+                let delete = match row {
+                    SelectionRow::Channel(id) => Some(entity_id("channel.delete", id)),
+                    SelectionRow::Worktree(project, id) => {
+                        Some(worktree_row_id("worktree.delete", project, id))
+                    }
+                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                };
+                std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
             .collect(),
         next: selection_row_focus_id(next),

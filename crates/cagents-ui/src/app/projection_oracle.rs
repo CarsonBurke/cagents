@@ -414,6 +414,7 @@ impl Cagents {
                 message,
                 Message::ReplicaCaptureDue(_)
                     | Message::NavigationSaveDue(_)
+                    | Message::WindowViewSaved(_)
                     | Message::DeviceLoad(_)
                     | Message::DeviceLoadTransition
                     | Message::AcknowledgeVisiblePane { .. }
@@ -458,6 +459,7 @@ impl Cagents {
                             | resume_ui::Action::Reach(_)
                             | resume_ui::Action::Point(..)
                             | resume_ui::Action::Scrolled { .. }
+                            | resume_ui::Action::Heard(..)
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
@@ -473,6 +475,7 @@ impl Cagents {
                                     | repository_widget::EditorLspAction::CompleteAt { .. }
                                     | repository_widget::EditorLspAction::Complete
                                     | repository_widget::EditorLspAction::Next(_)
+                                    | repository_widget::EditorLspAction::Refactor(_)
                                     | repository_widget::EditorLspAction::Dismiss,
                                 ..
                             }

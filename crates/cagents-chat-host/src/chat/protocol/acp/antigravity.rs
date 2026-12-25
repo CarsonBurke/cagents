@@ -11,7 +11,8 @@ use crate::agent::antigravity::{
     read_settings, selected_home, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
-use crate::chat::{self, Launch};
+use crate::chat::{self, Launch, failure::permission, protocol::RecordedMode};
+use crate::instance::{OwnedLock, owned_file_lock};
 use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -140,7 +141,8 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
 /// state lock. Validation and environment comparison use `launch` alone.
 /// With `follows_choice`, a saved conversation's launch also gives way to a
 /// mode the person chose for it after it started, such as asking again after
-/// Always proceed. A live terminal's observed launch does not.
+/// Always proceed, and to one that allows less which it went on in since. A
+/// live terminal's observed launch does not.
 pub(super) fn startup_following_choice(
     launch: &Launch,
     records: Option<&Records>,
@@ -149,18 +151,7 @@ pub(super) fn startup_following_choice(
 ) -> Result<Startup, String> {
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
-    if named_mode && !restore_confirmed {
-        if follows_choice
-            && let Some((mode, true)) = launch
-                .session_id
-                .as_deref()
-                .and_then(|id| records?.permission_choice(id))
-        {
-            startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
-            startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
-        }
-        return Ok(startup);
-    }
+    let saved = |id: &str| records.and_then(|records| records.permission_choice(id));
     // Account settings are a default for a new conversation only. A saved
     // conversation follows its own last confirmed choice, or asks if none is
     // available, even on a device that approves everything for new chats.
@@ -169,11 +160,13 @@ pub(super) fn startup_following_choice(
     // the card's original launch; a mode only observed from the provider
     // stays within it.
     let (mode, chosen) = match launch.session_id.as_deref() {
-        Some(id) => records
-            .and_then(|records| records.permission_choice(id))
-            .map_or(("default".to_owned(), false), |(mode, chosen)| {
-                (mode, chosen)
-            }),
+        Some(id) if named_mode && !restore_confirmed => {
+            let Some(followed) = follows_choice.then(|| saved(id)).flatten() else {
+                return Ok(startup);
+            };
+            followed
+        }
+        Some(id) => saved(id).unwrap_or_else(|| ("default".to_owned(), false)),
         None if !named_mode => {
             if !chat::antigravity_configured_bypass(&launch.recipe) {
                 startup.settings.mode = Some(PROFILE.own_mode("default").into());
@@ -201,12 +194,18 @@ fn within_original_mode(mode: &str, startup: &Startup) -> bool {
     tier(mode) <= tier(original)
 }
 
+/// The permission mode the conversation `id` of `launch` was last in, as the
+/// process that had it saved it.
+pub(in crate::chat::protocol) fn recorded_mode(launch: &Launch, id: &str) -> Option<RecordedMode> {
+    Records::for_launch(&launch.recipe)?.recorded_mode(id)
+}
+
 pub(super) type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 
 /// The policy actually prepared for this actor, before the provider answers.
 /// A private settings snapshot keeps the original tool rules and sandbox as
 /// well as the mode. None means the bypass launch used live account settings.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartupPermissionPolicy {
     pub(super) mode: String,
     pub(super) pinned: Option<Arc<SettingsDocument>>,
@@ -220,12 +219,92 @@ impl StartupPermissionPolicy {
     pub fn preserves_tool_rules(&self) -> bool {
         self.pinned.is_some()
     }
+
+    /// This policy with `mode` in place of its own. It keeps the tool rules it
+    /// had; one that asked for nothing has none, and takes the account's.
+    pub fn in_mode(self, mode: String) -> Self {
+        Self { mode, ..self }
+    }
 }
 
+/// What a conversation whose provider ended starts with again, however the
+/// account's settings changed since.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ResumeSettings {
+    pub policy: StartupPermissionPolicy,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+/// The permission policy of a conversation that asks, decided before its
+/// process exists and written out for that process alone by [`Self::place`].
 pub(super) struct PermissionSettings {
-    _directory: tempfile::TempDir,
     pub delegation_restrictions: Vec<Restriction>,
     pub(super) document: Arc<SettingsDocument>,
+    /// The account's settings directory, as the launch spells it.
+    root: PathBuf,
+    /// Where `document` is written, for as long as the process may read it.
+    directory: Option<PrivateDirectory>,
+}
+
+const PRIVATE_DIRECTORY: &str = "cagents-agy-chat-settings-";
+const SETTINGS_FILE: &str = "settings.json";
+
+/// The directory of one conversation's settings. It is removed with this, and
+/// locked until then: a killed process leaves it behind unlocked, for
+/// [`remove_abandoned`] to find.
+struct PrivateDirectory {
+    directory: tempfile::TempDir,
+    _lock: OwnedLock,
+}
+
+impl PrivateDirectory {
+    fn create_in(parent: &Path) -> std::io::Result<Self> {
+        remove_abandoned(parent);
+        let directory = tempfile::Builder::new()
+            .prefix(PRIVATE_DIRECTORY)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let lock = lock_directory(directory.path(), libc::LOCK_EX)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+fn lock_directory(path: &Path, operation: i32) -> std::io::Result<OwnedLock> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    owned_file_lock(directory, operation)
+}
+
+/// Removes the settings of conversations whose process was killed. Nothing
+/// reads them any more: a provider without the process that answers it can't
+/// go on. One without a settings file is still being made.
+fn remove_abandoned(parent: &Path) {
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(PRIVATE_DIRECTORY.as_bytes())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(_lock) = lock_directory(&path, libc::LOCK_EX | libc::LOCK_NB)
+            && path.join(SETTINGS_FILE).exists()
+            && let Err(error) = std::fs::remove_dir_all(&path)
+        {
+            tracing::warn!(%error, "cannot remove an ended conversation's private settings");
+        }
+    }
 }
 
 /// What restricts a conversation started with the bypass switch, which keeps
@@ -242,28 +321,23 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
-/// account. Give the process a private settings document with the permission
-/// policy pinned for its whole lifetime. `--cli_dir_name` changes settings
-/// and logs only. The provider still reads credentials, conversation data
-/// and MCP configuration from the selected account.
-pub(super) fn pin_permission_settings(
+/// account. Decides the private settings document that pins the permission
+/// policy for the process's whole lifetime: the `previous` one, or the
+/// account's settings as they are now.
+pub(super) fn permission_settings(
     launch: &Launch,
-    arguments: &mut Vec<String>,
+    arguments: &[String],
     previous: Option<&SettingsDocument>,
 ) -> Result<PermissionSettings, String> {
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
         .filter(|path| path.is_absolute())
-        .ok_or(
-            "Antigravity needs an absolute account directory to keep the chosen permission mode.",
-        )?;
+        .ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
     let settings = match previous {
         Some(previous) => previous.clone(),
         None => {
             let mut settings = read_settings(&root.join("settings.json"))
-                .map_err(|error| {
-                    format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
-                })?
+                .map_err(permission::account_settings_unread)?
                 .unwrap_or_default();
             let carries_strict = terminal_settings_options(&launch.recipe.arguments)
                 .last()
@@ -282,39 +356,44 @@ pub(super) fn pin_permission_settings(
     };
     let delegation_restrictions =
         crate::agent::antigravity::restrictions(arguments, &settings, true);
-
-    let create_overlay = || -> std::io::Result<_> {
-        let mut builder = tempfile::Builder::new();
-        builder
-            .prefix("cagents-agy-settings-")
-            .permissions(std::fs::Permissions::from_mode(0o700));
-        let directory = if cfg!(test) || crate::test_binary::is_test_binary() {
-            builder.tempdir()?
-        } else {
-            builder.tempdir_in(crate::instance::runtime_directory()?)?
-        };
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.path().join("settings.json"))?;
-        serde_json::to_writer(file, &settings)?;
-        let path = settings_directory_argument(&root, &directory.path().canonicalize()?);
-        let name = path
-            .into_os_string()
-            .into_string()
-            .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
-        Ok((directory, name))
-    };
-    let (directory, name) = create_overlay().map_err(|error| {
-        format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
-    })?;
-    arguments.extend(["--cli_dir_name".into(), name]);
     Ok(PermissionSettings {
-        _directory: directory,
         delegation_restrictions,
         document: Arc::new(settings),
+        root,
+        directory: None,
     })
+}
+
+impl PermissionSettings {
+    /// Writes the settings to a private directory, which lasts as long as
+    /// this does, and gives the options that name it. `--cli_dir_name`
+    /// changes settings and logs only. The provider still reads credentials,
+    /// conversation data and MCP configuration from the selected account.
+    pub(super) fn place(&mut self) -> Result<Vec<String>, String> {
+        let write = || -> std::io::Result<_> {
+            let parent = if cfg!(test) || crate::test_binary::is_test_binary() {
+                std::env::temp_dir()
+            } else {
+                crate::instance::runtime_directory()?
+            };
+            let directory = PrivateDirectory::create_in(&parent)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.path().join(SETTINGS_FILE))?;
+            serde_json::to_writer(file, self.document.as_ref())?;
+            let path = settings_directory_argument(&self.root, &directory.path().canonicalize()?);
+            let name = path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
+            Ok((directory, name))
+        };
+        let (directory, name) = write().map_err(permission::mode_not_preserved)?;
+        self.directory = Some(directory);
+        Ok(vec!["--cli_dir_name".into(), name])
+    }
 }
 
 fn settings_directory_argument(account_root: &Path, directory: &Path) -> PathBuf {
@@ -509,14 +588,13 @@ mod tests {
         for (ambient, expected) in [("always-proceed", "request-review"), ("strict", "strict")] {
             let original = json!({"toolPermission": ambient, "permissions":{"deny":["command(example)"]}, "agentMode":"auto", "modelProvider":"gemini"});
             std::fs::write(&source, original.to_string()).unwrap();
-            let mut arguments = vec!["acp".into()];
-            let PermissionSettings {
-                _directory: keeper,
-                delegation_restrictions,
-                ..
-            } = pin_permission_settings(&launch, &mut arguments, None).unwrap();
+            let mut settings = permission_settings(&launch, &["acp".into()], None).unwrap();
+            // Nothing is written until a process is about to read it.
+            assert!(settings.directory.is_none());
+            let arguments = settings.place().unwrap();
+            let keeper = settings.directory.take().unwrap();
             assert_eq!(
-                delegation_restrictions,
+                settings.delegation_restrictions,
                 vec![if ambient == "strict" {
                     Restriction::StrictReview
                 } else {
@@ -537,13 +615,13 @@ mod tests {
                 0o600
             );
             let logical_root = alias.join("antigravity-cli");
-            assert_eq!(arguments[1], "--cli_dir_name");
+            assert_eq!(arguments[0], "--cli_dir_name");
             assert_eq!(
-                Path::new(&arguments[2]),
+                Path::new(&arguments[1]),
                 settings_directory_argument(&logical_root, &keeper.path().canonicalize().unwrap())
             );
             assert_ne!(
-                arguments[2],
+                arguments[1],
                 settings_directory_argument(&root, &keeper.path().canonicalize().unwrap())
                     .to_str()
                     .unwrap()
@@ -552,9 +630,10 @@ mod tests {
             assert!(!local.exists());
         }
         std::fs::write(source, b"{").unwrap();
-        let mut arguments = vec!["acp".into()];
-        assert!(pin_permission_settings(&launch, &mut arguments, None).is_err());
-        assert_eq!(arguments, ["acp"]);
+        assert!(
+            permission_settings(&launch, &["acp".into()], None)
+                .is_err_and(|error| permission::is_reported(&error))
+        );
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
     }
 
@@ -611,6 +690,40 @@ mod tests {
     }
 
     #[test]
+    fn settings_a_killed_process_left_behind_are_removed_and_those_in_use_stay() {
+        let parent = tempfile::tempdir().unwrap();
+        let make = || PrivateDirectory::create_in(parent.path()).unwrap();
+        let used = make();
+        std::fs::write(used.path().join(SETTINGS_FILE), "{}").unwrap();
+        // Its lock went with the process, which had no time to remove it.
+        let PrivateDirectory {
+            directory,
+            _lock: lock,
+        } = make();
+        let abandoned = directory.keep();
+        std::fs::write(abandoned.join(SETTINGS_FILE), "{}").unwrap();
+        drop(lock);
+        let PrivateDirectory {
+            directory,
+            _lock: lock,
+        } = make();
+        let unfinished = directory.keep();
+        drop(lock);
+        // Earlier versions lock nothing, so theirs may be in use.
+        let earlier = parent.path().join("cagents-agy-settings-earlier");
+        std::fs::create_dir(&earlier).unwrap();
+        std::fs::write(earlier.join(SETTINGS_FILE), "{}").unwrap();
+
+        let next = make();
+        assert!(!abandoned.exists());
+        assert!(used.path().join(SETTINGS_FILE).exists());
+        assert!(unfinished.exists() && earlier.exists() && next.path().exists());
+        let path = next.path().to_owned();
+        drop(next);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn login_recovery_keeps_the_pinned_rules_when_account_settings_change() {
         let home = tempfile::tempdir().unwrap();
         let path = crate::agent::antigravity::settings_path(None, home.path());
@@ -625,18 +738,19 @@ mod tests {
             .recipe
             .environment
             .insert("HOME".into(), home.path().to_str().unwrap().into());
-        let original = pin_permission_settings(&launch, &mut Vec::new(), None).unwrap();
+        let original = permission_settings(&launch, &[], None).unwrap();
         std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
-        let recovered =
-            pin_permission_settings(&launch, &mut Vec::new(), Some(original.document.as_ref()))
-                .unwrap();
+        let mut recovered =
+            permission_settings(&launch, &[], Some(original.document.as_ref())).unwrap();
         assert_eq!(recovered.document, original.document);
         assert_eq!(
             recovered.delegation_restrictions,
             vec![Restriction::StrictReview]
         );
+        recovered.place().unwrap();
+        let written = recovered.directory.as_ref().unwrap().path();
         assert_eq!(
-            read_settings(&recovered._directory.path().join("settings.json"))
+            read_settings(&written.join("settings.json"))
                 .unwrap()
                 .as_ref(),
             Some(original.document.as_ref())

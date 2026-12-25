@@ -35,8 +35,8 @@ use crate::model::TerminalExit;
 #[cfg(test)]
 use cagents_terminal_client::HostedTerminalHandle;
 use cagents_terminal_client::TerminalSurface;
+use cagents_ui_kit::command_text;
 use cagents_ui_terminal::TerminalWidget;
-use cagents_ui_transcript::command_text;
 mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
@@ -49,8 +49,10 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_mirrors;
+mod device_project_trust;
 mod device_reconnect;
 mod device_refusals;
+mod device_source_watch;
 mod device_statuses;
 mod device_ui;
 mod device_update_ui;
@@ -82,12 +84,14 @@ mod card_chrome;
 mod card_helpers;
 mod card_runtime;
 mod card_views;
+mod carried_state;
 mod chat_activity;
 mod file_navigation;
 mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
+mod folder_projects;
 mod git_ui;
 mod held_key;
 mod history_ui;
@@ -103,6 +107,7 @@ mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;
+mod pull_request_branch;
 mod pull_request_cards;
 use pull_request_cards::PullRequestNotSent;
 mod repository_load;
@@ -110,7 +115,9 @@ mod routing;
 mod settings_persistence;
 mod source_control_binding;
 mod streams;
+mod succession;
 mod terminal_launch;
+mod window_frame;
 mod window_lifecycle;
 mod window_state;
 mod workspace_persistence;
@@ -125,14 +132,19 @@ use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
 use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
+pub use opening::Opening;
+use overlay_stack::ModalLayer;
 use projection_state::*;
 use repository_load::*;
 use routing::*;
 use streams::*;
+pub use succession::window_of;
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
 use terminal_notices::TerminalRequest;
+use window_frame::WindowFrame;
+pub use window_frame::WindowNow;
 use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
@@ -140,13 +152,18 @@ pub use window_state::{PullRequestDialog, SettingsSaved, Startup};
 pub(crate) use worktree_pr_refresh::worktree_pr_pushed;
 use worktree_pr_refresh::*;
 pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepository};
+#[cfg(any(target_os = "macos", test))]
+mod macos_termination;
 #[cfg(target_os = "macos")]
 mod macos_window;
 mod merge_pull_request;
 mod notification_ui;
+mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+#[cfg(test)]
+mod pane_divider_tests;
 mod pane_follow;
 mod pane_inspector;
 mod pane_retention;
@@ -208,6 +225,7 @@ mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
 mod worktrees_pane;
+use workspace_model_sync::LeavingBy;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -299,7 +317,9 @@ use crate::{
         RepositoryService, RepositorySnapshot, SnapshotRead, StageRequest, StatusSnapshot,
         UnstageRequest, WorktreeRecord,
     },
-    repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
+    repository_widget::{
+        self, ClosingSave, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+    },
     session::{
         QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
         SessionSaveHealthEvent, WriteSubject, quarantine_guidance,
@@ -380,7 +400,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
@@ -510,6 +529,7 @@ pub struct Cagents {
     settings: AppSettings,
     settings_persistence: settings_persistence::State,
     window_exit: window_lifecycle::ExitState,
+    succession: succession::State,
     /// Tracks whether a desktop shell theme change has landed that open
     /// document pages were not rendered for yet.
     document_tone: crate::theme::DocumentToneSync,
@@ -603,6 +623,8 @@ pub struct Cagents {
     /// What each conversation's pull requests were last listed as, which
     /// labels its chats until an inspector lists it again.
     pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// What this window's next process puts back first.
+    carried: carried_state::State,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -757,8 +779,13 @@ impl Cagents {
     fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
-                let claim =
-                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read);
+                // Nobody means to read or type in a pane they didn't ask for.
+                let claim = if self.shows_unasked().is_some() {
+                    None
+                } else {
+                    self.input_focus.arriving = None;
+                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read)
+                };
                 // The toolbar holds the keyboard while an offscreen pane
                 // travels into view. Its eventual handoff can only take the
                 // keyboard from there, even if a model reply mounts the pane.
@@ -864,7 +891,7 @@ impl Cagents {
         self.acknowledge_active_pane()
     }
 
-    fn bootstrap(strict: bool) -> Result<Bootstrap, String> {
+    fn bootstrap(strict: bool, repair: bool) -> Result<Bootstrap, String> {
         // Publish the stopped-pane display index before shared views arrive.
         if let Err(error) = crate::upgrade::floor::load() {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
@@ -907,14 +934,21 @@ impl Cagents {
                 }),
             ),
         };
-        if strict && let Some(failure) = &status {
-            return Err(failure.cause.clone());
+        // Never a reason not to open: settings hold no pane or draft, and the
+        // file is left as it is.
+        if let Some(failure) = &status {
+            tracing::warn!(cause = %failure.cause, "opening with the default settings");
         }
-        let status = Vec::from_iter(status);
+        let mut status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
+        let opened = if repair {
+            SessionRuntime::open_or_repair_default()
+        } else {
+            SessionRuntime::open_default()
+        };
         let (
             session,
             restored,
@@ -923,7 +957,8 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-        ) = match SessionRuntime::open_default() {
+            damaged_copy,
+        ) = match opened {
             Ok((mut session, restored)) => {
                 let (projects, worktrees) = session.take_catalog();
                 let save_health = SaveHealthState::new(session.database_path().to_owned());
@@ -952,6 +987,7 @@ impl Cagents {
                 }
                 let warnings = session.restore_warnings().to_vec();
                 let unread_device_layouts = session.unread_device_layouts();
+                let damaged_copy = session.damaged_copy().map(Path::to_owned);
                 (
                     Some(session),
                     restored,
@@ -960,12 +996,19 @@ impl Cagents {
                     Some(save_health),
                     warnings,
                     unread_device_layouts,
+                    damaged_copy,
                 )
             }
             Err(error) => {
                 if strict {
                     return Err(format!("could not restore this window: {error}"));
                 }
+                tracing::error!(%error, "this window's saved state could not be opened");
+                status.push(StartupFailure {
+                    headline: "Couldn't open this window's saved panes and projects, so it opened without them.",
+                    cause: error.to_string(),
+                    key: None,
+                });
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -975,6 +1018,7 @@ impl Cagents {
                     Some(save_health),
                     Vec::new(),
                     0,
+                    None,
                 )
             }
         };
@@ -993,11 +1037,20 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
+            keeps_stopping: false,
             settings_problem,
         })
     }
 
-    pub fn load_startup(first_frame_probe: bool) -> Result<Startup, String> {
+    /// `repair` is whether to replace a damaged database of the window, rather
+    /// than fail to open it, and `keeps_stopping` whether to open it on Home
+    /// because it [stopped](Opening) with what it showed last.
+    pub fn load_startup(
+        first_frame_probe: bool,
+        repair: bool,
+        keeps_stopping: bool,
+    ) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1005,29 +1058,59 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                succession: None,
+                carried: Default::default(),
             });
         }
-        let strict = first_frame_probe || instance::ui_launch_handshake_requested();
-        let mut bootstrap = Self::bootstrap(strict)?;
-        let view = bootstrap
-            .session
-            .as_ref()
-            .map(|session| {
-                session
-                    .operation_store()
-                    .load_window_view()
-                    .map_err(|error| error.to_string())?
-                    .map(|value| {
-                        serde_json::from_str::<WindowView>(&value)
-                            .map_err(|error| error.to_string())
-                    })
-                    .transpose()
-            })
-            .transpose();
-        let window_view = match view {
-            Ok(view) => view.flatten(),
+        // Where its files stay as they are, a window that can't use them
+        // doesn't open.
+        let strict = !repair || instance::ui_launch_handshake_requested();
+        let mut bootstrap = Self::bootstrap(strict, repair)?;
+        let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
+            session
+                .operation_store()
+                .load_window_view()
+                .map_err(|error| error.to_string())
+        });
+        let saved = match saved {
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
-            Err(error) => {
+            saved => saved,
+        };
+        // A layout this version can't use is no reason not to open: starting
+        // again would not mend it.
+        let view = saved.and_then(|value| {
+            value
+                .map(|value| serde_json::from_str(&value).and_then(WindowView::read))
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        let mut carried = carried_state::State::default();
+        let mut carried_view = None;
+        if let Some(session) = &bootstrap.session {
+            let workspace = &mut bootstrap.workspace;
+            carried = carried_state::State::open(&session.operation_store(), workspace.id);
+            carried.put_back_typed(workspace);
+            let unrestored = bootstrap
+                .restore_warnings
+                .iter()
+                .map(|warning| warning.card)
+                .collect();
+            carried.put_back_editor_places(workspace, &unrestored);
+            carried.put_back_chats(workspace, &unrestored);
+            // The same view as the saved one or a newer one: it is written as
+            // it changes.
+            carried_view = carried.take_view(workspace);
+        }
+        if view.is_err()
+            && let Some(session) = &bootstrap.session
+        {
+            // The next save replaces it, and another version may read it.
+            session.operation_store().keep_unread_window_view();
+        }
+        let mut window_view = match (carried_view, view) {
+            (Some(view), _) => Some(view),
+            (None, Ok(view)) => view,
+            (None, Err(error)) => {
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
@@ -1036,6 +1119,11 @@ impl Cagents {
                 None
             }
         };
+        if keeps_stopping {
+            tracing::warn!("this window kept stopping as it opened, so it opens on Home");
+            show_home(&mut bootstrap.workspace, window_view.as_mut());
+            bootstrap.keeps_stopping = true;
+        }
         // A window that keeps no state records nothing for the others.
         let pull_request_memory = if bootstrap.session.is_some() {
             pull_request_ui::PullRequestMemory::opening()
@@ -1047,6 +1135,8 @@ impl Cagents {
             bootstrap,
             window_view,
             pull_request_memory,
+            succession: None,
+            carried,
         })
     }
 
@@ -1062,23 +1152,14 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
-        let restored = self.restore_window_view_and_scope(view, scope_project);
-        // The scope was shown first, so a removed one falls back as it
-        // would anywhere; then the workspace, if the window showed it.
-        self.slots_ui.ready = true;
-        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
-        Task::batch([restored, workspace])
-    }
-
-    fn restore_window_view_and_scope(
-        &mut self,
-        view: Option<WindowView>,
-        scope_project: Option<ProjectId>,
-    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
             self.slots_ui.slots.clone_from(&view.slots);
+            self.slots_ui.saved_offset = view.slots_offset;
+            self.settings_persistence
+                .unknown_view
+                .clone_from(&view.unknown);
             self.put_away.restore(view.put_away.clone());
             self.project_ui
                 .acknowledged_merged_worktree_notices
@@ -1090,9 +1171,21 @@ impl Cagents {
             self.durable.active_worktree.clone(),
             self.durable.active_channel,
         );
+        // The window's saved slots are loaded now, so restoring the saved
+        // scope installs the workspace strip directly when it was shown. That
+        // preserves `durable.focused` and binds source control to the
+        // restored focused slot before the sidebar view is applied.
+        self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        self.slots_ui.saved_offset = None;
+        let entered_from = if self.slots_shown() {
+            self.ensure_slots_entered_from()
+        } else {
+            Task::none()
+        };
         let Some(view) = view else {
-            return scope;
+            return Task::batch([scope, workspace, entered_from]);
         };
         // Binding the restored scope cleared the panel's worktree-local
         // state, which the view now puts back, but only when the window
@@ -1108,12 +1201,16 @@ impl Cagents {
         let kept_binding = view.sidebar_binding.as_ref().is_none_or(|binding| {
             binding.worktree.as_ref() == self.sidebar_state.active_worktree()
         });
-        self.sidebar_state
-            .restore_view(if kept_scope && kept_binding {
-                view.sidebar
-            } else {
-                view.sidebar.without_worktree_panel()
-            });
+        let keep_worktree_panel = if self.slots_shown() && view.sidebar_binding.is_some() {
+            kept_binding
+        } else {
+            kept_scope && kept_binding
+        };
+        self.sidebar_state.restore_view(if keep_worktree_panel {
+            view.sidebar
+        } else {
+            view.sidebar.without_worktree_panel()
+        });
         // A page this build no longer has, such as Experimental once its
         // last experiment retires, leaves the current one.
         if let Some(category) = view.settings_category.filter(|category| category.shown()) {
@@ -1135,7 +1232,7 @@ impl Cagents {
             }
             _ => Task::none(),
         };
-        Task::batch([scope, reload])
+        Task::batch([scope, workspace, entered_from, reload])
     }
 
     fn rebuild_workspace(state: &WorkspaceState) -> Workspace {
@@ -1157,21 +1254,11 @@ impl Cagents {
 
     /// The strip's entry for `card`, at its saved width.
     fn workspace_card(card: &CardState) -> WorkspaceCard {
-        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-            CardWidth::Fraction(card.width_fraction.min(1.0))
-        } else {
-            CardWidth::Fraction(0.5)
-        };
-        WorkspaceCard::new(
+        WorkspaceCard::from_saved(
             card.id,
             browser_host::presentation_title(&card.kind, &card.title),
-            width,
+            card.width_fraction,
         )
-        .unwrap_or_else(|_| WorkspaceCard {
-            id: card.id,
-            accessible_name: "Pane".into(),
-            width: CardWidth::Fraction(0.5),
-        })
     }
 
     fn repository_load_task(
@@ -1533,12 +1620,15 @@ impl Application for Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
+            keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
                 .iter()
@@ -1549,6 +1639,10 @@ impl Application for Cagents {
             session.save_worktrees(retired);
         }
         let window_view = startup.window_view;
+        let opens = WindowFrame::of(window_view.as_ref());
+        // The window is created with it, and says its size in it from the
+        // first: the action that applies it otherwise can come after that.
+        core.set_scale_factor(settings.ui_scale);
         let inspector_open_by_default = settings.inspector_open_by_default;
         if let Some(view) = &window_view {
             settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
@@ -1570,27 +1664,34 @@ impl Application for Cagents {
             .iter()
             .filter(|project| project.existence.is_open())
             .map(|project| {
-                SidebarProject::new(
+                let rows = worktrees
+                    .iter()
+                    .filter(|worktree| {
+                        worktree.project_id == project.id && worktree.existence.is_open()
+                    })
+                    .map(|worktree| {
+                        SidebarWorktree::from_durable(
+                            worktree.id,
+                            worktree.path.clone(),
+                            worktree.branch.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let primary = repository_load::saved_primary(
+                    project,
+                    rows.iter().map(|row| row.path.as_path()),
+                );
+                let mut row = SidebarProject::new(
                     project.id,
                     RepositoryId(project.id.as_uuid()),
                     project.name.clone(),
                     project.repository.clone(),
-                    worktrees
-                        .iter()
-                        .filter(|worktree| {
-                            worktree.project_id == project.id && worktree.existence.is_open()
-                        })
-                        .map(|worktree| {
-                            SidebarWorktree::from_durable(
-                                worktree.id,
-                                worktree.path.clone(),
-                                worktree.branch.clone(),
-                            )
-                        })
-                        .collect(),
+                    rows,
                     Vec::new(),
                 )
-                .with_kind(project.kind)
+                .with_kind(project.kind);
+                row.primary = primary;
+                row
             })
             .collect();
         let workspace = Self::rebuild_workspace(&durable);
@@ -1616,7 +1717,9 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let settings_ui = settings_ui::State::from_settings(&settings);
+        let mut settings_ui = settings_ui::State::from_settings(&settings);
+        settings_ui.device_trust = crate::device::selected()
+            .map(|device| device_project_trust::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1681,6 +1784,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_persistence: settings_persistence::State::new(&settings),
             window_exit: window_lifecycle::ExitState::default(),
+            succession: succession::State::new(startup.succession),
             document_tone: crate::theme::DocumentToneSync::default(),
             settings,
             #[cfg(target_os = "linux")]
@@ -1708,7 +1812,7 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             external_opens: file_ui::ExternalOpensState::default(),
-            window_geometry: window_lifecycle::WindowGeometry::default(),
+            window_geometry: window_lifecycle::WindowGeometry::opening(opens),
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
@@ -1772,6 +1876,7 @@ impl Application for Cagents {
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
             pull_request_memory: startup.pull_request_memory,
+            carried: startup.carried,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -1854,6 +1959,12 @@ impl Application for Cagents {
             input_focus: keyboard_focus::State::default(),
             reported_title_save: ReportedTitleSave::default(),
         };
+        if let Some(kept) = damaged_copy {
+            app.notices.record(damaged_window_notice(&kept));
+        }
+        if keeps_stopping {
+            app.notices.record(keeps_stopping_notice());
+        }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
         // cards with no diagnostic anywhere in the UI.
@@ -1892,6 +2003,8 @@ impl Application for Cagents {
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
+        app.restore_carets();
+        app.restore_owed_to_devices();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
@@ -1954,6 +2067,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
+        app.restore_carried();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -1962,14 +2076,13 @@ impl Application for Cagents {
                 _ => None,
             };
             if let Some(terminal) = terminal {
-                app.terminal_recovery
-                    .pending_handoffs
-                    .insert(terminal.id, terminal.clone());
+                app.terminal_recovery.owe_handoff(terminal);
             }
         }
         app.refresh_sidebar_channels();
         let worktree_owners = app.refresh_sidebar_worktree_panes();
         app.start_notifications();
+        app.follow_updates();
         let mut tasks = vec![
             scope,
             worktree_owners,
@@ -2013,6 +2126,10 @@ impl Application for Cagents {
                     app.repository_load_task(project.repository, Some(project.id), false)
                 }),
         );
+        // What was open may be what stopped it.
+        if !keeps_stopping {
+            tasks.push(app.reopen_carried());
+        }
         let task = Task::batch(tasks);
         app.sync_refresh_reconciliation_deadline();
         let chrome = app.sync_chrome();
@@ -2048,6 +2165,7 @@ impl Application for Cagents {
             part!("refresh", self.refresh_subscription()),
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
+            part!("project folders", self.folder_subscription()),
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
@@ -2065,6 +2183,10 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("succession", self.succession.subscription()),
+            part!("window moves", self.window_moves_subscription()),
+            #[cfg(target_os = "macos")]
+            Subscription::run(macos_window::quit_requests).map(|()| Message::MacOsQuitRequested),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             #[cfg(target_os = "linux")]
@@ -2103,9 +2225,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match (activation.session, activation.notice) {
                     (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
@@ -2184,6 +2307,17 @@ impl Application for Cagents {
                         | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
                 )
                 .then_some(Message::NotificationUi(notification_ui::Action::Used))
+            }));
+        }
+        if self.has_landing() {
+            // Wherever it lands: what is typed next isn't for the lost pane.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed))
             }));
         }
         subscriptions.extend(self.device_health_subscription());
@@ -2369,16 +2503,17 @@ impl Application for Cagents {
         // shown project whose conversation no pane holds. Always present, as
         // the bars below are, so their coming and going does not shift the
         // strip's widget state.
-        let workspace: Element<'_, Message> = widget::column::with_children(vec![
-            self.missing_checkout_banner(),
-            self.automation_request_notice(),
-            workspace,
-            #[cfg(target_os = "linux")]
-            self.browser_downloads_strip(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let workspace = self.hand_on_from_missing_checkout(
+            widget::column::with_children(vec![
+                self.missing_checkout_banner(),
+                self.automation_request_notice(),
+                workspace,
+                #[cfg(target_os = "linux")]
+                self.browser_downloads_strip(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
         drop(workspace_part);
         let workspace = crate::ui_trace::region("workspace", workspace);
         let chrome_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "chrome");
@@ -2395,6 +2530,7 @@ impl Application for Cagents {
         let bar = self
             .status_bar()
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
+        let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
             self.operation_recovery_banner(),
@@ -2403,6 +2539,12 @@ impl Application for Cagents {
             self.update_resume_banner(),
             self.dictation_banner(),
             bar,
+            crate::interaction::said(widget::Id::new("device.switch.said"), switch),
+            // Chats that start and panes that save hold it for a moment each.
+            crate::interaction::said_on_change(
+                widget::Id::new("device.switch.advice.said"),
+                switch_advice,
+            ),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2460,11 +2602,18 @@ impl Application for Cagents {
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
         // The keyboard stays with the palette, a rename or the box, wherever it
-        // is drawn: a press beneath it gives no control there the focus.
-        let surface = crate::interaction::focus_holding_layer(
+        // is drawn: a press beneath it gives no control there the focus. Once
+        // the box holds the keyboard with nothing above it, traversal and input
+        // stay inside the box and its own popovers instead of reaching controls
+        // behind it.
+        let quick_chat_exclusive = self.quick_chat.holds_keyboard()
+            && !self.window_overlay_open()
+            && !self.inputs_blocked_over_quick_chat();
+        let surface = crate::interaction::focus_holding_covering_layer(
             surface,
             switcher,
             self.window_overlay_open() || self.quick_chat.is_shown(),
+            quick_chat_exclusive,
         );
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
@@ -2488,11 +2637,16 @@ impl Application for Cagents {
                 channel,
             },
         );
+        let surface = self.carried.keeping_places(surface);
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
+        let quick_chat_keys = self.quick_chat_keys();
+        let keys_without_a_pane = self.keys_without_a_pane();
         let surface = crate::interaction::window_input_reporting_steps(
-            crate::interaction::window_key(crate::ui_trace::root(surface), self.quick_chat_keys()),
+            crate::interaction::window_key(crate::ui_trace::root(surface), move |event| {
+                quick_chat_keys(event).or_else(|| keys_without_a_pane(event))
+            }),
             self.core.keyboard_nav() && !self.modal_is_open(),
             Message::FocusStepped,
         );
@@ -2509,6 +2663,10 @@ impl Application for Cagents {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let main = self.core.main_window_id();
+        let Some(message) = self.succession.admits(message, main) else {
+            return Task::none();
+        };
         let _trace = crate::ui_trace::update(&message);
         let key_arrived = matches!(message, Message::KeyEvent { .. });
         // Against the interest the filter read: what the last update
@@ -2563,11 +2721,17 @@ impl Application for Cagents {
         );
         let shares_projection =
             self.dispatching == 0 && self.shared_projection.shares_after(&message);
+        let places_page = (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.places_page_if_owed())
+            .flatten();
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
         if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
             self.owe_projection(OwedProjection::full());
+        }
+        if self.dispatching == 0 {
+            self.settle_strip_move();
         }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
@@ -2582,6 +2746,13 @@ impl Application for Cagents {
             }
             None => task,
         };
+        if let Some(before) = places_page
+            && self
+                .places_page_if_owed()
+                .is_some_and(|after| after != before)
+        {
+            self.carried.give_up_places();
+        }
         // Once every handler has placed its panes, as for the slots. A frame
         // or a scroll moves no pane to another device.
         let task = match (self.dispatching == 0 && !moves_only_camera)
@@ -2589,6 +2760,14 @@ impl Application for Cagents {
             .flatten()
         {
             Some(refresh) => Task::batch([task, refresh]),
+            None => task,
+        };
+        // Any handler can end what a started chat waits for.
+        let task = match (self.dispatching == 0)
+            .then(|| self.offer_held_starts())
+            .flatten()
+        {
+            Some(starts) => Task::batch([task, starts]),
             None => task,
         };
         // A scroll too brings a dialog into view, or takes it out.
@@ -2617,6 +2796,10 @@ impl Application for Cagents {
                 oracle_message,
             },
         );
+        let task = match self.finish_awaited_window_close() {
+            Some(close) => Task::batch([task, close]),
+            None => task,
+        };
         let task = if self
             .window_exit
             .window_close_save
@@ -2633,10 +2816,19 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
+        self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {
             Some(title) => Task::batch([task, title]),
+            None => task,
+        };
+        let task = match (self.dispatching == 0)
+            .then(|| self.take_up_carried())
+            .flatten()
+        {
+            Some(taken_up) => Task::batch([task, taken_up]),
             None => task,
         };
         // After every handler has placed its panes, as for the slots.
@@ -2647,12 +2839,30 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match (self.dispatching == 0)
+            .then(|| self.catch_up_shown_changes())
+            .flatten()
+        {
+            Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
         let task = match self.commit_box_due() {
             Some(focus) => Task::batch([task, focus]),
             None => task,
         };
+        let task = match self.held_edit_due() {
+            Some(open) => Task::batch([task, open]),
+            None => task,
+        };
+        self.explain_first_send_holds();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
+        self.note_shell();
+        if self.dispatching == 0 {
+            self.carry_changes();
+            #[cfg(target_os = "macos")]
+            macos_window::reconcile_after_update(self.quit_readiness());
+        }
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.
@@ -2773,6 +2983,8 @@ fn spawn_browser(
             opener: None,
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             handle,
             ime: None,

@@ -29,7 +29,7 @@ use cagents::{
         State, Submit, Surface, Target,
     },
     control::ControlClient,
-    conversation_search::{Found, Hit, Place, Search},
+    conversation_search::{Found, Hit, Place, Search, Unsearched},
     device_service,
     model::{CardKind, ProjectKind, TerminalId},
     workspace_model::{self, ModelProject, WorkspaceModel, views::Scope},
@@ -157,7 +157,9 @@ fn checkouts(model: &WorkspaceModel, project: Option<&str>) -> Result<Vec<Checko
 fn elsewhere(model: &WorkspaceModel, searched: &[Checkout]) -> Vec<PathBuf> {
     let closed = model.closed_projects.iter().map(|repository| {
         // Closing a project forgets its kind.
-        let git = repository.ends_with(".git") || repository.join("HEAD").is_file();
+        let git = repository.ends_with(".git")
+            || repository.join("HEAD").is_file()
+            || cagents::project_location::own_git_directory(repository).is_some();
         ModelProject {
             repository: repository.clone(),
             name: String::new(),
@@ -355,6 +357,7 @@ pub fn search(control: &mut ControlClient, query: Query) -> Result<Done, api::Er
     Ok(Done::Saved(api::SavedConversations {
         more: query.from.saturating_add(found.hits.len()) < found.matched,
         reading: found.reading,
+        unsearched: found.unsearched.map(unsearched),
         conversations: found
             .hits
             .into_iter()
@@ -365,6 +368,16 @@ pub fn search(control: &mut ControlClient, query: Query) -> Result<Done, api::Er
             })
             .collect(),
     }))
+}
+
+fn unsearched(why: Unsearched) -> api::Unsearched {
+    match why {
+        Unsearched::Reading => api::Unsearched::Reading,
+        Unsearched::Latest => api::Unsearched::Latest,
+        Unsearched::Partly => api::Unsearched::Partly,
+        Unsearched::Failed => api::Unsearched::Failed,
+        Unsearched::Unknown => api::Unsearched::Unknown,
+    }
 }
 
 /// Where agents and cagents keep a project's worktrees within a checkout.

@@ -65,6 +65,11 @@ pub fn isolated_test_inner(name: &str, ignored: bool) -> bool {
     true
 }
 
+/// Gives the comparison's text the keyboard, as pressing Tab to it would.
+pub fn hold_diff_keyboard(runtime: &RepositoryRuntime) {
+    crate::text_selection::document::Document::set_keyboard(runtime, true);
+}
+
 /// Answers the comparison `runtime` is waiting on with one of two texts, as
 /// its worker would.
 pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {
@@ -74,6 +79,113 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
         new_label: "Head".into(),
     };
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+    if runtime.editable_working_diff() {
+        runtime.working_diff.applied = runtime.wanted_working_diff();
+        runtime.working_diff.error = None;
+    }
+}
+
+/// Puts `runtime` on the comparison of a commit it followed a change to, with
+/// `HEAD` at that commit.
+pub fn follow_commit(runtime: &mut RepositoryRuntime) {
+    let oid = |digit: &str| crate::repository::Oid::parse(digit.repeat(40)).unwrap();
+    let path = PathBuf::from("notes.md");
+    runtime.selected = Some(RepositoryFile {
+        path: path.clone(),
+        ..RepositoryFile::default()
+    });
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.diff_basis = DiffBasis::CommitToParent {
+        oid: oid("1"),
+        parent: Some(oid("2")),
+    };
+    finish_comparison(runtime, "before\n", "after\n");
+    move_head(runtime, "1");
+    runtime.followed = Some(Followed {
+        path,
+        basis: runtime.diff_basis.clone(),
+        reviewed: DiffBasis::IndexToWorktree,
+        old_path: None,
+        commit: Some(oid("1")),
+        head: runtime.list_head.clone().flatten(),
+        failures: 0,
+        gone: false,
+    });
+}
+
+/// Has the last list name a `HEAD` whose every digit is `digit`.
+pub fn move_head(runtime: &mut RepositoryRuntime, digit: &str) {
+    runtime.list_head = Some(Some(digit.repeat(40)));
+}
+
+/// What a search for the commit on screen answers: that `HEAD` has it, or with
+/// `found` false that Git couldn't be asked.
+pub fn search_answer(runtime: &RepositoryRuntime, card: CardId, found: bool) -> RepositoryAction {
+    let previous = runtime.diff_basis.clone();
+    RepositoryAction::DiffBasisRefreshed {
+        identity: runtime.current_identity(card, runtime.selected_path().unwrap().to_path_buf()),
+        result: if found {
+            Ok(ResolvedBasis::Ready(previous.clone()))
+        } else {
+            Err("Git didn't answer".into())
+        },
+        previous,
+    }
+}
+
+/// Answers the comparison `runtime` is waiting on with why it couldn't be
+/// read.
+pub fn fail_comparison(runtime: &mut RepositoryRuntime, why: &str) {
+    let failed = DiffState::ready(RenderedDiff::Error(why.into()));
+    runtime.set_diff_state(runtime.diff_basis.clone(), failed);
+}
+
+/// Scrolls the comparison so that new-side `line` is the first row, as the
+/// reader would.
+pub fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
+    let row = runtime
+        .diff_model()
+        .unwrap()
+        .inline_rows
+        .iter()
+        .position(|row| row.new_line == Some(line))
+        .unwrap();
+    runtime.reveal_diff_row(row);
+    let layout = runtime.diff_layout().unwrap();
+    let offset = layout
+        .rows(DiffMode::Inline)
+        .offset(layout.folded(DiffMode::Inline).display(row));
+    drop(runtime.update(RepositoryAction::DiffViewport {
+        card,
+        offset,
+        height: 100.0,
+        horizontal: 0.0,
+        user_initiated: true,
+    }));
+}
+
+/// The new-side line of the first row on screen that has one.
+pub fn top_line(runtime: &RepositoryRuntime) -> Option<u32> {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        return None;
+    };
+    runtime.diff_model()?.inline_rows[row..]
+        .iter()
+        .find_map(|row| row.new_line)
+}
+
+/// Which of the comparison's changes the reader is at, from zero.
+pub fn current_change(runtime: &RepositoryRuntime) -> usize {
+    runtime.diff_change
+}
+
+/// The diff font size and laid-out row height currently applied to `runtime`.
+pub fn diff_font_and_row_height(runtime: &RepositoryRuntime) -> (f32, f32) {
+    let typography = runtime.diff_typography();
+    let row_height = runtime
+        .diff_layout()
+        .map_or(typography.line_height, |layout| layout.row_height());
+    (typography.size, row_height)
 }
 
 #[derive(Debug)]
@@ -161,7 +273,7 @@ pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction
                                     "DocumentReloaded"
                                 };
                                 let accepted = runtime.accepts_selected(identity);
-                                let revision = runtime.document_watch.as_ref().map(DocumentWatch::revision);
+                                let revision = runtime.document_watch.as_ref().map(FileWatch::revision);
                                 let read_revision = result.as_ref().ok().and_then(|read| read.watch_revision);
                                 let stale = read_revision.zip(revision).is_some_and(|(read, now)| read != now);
                                 // These fixtures read their own synthetic files.

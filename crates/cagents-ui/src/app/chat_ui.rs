@@ -17,6 +17,7 @@ use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::{admission as draft_input, history::message_key};
+use cagents_window_store::CarriedBarrier;
 use cosmic::widget::text_editor;
 use std::collections::VecDeque;
 use std::sync::{
@@ -146,15 +147,16 @@ use draft_images::TrayPlace;
 mod ask_about_lines;
 mod ask_about_pull_request;
 mod asked_steps;
-mod attachment_inserts;
+pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
+pub(in crate::app) mod carried_look;
 mod changes;
-pub(in crate::app) use changes::Follow as FollowChanges;
+pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit, OpenedEdit};
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
@@ -177,25 +179,40 @@ mod test_helpers;
 use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
+#[cfg(test)]
+pub(super) use kept_draft::tests as kept_draft_tests;
+#[cfg(test)]
+pub(super) use new_chat_scope_tests::add_project;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
+pub(super) use start_line::{answer_for_test, take_every_slot_for_test};
+#[cfg(test)]
 pub(super) use test_helpers::*;
+#[cfg(test)]
+pub(super) use unsent_answers::tests::begin as begin_answers;
 mod continue_on;
 mod cut_off;
 mod disclosure;
 mod edits;
+mod ending;
 mod failed_reply;
 mod failure;
+mod field_menu;
+mod field_value;
 mod file_suggestions;
+mod filed_turn;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
+use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
+pub(super) use kept_draft::KeptWork;
 use revised::Revised;
 mod held_first_send;
 mod history_resume;
@@ -208,15 +225,20 @@ mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
+mod own_messages;
+pub(in crate::app) use own_messages::own_message_key;
+use own_messages::own_message_modifiers;
 mod page_previews;
+pub(in crate::app) mod pasted_picture;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
-pub(in crate::app) use pending_admission::same_conversation;
+pub(in crate::app) use pending_admission::{DraftOffsets, same_conversation};
 mod permissions;
 mod plan_changes;
 mod preparation;
 mod project_trust;
+pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -237,20 +259,26 @@ mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
+mod sending_now;
 mod side_question;
+mod start_line;
 mod status;
 mod step;
 mod stopped;
+use stopped::{MissingCliAction, ProviderNote, install_provider_label};
 mod subagent_transcript;
 mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
 mod unanswered;
+pub(super) use request_keys::SECOND_PRESS;
+pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
 mod worked;
@@ -423,6 +451,13 @@ impl std::fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// Whether this answer still has a started chat to hand over.
+    fn connects(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|reply| matches!(reply.as_ref(), Some(Ok(_))))
+    }
+
     /// Turns a started reply into a retryable failure, returning the actor the
     /// start produced so the caller decides what becomes of it.
     fn fail(&self, message: String) -> Option<Arc<ClientHandle>> {
@@ -558,7 +593,11 @@ mod dispatch;
 mod draft_start;
 mod lifecycle;
 mod runtime;
+mod unsent_answers;
+mod unsent_in_pane;
+use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
+pub(in crate::app) use unsent_in_pane::UnsentInPane;
 
 /// Why the daemon does not host a pane's conversation yet; see
 /// [`Cagents::chat_unhosted`].
@@ -772,6 +811,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -837,6 +879,8 @@ struct Attempt {
     shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
+    /// Its place behind the chats on screen, until it is shown.
+    behind: Option<start_line::Behind>,
 }
 
 impl Attempt {
@@ -1147,6 +1191,9 @@ pub(super) struct State {
     /// How such a move ended, for as long as the chat may still get another
     /// process because of it, whose pane then says so again.
     move_notes: HashMap<CardId, continue_on::MoveNote>,
+    /// The chats whose person had the stopped turn finished, until it goes on.
+    /// Kept by card, as the chat may get another process and pane first.
+    start_first: HashMap<CardId, limit_wait::StartFirst>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1167,6 +1214,9 @@ pub(super) struct State {
     /// leaves in the daemon is only known when it answers, so the answer is
     /// what retires it.
     abandoned: HashMap<Target, chat::Session>,
+    /// Starts whose answer named another conversation than their card, which
+    /// is being saved in the card's place.
+    rebinding: HashSet<Target>,
     /// Conversations being given up in the background after their card left.
     retiring: HashSet<Target>,
     first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
@@ -1210,9 +1260,12 @@ pub(super) struct State {
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
-    /// been dropped, until the next one opens. They last as long as the
-    /// window: what they were made from is on this computer.
+    /// been dropped, until the next one opens. What they were made from is on
+    /// this computer, so only this window can still send them.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
+    /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
+    /// under the same card that says so.
+    kept_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1253,6 +1306,8 @@ pub(super) struct State {
     /// Automatically opened placeholders, discarded when their scope is left
     /// until the reader puts work into them or starts their conversation.
     default_chats: HashSet<CardId>,
+    /// Answers a window saved, for chats that haven't opened yet.
+    pub(super) unsent_answers: Vec<crate::model::UnsentAnswer>,
     parked: HashMap<CardId, Box<Runtime>>,
     /// The cards whose saved conversation cannot be resumed by trying again.
     ///
@@ -1263,9 +1318,14 @@ pub(super) struct State {
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
+    /// Chats that have started, and take over their pages once the files being
+    /// attached there are in their drafts.
+    held_ready: Vec<(Target, Ready)>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
+    /// Agents to start once the closed project each works in is open again.
+    agent_project_reopens: HashMap<CardId, PathBuf>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -1309,6 +1369,18 @@ pub(super) struct State {
     copied_images: Option<draft_images::Copied>,
     /// Dictation: the helper, the pane listening, and the model download.
     pub(super) dictation: dictation::Shared,
+    /// The turn that filed a candidate, while the reader is on the way to it.
+    filed_turn: filed_turn::State,
+    /// The session links being looked for, by the ID or start of one in them.
+    session_links_sought: HashSet<String>,
+    /// The chat this window opened for a pull request when no open chat worked
+    /// on it, so further quotes and questions for that pull request return to
+    /// the same chat while it stays open and accepts messages.
+    pull_request_chats: HashMap<ask_about_pull_request::PullRequestChatKey, CardId>,
+    /// Saved conversation to resume the ordinary way when an attach to an
+    /// open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    agent_attach_fallbacks: HashMap<Target, crate::persistence::SavedConversation>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1329,12 +1401,14 @@ impl Default for State {
             continuing_on: HashMap::new(),
             kept_messages: HashMap::new(),
             move_notes: HashMap::new(),
+            start_first: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
             abandoned: HashMap::new(),
+            rebinding: HashSet::new(),
             retiring: HashSet::new(),
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
@@ -1350,6 +1424,7 @@ impl Default for State {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             unsent_attachments: HashMap::new(),
+            kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1365,12 +1440,15 @@ impl Default for State {
             draft_deliveries: HashMap::new(),
             started_elsewhere: HashSet::new(),
             default_chats: HashSet::new(),
+            unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
+            held_ready: Vec::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
+            agent_project_reopens: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
@@ -1387,6 +1465,10 @@ impl Default for State {
             rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
+            filed_turn: filed_turn::State::default(),
+            session_links_sought: HashSet::new(),
+            pull_request_chats: HashMap::new(),
+            agent_attach_fallbacks: HashMap::new(),
         }
     }
 }
@@ -1456,13 +1538,17 @@ impl State {
             parked,
             fresh_offers,
             blocked_starts,
+            agent_project_reopens,
             blocked_details,
             folded_queues,
             removed_accounts,
             restorable_accounts,
             kept_messages,
             move_notes,
+            start_first,
             choosing_continue,
+            pull_request_chats,
+            agent_attach_fallbacks,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1485,7 +1571,9 @@ impl State {
             fresh_starts: _,
             deferred_pane_resumes: _,
             // Intentionally outlive card tombstoning (in-flight stops, return
-            // guards, cross-card queue recovery checkpoints, or window-wide state):
+            // guards, cross-card queue recovery checkpoints, what a closed
+            // chat reopens with, or window-wide state):
+            kept_attachments: _,
             checked_titles: _,
             image_dialog: _,
             sender: _,
@@ -1493,6 +1581,7 @@ impl State {
             generation: _,
             reopening_deadline: _,
             abandoned: _,
+            rebinding: _,
             retiring: _,
             background_closes: _,
             stops_resumed: _,
@@ -1504,6 +1593,8 @@ impl State {
             returns_to_remove: _,
             returns_await_removal: _,
             hidden_returns: _,
+            // Offered again once its page is gone, to let go of what started.
+            held_ready: _,
             pending_queue_checkpoints: _,
             update_recovery: _,
             reattach: _,
@@ -1514,6 +1605,11 @@ impl State {
             awaiting_folder: _,
             copied_images: _,
             dictation: _,
+            unsent_answers: _,
+            // One wish for the window, which lapses by itself.
+            filed_turn: _,
+            // Each goes with its answer.
+            session_links_sought: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -1537,12 +1633,16 @@ impl State {
         parked.remove(&card);
         fresh_offers.remove(&card);
         blocked_starts.remove(&card);
+        agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);
+        start_first.remove(&card);
         choosing_continue.remove(&card);
+        pull_request_chats.retain(|_, remembered| *remembered != card);
+        agent_attach_fallbacks.retain(|target, _| target.card != card);
     }
 
     #[cfg(test)]
@@ -1573,6 +1673,16 @@ impl State {
         }
         self
     }
+    /// Settles what is saved of `card`'s queue against the one its chat ended
+    /// with; see [`SavedQueue::settle`].
+    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+        if let Some(queue) = self.waiting.get_mut(&card) {
+            queue.settle(named);
+            if queue.messages.is_empty() {
+                self.waiting.remove(&card);
+            }
+        }
+    }
     pub(super) fn with_draft_models(mut self, models: HashMap<CardId, ChatDraftModel>) -> Self {
         self.draft_models = models;
         self
@@ -1593,15 +1703,50 @@ impl State {
         )
     }
 
-    pub(super) fn transition_pending(&self) -> bool {
-        !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
+    /// Whether closing the window now could lose track of a conversation. One
+    /// that only reconnects to what its card already names is safe to leave:
+    /// the next window reconnects to it the same way.
+    pub(super) fn holds_window_close(&self) -> bool {
+        self.close_holds().next().is_some()
     }
 
+    /// The chats that hold the window; see [`Self::holds_window_close`].
+    pub(super) fn close_holds(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.abandoned
+            .keys()
+            .chain(&self.retiring)
+            .chain(&self.rebinding)
+            .map(|target| target.card)
+            .chain(self.phases.iter().filter_map(|(card, phase)| {
+                if phase.waits_in_line() {
+                    return None;
+                }
+                let holds = match phase {
+                    Phase::Starting(attempt) => {
+                        !matches!(
+                            attempt.intent,
+                            chat::Intent::Restore
+                                | chat::Intent::RestoreExisting
+                                | chat::Intent::OpenHistory
+                        ) || attempt.recovery.is_some()
+                            || attempt.shared_attachment.is_some()
+                            || attempt.upgrade_committed
+                            || attempt.upgrade_unsaved
+                            || attempt.resume_committed
+                    }
+                    Phase::SavingDraft { .. }
+                    | Phase::SavingHistoryResume(_)
+                    | Phase::Returning { .. }
+                    | Phase::Closing { .. } => true,
+                };
+                holds.then_some(*card)
+            }))
+    }
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
     /// A stop parked while its computer is away waits for nothing here: it
-    /// is saved, and the next window resumes it.
+    /// is saved, and the next window offers it again.
     pub(super) fn closing_in_background(&self) -> bool {
         self.background_closes
             .values()
@@ -2276,6 +2421,9 @@ struct CachedItem {
     /// app could be given it either; otherwise its bytes were read and only
     /// drawing them here failed.
     image_unreadable: bool,
+    /// Its stored copy couldn't be read for a reason that may pass, so the
+    /// reader can have it read again.
+    image_passing: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -2374,6 +2522,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn working(&self) -> bool {
         self.working
+    }
+    fn being_written(&self, item: &chat::Item) -> bool {
+        self.working && self.provider == Provider::Claude && item.being_written()
     }
     fn settled(&self, key: &str) -> bool {
         self.settled_folds.contains(key)
@@ -2526,6 +2677,24 @@ impl CachedItem {
                     .any(|content| !content.images().is_empty())
             })
     }
+    /// Goes on as the presentation of `read`, the same message as a new
+    /// connection has read it, and says whether it can: it is prepared, and
+    /// not a word has changed.
+    fn take_up(&mut self, read: &Arc<chat::Item>) -> bool {
+        let same = !self.placeholder
+            && !self.preparing
+            && !self.diagnostic
+            && self.item.as_ref().is_some_and(|item| {
+                item.id == read.id && item.role == read.role && item.content == read.content
+            });
+        if same {
+            self.item = Some(Arc::clone(read));
+            // What was built from it acts on the connection before.
+            self.revision = Self::next_revision();
+            self.presentation = Self::next_revision();
+        }
+        same
+    }
     /// Marks this message to be prepared again with the current labels, and
     /// says whether its preparation can be restarted. What is shown stays
     /// until the worker returns the relabelled text.
@@ -2603,6 +2772,7 @@ impl CachedItem {
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
             cached.image_unreadable = previous.image_unreadable;
+            cached.image_passing = previous.image_passing;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -2814,7 +2984,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
-            image_unreadable,
+            (image_unreadable, image_passing),
             image_error,
             image_attempt,
             image_wait,
@@ -2831,7 +3001,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
-                    cached.image_unreadable,
+                    (cached.image_unreadable, cached.image_passing),
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -2993,6 +3163,7 @@ impl CachedItem {
             image_item,
             image_unavailable,
             image_unreadable,
+            image_passing,
             image_error,
             image_attempt,
             image_wait,
@@ -3403,6 +3574,8 @@ enum HistoryNavigation {
     EarlierExplicit,
     NewerEdge,
     Latest,
+    /// The newest window, for as long as [`scroll::Memory::catch_up`] stands.
+    CatchUp,
     /// The reader moved into history outside the loaded window.
     Seek,
     /// The current request must finish before its next provider page.
@@ -3430,10 +3603,10 @@ enum Carrying {
     /// What the composer holds, which leaves it now.
     Draft,
     /// The held follow-ups, by ID, as the one message they make.
-    Followups(Vec<u64>, commands::Outgoing),
-    /// A message whose outcome was never confirmed, sent again under its
-    /// own key.
-    Again(commands::Outgoing),
+    Followups(Vec<u64>, Box<commands::Outgoing>),
+    /// The message whose outcome was never confirmed that was sent under
+    /// this key, sent again. It stays not confirmed unless the command goes.
+    Again(chat::DeliveryKey),
 }
 
 /// When and how the last turn ended, as the transcript's closing stamp says.
@@ -3460,19 +3633,20 @@ impl FinishedStamp {
     }
 }
 
-/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
         Some(view::Page::Newer) => trimmed == "No newer cached transcript is available",
-        Some(view::Page::Earlier) => trimmed == "No earlier transcript is available",
+        Some(view::Page::Earlier) => trimmed == chat::failure::NO_EARLIER_TRANSCRIPT,
         _ => false,
     }
 }
 
+/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin
+/// and a choice to be reported.
 fn commands_due(target: Target) -> Task<Message> {
     cosmic::task::future(async move {
-        tokio::time::sleep(commands::TURN_PATIENCE).await;
+        tokio::time::sleep(commands::TURN_PATIENCE.max(commands::CHOICE_PATIENCE)).await;
         Message::ChatUi(Action::CommandsDue(target))
     })
 }
@@ -3516,18 +3690,24 @@ const HELD_NOT_SAVED: &str = "What was waiting couldn't be saved first, so it wa
 /// Said of a message that waited for the same save without carrying them.
 const MESSAGE_NOT_SAVED: &str = "Your message couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
 
+/// How long a command waits for what the window carries to say so. That takes
+/// a moment unless the disk hangs, and then the window's store has as little.
+const CARRIED_PATIENCE: Duration = Duration::from_millis(500);
+
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that the daemon can be asked what
 /// became of it. Commands reach the conversation in the order this is called:
 /// Stop goes ahead of a message's answer, never of the message. One with a
 /// save to wait for goes only once that has landed, and is otherwise answered
-/// as not sent.
+/// as not sent. Each goes once what is `carried` has it on its way, so that a
+/// window opened after a kill knows to ask for it.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
     handle: Option<Arc<ClientHandle>>,
     saved: Option<GoingSave>,
+    carried: Option<CarriedBarrier>,
 ) -> Task<Message> {
     let commands::Dispatch {
         id,
@@ -3550,6 +3730,13 @@ fn run_chat_command(
                 tokio::task::spawn_blocking(move || {
                     if let Some(saved) = saved {
                         saved.landed()?;
+                    }
+                    // A Stop changes nothing that is written, and is urgent.
+                    if !matches!(command, Command::Interrupt)
+                        && let Some(carried) = carried
+                        && !carried.flush(CARRIED_PATIENCE)
+                    {
+                        tracing::warn!("sending without what the window carries on disk");
                     }
                     match saw {
                         Some(seen) => handle.stop_from(place, seen),
@@ -3786,7 +3973,8 @@ impl Queued {
 /// provider keeps no queue of its own.
 ///
 /// Each stays its own entry so one can be revised or dropped without the
-/// others; they are sent together, as one prompt, when the turn ends.
+/// others; they are sent together, as one prompt, when the turn ends. A
+/// command goes by itself: see [`Runtime::next_followups`].
 struct Followup {
     id: u64,
     text: String,
@@ -3806,6 +3994,9 @@ struct Followup {
     held_for_update: bool,
     /// Whether this is an update's message to resume the work it stopped.
     resumes_work: bool,
+    /// Whether it was sent while its chat's agent was still connecting, which
+    /// it goes to once that has.
+    until_connected: bool,
 }
 
 impl Followup {
@@ -3825,8 +4016,18 @@ impl Followup {
             unsent: false,
             held_for_update: false,
             resumes_work: false,
+            until_connected: false,
         }
     }
+}
+
+/// Whether `text` is one of the provider's commands. The provider reads one
+/// only where a message begins, and takes all that follows for its arguments.
+fn is_command(text: &str, snapshot: &Snapshot) -> bool {
+    matches!(
+        slash_invocation(text, snapshot),
+        Some(SlashInvocation::Command(_))
+    )
 }
 
 /// Held follow-ups as the one prompt they are sent as: their text in order,
@@ -3886,7 +4087,23 @@ struct Recall {
     /// The take-back of every waiting message it was asked back with, and
     /// its place among them, where it was.
     batch: Option<BatchMember>,
+    /// Whether what came of asking was lost, with the connection or with an
+    /// answer that never came. The provider may let go of the message yet,
+    /// so its text still has a way back, but nobody waits for it: the
+    /// message can be asked for again.
+    doubtful: bool,
+    /// Whether this asks again for a message whose first answer was lost.
+    /// The provider may have let go of it then, so refusing now doesn't say
+    /// that its text won't come back.
+    again: bool,
+    /// When it was asked.
+    asked: Instant,
 }
+
+/// How long closing the window waits for a message on its way back: well past
+/// the wait for the command's own answer, and not for good, since the
+/// provider may never say.
+const RECALL_WAIT: Duration = Duration::from_secs(30);
 
 /// One message of a [`RecallBatch`]: the batch, and where it waited among
 /// the messages the batch takes back.
@@ -3969,6 +4186,17 @@ impl Recall {
                 format!("Couldn't {asked}: {detail}{stop}")
             }
             None => format!("{label} couldn't {asked}, so it will still be sent."),
+        }
+    }
+
+    /// What the composer says when nothing was heard of asking.
+    fn unanswered(&self, label: &str) -> String {
+        if self.returns {
+            format!(
+                "{label} didn't answer, so that message may still be sent. If {label} lets go of it, it comes back here."
+            )
+        } else {
+            format!("{label} didn't answer, so that message may still be sent.")
         }
     }
 
@@ -4246,6 +4474,8 @@ const CAPACITY_GUIDANCE: &str =
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
     Submit { revision: u64, mode: PromptMode },
+    /// Retry the unanswered `/btw` side question on the open card.
+    RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
     /// Send a provider command once the resumed provider is live and ready.
@@ -4262,6 +4492,15 @@ pub(super) struct ModelPicker {
     /// The provider picked on the rail, or `None` for the conversation's own.
     /// Browsing another provider chooses nothing until one of its models is.
     pub(super) provider: Option<Provider>,
+}
+
+/// The draft image a preview was last asked of, until its pixels are read.
+struct OpeningAttachment {
+    request: uuid::Uuid,
+    attachment: Attachment,
+    /// The control a key asked from. Another press may come before the image
+    /// opens.
+    opener: Option<iced::widget::Id>,
 }
 
 pub(super) struct Runtime {
@@ -4323,15 +4562,25 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     /// What the conversation waits for since one stopped it.
     limit_wait: limit_wait::Waits,
+    /// What others gave the conversation's agent that still waits.
+    waiting_work: waiting_work::Waiting,
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the keyboard belonged to the pane when it was last drawn.
+    has_keyboard: std::cell::Cell<bool>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
+    /// What is said of how the chat stopped, since the pane came in view.
+    ending: std::cell::RefCell<ending::Ending>,
+    /// Which ends of a turn no alert tells of, as it was last drawn.
+    unalerted: std::cell::Cell<ending::Unalerted>,
+    /// The chat's name while its pane is not the one in use, as last drawn.
+    called: std::cell::RefCell<Option<String>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4355,8 +4604,15 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The user action awaiting an exact idle resume of a silently parked chat.
-    idle_resume: Option<(Target, IdleResumeAction)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat,
+    /// or this chat's next connection, with the start it waits for. `None` is
+    /// whichever start brings back a chat that reconnects quietly.
+    idle_resume: Option<(Option<Target>, IdleResumeAction)>,
+    /// Whether Stop was pressed while this chat reconnects quietly and waits
+    /// for its connection to come back. Kept apart from `idle_resume` so the
+    /// composer stays editable, a draft submitted meanwhile does not collide
+    /// with it, and ending the quiet window clears it without a refusal note.
+    stop_on_return: bool,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -4366,7 +4622,8 @@ pub(super) struct Runtime {
     /// when Send is pressed: a draft from before a stop is not a message that
     /// came after it.
     send_refused: bool,
-    /// Whether a Send waits for the usage of other accounts to be read.
+    /// Whether a Send waits for an account to go to: for the usage of others
+    /// to be read, or for the daemon to choose one.
     send_waits: bool,
     /// Whether a look at messages waiting for usage is already scheduled:
     /// see [`Self::followups_wait_for_usage`].
@@ -4426,8 +4683,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4435,13 +4695,16 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// How a Send now whose messages read as being sent stands, and since
+    /// when it has.
+    sending_now: Option<(chat::SendNow, Instant)>,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
-    /// The turn a Stop pressed here was for, by its generation: it reads as
-    /// stopping until it ends, whatever its provider still says of it.
-    stopped_turn: Option<u64>,
+    /// The turn a Stop pressed here was for: it reads as stopping until it
+    /// ends, whatever its provider still says of it.
+    stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4449,6 +4712,12 @@ pub(super) struct Runtime {
     logical_prose: logical_prose::State,
     fork_requested: bool,
     fork_seen: Option<String>,
+    /// The message the person chose, here, to go back to before, until that is
+    /// done or refused.
+    going_back: Option<runtime::GoingBack>,
+    /// The provider's draft with its hidden characters written out, when it
+    /// holds any.
+    revealed_draft: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
@@ -4586,6 +4855,9 @@ pub(super) struct Runtime {
     settled_folds: HashSet<String>,
     /// The turn `settled_folds` was recorded for, by its generation.
     settled_generation: u64,
+    /// When the turn under way was asked for, in the daemon's time, where
+    /// this window knows which message asked for it.
+    turn_began: Option<u64>,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///
@@ -4620,15 +4892,15 @@ pub(super) struct Runtime {
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.
     caret_reference: Option<uuid::Uuid>,
-    /// The outstanding preview request and the draft image it reads.
-    opening_attachment: Option<(uuid::Uuid, Attachment)>,
+    opening_attachment: Option<OpeningAttachment>,
     thumbnails: thumbnails::Cache,
     attachment_inserts: attachment_inserts::Pending,
     /// The composer revision at which carried-over unsent text may still
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
     draft_echo: Option<(u64, DraftEcho)>,
-    /// A refresh removed delivered text that may still be in the last save.
+    /// A refresh removed delivered text that may still be in the last save,
+    /// or put in the draft what was typed for a question that is gone.
     draft_echo_settled: bool,
     expanded: Revised<HashSet<String>>,
     /// The rare duplicate IDs in the active window need independent widget
@@ -4648,6 +4920,10 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// Answers a window saved, whose question hasn't come back.
+    saved_answers: Vec<crate::model::UnsentAnswer>,
+    /// The questions whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<unsent_answers::AskedField>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.
@@ -4655,16 +4931,26 @@ pub(super) struct Runtime {
     /// The card whose answers have the keyboard, and which of them, as it
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
-    /// Until when the composer ignores Enter and Escape: see
+    /// The keys that do nothing pressed again, and until when: see
     /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
+    /// Until when the send key leaves the queue alone: see
+    /// [`Runtime::rest_queue_key`].
+    queue_key_rests: std::cell::Cell<Option<Instant>>,
+    /// The provider left a Send now unanswered, and the messages it was for
+    /// still wait.
+    send_now_unanswered: bool,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
     /// What the page reads while the chat isn't connected.
     saved_view: Option<saved_view::SavedView>,
+    /// What it last read, and that as the page shows it.
+    saved_shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     /// How the reader's press to connect it went, until it connects.
     connect: saved_view::Connect,
+    /// The start this page last waited for, and how far that wait came.
+    page_wait: Option<(Target, saved_view::PageWait)>,
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,
@@ -4682,6 +4968,9 @@ pub(super) struct Runtime {
     /// Why something tried in this pane didn't happen, told at the
     /// composer rather than as a failure; see [`composer_note`].
     composer_notes: composer_note::Notes,
+    /// The provider's suggested draft this window has put in the composer,
+    /// until the reader sends what they made of it.
+    placed_offer: Option<String>,
     /// A Send was turned away because another window started the
     /// conversation, which says so again once this composer gives way to it.
     /// Unlike the note, it outlives what changes the draft, such as a paste.
@@ -4697,6 +4986,10 @@ pub(super) struct Runtime {
     /// message is still its error, so a later failure that replaces it is
     /// never guided as a refusal.
     capacity_refusal: Option<String>,
+    /// The provider whose CLI wasn't found on the failed start that set
+    /// `error`, paired with that exact error message so any later failure
+    /// replaces it.
+    missing_cli_failure: Option<(Provider, String)>,
     /// The message of a first save storage refused for this pane's identity,
     /// kept as `capacity_refusal` is.
     identity_refusal: Option<String>,
@@ -4749,6 +5042,7 @@ pub(super) struct Runtime {
     selection_bookmarks: std::cell::RefCell<
         HashMap<Option<String>, std::rc::Rc<std::cell::RefCell<selection::Bookmark>>>,
     >,
+    selection_menu_link: selection::MenuLink,
     selection_document: std::cell::RefCell<view::SelectionDocument>,
     /// Blocked calls' inputs as the permissions card reads them, by tool use
     /// id, so a view parses each input once rather than on every frame.
@@ -4759,6 +5053,16 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
+    /// Whether the rows prepared last were those of a [`Self::kept_place`],
+    /// so that the connection's own reading of them is still to come.
+    prepared_kept_rows: bool,
+    /// The message of their own the reader is on the way to.
+    own_message: Option<own_messages::Going>,
+    /// What is said of the one they last came to, and how many they came to:
+    /// the same words twice are two messages.
+    own_message_said: (u64, Option<String>),
     /// The conversation's window was last told to stay with the reader
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
@@ -4774,8 +5078,9 @@ pub(super) struct Runtime {
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
-    /// Pause automatic navigation into unfetched history until an explicit retry.
-    earlier_page_failed: bool,
+    /// Why a page of unfetched history didn't come. Pauses automatic
+    /// navigation into it until an explicit retry.
+    earlier_page_failed: Option<String>,
     unseen_activity: bool,
     /// The loaded transcript's height when a page of history was last asked
     /// for from that end, and `None` while the reader is not at that end.
@@ -4857,10 +5162,27 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// What the open `+` menu, or its fork chooser, holds.
+const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
+/// Closing the window, or installing an update, would lose what a chat's
+/// device never received, where nothing carries it to the next process.
+const UNSENT_ATTACHMENT_BLOCKER: &str =
+    "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+/// The same of a chat without a connection, whose pane offers neither.
+const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
+/// The same of an answer begun to a question that asks for a secret.
+const SECRET_ANSWER_BLOCKER: &str =
+    "Submit or clear the secret answer you started first. Secrets aren't saved.";
+/// The same where the question is behind the chat's terminal.
+const PARKED_SECRET_ANSWER_BLOCKER: &str = "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 
@@ -5031,7 +5353,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't open in a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -5041,7 +5363,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
+        .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -5288,7 +5610,7 @@ fn local_return_launch(
             recipe.arguments = interactive;
         }
         let mut recipe = crate::model::agent_recovery::fresh_recipe(&recipe)
-            .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
+            .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
         chat::apply_terminal_permission_mode(&mut recipe, session.launch.provider, mode)?;
         return Ok(recipe);
     }
@@ -5384,4 +5706,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }

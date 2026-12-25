@@ -165,6 +165,10 @@ pub enum RepositoryRequest {
     PushPreview {
         request: PushRequest,
         commit: Oid,
+        /// Also asks the remote which branch is its default. A device that
+        /// doesn't know this leaves it unsaid.
+        #[serde(default)]
+        default_branch: bool,
     },
     /// What the repository's stash holds, newest first. Appended.
     Stashes {
@@ -190,6 +194,16 @@ pub enum RepositoryRequest {
     Statuses {
         worktree: PathBuf,
         checkouts: Vec<PathBuf>,
+    },
+    /// Makes one side of a conflict the file and its resolution, answered
+    /// with [`RepositoryReply::Discarded`]: [`Self::RestoreDiscarded`] puts
+    /// the conflict back as it was. A request of its own, so that a device
+    /// from before it refuses it. Appended.
+    ResolveConflict(ResolveConflictRequest),
+    /// [`RepositoryService::in_history`]. Appended.
+    InHistory {
+        worktree: PathBuf,
+        commit: Oid,
     },
 }
 
@@ -255,6 +269,8 @@ pub enum RepositoryReply {
     /// The checkouts that could be read, without the changed files' names
     /// and without looking for untracked files.
     Statuses(Vec<(PathBuf, StatusSnapshot)>),
+    /// `None` for a commit the repository doesn't have.
+    InHistory(Option<bool>),
 }
 
 /// One discard whose files can be put back.
@@ -263,6 +279,9 @@ pub struct SavedDiscard {
     /// Names the discard to [`RepositoryRequest::RestoreDiscarded`].
     pub recovery: String,
     pub paths: Vec<RepoPath>,
+    /// It chose a side of a conflict, which putting it back opens again.
+    #[serde(default)]
+    pub conflict: bool,
 }
 
 /// What a discard or its undo did, and the copies still kept.
@@ -272,6 +291,9 @@ pub struct Discarded {
     /// Names the discard to [`RepositoryRequest::RestoreDiscarded`]. `None`
     /// when nothing it took away is left to put back.
     pub recovery: Option<String>,
+    /// [`SavedDiscard::conflict`].
+    #[serde(default)]
+    pub conflict: bool,
 }
 
 impl Discarded {
@@ -280,6 +302,7 @@ impl Discarded {
         Some(SavedDiscard {
             recovery: self.recovery.clone()?,
             paths: self.outcome.applied_paths().to_vec(),
+            conflict: self.conflict,
         })
     }
 
@@ -287,6 +310,7 @@ impl Discarded {
         Self {
             outcome,
             recovery: None,
+            conflict: false,
         }
     }
 }
@@ -325,7 +349,8 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
-            | Self::Statuses { worktree, .. } => worktree,
+            | Self::Statuses { worktree, .. }
+            | Self::InHistory { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -333,6 +358,7 @@ impl RepositoryRequest {
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
             Self::Unstage(request) => &request.worktree,
             Self::ApplyIndexPatch(request) => &request.worktree,
+            Self::ResolveConflict(request) => &request.worktree,
             Self::Discard(request) | Self::DiscardUndoably(request) => &request.worktree,
             Self::Commit { request, .. } => &request.worktree,
             Self::Push(request)
@@ -369,6 +395,7 @@ impl RepositoryRequest {
                 | Self::PushPreview { .. }
                 | Self::Stashes { .. }
                 | Self::Statuses { .. }
+                | Self::InHistory { .. }
         )
     }
 
@@ -379,6 +406,7 @@ impl RepositoryRequest {
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &mut request.worktree,
             Self::Unstage(request) => &mut request.worktree,
             Self::ApplyIndexPatch(request) => &mut request.worktree,
+            Self::ResolveConflict(request) => &mut request.worktree,
             // Preserve validation of the path the caller supplied.
             Self::Discard(request) | Self::DiscardUndoably(request)
                 if request.worktree.is_absolute() =>
@@ -417,7 +445,8 @@ impl RepositoryRequest {
             | Self::PushRemote { .. }
             | Self::PushPreview { .. }
             | Self::Stashes { .. }
-            | Self::Statuses { .. } => return,
+            | Self::Statuses { .. }
+            | Self::InHistory { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -547,6 +576,13 @@ impl RepositoryReply {
         }
     }
 
+    pub fn into_in_history(self) -> Result<Option<bool>, String> {
+        match self {
+            Self::InHistory(reached) => Ok(reached),
+            _ => Err(unexpected("whether `HEAD` has a commit")),
+        }
+    }
+
     pub fn into_push_remote(self) -> Result<Option<String>, String> {
         match self {
             Self::PushRemote(remote) => Ok(remote),
@@ -628,11 +664,13 @@ impl RepositoryReply {
                 ours,
                 theirs,
                 worktree,
+                conflict,
             }) => Self::Diff(DiffContent::Unmerged {
                 base: bound(base),
                 ours: bound(ours),
                 theirs: bound(theirs),
                 worktree: bound(worktree),
+                conflict,
             }),
             reply => reply,
         }
@@ -671,6 +709,40 @@ mod tests {
         );
     }
 
+    /// Neither side of a push preview needs the other to know of default
+    /// branches.
+    #[test]
+    fn a_push_preview_from_before_default_branches_is_read() {
+        let reply =
+            r#"{"PushPreview":{"address":null,"branch":"Tracked","unpushed_submodules":[]}}"#;
+        let preview = serde_json::from_str::<RepositoryReply>(reply)
+            .unwrap()
+            .into_push_preview()
+            .unwrap();
+        assert_eq!(preview.default_branch, None);
+
+        let branch = ValidatedBranchName::parse("main").unwrap();
+        let asked = |default_branch| RepositoryRequest::PushPreview {
+            request: PushRequest {
+                worktree: "/srv/demo".into(),
+                branch: branch.clone(),
+                target: PushTarget::SetUpstream {
+                    remote: "origin".into(),
+                    remote_branch: branch.clone(),
+                },
+            },
+            commit: Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            default_branch,
+        };
+        let mut json = serde_json::to_value(asked(true)).unwrap();
+        let fields = json["PushPreview"].as_object_mut().unwrap();
+        assert!(fields.remove("default_branch").is_some());
+        assert_eq!(
+            serde_json::from_value::<RepositoryRequest>(json).unwrap(),
+            asked(false)
+        );
+    }
+
     /// Every reply a device sends is read back as it was written.
     #[test]
     fn requests_and_replies_round_trip_as_json() {
@@ -687,6 +759,19 @@ mod tests {
         let path = RepoPath::parse("src/main.rs").unwrap();
         let oid = Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
         let branch = ValidatedBranchName::parse("main").unwrap();
+        let shown = ShownConflict {
+            base: None,
+            ours: Some(IndexVersion {
+                mode: 0o100_755,
+                oid: oid.clone(),
+            }),
+            theirs: None,
+            file: "absent".into(),
+            head: Some(oid.clone()),
+            operation: Some(OperationKind::Merge),
+            progress: None,
+            applying: None,
+        };
         let replies = [
             RepositoryReply::Mutation(MutationOutcome::PartiallyApplied {
                 paths: vec![path.clone()],
@@ -724,6 +809,7 @@ mod tests {
                 address: Some("git@example.invalid:acme/shop".into()),
                 elsewhere: true,
                 branch: RemoteBranch::At(oid.clone()),
+                default_branch: Some("trunk".into()),
                 unpushed_submodules: vec!["lib".into()],
             }),
             RepositoryReply::Diff(DiffContent::Unmerged {
@@ -731,6 +817,11 @@ mod tests {
                 ours: text(3),
                 theirs: DiffSide::Binary { bytes: 9 },
                 worktree: DiffSide::Oversize { bytes: 1 << 30 },
+                conflict: Some(Box::new(Conflict {
+                    shown: shown.clone(),
+                    ours: "main (this branch)".into(),
+                    theirs: "topic (being merged)".into(),
+                })),
             }),
         ];
         let replies = replies.into_iter().chain([
@@ -747,6 +838,7 @@ mod tests {
                     ..StatusSnapshot::default()
                 },
             )]),
+            RepositoryReply::InHistory(Some(true)),
         ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
@@ -788,7 +880,13 @@ mod tests {
                 worktree: "/srv/demo".into(),
                 basis: DiffBasis::CommitToParent { oid, parent: None },
                 path: path.clone(),
-                old_path: Some(path),
+                old_path: Some(path.clone()),
+            }),
+            RepositoryRequest::ResolveConflict(ResolveConflictRequest {
+                worktree: "/srv/demo".into(),
+                path,
+                shown,
+                keep: ConflictSide::Theirs,
             }),
             RepositoryRequest::Continue {
                 worktree: "/srv/demo".into(),
@@ -815,7 +913,11 @@ mod tests {
             },
             RepositoryRequest::DropStash {
                 worktree: "/srv/demo".into(),
-                stash,
+                stash: stash.clone(),
+            },
+            RepositoryRequest::InHistory {
+                worktree: "/srv/demo".into(),
+                commit: stash,
             },
             RepositoryRequest::Statuses {
                 worktree: "/srv/demo".into(),
@@ -920,5 +1022,50 @@ mod tests {
             serde_json::from_str::<PushOutcome>(&old).unwrap(),
             pushed(Vec::new())
         );
+    }
+
+    /// Choosing a side replaces a file, so a device that doesn't know the
+    /// request, or the side asked for, has to refuse rather than do something
+    /// near it. One that doesn't send the conflict offers no choice.
+    #[test]
+    fn choosing_a_side_of_a_conflict_is_refused_by_what_does_not_know_it() {
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum OldRequest {
+            Stage(StageRequest),
+            StageWithConflictMarkers(StageRequest),
+            Discard(DiscardRequest),
+        }
+        let sent = RepositoryRequest::ResolveConflict(ResolveConflictRequest {
+            worktree: "/srv/demo".into(),
+            path: RepoPath::parse("src/main.rs").unwrap(),
+            shown: ShownConflict {
+                base: None,
+                ours: None,
+                theirs: None,
+                file: "absent".into(),
+                head: None,
+                operation: None,
+                progress: None,
+                applying: None,
+            },
+            keep: ConflictSide::Ours,
+        });
+        assert!(sent.mutates());
+        assert_eq!(sent.worktree(), Path::new("/srv/demo"));
+        let json = serde_json::to_string(&sent).unwrap();
+        serde_json::from_str::<OldRequest>(&json).unwrap_err();
+        serde_json::from_str::<RepositoryRequest>(&json.replace("\"Ours\"", "\"Both\""))
+            .unwrap_err();
+
+        let old = serde_json::json!({
+            "Unmerged": {
+                "base": text(1), "ours": text(2), "theirs": text(3), "worktree": text(4),
+            }
+        });
+        let DiffContent::Unmerged { conflict, .. } = serde_json::from_value(old).unwrap() else {
+            panic!("expected an unmerged path");
+        };
+        assert_eq!(conflict, None);
     }
 }

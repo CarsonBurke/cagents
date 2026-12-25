@@ -1,6 +1,7 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.Session
 
@@ -105,8 +106,8 @@ data class AgentsTree(
         private fun rank(session: Session): Int = when {
             session.exited -> 4
             session.activity == Activity.Waiting -> 0
-            session.activity == Activity.Working -> 1
-            session.activity == Activity.Idle -> 2
+            session.atWork -> 1
+            session.activity == Activity.Idle || session.standing == AgentStanding.Limited -> 2
             else -> 3
         }
     }

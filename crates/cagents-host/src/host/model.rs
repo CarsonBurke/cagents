@@ -36,7 +36,7 @@ mod automation_audit;
 mod automation_changes;
 pub(super) mod automation_merges;
 pub(super) use archived_history::ArchivedHistory;
-pub(super) use automation_attention::AutomationAttentionReceipt;
+pub(super) use automation_attention::{AutomationAttentionReceipt, ITS_AUTOMATION_IS_PAUSED};
 pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
@@ -52,6 +52,7 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
+mod damaged;
 pub(super) use automations::{
     AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
 };
@@ -62,7 +63,8 @@ mod execution_deltas;
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
 pub(super) use execution::{
-    AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
+    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PreLaunchClaim, ResidentRelease,
+    Retained, same_authenticated_terminal,
 };
 mod late_sync;
 mod limit_waits;
@@ -70,13 +72,23 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, PromptAtRisk,
+    RESUMED_SIGN_IN_KEY, Selection, UNNAMED_CODEX_TURN, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
-pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
-pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use limit_waits::{
+    AutomationWait, KeptSettings, LimitWait, Moved, Unsaid, WaitPhase, WaitsFor,
+};
+#[cfg(test)]
+pub(super) use mailbox::removal_reply_id;
+pub(super) use mailbox::{
+    ClaimOutcome, ConversationClaim, DispatchTarget, HookClaim, LiveRetainedClaim, MESSAGE_RUN_KEY,
+    MessageHandoff, OrphanedConversationClaim,
+};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(in crate::host) use mailbox::{
+    delivered_frames_beside, try_delivered_frames, try_writing_delivered_frames,
+};
 pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
@@ -86,12 +98,14 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+    ActorCensus, ActorMutationError, NativeActorOwnership, NativeActorRetirement,
+    PreparedNativeActorOwnership, unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+pub(in crate::host) use views::may_hold_agent;
 pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
@@ -99,6 +113,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -114,7 +129,11 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 71;
+/// The projects' database in the data directory.
+pub(in crate::host) const FILE_NAME: &str = "workspace-model.sqlite3";
+/// The number this version leaves a store at: the oldest schema that may use it.
+/// Added tables [don't raise it](schema).
+const SCHEMA_VERSION: u32 = 73;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -151,7 +170,13 @@ const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 /// The steward queue came back, for branches and pull requests alike.
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
+/// An agent keeps its sandbox setting, and whether an agent started it.
+const AGENT_SANDBOX_SCHEMA: u32 = 72;
+/// A release leaves the tables it doesn't know as they are, so that a later one
+/// can add its own and still be followed by this one.
+const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
+pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -352,9 +377,10 @@ pub(super) enum ChatSourceEdit<'a> {
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
+    validated_schema_cookie: schema::CookieCache,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
-    /// The agent concurrency limits, shared by every connection opened from
+    /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
     /// Signalled whenever a message is left, by any connection opened from
@@ -368,6 +394,91 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+    /// Bumped when `automation_prompt_settled` is updated outside the prompt
+    /// ledger (for example, on automation enable/disable or session opt-in).
+    prompt_settled_generation: u64,
+    /// The chats whose provider this daemon saw to have ended, each with the
+    /// daemon that ran it.
+    ended_providers: HashMap<crate::model::TerminalId, crate::model::HostSessionProof>,
+}
+
+/// A read-only WAL snapshot verified to hold the current published schema.
+pub(in crate::host) struct ReadonlySnapshot<'a> {
+    db: &'a Connection,
+}
+
+impl ReadonlySnapshot<'_> {
+    pub(in crate::host) fn projects(&self) -> Result<Vec<ModelProject>, String> {
+        project_rows(self.db)
+    }
+
+    pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<usage::Ran>, String> {
+        usage::conversations_ran(self.db)
+    }
+
+    pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
+        views::names_directory(self.db, directories)
+    }
+}
+
+/// A read-only handle to the workspace registry that validates the current
+/// published schema without taking a writer lock or writing WAL frames.
+pub(in crate::host) struct ReadonlyRegistry {
+    db: Connection,
+    validated_schema_cookie: schema::CookieCache,
+}
+
+impl ReadonlyRegistry {
+    pub(in crate::host) fn open(path: &Path) -> Result<Self, String> {
+        let db = schema::open_readonly(path)?;
+        let registry = Self {
+            db,
+            validated_schema_cookie: schema::CookieCache::new(None),
+        };
+        schema::require_current_with_cache(&registry.db, &registry.validated_schema_cookie)?;
+        Ok(registry)
+    }
+
+    pub(in crate::host) fn read_snapshot<T>(
+        path: &Path,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let db = schema::open_readonly(path)?;
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::validate_current(&tx)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    fn in_snapshot<T>(
+        &self,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self
+            .db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    pub(in crate::host) fn saved_session_inventory_sequence(&self) -> Result<u64, String> {
+        self.in_snapshot(|snapshot| floor::saved_session_inventory_sequence(snapshot.db))
+    }
+
+    pub(in crate::host) fn saved_session_inventory(
+        &self,
+    ) -> Result<BTreeSet<crate::model::TerminalId>, String> {
+        let mut referenced =
+            self.in_snapshot(|snapshot| floor::session_inventory_from_db(snapshot.db, false))?;
+        floor::append_window_database_sessions(&mut referenced, false)?;
+        Ok(referenced)
+    }
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -454,12 +565,31 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.commit_without_sync_with(false, write)
+    }
+
+    fn commit_current_without_sync<T>(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.commit_without_sync_with(true, write)
+    }
+
+    fn commit_without_sync_with<T>(
+        &mut self,
+        check_schema: bool,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut db = PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
+        let validated_schema_cookie = &self.validated_schema_cookie;
         let committed = (|| {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
+            if check_schema {
+                schema::require_current_with_cache(&tx, validated_schema_cookie)?;
+            }
             let result = write(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result)
@@ -470,36 +600,72 @@ impl Registry {
 
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs()
-            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Self::at(&dirs.data_dir().join("workspace-model.sqlite3"))
+        let path = Self::installed_path()?;
+        crate::damaged_database::finish(&path).map_err(|error| error.to_string())?;
+        Self::at(&path)
+    }
+
+    /// As [`Self::open`], but replaces a damaged registry by what can still be
+    /// read of it. Nothing else may have it open.
+    pub(crate) fn open_or_repair() -> Result<Self, String> {
+        Self::open_or_repair_at(&Self::installed_path()?)
+    }
+
+    fn open_or_repair_at(path: &Path) -> Result<Self, String> {
+        crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = damaged::repair(path)
+        {
+            // It may have worked until now, so a full disk that keeps it from
+            // being replaced needn't keep the service from starting. Only one
+            // whose replacement began can't be opened.
+            tracing::error!(%error, "the damaged workspace registry could not be replaced");
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        }
+        Self::at(path).or_else(|error| {
+            // A registry that isn't there has nothing to look at.
+            if path.exists() && damaged::repair(path)? {
+                Self::at(path)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Has the next start repair this installation's registry if it is
+    /// damaged, which one that reads only its sound pages wouldn't find.
+    pub(crate) fn look_for_damage() -> Result<(), String> {
+        crate::host::damaged::look(&Self::installed_path()?)
     }
 
     /// Opens or creates the registry at `path`.
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
-        let db = schema::open(path)?;
+        let (db, cookie) = schema::open(path)?;
         execution_deltas::install(&db)?;
         automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]
         crate::host::lock::write_order::watch(&db);
-        Ok(Self::with_connection(path, db))
+        Ok(Self::with_connection(path, db, Some(cookie)))
     }
 
-    fn with_connection(path: &Path, db: Connection) -> Self {
+    fn with_connection(path: &Path, db: Connection, validated_schema_cookie: Option<i64>) -> Self {
         Self {
             db,
             path: path.to_owned(),
+            validated_schema_cookie: schema::CookieCache::new(validated_schema_cookie),
             reserved_terminal_ids: Default::default(),
             stopping: false,
+            ended_providers: Default::default(),
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-                Default::default(),
+                crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
             unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
+            prompt_settled_generation: 0,
         }
     }
 
@@ -511,7 +677,7 @@ impl Registry {
     ) -> Result<T, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let path = dirs.data_dir().join(FILE_NAME);
         Self::read_reopening_workspace_at(&path, read)
     }
 
@@ -520,7 +686,7 @@ impl Registry {
         path: &Path,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let registry = Self::with_connection(path, schema::open_readonly(path)?);
+        let registry = Self::with_connection(path, schema::open_readonly(path)?, None);
         registry
             .db
             .busy_timeout(Duration::from_millis(250))
@@ -539,7 +705,7 @@ impl Registry {
         &self.path
     }
 
-    /// Applies `setting`'s agent concurrency limits here and in every
+    /// Applies `setting`'s agent concurrency limit here and in every
     /// connection opened from this one afterwards.
     pub(crate) fn use_concurrency(
         &mut self,
@@ -548,15 +714,15 @@ impl Registry {
         self.concurrency = std::sync::Arc::new(setting);
     }
 
-    /// The agent concurrency limits in effect now.
-    pub(crate) fn concurrency(&self) -> crate::agent_execution::concurrency::Limits {
+    /// How many agent runs may be active at once now.
+    pub(crate) fn concurrency(&self) -> usize {
         self.concurrency.current()
     }
 
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Ok(dirs.data_dir().join("workspace-model.sqlite3"))
+        Ok(dirs.data_dir().join(FILE_NAME))
     }
 
     /// The schema of this installation's store, or `None` if it has none; see
@@ -565,13 +731,22 @@ impl Registry {
         schema::stored_version(&Self::installed_path()?)
     }
 
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
+    }
+
     /// Converts this installation's store back to schema `target`; see
     /// [`schema::downgrade`].
     pub(crate) fn downgrade(target: u32) -> Result<Option<u32>, String> {
         schema::downgrade(&Self::installed_path()?, target)
     }
 
-    #[cfg(test)]
     pub(crate) fn stored_schema_at(path: &Path) -> Result<Option<u32>, String> {
         schema::stored_version(path)
     }
@@ -635,6 +810,30 @@ impl Registry {
         self.db
             .prepare_cached("SELECT 1 FROM projects WHERE repository = ?1")
             .and_then(|mut statement| statement.exists(params![key]))
+            .map_err(|error| error.to_string())
+    }
+
+    /// The key of the open project whose common Git directory is `common`:
+    /// that directory, or its main checkout when the project was opened as a
+    /// folder before Git was set up in it.
+    pub(super) fn project_of_repository(&self, common: &Path) -> Result<Option<PathBuf>, String> {
+        let key = repository_key(common)?;
+        let checkout = crate::project_location::main_checkout_of(common)
+            .map(repository_key)
+            .transpose()?;
+        self.db
+            .prepare_cached(
+                "SELECT repository FROM projects
+                 WHERE repository = ?1 OR (repository = ?2 AND kind = 'git')
+                 ORDER BY repository = ?1 DESC LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![key, checkout], |row| {
+                        row.get::<_, String>(0).map(PathBuf::from)
+                    })
+                    .optional()
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -734,7 +933,11 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        self.title_channel(views::store::chat_pane(&self.db, id)?)
+        let card = match views::store::chat_pane(&self.db, id)? {
+            Some(card) => Some(card),
+            None => views::store::terminal_pane(&self.db, id)?,
+        };
+        self.title_channel(card)
     }
 
     pub(crate) fn title_channel_for_terminal(
@@ -958,7 +1161,7 @@ impl Registry {
         version: u32,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
         let model = self.model_snapshot(version)?;
-        let closed = views::store::closed_pane_ids(&self.db)?;
+        let closed = views::store::closed_pane_ids(&self.db, version)?;
         Ok((model, closed))
     }
 
@@ -998,13 +1201,14 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|(repository, items)| {
-                Ok(crate::workspace_model::NavigationOrder {
+            .filter_map(|(repository, items)| {
+                let items = serde_json::from_str(&items);
+                Some(crate::workspace_model::NavigationOrder {
+                    items: records::readable("navigation_orders", &repository, items)?,
                     repository: PathBuf::from(repository),
-                    items: serde_json::from_str(&items).map_err(|error| error.to_string())?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
@@ -1073,7 +1277,7 @@ impl Registry {
         chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
-        self.apply_chat_source_delta(edit, serving, None, |seen, sql| {
+        self.apply_chat_source_delta(edit, serving, None, false, |seen, sql| {
             guard(seen, sql).map(|guard| (guard, chat_source))
         })
     }
@@ -1083,6 +1287,7 @@ impl Registry {
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
         creator: Option<crate::agent_execution::Lineage>,
+        fire_before_commit: bool,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -1095,6 +1300,7 @@ impl Registry {
             creator,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1104,6 +1310,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         observed: crate::workspace_model::ProjectCloseObservation,
+        fire_before_commit: bool,
         withdrawn: impl FnOnce() -> bool,
     ) -> Result<DeltaApplied, EditError> {
         debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
@@ -1114,6 +1321,7 @@ impl Registry {
             None,
             |_, _| unless_withdrawn(withdrawn),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1123,6 +1331,7 @@ impl Registry {
     pub(super) fn apply_title_delta<G, E>(
         &mut self,
         edit: &ModelEdit,
+        fire_before_commit: bool,
         guard: impl FnOnce(&rusqlite::Connection) -> Result<(G, bool), E>,
     ) -> Result<DeltaApplied, E>
     where
@@ -1135,6 +1344,7 @@ impl Registry {
             None,
             |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1161,6 +1371,7 @@ impl Registry {
             &rusqlite::Connection,
         ) -> Result<(G, bool, Option<ChatSourceEdit<'edit>>), E>,
         check_schema: bool,
+        fire_before_commit: bool,
     ) -> Result<DeltaApplied, E>
     where
         E: From<String> + From<EditError>,
@@ -1172,7 +1383,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         if check_schema {
-            schema::require_current(&transaction)?;
+            schema::require_current_with_cache(&transaction, &self.validated_schema_cookie)?;
         }
         let seen = match edit {
             ModelEdit::ChangeView { operation, .. } => {
@@ -1218,7 +1429,7 @@ impl Registry {
                         |row| row.get(0),
                     )
                     .map_err(|error| error.to_string())?;
-                if already_open || (tombstoned && !explicit) {
+                if tombstoned && !explicit {
                     false
                 } else {
                     let reopened = if explicit {
@@ -1232,24 +1443,38 @@ impl Registry {
                     } else {
                         false
                     };
-                    let existing: Option<String> = transaction
+                    let existing: Option<(String, String)> = transaction
                         .query_row(
-                            "SELECT name FROM projects WHERE repository = ?1",
+                            "SELECT name, kind FROM projects WHERE repository = ?1",
                             params![key],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()
                         .map_err(|error| error.to_string())?;
+                    let own_git_open: bool = transaction
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+                            params![repository_key(&repository.join(".git"))?],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| error.to_string())?;
                     match existing {
-                        Some(current) if current == *name => reopened,
-                        Some(_) => {
-                            transaction
-                                .execute(
-                                    "UPDATE projects SET name = ?2 WHERE repository = ?1",
-                                    params![key, name],
-                                )
-                                .map_err(|error| error.to_string())?;
-                            true
+                        Some((current, held)) => {
+                            let held = parse_kind(&held)?;
+                            let kind = held.opened_again(*kind, own_git_open);
+                            let name = if already_open { &current } else { name };
+                            if current == *name && held == kind {
+                                reopened
+                            } else {
+                                transaction
+                                    .execute(
+                                        "UPDATE projects SET name = ?2, kind = ?3 \
+                                         WHERE repository = ?1",
+                                        params![key, name, kind_name(kind)],
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                true
+                            }
                         }
                         None => {
                             let ordinal = take_ordinal(&transaction, "next_project_ordinal")?;
@@ -1257,15 +1482,7 @@ impl Registry {
                                 .execute(
                                     "INSERT INTO projects(repository, name, ordinal, kind) \
                                  VALUES (?1, ?2, ?3, ?4)",
-                                    params![
-                                        key,
-                                        name,
-                                        ordinal,
-                                        match kind {
-                                            ProjectKind::Git => "git",
-                                            ProjectKind::Folder => "folder",
-                                        }
-                                    ],
+                                    params![key, name, ordinal, kind_name(*kind)],
                                 )
                                 .map_err(|error| error.to_string())?;
                             true
@@ -1498,6 +1715,10 @@ impl Registry {
         execution_deltas::discard_execution_delta_in(&transaction)?;
         #[cfg(test)]
         pause(Pause::BeforeCommit);
+        crate::host::torture_fault::hit_if(
+            fire_before_commit && changed,
+            crate::host::torture_fault::WORKSPACE_EDIT_BEFORE_COMMIT,
+        );
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
         if changed && !self.provisional_channels.is_empty() {
@@ -1657,6 +1878,21 @@ fn channel_rows(db: &Connection, version: u32) -> Result<Vec<ModelChannel>, Stri
         .collect()
 }
 
+fn kind_name(kind: ProjectKind) -> &'static str {
+    match kind {
+        ProjectKind::Git => "git",
+        ProjectKind::Folder => "folder",
+    }
+}
+
+fn parse_kind(name: &str) -> Result<ProjectKind, String> {
+    match name {
+        "git" => Ok(ProjectKind::Git),
+        "folder" => Ok(ProjectKind::Folder),
+        _ => Err(format!("unknown project kind {name}")),
+    }
+}
+
 fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
     db.prepare_cached("SELECT repository, name, ordinal, kind FROM projects ORDER BY ordinal")
         .map_err(|error| error.to_string())?
@@ -1665,17 +1901,13 @@ fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
                 repository: PathBuf::from(row.get::<_, String>(0)?),
                 name: row.get(1)?,
                 ordinal: row.get::<_, i64>(2)? as u32,
-                kind: match row.get::<_, String>(3)?.as_str() {
-                    "git" => ProjectKind::Git,
-                    "folder" => ProjectKind::Folder,
-                    value => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            3,
-                            rusqlite::types::Type::Text,
-                            format!("unknown project kind {value}").into(),
-                        ));
-                    }
-                },
+                kind: parse_kind(&row.get::<_, String>(3)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        error.into(),
+                    )
+                })?,
             })
         })
         .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -1711,11 +1943,7 @@ fn public_effects(
                     repository: repository.clone(),
                     name,
                     ordinal: ordinal as u32,
-                    kind: match kind.as_str() {
-                        "git" => ProjectKind::Git,
-                        "folder" => ProjectKind::Folder,
-                        _ => return Err(format!("unknown project kind {kind}")),
-                    },
+                    kind: parse_kind(&kind)?,
                 }),
                 None => effects.removed_projects.push(repository.clone()),
             }
@@ -2318,6 +2546,15 @@ fn migrate_through(
         steward_queue::migrate(tx)?;
         schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
     }
+    if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
+        execution::sandbox::migrate(tx)?;
+        schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
+    }
+    // Changes nothing the store has. An earlier release refuses one with any
+    // table it doesn't know.
+    if version < ADDITIONS_SCHEMA && target >= ADDITIONS_SCHEMA {
+        schema::migration_checkpoint(ADDITIONS_SCHEMA)?;
+    }
     Ok(())
 }
 
@@ -2646,9 +2883,6 @@ mod tests {
             vec![second.clone(), chat.clone(), first.clone()]
         );
         assert!(!registry.apply(&edit).unwrap().changed);
-        let mut folded = WorkspaceModel::default();
-        folded.fold(applied.model.sequence, &edit);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         drop(registry);
         let mut registry = Registry::at(&database).unwrap();
         assert_eq!(
@@ -2684,7 +2918,7 @@ mod tests {
     }
 
     #[test]
-    fn a_noop_drag_keeps_new_channels_above_saved_order_in_fold_peers_and_restart() {
+    fn a_noop_drag_keeps_new_channels_above_saved_order_in_peers_and_restart() {
         use crate::workspace_model::NavigationItem;
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("navigation.sqlite3");
@@ -2732,10 +2966,6 @@ mod tests {
             applied.model.channels, created.channels,
             "drag changes no channel identity, title or rank"
         );
-        let mut folded = saved;
-        folded.fold(created.sequence, &create);
-        folded.fold(applied.model.sequence, &drag);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         let repeated = registry.apply(&drag).unwrap();
         assert!(!repeated.changed);
         assert_eq!(repeated.model.sequence, applied.model.sequence);
@@ -2763,8 +2993,6 @@ mod tests {
             moved.model.navigation_orders[0].items,
             vec![worktree, old, added_worktree, newest]
         );
-        folded.fold(moved.model.sequence, &move_newest);
-        assert_eq!(folded.navigation_orders, moved.model.navigation_orders);
         assert_eq!(
             peer.model().unwrap().navigation_orders,
             moved.model.navigation_orders
@@ -2937,7 +3165,7 @@ mod tests {
         );
         assert!(registry.apply(&fallback("")).is_err());
         let removed = registry
-            .apply_title_delta::<_, String>(&fallback(""), |_| Ok(((), true)))
+            .apply_title_delta::<_, String>(&fallback(""), false, |_| Ok(((), true)))
             .unwrap();
         assert!(removed.changed);
         let channel = &removed.receipt.effects.channels[0];
@@ -3141,24 +3369,189 @@ mod tests {
             .unwrap();
         drop(registry);
         let mut registry = Registry::at(&path).unwrap();
-        let mut observed = registry.model().unwrap();
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(
+            registry.model().unwrap().projects[0].kind,
+            ProjectKind::Folder
+        );
         let repeat = ModelEdit::ReopenProject {
             repository: "/folder".into(),
             name: "Renamed".into(),
             kind: ProjectKind::Git,
         };
         let applied = registry.apply(&repeat).unwrap();
-        observed.fold(applied.model.sequence, &repeat);
-        assert_eq!(applied.model.projects[0].kind, ProjectKind::Folder);
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
+        let stale = ModelEdit::ReopenProject {
+            repository: "/folder".into(),
+            name: "Renamed".into(),
+            kind: ProjectKind::Folder,
+        };
+        let applied = registry.apply(&stale).unwrap();
+        assert!(!applied.changed);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
         registry
             .apply(&ModelEdit::CloseProject {
                 repository: "/folder".into(),
             })
             .unwrap();
-        let reopened = registry.apply(&repeat).unwrap();
+        let reopened = registry.apply(&stale).unwrap();
+        assert_eq!(reopened.model.projects[0].kind, ProjectKind::Folder);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_git_project_keeps_all_that_is_in_it() {
+        use crate::workspace_model::{NavigationItem, views::Scope};
+
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let opened = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&open("/work/before/.git")).unwrap();
+        registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        registry.apply(&open("/work/after/.git")).unwrap();
+        let channels = [ChannelId::new(), ChannelId::new()];
+        for channel in channels {
+            registry
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: folder.clone(),
+                    title: "Draft".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+        }
+        // Panes no longer open in a project's own view, but one saved there by
+        // an earlier version is still in it.
+        for scope in [
+            Scope::Channel(channels[0]),
+            Scope::Worktree {
+                repository: folder.clone(),
+                path: folder.clone(),
+            },
+        ] {
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope,
+                    panes: vec![views::browser_pane("Reference")],
+                    closed: Vec::new(),
+                })
+                .unwrap();
+        }
+        registry
+            .apply(&ModelEdit::ReorderNavigation {
+                repository: folder.clone(),
+                source: NavigationItem::Channel(channels[1]),
+                before: Some(NavigationItem::Channel(channels[0])),
+                fallback: channels.map(NavigationItem::Channel).into(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::ReorderProjects {
+                source: folder.clone(),
+                before: Some("/work/before/.git".into()),
+                fallback: vec![
+                    "/work/before/.git".into(),
+                    folder.clone(),
+                    "/work/after/.git".into(),
+                ],
+            })
+            .unwrap();
+
+        let before = registry.model().unwrap();
+        assert_eq!(before.navigation_orders.len(), 1);
+        assert_eq!(before.views.iter().flat_map(|view| &view.panes).count(), 2);
+        assert_eq!(before.project_order.first(), Some(&folder));
+        let applied = registry.apply(&opened(ProjectKind::Git)).unwrap();
+        assert!(applied.changed);
+        let mut expected = before;
+        expected.sequence = applied.model.sequence;
+        expected
+            .projects
+            .iter_mut()
+            .find(|project| project.repository == folder)
+            .unwrap()
+            .kind = ProjectKind::Git;
+        assert_eq!(applied.model, expected);
+
+        // A window that has yet to hear of it still publishes a folder.
+        let stale = registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        assert!(!stale.changed);
+        assert_eq!(stale.model, expected);
+    }
+
+    #[test]
+    fn a_folder_stays_one_while_its_repository_is_open_on_its_own() {
+        let (mut registry, _directory) = registry();
+        let opened = |repository: &str, kind| ModelEdit::OpenProject {
+            repository: repository.into(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry
+            .apply(&opened("/work/notes", ProjectKind::Folder))
+            .unwrap();
+        registry
+            .apply(&opened("/work/notes/.git", ProjectKind::Git))
+            .unwrap();
+        let repeat = registry
+            .apply(&opened("/work/notes", ProjectKind::Git))
+            .unwrap();
+        assert!(!repeat.changed);
+        assert_eq!(
+            repeat
+                .model
+                .projects
+                .iter()
+                .map(|project| project.kind)
+                .collect::<Vec<_>>(),
+            [ProjectKind::Folder, ProjectKind::Git]
+        );
+        let common = Path::new("/work/notes/.git");
+        assert_eq!(
+            registry.project_of_repository(common).unwrap().as_deref(),
+            Some(common)
+        );
+    }
+
+    #[test]
+    fn a_closed_folder_with_a_repository_reopens_only_when_asked_for() {
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let common = folder.join(".git");
+        let edit = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&edit(ProjectKind::Folder)).unwrap();
+        assert_eq!(registry.project_of_repository(&common).unwrap(), None);
+        registry.apply(&edit(ProjectKind::Git)).unwrap();
+        assert_eq!(
+            registry.project_of_repository(&common).unwrap(),
+            Some(folder.clone())
+        );
+        registry
+            .apply(&ModelEdit::CloseProject {
+                repository: folder.clone(),
+            })
+            .unwrap();
+        for kind in [ProjectKind::Folder, ProjectKind::Git] {
+            let stale = registry.apply(&edit(kind)).unwrap();
+            assert!(!stale.changed && stale.model.projects.is_empty());
+        }
+        let reopened = registry
+            .apply(&ModelEdit::ReopenProject {
+                repository: folder.clone(),
+                name: "Notes".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        assert_eq!(reopened.model.projects[0].repository, folder);
         assert_eq!(reopened.model.projects[0].kind, ProjectKind::Git);
+        assert!(reopened.model.closed_projects.is_empty());
     }
 
     #[test]
@@ -3180,7 +3573,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_observed_project_reopen(&reopen, observation, || false)
+            registry.apply_observed_project_reopen(&reopen, observation, false, || false)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);

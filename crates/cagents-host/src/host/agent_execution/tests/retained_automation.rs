@@ -662,6 +662,137 @@ fn a_hidden_fresh_automation_reopens_its_saved_conversation_from_history() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
+/// The helper of a provider that exits by itself goes on, and publishes how the
+/// conversation ended only once it is closed.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_finished_run_settles_after_its_provider_exits_by_itself() {
+    if isolated_retained() {
+        return;
+    }
+    a_fresh_run_settles_after_its_provider_exits(false);
+}
+
+/// The same where the provider crashes in the middle of the run: the run
+/// failed, and nothing of it keeps its automation from going on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_failed_run_settles_after_its_provider_crashes_in_the_middle_of_it() {
+    if isolated_retained() {
+        return;
+    }
+    a_fresh_run_settles_after_its_provider_exits(true);
+}
+
+fn a_fresh_run_settles_after_its_provider_exits(in_its_turn: bool) {
+    use crate::automations::SessionMode;
+
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let mut definition = automation.definition.clone();
+    definition.session_mode = SessionMode::Fresh;
+    let automation = {
+        let mut store = store.lock().unwrap();
+        let (_, identity) = store.automation_for_start(automation.id).unwrap();
+        store
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                definition,
+                now(),
+                identity,
+            )
+            .unwrap()
+    };
+    let root = path.parent().unwrap();
+    if in_its_turn {
+        std::fs::write(root.join("crash-mid-turn"), "").unwrap();
+    }
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let done = settled(&host, accepted.run.id);
+    assert_eq!(done.provider_exit().is_some(), in_its_turn, "{done:?}");
+    if !in_its_turn {
+        assert_eq!(done.state, State::Succeeded);
+    }
+    let source = store
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap();
+    let handle = host.lock().unwrap().chats[&source.id()].handle();
+    let helper = handle.actor_identity().unwrap().record.holder;
+
+    if !in_its_turn {
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID names the run's own provider, which is still running
+        // until this signal ends it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+    wait_until(|| handle.is_completed(), "the provider never exited");
+    assert!(helper.is_current(), "the provider's helper goes on");
+
+    let control = host.lock().unwrap().control_gate.clone();
+    wait_until(
+        || {
+            let _admission = control.shared();
+            match reconcile_agent_run_under_control(&host, &done, AutomationRelease::Fresh).unwrap()
+            {
+                Reconciliation::Idle => true,
+                Reconciliation::Busy => false,
+                other => panic!("the finished run settled as {other:?}"),
+            }
+        },
+        "the finished run was never let go of",
+    );
+    wait_until(|| !helper.is_current(), "the helper was never let go of");
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agent_process_ended(accepted.agent.id)
+            .unwrap()
+    );
+    let kept = handle
+        .snapshot(None)
+        .expect("the run's conversation is kept");
+    assert!(kept.exited);
+    assert!(!kept.items.is_empty());
+    if in_its_turn {
+        let kept = format!("{:?}", kept.items);
+        assert!(kept.contains("HALF_OF_THE_WORK"), "{kept}");
+    }
+    let mut store = store.lock().unwrap();
+    let firing = store
+        .reconcile_automation_run(done.id, now())
+        .unwrap()
+        .unwrap();
+    let agent = store.agent(done.agent).unwrap();
+    store
+        .finish_automation_release(firing.id, &agent, now())
+        .unwrap();
+    let released = store.automation(automation.id).unwrap();
+    assert_eq!((released.active_firing, released.blocked), (None, None));
+    drop(store);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 /// A window that opens after the daemon restarted restores each pane, and
 /// resumes a Claude conversation the daemon will not hand it. A run that
 /// finished has nothing to resume: it opens read-only, or says why not
@@ -847,6 +978,289 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
         drop(lease);
     }
     assert_eq!(starts(), ran, "nothing started the finished run's provider");
+
+    // Somebody opens the run and answers it: their start from its reader takes
+    // over the conversation its agent still holds from the first daemon.
+    let (host, _lease) = restart("answered");
+    let reader = upgrade_resolution::resolve(&host, window, &shown).unwrap();
+    let store = registry(&host).unwrap();
+    let held = || store.lock().unwrap().finished_run_source(&reader).unwrap();
+    assert_eq!(held().map(|held| held.id), Some(source.id));
+    let mut elsewhere = reader.clone();
+    elsewhere.launch.recipe.working_directory = "/elsewhere".into();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .finished_run_source(&elsewhere)
+            .unwrap(),
+        None,
+        "only the run's own transcript names it"
+    );
+    store
+        .lock()
+        .unwrap()
+        .open_automation_pane(accepted.agent.id, &HostedSession::Chat(source.clone()))
+        .unwrap();
+    assert!(ended(&host), "opening it starts nothing");
+    crate::host::chat::process(
+        &host,
+        window,
+        ClientRequest::ChatStart {
+            session: reader.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap_or_else(|error| panic!("the finished run was not resumed: {error:?}"));
+    assert_eq!(starts(), ran + 1);
+    assert!(!ended(&host));
+    let HostedSession::Chat(resumed) = store
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+    else {
+        panic!("expected the resumed conversation");
+    };
+    assert_eq!(resumed.id, source.id);
+    assert_eq!(resumed.launch.session_id, source.launch.session_id);
+    assert_eq!(resumed.proof.as_ref(), Some(host.proof()));
+    assert_eq!(
+        held(),
+        None,
+        "a run that goes on is no longer a finished one"
+    );
+    let late = store
+        .lock()
+        .unwrap()
+        .adopt_authenticated_agent_session(
+            &[
+                HostedSession::Chat(reader.clone()),
+                HostedSession::Chat(source.clone()),
+            ],
+            &HostedSession::Chat(reader.clone()),
+        )
+        .unwrap_err();
+    assert!(late.contains("another session lineage"), "{late}");
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reused_automation_chat_is_opened_again_after_its_provider_ends() {
+    if isolated_retained() {
+        return;
+    }
+    goes_on_in_its_chat_after(|handle| {
+        wait_until(
+            || {
+                handle.try_close_if_idle(handle.resident_generation()).ok()
+                    == Some(crate::chat::runtime::IdleCloseOutcome::Granted)
+            },
+            "the idle provider did not stop",
+        );
+        wait_until(|| handle.is_completed(), "the provider did not end");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reused_automation_chat_is_opened_again_after_its_helper_dies() {
+    if isolated_retained() {
+        return;
+    }
+    goes_on_in_its_chat_after(|handle| {
+        let owner = handle.actor_identity().unwrap().record;
+        assert!(owner.holder.is_current());
+        // SAFETY: the PID names this fixture's own helper, checked just now.
+        assert_eq!(unsafe { libc::kill(owner.holder.pid, libc::SIGKILL) }, 0);
+        wait_until(
+            || handle.lost_helper() && !owner.root.is_current(),
+            "the helper and its provider did not end",
+        );
+    });
+}
+
+/// An automation that goes on in the same chat keeps to it when `end` ends the
+/// chat's provider once a run is done, before the run is let go of. The next
+/// run isn't sent at first, and its scheduler's next try opens the
+/// conversation again for it.
+fn goes_on_in_its_chat_after(end: impl FnOnce(&chat::runtime::Handle)) {
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let first = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, first.clone()).unwrap();
+    let done = settled(&host, first.run.id);
+    assert_eq!(done.state, State::Succeeded);
+
+    let chat = || {
+        let agent = store.lock().unwrap().agent(first.agent.id).unwrap();
+        agent.session.unwrap().id()
+    };
+    let source = chat();
+    let handle = host.lock().unwrap().chats[&source].handle();
+    let conversation = handle.confirmed_session_id().unwrap();
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    end(&handle);
+    release_fixture(&host, &done);
+
+    let second = claim_fixture(&host, &automation);
+    assert_eq!(second.agent.id, first.agent.id);
+    dispatch_accepted(&host, second.clone()).unwrap();
+    wait_until(
+        || {
+            let mut store = store.lock().unwrap();
+            let firing = store
+                .reconcile_automation_run(second.run.id, now())
+                .unwrap()
+                .unwrap();
+            firing.retry_cause().is_some()
+        },
+        "the run did not come back unsent",
+    );
+    // As the courier does, which this fixture doesn't run.
+    wait_until(
+        || !crate::host::chat::retained_actor::settle_lost_helpers(&host),
+        "the dead helper was not settled",
+    );
+    assert_eq!(
+        start(&host, &second).unwrap(),
+        Start::Sent { resumed: true }
+    );
+    let done = settled(&host, second.run.id);
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    assert_ne!(chat(), source, "a new process took the agent over");
+    let reopened = host.lock().unwrap().chats[&chat()].handle();
+    assert_eq!(
+        reopened.confirmed_session_id().as_deref(),
+        Some(conversation.as_str())
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// An automation that goes on in the same chat keeps to it when its provider
+/// crashes in the middle of a run: once that provider is proved gone, the next
+/// run opens the conversation again. Two such runs in a row are too many.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reused_automation_chat_is_opened_again_after_its_provider_crashes_in_a_run() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let hosted = |run: &Run| {
+        let agent = store.lock().unwrap().agent(run.agent).unwrap();
+        host.lock().unwrap().chats[&agent.session.unwrap().id()].handle()
+    };
+    let lines = |file: &str| {
+        std::fs::read_to_string(root.join(file))
+            .unwrap()
+            .lines()
+            .count()
+    };
+
+    let first = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, first.clone()).unwrap();
+    let done = settled(&host, first.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let conversation = hosted(&done).confirmed_session_id().unwrap();
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    release_fixture(&host, &done);
+
+    std::fs::write(root.join("crash-mid-turn"), "").unwrap();
+    let second = claim_fixture(&host, &automation);
+    assert_eq!(second.agent.id, first.agent.id);
+    dispatch_accepted(&host, second.clone()).unwrap();
+    let crashed = settled(&host, second.run.id);
+    assert!(crashed.provider_exit().is_some(), "{crashed:?}");
+    let handle = hosted(&crashed);
+    let owner = handle.actor_identity().unwrap().record;
+    wait_until(|| handle.is_completed(), "the provider did not end");
+    assert!(owner.holder.is_current(), "the provider's helper goes on");
+    release_fixture(&host, &crashed);
+    assert!(!owner.root.is_current());
+    wait_until(
+        || !owner.holder.is_current(),
+        "the helper was never let go of",
+    );
+    // A release that has to be tried again finds it settled.
+    assert_eq!(
+        reconcile_agent_run(&host, &crashed, false).unwrap(),
+        Reconciliation::Idle
+    );
+
+    let third = claim_fixture(&host, &automation);
+    assert_eq!(third.agent.id, first.agent.id);
+    dispatch_accepted(&host, third.clone()).unwrap();
+    wait_until(
+        || {
+            let mut store = store.lock().unwrap();
+            let firing = store
+                .reconcile_automation_run(third.run.id, now())
+                .unwrap()
+                .unwrap();
+            firing.retry_cause().is_some()
+        },
+        "the run did not come back unsent",
+    );
+    assert_eq!(start(&host, &third).unwrap(), Start::Sent { resumed: true });
+    let crashed = settled(&host, third.run.id);
+    assert!(crashed.provider_exit().is_some(), "{crashed:?}");
+    let handle = hosted(&crashed);
+    assert_eq!(
+        handle.confirmed_session_id().as_deref(),
+        Some(conversation.as_str()),
+        "the next run goes on in the same conversation"
+    );
+    assert_eq!(host.lock().unwrap().chats.len(), 1);
+    assert_eq!(lines("spawns"), 2, "one process at a time ran it");
+    assert_eq!(lines("prompts"), 3, "no prompt was sent twice");
+
+    wait_until(|| handle.is_completed(), "the provider did not end");
+    assert_eq!(
+        reconcile_agent_run(&host, &crashed, false).unwrap(),
+        Reconciliation::ExitedAgain
+    );
+    let owner = handle.actor_identity().unwrap().record;
+    assert!(owner.holder.is_current(), "its chat is left as it is");
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// #4327, end to end: a retained Claude conversation whose provider stopped

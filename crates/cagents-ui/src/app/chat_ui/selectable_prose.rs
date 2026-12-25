@@ -1,11 +1,12 @@
 //! Owned selectable rich text: selection uses the same shaped paragraph as prose.
 use super::*;
+use crate::text_selection::links::{self, StopFocus, enclosing, shaped_lines};
 use crate::text_selection::{hit, keyboard_owner, paint_find_marks, paint_ranges};
 use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
-    widget::{Id, Tree, operation, tree},
+    widget::{Id, Tree, tree},
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::{Event, Point, Rectangle, Size};
@@ -107,16 +108,8 @@ impl LinesOf {
     }
 }
 
-/// One link among the text, however many spans and lines it takes.
-#[derive(Clone)]
-struct LinkStop {
-    id: Id,
-    spans: std::ops::Range<usize>,
-    bytes: std::ops::Range<usize>,
-    uri: markdown::Uri,
-    /// What a pull request link's card says.
-    tip: Option<Arc<pull_request_links::LinkTip>>,
-}
+/// One link among the text, and what a pull request link's card says.
+type LinkStop = links::LinkStop<markdown::Uri, Option<Arc<pull_request_links::LinkTip>>>;
 
 /// The links of `spans`, in reading order. A pull request's glyph and its
 /// label are one link.
@@ -153,70 +146,12 @@ fn link_stops(
             id: Id::unique(),
             spans: index..end,
             bytes: start..offset,
-            uri,
+            link: uri,
             tip: tip.map(|(_, tip)| tip.clone()),
         });
         index = end;
     }
     stops
-}
-
-/// The bounds of each of `stops` on every line of `paragraph` it is on.
-fn shaped_lines(paragraph: &ParagraphBuffer, stops: &[LinkStop]) -> Vec<Vec<Rectangle>> {
-    let mut lines = vec![Vec::new(); stops.len()];
-    for run in paragraph.buffer().layout_runs() {
-        let mut row: Vec<(usize, f32, f32)> = Vec::new();
-        for glyph in run.glyphs {
-            let at = stops.partition_point(|stop| stop.spans.end <= glyph.metadata);
-            if !stops
-                .get(at)
-                .is_some_and(|stop| stop.spans.contains(&glyph.metadata))
-            {
-                continue;
-            }
-            let left = glyph.x.min(glyph.x + glyph.w);
-            let right = glyph.x.max(glyph.x + glyph.w);
-            match row.iter_mut().find(|(stop, ..)| *stop == at) {
-                Some((_, start, end)) => {
-                    *start = start.min(left);
-                    *end = end.max(right);
-                }
-                None => row.push((at, left, right)),
-            }
-        }
-        for (at, left, right) in row {
-            lines[at].push(Rectangle::new(
-                Point::new(left, run.line_top),
-                Size::new((right - left).max(1.0), run.line_height),
-            ));
-        }
-    }
-    lines
-}
-
-/// What holds all of `lines`.
-fn enclosing(lines: &[Rectangle]) -> Option<Rectangle> {
-    lines.iter().copied().reduce(|all, line| all.union(&line))
-}
-
-/// One link's hold on the keyboard, among those of its text.
-struct StopFocus<'a> {
-    focused: &'a mut Option<usize>,
-    index: usize,
-}
-
-impl operation::Focusable for StopFocus<'_> {
-    fn is_focused(&self) -> bool {
-        *self.focused == Some(self.index)
-    }
-    fn focus(&mut self) {
-        *self.focused = Some(self.index);
-    }
-    fn unfocus(&mut self) {
-        if *self.focused == Some(self.index) {
-            *self.focused = None;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -504,6 +439,17 @@ impl State {
             prefixes.push(offset);
             offset += line.text().len() + line.ending().as_str().len();
         }
+        // A formula span lays out its full width on glyph 0 and 0-width
+        // trailing glyphs at the far-right edge. A Find match anywhere inside
+        // the formula therefore resolves to the formula's whole box so
+        // horizontal scrolling reveals the formula rather than its right edge.
+        let formula_start = self.spans.as_deref().and_then(|spans| {
+            formula_bytes(spans, self.inlines.as_deref())
+                .into_iter()
+                .find(|range| range.contains(&byte))
+                .map(|range| range.start)
+        });
+        let target_byte = formula_start.unwrap_or(byte);
         let mut last = None;
         for run in paragraph.buffer().layout_runs() {
             for glyph in run.glyphs {
@@ -511,15 +457,15 @@ impl State {
                     Point::new(glyph.x.min(glyph.x + glyph.w), run.line_top),
                     Size::new(glyph.w.abs(), run.line_height),
                 );
-                if prefixes[run.line_i] + glyph.start <= byte
-                    && byte < prefixes[run.line_i] + glyph.end
+                if prefixes[run.line_i] + glyph.start <= target_byte
+                    && target_byte < prefixes[run.line_i] + glyph.end
                 {
                     return Some(bounds);
                 }
                 last = Some(bounds);
             }
         }
-        (byte == self.plain.len()).then_some(last).flatten()
+        (target_byte == self.plain.len()).then_some(last).flatten()
     }
 
     pub(super) fn hit(&self, position: Point) -> usize {
@@ -667,57 +613,21 @@ impl State {
             .as_ref()
             .and_then(|link| link.from.as_ref())
             .and_then(|from| old.iter().find(|stop| stop.id == *from).cloned());
-        // The same link where it was, or else the next one to the same
-        // address: closing `**bold**` moves all the text after it. Both are in
-        // reading order.
-        let mut kept = vec![false; stops.len()];
-        let mut left: std::collections::HashMap<_, std::collections::VecDeque<_>> =
-            std::collections::HashMap::new();
-        let mut unread = stops.iter_mut().zip(&mut kept).peekable();
-        for old in &old {
-            while unread
-                .next_if(|(stop, _)| stop.bytes.start < old.bytes.start)
-                .is_some()
-            {}
-            let in_place = unread
-                .next_if(|(stop, _)| stop.bytes.start == old.bytes.start && stop.uri == old.uri);
-            if let Some((stop, kept)) = in_place {
-                stop.id = old.id.clone();
-                *kept = true;
-            } else {
-                left.entry(&old.uri).or_default().push_back(&old.id);
-            }
-        }
-        for (stop, _) in stops.iter_mut().zip(kept).filter(|(_, kept)| !kept) {
-            if let Some(id) = left.get_mut(&stop.uri).and_then(|ids| ids.pop_front()) {
-                stop.id = id.clone();
-            }
-        }
+        links::keep_ids(&old, &mut stops);
         self.stops = stops;
         if let Some(stop) = focused {
-            self.focused_link = self.stop_near(&stop);
+            self.focused_link = links::near(&self.stops, &stop);
         }
         if let Some(stop) = opener
             && self.stop_index(&stop.id).is_none()
         {
             self.link = None;
-            self.focused_link = self.stop_near(&stop);
+            self.focused_link = links::near(&self.stops, &stop);
         }
     }
 
     fn stop_index(&self, id: &Id) -> Option<usize> {
-        self.stops.iter().position(|stop| stop.id == *id)
-    }
-
-    /// `stop` as the text now has it, or the link nearest before where it
-    /// was, or else the first.
-    fn stop_near(&self, stop: &LinkStop) -> Option<usize> {
-        self.stop_index(&stop.id).or_else(|| {
-            let after = self
-                .stops
-                .partition_point(|other| other.bytes.start <= stop.bytes.start);
-            (!self.stops.is_empty()).then(|| after.saturating_sub(1))
-        })
+        links::position(&self.stops, id)
     }
 
     /// The bounds of each link on every line it is on, in the text's frame.
@@ -744,6 +654,14 @@ impl State {
                 (None, None) => vec![Vec::new(); self.stops.len()],
             }
         })
+    }
+
+    /// The link that has the keyboard, with the bounds of its first line in
+    /// the text's frame.
+    pub(super) fn keyed_link(&self) -> Option<(Rectangle, (Target, markdown::Uri))> {
+        let index = self.focused_link?;
+        let line = *self.stop_lines().get(index)?.first()?;
+        Some((line, (self.target?, self.stops.get(index)?.link.clone())))
     }
 
     /// Whether a key opened the card that shows.
@@ -854,20 +772,7 @@ impl State {
         else {
             return;
         };
-        for line in lines {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: (*line + origin).expand(design::BORDER_WIDTH),
-                    border: iced::Border {
-                        color: design::accent_color(theme),
-                        width: design::BORDER_WIDTH,
-                        radius: design::RADIUS_XS.into(),
-                    },
-                    ..Default::default()
-                },
-                iced::Color::TRANSPARENT,
-            );
-        }
+        links::draw_focus(renderer, theme, lines, origin);
     }
 
     /// The bounds of the hovered link on the visual line under `position`, in
@@ -964,7 +869,17 @@ pub(super) fn logical_text(
     find: Option<&str>,
     logical: Logical,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, Some(logical), None)
+    build_text(
+        spans,
+        None,
+        size,
+        font,
+        target,
+        find,
+        Some(logical),
+        None,
+        None,
+    )
 }
 
 /// Rich text whose pull request links draw their state glyphs, from a
@@ -978,7 +893,33 @@ pub(super) fn labelled_text(
     find: Option<&str>,
     logical: Option<Logical>,
 ) -> Element<'static, Message> {
-    build_text(spans, inlines, size, font, target, find, logical, None)
+    build_text(
+        spans, inlines, size, font, target, find, logical, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn display_math_text(
+    spans: Arc<[Span<'static, markdown::Uri>]>,
+    inlines: Option<Arc<markdown::Inlines>>,
+    size: iced::Pixels,
+    font: iced::Font,
+    target: Target,
+    find: Option<&str>,
+    logical: Option<Logical>,
+    display_room: std::rc::Rc<std::cell::Cell<f32>>,
+) -> Element<'static, Message> {
+    build_text(
+        spans,
+        inlines,
+        size,
+        font,
+        target,
+        find,
+        logical,
+        None,
+        Some(display_room),
+    )
 }
 
 pub(super) fn text(
@@ -988,7 +929,7 @@ pub(super) fn text(
     target: Target,
     find: Option<&str>,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, None, None)
+    build_text(spans, None, size, font, target, find, None, None, None)
 }
 pub(super) fn flow_source(
     size: iced::Pixels,
@@ -1023,6 +964,7 @@ pub(super) fn flow_source_optional(
     let body = Element::new(Selectable {
         find_enabled: find.is_some(),
         inlines: None,
+        display_room: None,
         logical,
         flow: Some(flow),
         _flow_ready: ready,
@@ -1309,9 +1251,11 @@ pub(super) fn flow_text(
         find,
         Some(logical),
         Some(flow),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text(
     spans: Arc<[Span<'static, markdown::Uri>]>,
     inlines: Option<Arc<markdown::Inlines>>,
@@ -1321,6 +1265,7 @@ fn build_text(
     find: Option<&str>,
     logical: Option<Logical>,
     flow: Option<flow_layout::Handle>,
+    display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
 ) -> Element<'static, Message> {
     let plain: Arc<str> = spans
         .iter()
@@ -1338,6 +1283,7 @@ fn build_text(
         find_enabled: find.is_some(),
         _flow_ready: flow_ready,
         inlines,
+        display_room,
         spans,
         plain,
         size,
@@ -1380,6 +1326,9 @@ struct Selectable {
     /// The paragraph's pull request link glyphs; a flow layout carries its
     /// own with the spans it shaped.
     inlines: Option<Arc<markdown::Inlines>>,
+    /// The enclosing column width recorded outside a display-math horizontal
+    /// scrollable so layout and drawing agree on [`math::Formula::fit_scale`].
+    display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
     flow: Option<flow_layout::Handle>,
     /// Never read: it keeps the geometry the widget was built from, and that
     /// geometry's admission, alive for as long as the widget is.
@@ -1457,15 +1406,15 @@ impl Selectable {
         if let Some(stop) = state.stops.get(index) {
             shell.publish(action(Action::OpenSharedDocument(
                 self.target,
-                stop.uri.clone(),
+                stop.link.clone(),
             )));
         }
     }
 
     /// What `key` does on the link `index`, which has the keyboard: Enter
-    /// opens it, and Space or a menu key opens a pull request's card. Space on
-    /// any other link is left to the window, which has it press whatever has
-    /// the keyboard as Enter does.
+    /// opens it, and Space opens a pull request's card. Space on any other
+    /// link is left to the window, which has it press whatever has the
+    /// keyboard as Enter does, and a menu key to the menu over the text.
     fn press_link(
         &self,
         state: &mut State,
@@ -1486,9 +1435,7 @@ impl Selectable {
             .is_some_and(|stop| stop.tip.is_some());
         let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
         let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
-        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
-            || (shift && *key == keyboard::Key::Named(Named::F10));
-        if !(enter || (has_card && (space || menu))) {
+        if !(enter || (has_card && space)) {
             return;
         }
         // Taken while it is held down too, when it does nothing more.
@@ -1584,7 +1531,9 @@ impl Selectable {
                         &Matches::default(),
                         0..0,
                         self.size,
-                        state.shape,
+                        state
+                            .shape
+                            .map_or(f32::INFINITY, |shape| shape.bounds.width),
                     ),
                     StandIn::Flow(prepared) => {
                         let selection = if Arc::ptr_eq(&state.plain, &prepared.plain) {
@@ -1633,6 +1582,15 @@ impl Selectable {
         }
         let paragraph = state.paragraph();
         let matches = self.marks(&self.matches);
+        let spans = state.spans.as_deref().unwrap_or(&self.spans);
+        let formula_room = self.display_room.as_ref().map_or_else(
+            || {
+                state
+                    .shape
+                    .map_or(f32::INFINITY, |shape| shape.bounds.width)
+            },
+            |room| room.get(),
+        );
         paint_shaped(
             renderer,
             theme,
@@ -1640,12 +1598,12 @@ impl Selectable {
             layout.position(),
             viewport,
             paragraph,
-            &self.spans,
+            spans,
             self.inlines.as_deref(),
             &matches,
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
-            state.shape,
+            formula_room,
         );
     }
 
@@ -1815,7 +1773,7 @@ fn paint_shaped(
     matches: &Matches<'_>,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
-    shape: Option<Shape>,
+    formula_room: f32,
 ) {
     let translation = position - Point::ORIGIN;
     // Preserve inline code surfaces, emphasis, links and strike-throughs
@@ -1915,7 +1873,7 @@ fn paint_shaped(
             spans,
             inlines,
             translation,
-            shape.map_or(f32::INFINITY, |shape| shape.bounds.width),
+            formula_room,
             size,
             defaults.text_color,
             *viewport,
@@ -2015,7 +1973,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         .map(|span| span.text.as_ref())
                         .collect::<String>(),
                 });
-                link.set_url(stop.uri.to_string());
+                link.set_url(stop.link.to_string());
                 link.add_action(A11yAction::Focus);
                 link.add_action(A11yAction::Click);
                 if stop.tip.is_some() {
@@ -2098,6 +2056,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             if state.card_is_keyed() {
                 state.link = None;
             }
+        }
+        if state.spans.is_some() && !same_logical {
+            // Nor is what was selected in it, even where the texts begin
+            // alike. The transcript's selection highlights this one's own.
+            state.anchor = 0;
+            state.end = 0;
+            state.dragging = false;
         }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
@@ -2236,10 +2201,38 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         state.relayout_stand_in.0 = None;
+        let effective_spans: Arc<[Span<'static, markdown::Uri>]> = if let Some(room) =
+            &self.display_room
+            && let Some(inlines) = &self.inlines
+            && let [(span_index, formula)] = &*inlines.formulas
+            && formula.display
+            && let Some(span) = self.spans.get(*span_index)
+        {
+            let text_size = span.size.unwrap_or(self.size).0;
+            let fit = formula.fit_scale(room.get(), text_size);
+            if (fit - 1.0).abs() >= f32::EPSILON {
+                let line = match iced::widget::text::LineHeight::default() {
+                    iced::widget::text::LineHeight::Relative(line) => line,
+                    iced::widget::text::LineHeight::Absolute(_) => 1.3,
+                };
+                let mut scaled = self.spans.to_vec();
+                scaled[*span_index] = span
+                    .clone()
+                    .inline_box(formula.advance() * fit)
+                    .line_height(iced::widget::text::LineHeight::Relative(
+                        formula.line_height_scaled(line, fit),
+                    ));
+                scaled.into()
+            } else {
+                self.spans.clone()
+            }
+        } else {
+            self.spans.clone()
+        };
         if state
             .spans
             .as_ref()
-            .is_none_or(|previous| !Arc::ptr_eq(previous, &self.spans))
+            .is_none_or(|previous| !Arc::ptr_eq(previous, &effective_spans))
         {
             // Each publication of a growing message parses into new span
             // allocations, settled blocks included. Spans that shape alike
@@ -2250,12 +2243,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             if state
                 .spans
                 .as_deref()
-                .is_none_or(|previous| previous != &*self.spans)
+                .is_none_or(|previous| previous != &*effective_spans)
             {
                 state.paragraph.take();
                 state.stop_lines.take();
             }
-            state.spans = Some(self.spans.clone());
+            state.spans = Some(effective_spans);
         }
         if let Some(paragraph) = state.paragraph.get_mut() {
             match paragraph.compare(shape.text(())) {
@@ -2305,10 +2298,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             // A link of text that shows nothing yet keeps its place.
             let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },
@@ -2353,6 +2347,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             let in_view = layout.bounds().intersection(viewport).is_some();
             let active_frame = flow_layout::active_redraw_frame(self.target);
             if in_view {
+                if state
+                    .inlines
+                    .as_ref()
+                    .is_some_and(|inlines| !inlines.formulas.is_empty())
+                {
+                    math::frame(*now);
+                }
                 state.last_visible_frame = active_frame;
                 if active_frame.is_some() {
                     flow_layout::note_scroll(self.target, viewport.y);

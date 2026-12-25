@@ -34,7 +34,29 @@ pub(super) fn convert_result(
         return stale;
     };
 
+    let edited = |edit: Option<lsp_types::WorkspaceEdit>| match edit
+        .ok_or(LspError::NothingToChange)
+        .and_then(|edit| convert_workspace_edit(&snapshot, request, edit))
+    {
+        Ok(edit) => LspEvent::WorkspaceEdit {
+            request: request.id,
+            doc: request.doc,
+            edit,
+        },
+        Err(error) => LspEvent::RequestFailed {
+            request: request.id,
+            doc: request.doc,
+            error,
+        },
+    };
     match raw {
+        RawResult::Rename(edit) => edited(edit),
+        RawResult::ResolvedCodeAction(action) => edited(action.edit),
+        RawResult::CodeActions(offers) => LspEvent::CodeActions {
+            request: request.id,
+            doc: request.doc,
+            items: convert_code_actions(offers.unwrap_or_default()),
+        },
         RawResult::Completion(response) => {
             let raw_items = match response {
                 None => Vec::new(),
@@ -138,6 +160,149 @@ pub(super) fn convert_result(
             }
         }
     }
+}
+
+/// The edits of `edit` by file, or why they can't all be made: a rename or a
+/// fix applied in part would leave the project broken.
+fn convert_workspace_edit(
+    snapshot: &Snapshot,
+    request: &PendingRequest,
+    edit: lsp_types::WorkspaceEdit,
+) -> Result<LspWorkspaceEdit, LspError> {
+    use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf};
+    let own = request.uri.to_file_path().ok();
+    let mut files: BTreeMap<PathBuf, Vec<lsp_types::TextEdit>> = BTreeMap::new();
+    let mut add = |uri: Url, edits: Vec<lsp_types::TextEdit>| -> Result<(), LspError> {
+        let path = uri
+            .to_file_path()
+            .map_err(|()| LspError::OutsideWorktree(uri.to_string()))?;
+        if own.as_ref() != Some(&path) && !contains_path_provably(&request.worktree, &path) {
+            return Err(LspError::OutsideWorktree(path.display().to_string()));
+        }
+        files.entry(path).or_default().extend(edits);
+        Ok(())
+    };
+    let documents = match edit.document_changes {
+        Some(DocumentChanges::Edits(documents)) => documents,
+        Some(DocumentChanges::Operations(operations)) => operations
+            .into_iter()
+            .map(|operation| match operation {
+                DocumentChangeOperation::Edit(document) => Ok(document),
+                DocumentChangeOperation::Op(_) => Err(LspError::FileOperations),
+            })
+            .collect::<Result<Vec<_>, LspError>>()?,
+        None => {
+            for (uri, edits) in edit.changes.unwrap_or_default() {
+                add(uri, edits)?;
+            }
+            Vec::new()
+        }
+    };
+    for document in documents {
+        if let Some(version) = document.text_document.version
+            && document.text_document.uri == *request.uri
+            && version != request.version
+        {
+            return Err(LspError::StaleVersion {
+                result: version,
+                current: request.version,
+            });
+        }
+        let edits = document
+            .edits
+            .into_iter()
+            .map(|edit| match edit {
+                OneOf::Left(edit) => edit,
+                OneOf::Right(annotated) => annotated.text_edit,
+            })
+            .collect();
+        add(document.text_document.uri, edits)?;
+    }
+    let files = files
+        .into_iter()
+        .filter(|(_, edits)| !edits.is_empty())
+        .map(|(path, mut edits)| {
+            let known = own.as_ref() == Some(&path);
+            // The order servers list places in is no part of the answer.
+            // Edits at one place keep theirs, which is what it means there.
+            edits.sort_by_key(|edit| (edit.range.start.line, edit.range.start.character));
+            let edits = edits
+                .into_iter()
+                .map(|edit| {
+                    Ok(LspTextEdit {
+                        range: if known {
+                            snapshot.native_range(edit.range)?
+                        } else {
+                            LspRange::new(
+                                LspPosition::new(edit.range.start.line, edit.range.start.character),
+                                LspPosition::new(edit.range.end.line, edit.range.end.character),
+                            )
+                        },
+                        new_text: edit.new_text,
+                    })
+                })
+                .collect::<Result<_, LspError>>()?;
+            Ok(LspFileEdits {
+                path,
+                edits,
+                coordinates: if known {
+                    LspCoordinates::Scalar
+                } else {
+                    LspCoordinates::Utf16
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, LspError>>()?;
+    if files.is_empty() {
+        return Err(LspError::NothingToChange);
+    }
+    Ok(LspWorkspaceEdit { files })
+}
+
+/// The offers that can be taken: a command runs in the server, which then
+/// asks for edits nobody previewed, and a disabled one says only why not.
+/// Fixes come first, and the one the server prefers before the others.
+fn convert_code_actions(offers: lsp_types::CodeActionResponse) -> Vec<LspCodeAction> {
+    let mut actions: Vec<lsp_types::CodeAction> = offers
+        .into_iter()
+        .filter_map(|offer| match offer {
+            lsp_types::CodeActionOrCommand::CodeAction(action)
+                if action.disabled.is_none()
+                    && (action.edit.is_some() || action.data.is_some()) =>
+            {
+                Some(action)
+            }
+            _ => None,
+        })
+        .collect();
+    let of_kind = |action: &lsp_types::CodeAction, kind: &str| {
+        action.kind.as_ref().is_some_and(|given| {
+            given
+                .as_str()
+                .strip_prefix(kind)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+    };
+    // Stable, so the server's order stands within each group.
+    actions.sort_by_key(|action| {
+        (
+            if of_kind(action, "quickfix") {
+                0
+            } else if of_kind(action, "source") {
+                2
+            } else {
+                1
+            },
+            !action.is_preferred.unwrap_or(false),
+        )
+    });
+    actions
+        .into_iter()
+        .map(|action| LspCodeAction {
+            title: action.title.clone(),
+            action: Arc::new(action),
+        })
+        .collect()
 }
 
 pub(super) fn hover_markdown(contents: &lsp_types::HoverContents) -> Option<String> {
@@ -332,7 +497,7 @@ pub(super) fn expand_edit(mut edit: LspCompletionEdit, is_snippet: bool) -> LspC
 pub(super) fn parse_snippet(source: &str) -> LspSnippet {
     let mut text = String::with_capacity(source.len());
     let mut stops: Vec<LspSnippetStop> = Vec::new();
-    expand_snippet(source, &mut text, &mut stops);
+    expand_snippet(source, 0, &mut text, &mut stops);
     // Visit order is ascending index with the final `$0` last.
     stops.sort_by_key(|stop| {
         if stop.index == 0 {
@@ -344,7 +509,10 @@ pub(super) fn parse_snippet(source: &str) -> LspSnippet {
     LspSnippet { text, stops }
 }
 
-fn expand_snippet(source: &str, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
+/// How deep placeholders nest before one is inserted as it was written.
+const MAX_SNIPPET_NESTING: usize = 32;
+
+fn expand_snippet(source: &str, depth: usize, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
     let bytes = source.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -369,7 +537,11 @@ fn expand_snippet(source: &str, text: &mut String, stops: &mut Vec<LspSnippetSto
             b'$' if index + 1 < bytes.len() && bytes[index + 1] == b'{' => {
                 match snippet_placeholder_end(bytes, index + 1) {
                     Some(close) => {
-                        expand_placeholder(&source[index + 2..close], text, stops);
+                        if depth < MAX_SNIPPET_NESTING {
+                            expand_placeholder(&source[index + 2..close], depth, text, stops);
+                        } else {
+                            text.push_str(&source[index..=close]);
+                        }
                         index = close + 1;
                     }
                     None => {
@@ -453,7 +625,12 @@ fn first_snippet_choice(choices: &str) -> String {
     first
 }
 
-fn expand_placeholder(body: &str, text: &mut String, stops: &mut Vec<LspSnippetStop>) {
+fn expand_placeholder(
+    body: &str,
+    depth: usize,
+    text: &mut String,
+    stops: &mut Vec<LspSnippetStop>,
+) {
     let (head, tail) = match snippet_delimiter(body) {
         Some((offset, delimiter)) => (&body[..offset], Some((delimiter, &body[offset + 1..]))),
         None => (body, None),
@@ -462,10 +639,10 @@ fn expand_placeholder(body: &str, text: &mut String, stops: &mut Vec<LspSnippetS
     let start = text.len();
     match tail {
         // `${1:default}` and `${VAR:default}`.
-        Some((':', default)) => expand_snippet(default, text, stops),
+        Some((':', default)) => expand_snippet(default, depth + 1, text, stops),
         // `${1|a,b|}` renders its first choice.
         Some(('|', choices)) => {
-            expand_snippet(&first_snippet_choice(choices), text, stops);
+            expand_snippet(&first_snippet_choice(choices), depth + 1, text, stops);
         }
         // A bare `${VAR}` with no known value contributes nothing.
         _ => {}

@@ -244,7 +244,9 @@ fn overlay_placed<'a>(
     }
     let backdrop = crate::interaction::opaque(backdrop);
     let placed = widget::container(crate::interaction::fade(
-        crate::interaction::opaque(surface),
+        crate::interaction::dialog(crate::interaction::opaque(surface), || {
+            Message::EscapeDialog
+        }),
         progress,
     ));
     let placed = match top {
@@ -288,6 +290,24 @@ pub(super) mod tests {
     ) -> (Vec<Message>, bool) {
         let (messages, captured, _) = key_outcome(element, id, event);
         (messages, captured)
+    }
+
+    /// Presses a key with `id` holding the keyboard in the dialog on top, as
+    /// the window delivers it: the dialog sees it first, and then the
+    /// application.
+    pub(in crate::app) fn press(
+        app: &mut Cagents,
+        id: widget::Id,
+        event: keyboard::Event,
+    ) -> Task<Message> {
+        let dialog = app.modal_view().expect("a dialog is open");
+        let (messages, captured) = key_control(dialog, id, event.clone());
+        let mut tasks: Vec<_> = messages
+            .into_iter()
+            .map(|message| app.update(message))
+            .collect();
+        tasks.push(app.update(Message::KeyEvent { event, captured }));
+        Task::batch(tasks)
     }
 
     /// Where keyboard focus is after `event` reaches the mounted `element`
@@ -774,6 +794,42 @@ pub(super) mod tests {
             );
             assert!(content > viewport.height, "the body scrolls instead");
         }
+    }
+
+    /// A screen reader meets a dialog as one, named by the question it asks.
+    #[test]
+    fn a_dialog_tells_a_screen_reader_what_it_asks() {
+        use iced_accessibility::accesskit::Role;
+        let mut element = overlay(
+            confirmation_surface(
+                Question::DeleteChannel,
+                widget::column::with_children(vec![
+                    design::title("Delete it?").into(),
+                    design::body("Its agents keep running.").into(),
+                ]),
+                confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
+                    crate::ui_controls::button::destructive("Delete")
+                        .on_press(Message::CancelDialog),
+                ),
+                480.0,
+            ),
+            None,
+            1.0,
+        );
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut element,
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            iced::Size::new(800.0, 600.0),
+        );
+        let dialogs: Vec<_> = nodes
+            .iter()
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].is_modal());
+        assert_eq!(dialogs[0].label(), Some("Delete it?"));
     }
 
     /// Every confirmation keeps its answers in reach, however long what it

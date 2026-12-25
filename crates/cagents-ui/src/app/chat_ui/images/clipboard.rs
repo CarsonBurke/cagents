@@ -357,7 +357,13 @@ impl Cagents {
                 None => Task::none(),
             },
             ImageCommand::OpenExternally => match resolved.external {
-                Some(external) => self.open_image_externally(external),
+                Some(external) => {
+                    let asker = match image {
+                        ImageRef::Viewer(host, _) => host.card(),
+                        ImageRef::Transcript(target, _) => Some(target.card),
+                    };
+                    self.open_image_externally(external, asker)
+                }
                 None => Task::none(),
             },
         }
@@ -436,18 +442,18 @@ mod tests {
                 })
         };
 
-        let ctrl_c = press(Key::Character("c".into()), Modifiers::CTRL, false);
+        let copy = press(Key::Character("c".into()), Modifiers::COMMAND, false);
         let (task, _) = app
-            .pane_image_key(&ctrl_c, false)
-            .expect("Ctrl+C over the image is the pane's copy");
+            .pane_image_key(&copy, false)
+            .expect("the copy chord over the image is the pane's copy");
         assert_eq!(decode(&copied(task)).into_raw(), pixels);
-        let held = press(Key::Character("c".into()), Modifiers::CTRL, true);
+        let held = press(Key::Character("c".into()), Modifiers::COMMAND, true);
         let (task, _) = app.pane_image_key(&held, false).unwrap();
         assert!(iced::runtime::task::into_stream(task).is_none(), "once");
         let plain = press(Key::Character("c".into()), Modifiers::empty(), false);
         assert!(app.pane_image_key(&plain, false).is_none());
         assert!(
-            app.pane_image_key(&ctrl_c, true).is_none(),
+            app.pane_image_key(&copy, true).is_none(),
             "a control took it"
         );
 
@@ -568,7 +574,7 @@ mod tests {
         use iced::runtime::{Action, clipboard};
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
-        let task: Task<Message> = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
+        let task = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
         let effect = iced::futures::executor::block_on(
             iced::runtime::task::into_stream(task).unwrap().next(),
         );

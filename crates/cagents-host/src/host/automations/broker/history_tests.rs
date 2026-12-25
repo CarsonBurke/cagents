@@ -16,6 +16,13 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
 
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::retired_precheck_worker_keeps_retry_custody_until_history_ack_commits",
+    )
+    .is_some()
+    {
+        return;
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Restart {
         Never,
@@ -419,6 +426,13 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
     };
     use std::os::unix::fs::MetadataExt;
 
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_live",
+    )
+    .is_some()
+    {
+        return;
+    }
     for startup in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("model.sqlite3");
@@ -524,11 +538,23 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                 timeout_seconds: 5,
             });
             let automation = model.create_automation(precheck, 10, identity).unwrap();
+            let automation = model
+                .set_automation_enabled(
+                    automation.id,
+                    automation.revision,
+                    Some(Occurrence {
+                        due_ms: u64::MAX / 2,
+                        local: "future fixture".into(),
+                    }),
+                    true,
+                    10,
+                )
+                .unwrap();
             Some(
                 model
                     .claim_automation(
                         automation.id,
-                        1,
+                        automation.execution_revision,
                         None,
                         Trigger::Manual {
                             request: Uuid::new_v4(),

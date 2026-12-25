@@ -1,5 +1,9 @@
 use super::*;
 
+/// The reason recorded with a pane that closed here because its view had
+/// retired it.
+const CLOSED_ELSEWHERE: &str = "pane closed in another client";
+
 impl Cagents {
     /// Removing an alias or moving a pane to a worktree must leave a valid
     /// saved channel even when its now-empty inactive view needs no projection.
@@ -41,7 +45,8 @@ impl Cagents {
         if typing && runtime.is_dirty() {
             return Task::none();
         }
-        repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
+        let task = repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)));
+        Task::batch([task, self.note_editor_place(card)])
     }
 
     fn observe_shared_reveal(
@@ -138,11 +143,15 @@ impl Cagents {
         view: &View,
         owned: &HashSet<CardId>,
     ) -> Task<Message> {
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let current = self.local_view_cards(&view.scope);
         let listed = self.registry_listed_panes();
         let projection = self.project_shared_view_with_cards(view, owned, &listed, current);
-        Task::batch([projection, self.finish_shared_viewport_projection(viewport)])
+        Task::batch([
+            projection,
+            self.finish_shared_viewport_projection(front, viewport),
+        ])
     }
 
     /// Whether `id` is a chat this window has yet to share with `view`.
@@ -156,6 +165,18 @@ impl Cagents {
     /// close without a word (#4380).
     pub(super) fn awaits_first_publication(&self, id: CardId, view: &View) -> bool {
         self.unpublished_pane(id) && !view.retired.contains(&id)
+    }
+
+    /// Whether `id` is a restored chat `view` leaves out, as one the registry
+    /// can't take, that still waits for a view to admit it.
+    ///
+    /// It keeps its place here, and the release that follows the projection
+    /// opens it as this window's own (see `restore_released_chat`). Kept as a
+    /// local-only pane instead, it would pass for a copy of an unsent message.
+    fn awaits_release(&self, id: CardId, view: &View) -> bool {
+        self.shared_views.held_chats.contains(&id)
+            && !view.retired.contains(&id)
+            && self.held_chat_source(id).is_some()
     }
 
     /// Whether `id` is a pane this window will share but has not asked any
@@ -526,7 +547,9 @@ impl Cagents {
                 continue;
             }
             // A pane still reopening is not shared yet, so no view lists it.
+            // One that left this view stays until what became of it is known.
             if owned.contains(&id)
+                || self.awaits_new_placement(id)
                 || self.shared_views.quarantined.contains(&id)
                 || self.reopen_pending(id)
                 || self
@@ -541,6 +564,9 @@ impl Cagents {
                 || (self.shared_views.refused_creations.contains_key(&id)
                     && !view.retired.contains(&id))
             {
+                continue;
+            }
+            if self.awaits_release(id, view) {
                 continue;
             }
             // A refused first publication keeps its chat, started or not,
@@ -908,6 +934,21 @@ impl Cagents {
                     } else {
                         false
                     };
+                    // A chat this window couldn't attach while its conversation
+                    // had no name attaches once the service lists the name, as
+                    // one a new window opens on would.
+                    let named_since_it_failed = !keeps_reopening
+                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Failed(_)))
+                        && matches!((&*saved, &pane.kind),
+                            (CardKind::Chat(saved), CardKind::Chat(canonical))
+                                if saved.id == canonical.id
+                                    && saved.launch.provider == canonical.launch.provider
+                                    && saved.launch.recipe == canonical.launch.recipe
+                                    && names_hosted_chat(saved, canonical)
+                                    && canonical
+                                        .proof
+                                        .as_ref()
+                                        .is_some_and(crate::model::HostSessionProof::is_complete));
                     if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
@@ -939,8 +980,9 @@ impl Cagents {
                             // when the reader never saw the intermediate draft.
                             // What the runtime shows decides, not the stored
                             // descriptor, which may already name a started
-                            // conversation. Text written to a started
-                            // conversation is not handed to a different one.
+                            // conversation. Text written to a connected
+                            // conversation is not handed to a different one;
+                            // one still opening keeps it, and says so.
                             if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
@@ -952,7 +994,8 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
-                                self.stash_unsent_chat(pane.id);
+                                self.stash_for_successor(pane.id);
+                                self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
                                     || matches!(
@@ -967,6 +1010,10 @@ impl Cagents {
                             ) = (&*saved, &pane.kind)
                             {
                                 self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
+                            } else if let CardKind::Chat(canonical) = &pane.kind
+                                && self.page_awaits_connection(pane.id)
+                            {
+                                self.release_superseded_page(pane.id, canonical);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);
@@ -1024,6 +1071,10 @@ impl Cagents {
                         if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
+                        // The daemon can say so before the terminal itself.
+                        if observed_exit.is_none() {
+                            self.terminal_end_seen(pane.id);
+                        }
                     }
                     // Publishing a locally opened chat can echo its pane
                     // before the provider handshake creates a runtime. Its
@@ -1036,8 +1087,17 @@ impl Cagents {
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {
                         tasks.push(self.attach_shared_pane(pane));
+                    } else if let CardKind::Chat(session) = &pane.kind
+                        && !starting
+                        && self.page_awaits_first_start(pane.id)
+                    {
+                        // Its saved page is there already, but of the
+                        // conversation that start was for.
+                        self.release_superseded_page(pane.id, session);
+                        tasks.push(self.attach_shared_pane(pane));
                     } else if let CardKind::Chat(session) = &pane.kind {
-                        if self.release_chat_returned_to_draft(pane.id, session)
+                        if named_since_it_failed
+                            || self.release_chat_returned_to_draft(pane.id, session)
                             || self.release_draft_started_elsewhere(pane.id, session)
                         {
                             tasks.push(self.attach_shared_pane(pane));
@@ -1055,6 +1115,7 @@ impl Cagents {
                         self.reclaim_replaced_closed_chat_draft(pane.id, source, canonical);
                         self.adopt_shared_chat_identity(pane.id, source, canonical);
                     }
+                    self.return_detached_chat(pane.id, &pane.kind);
                     let card = CardState {
                         id: pane.id,
                         generation: self.durable.generation,
@@ -1137,6 +1198,8 @@ impl Cagents {
                     && (self.keeps_local_projection(*id)
                         || self.keeps_interacting_automation_pane(*id, view)
                         || self.shared_views.retained.contains(id)
+                        || (!owned.contains(id)
+                            && (self.awaits_new_placement(*id) || self.awaits_release(*id, view)))
                         || self.reopen_pending(*id)
                         || self.awaits_first_publication(*id, view)
                         || (view.panes.is_empty() && self.chat_is_unused_default(*id))
@@ -1317,8 +1380,11 @@ impl Cagents {
             // Storage decides at the write whether anything is left to adopt,
             // including a return to the conversation it already holds.
             Entry::Occupied(mut entry) => entry.get_mut().canonical = canonical.clone(),
+            // It takes a name only together with the proof it holds, and may
+            // not hold the one the card followed its view to yet.
             Entry::Vacant(entry)
-                if crate::persistence::chat_identity_change(&stored, canonical).is_some() =>
+                if crate::persistence::chat_identity_change(&stored, canonical).is_some()
+                    || names_hosted_chat(&stored, canonical) =>
             {
                 entry.insert(crate::session::ChatIdentityAdoption {
                     card,
@@ -1415,13 +1481,33 @@ impl Cagents {
                 .any(|view| view.retired.contains(&id))
     }
 
+    /// Whether the open pane `id` left a view this window read on its own,
+    /// newer than its last complete model, and nothing yet says why.
+    ///
+    /// A view retires a pane that moved away as it does one that closed, so
+    /// one view alone can't tell them apart. The edit that took the pane out
+    /// either names it closed or brings the view it moved to, and a complete
+    /// model holds both; one of them always follows.
+    fn awaits_new_placement(&self, id: CardId) -> bool {
+        !self.shared_views.closed.contains(&id)
+            && self
+                .card_state(id)
+                .is_some_and(|card| card.existence.is_open())
+            && self.workspace_model.views.iter().any(|view| {
+                view.retired.contains(&id)
+                    && self.shared_views.view_sequences.contains_key(&view.scope)
+            })
+    }
+
     /// Whether this window closed `id` and keeps it closed whatever a view
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
+    /// A chat a save only left out was not closed.
     pub(super) fn closed_here(&self, id: CardId) -> bool {
         self.card_state(id).is_some_and(|card| {
-            matches!(&card.existence, Existence::Closed { tombstone }
+            !cagents_window_store::chat_may_return(card)
+                && matches!(&card.existence, Existence::Closed { tombstone }
                 if tombstone.operation_id.is_some()
                     || (!self.shared_views.quarantined.contains(&id)
                         && !self.chat_close_returns_through_stop(id)))
@@ -1653,12 +1739,6 @@ impl Cagents {
         {
             local.cards.retain(|card| !panes.contains(card));
         }
-        // The registry took them out of the view it removed. Still listed as
-        // that view's, one shown in another channel later would be published
-        // as this window's own move out of it, which the registry refuses.
-        if let Some(shared) = self.shared_views.baseline.get_mut(&Scope::Channel(channel)) {
-            shared.retain(|pane| !panes.contains(&pane.id));
-        }
     }
 
     /// Drops this window's unanswered edits of `panes` in `scope`, which the
@@ -1729,6 +1809,10 @@ impl Cagents {
     /// reopening the same actor in a future visible run.
     pub(super) fn detach_automation_pane(&mut self, id: CardId) {
         self.keep_unsent_on_automation_hide(id);
+        if let Some(CardKind::Chat(session)) = self.card_state(id).map(|card| &card.kind) {
+            let session = session.clone();
+            self.shared_views.detached_chats.insert(id, session);
+        }
         self.detach_shared_pane(id);
         self.shared_views.attached.remove(&id);
         self.shared_views.retained.remove(&id);
@@ -1739,6 +1823,22 @@ impl Cagents {
         durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
+    }
+
+    /// Lets a hidden run's chat return as `kind` holds it now, which may be
+    /// another conversation than the one storage last saved for it.
+    pub(in crate::app) fn return_detached_chat(&mut self, id: CardId, kind: &CardKind) {
+        let left_out = self
+            .card_state(id)
+            .filter(|card| cagents_window_store::chat_may_return(card))
+            .and_then(|card| match &card.kind {
+                CardKind::Chat(session) => Some(session.clone()),
+                _ => None,
+            });
+        let saved = self.shared_views.detached_chats.remove(&id).or(left_out);
+        if let (Some(saved), CardKind::Chat(canonical)) = (saved, kind) {
+            self.adopt_shared_chat_identity(id, &saved, canonical);
+        }
     }
 
     /// Whether a pane missing from its shared view should close here. Only a
@@ -1757,10 +1857,26 @@ impl Cagents {
                 .is_some_and(|card| card.existence.is_open())
     }
 
+    /// Whether this window closed the pane only because the registry had
+    /// stopped listing it, rather than on anyone's request made here. A
+    /// registry that lists the pane shows it was never closed.
+    pub(super) fn closed_for_absence(tombstone: &crate::model::Tombstone) -> bool {
+        use super::super::channel_ui::Removal;
+        tombstone.reason.as_deref().is_some_and(|reason| {
+            [
+                CLOSED_ELSEWHERE,
+                Removal::Unused.reason(),
+                Removal::Missing.reason(),
+            ]
+            .contains(&reason)
+        })
+    }
+
     /// Passive removal detaches surfaces; it never calls a host close request.
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     pub(super) fn detach_shared_pane(&mut self, id: CardId) {
+        self.note_front_going(id);
         self.clear_retained_editor_change(id);
         self.shared_views.pending_reveals.remove(&id);
         self.shared_views.defaults.remove(&id);
@@ -1773,8 +1889,7 @@ impl Cagents {
         self.shared_chat_detach(id);
         self.teardown_removed_card(id);
         if let Some(card) = self.card_state_mut(id) {
-            card.existence =
-                super::super::project_ui::removed_existence("pane closed in another client");
+            card.existence = super::super::project_ui::removed_existence(CLOSED_ELSEWHERE);
         }
         self.shared_views.strip_detached.insert(id);
     }
@@ -1816,15 +1931,21 @@ impl Cagents {
         if matches!(scope, Scope::Worktree { .. }) {
             self.place_window_pages(&mut visible);
         }
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
-        self.finish_shared_viewport_projection(viewport)
+        self.finish_shared_viewport_projection(front, viewport)
     }
 
     /// Commit a passive strip edit as one layout that keeps the pane being
     /// read, and any navigation already in flight, where the reader left them.
+    ///
+    /// `front` is the pane in front before the first pane was detached. Nobody
+    /// here asked for the one that takes its place, unless they moved it away or
+    /// closed it, or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
+        front: Option<CardId>,
         anchor: crate::workspace::ViewportAnchor,
     ) -> Task<Message> {
         self.remove_detached_from_strip();
@@ -1839,7 +1960,29 @@ impl Cagents {
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
-        let viewport = if update == ViewportUpdate::unchanged()
+        let moved_away = self.input_focus.moved_away.take();
+        let asked = match front {
+            Some(card) => moved_away == Some(card) || self.pane_transfer_pending(card),
+            None => {
+                self.workspace.focused().is_some()
+                    && self
+                        .input_focus
+                        .awaiting_pane
+                        .take()
+                        .is_some_and(|since| !self.input_focus.input_trace.pressed_since(since))
+            }
+        };
+        let replaced = self.workspace.focused() != front;
+        let viewport = if replaced && !asked {
+            let viewport = self.unasked_after(front, |app| {
+                app.apply_viewport(update, true, DurableChange::None)
+            });
+            if let Some(card) = front {
+                self.note_read_ahead(card);
+            }
+            viewport
+        } else if !replaced
+            && update == ViewportUpdate::unchanged()
             && self.workspace.focused() == self.durable.focused
         {
             Task::none()
@@ -2040,4 +2183,12 @@ impl Cagents {
             self.workspace.discard_widget_focus_request(card);
         }
     }
+}
+
+/// Whether `canonical` names the conversation of a chat whose service hosted
+/// it without a name when `saved` was read.
+fn names_hosted_chat(saved: &crate::chat::Session, canonical: &crate::chat::Session) -> bool {
+    saved.proof.is_some()
+        && saved.launch.session_id.is_none()
+        && canonical.launch.session_id.is_some()
 }

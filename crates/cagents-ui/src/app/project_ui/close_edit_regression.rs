@@ -464,7 +464,9 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         repository: root.clone(),
     };
     let mut closed_model = model.clone();
-    closed_model.fold(2, &close);
+    closed_model.sequence = 2;
+    closed_model.projects.clear();
+    closed_model.closed_projects.push(root.clone());
     let (edits, receive_edits) = std::sync::mpsc::channel::<ModelEdit>();
     let (cleanup_entered, entered) = tokio::sync::oneshot::channel();
     let (release_cleanup, cleanup_release) = std::sync::mpsc::channel();

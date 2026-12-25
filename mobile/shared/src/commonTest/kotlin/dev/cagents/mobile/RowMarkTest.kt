@@ -5,6 +5,7 @@ import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
@@ -62,6 +63,40 @@ class RowMarkTest {
         // It has nothing left to go on with.
         assertEquals(RowState.Failed, mark(limited.copy(exited = true)).state)
         assertNull(RowMark.of(listOf(SessionEntry(limited)), setOf(AttentionInbox.quietKey("limited"))).state)
+    }
+
+    @Test
+    fun aLimitOutranksTheSubagentsThatGoOn() {
+        val limited = session("limited", Activity.Working, failure = "Usage limit reached").copy(standing = AgentStanding.Limited)
+        assertEquals(RowState.Limited, mark(limited).state)
+        // Cleared in Attention, it isn't at work either.
+        assertNull(RowMark.of(listOf(SessionEntry(limited)), setOf(AttentionInbox.quietKey("limited"))).state)
+        // What it asks comes first.
+        assertEquals(RowState.Approval, mark(limited.copy(activity = Activity.Waiting, waitingFor = WaitingFor.Approval)).state)
+    }
+
+    @Test
+    fun whatGoesOnWithoutTheAgentIsNotWork() {
+        val waits = session("waits", Activity.Working).copy(standing = AgentStanding.Background, background = "Running cargo test")
+        val server = session("server").copy(standing = AgentStanding.LeftRunning)
+        val later = session("later").copy(standing = AgentStanding.Scheduled, background = "Runs again at 18:00")
+        assertEquals(RowState.Background, mark(waits).state)
+        assertEquals(RowState.Background, mark(server).state)
+        assertNull(mark(later).state)
+        assertFalse(mark(waits).needsYou)
+        assertEquals(RowState.Working to "working", mark(waits, session("working", Activity.Working)).let { it.state to it.about?.id })
+        // An older computer says it only by the sentence.
+        assertEquals(RowState.Background, mark(waits.copy(standing = null)).state)
+        assertNull(mark(later.copy(standing = null)).state)
+        assertEquals(RowState.Working, mark(waits.copy(standing = AgentStanding.Stopping, background = null)).state)
+    }
+
+    @Test
+    fun aRunThatWentWrongIsMarkedWithoutItsReason() {
+        for (standing in listOf(AgentStanding.Failed, AgentStanding.Crashed, AgentStanding.CutOff)) {
+            assertEquals(RowState.Failed, mark(session("s").copy(standing = standing)).state)
+        }
+        assertNull(mark(session("s", Activity.Unknown).copy(standing = AgentStanding.NotConnected)).state)
     }
 
     @Test

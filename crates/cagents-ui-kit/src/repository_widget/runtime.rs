@@ -1,5 +1,23 @@
 use super::*;
 
+/// The side of a comparison that staging (`stage`) or unstaging part of it
+/// changes: the one that shows the index.
+fn patch_target(stage: bool) -> PatchTarget {
+    if stage {
+        PatchTarget::Before
+    } else {
+        PatchTarget::After
+    }
+}
+
+/// Why nothing can be taken from a comparison that isn't the current one.
+const STILL_READING: &str = "The changes are still being read";
+
+/// A whole change, as what was reverted is named.
+fn change_at(hunk: &crate::diff_view::DiffHunk) -> String {
+    format!("the change at line {}", hunk.after.start + 1)
+}
+
 impl RepositoryRuntime {
     pub(super) fn protect_editor_worktree(&mut self, directory: &Path) -> std::io::Result<()> {
         // A device's worktree is not this computer's to lease.
@@ -41,8 +59,13 @@ impl RepositoryRuntime {
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
-            review_origin: None,
+            opened_from: None,
+            asking_about: Vec::new(),
+            review_origins: HashMap::new(),
             kept_comparison: None,
+            departed: None,
+            emptied: None,
+            followed: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
             original_read_attested: false,
@@ -69,6 +92,7 @@ impl RepositoryRuntime {
             background_file_refresh: false,
             mutation_refresh_pending: false,
             index_mutation_in_flight: false,
+            reverted: None,
             stale_diff: None,
             disk_comparison: None,
             diff_presentation: 0,
@@ -112,7 +136,12 @@ impl RepositoryRuntime {
             document: DocumentState::None,
             document_watch: None,
             document_reading: false,
+            document_read_began: None,
+            document_read_outrun: false,
+            document_rests_until: None,
+            document_rest: None,
             document_reload_pending: false,
+            document_discards: 0,
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,
@@ -142,12 +171,18 @@ impl RepositoryRuntime {
             diff_viewport: ListViewport::default(),
             pending_diff_anchor: None,
             pending_diff_source: None,
+            pending_reviewed_line: None,
+            opens_at: None,
+            pending_start: None,
             diff_layout_revision: 0,
+            annotation_measures: 0,
+            diff_scrolls: Cell::new(0),
             review_line_anchor: None,
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
-            diff_page_shown: Cell::new(false),
+            discussed_files: DiscussedFiles::default(),
+            kept_lines: None,
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -167,12 +202,14 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            pending_conflict_open: None,
             pending_match: None,
             trail: trail::Trail::default(),
             pending_editor_focus: None,
             next_save_ticket: 0,
             lsp_document: None,
             language: EditorLanguageState::default(),
+            refactors: Refactors::default(),
             lsp_intents: Vec::new(),
             pending_lsp_change: None,
             lsp_edits: Vec::new(),
@@ -211,11 +248,10 @@ impl RepositoryRuntime {
         window: crate::operation_recovery::Shared,
         known: Vec<PathBuf>,
     ) -> bool {
-        if known.len() > 256
-            || self
-                .save_recovery_window
-                .as_ref()
-                .is_some_and(|original| !Arc::ptr_eq(original, &window))
+        if self
+            .save_recovery_window
+            .as_ref()
+            .is_some_and(|original| !Arc::ptr_eq(original, &window))
         {
             return false;
         }
@@ -406,9 +442,30 @@ impl RepositoryRuntime {
             return;
         }
         self.diff_ignore_whitespace = ignore;
-        // The other layout's place names a row that is about to be another.
+        if ignore {
+            // Asked for again, the changes are hidden again.
+            self.kept_lines = None;
+        }
+        // A saved place names a row that is about to be another.
         let other = 1 - self.diff_mode_index();
         self.viewports.diff[other] = None;
+        if self.viewports.diff.iter().all(Option::is_none) {
+            self.viewports.diff_basis = None;
+        }
+        for (_, anchors) in &mut self.retained_viewports {
+            anchors.clear_diff();
+        }
+        // So does one still waiting, unless it is above the rows. The rows on
+        // screen are at it, and are followed to the next ones.
+        if self.pending_diff_anchor.is_some_and(|anchor| {
+            !anchor.first_change && !matches!(anchor.row, Some(diff_layout::Anchor::Leading(_)))
+        }) {
+            if self.diff_model().is_some() {
+                self.pending_diff_anchor = None;
+            } else {
+                self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
+            }
+        }
         self.discard_rendered_diffs();
     }
 
@@ -698,6 +755,13 @@ impl RepositoryRuntime {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn post_persist_failure_fixture(card: CardId) -> (Self, RepositoryAction) {
+        Self::unconfirmed_save_fixture(card, "A\n")
+    }
+
+    /// An editor holding `text`, and the end of its save of `B`, which may not
+    /// have reached the disk.
+    #[cfg(any(test, feature = "test-support"))]
+    fn unconfirmed_save_fixture(card: CardId, text: &str) -> (Self, RepositoryAction) {
         let path = PathBuf::from("notes.txt");
         let descriptor = RepositoryView {
             selected_file: None,
@@ -717,6 +781,7 @@ impl RepositoryRuntime {
             status: Some(" M".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]);
         runtime.selected = runtime.file(&path).cloned();
         let identity = AsyncIdentity {
@@ -727,7 +792,7 @@ impl RepositoryRuntime {
         };
         let mut document =
             EditorDocument::unlinked(path, "A\n".into(), blake3::hash(b"A\n"), false);
-        document.content = text_editor::Content::with_text("A\n");
+        document.content = text_editor::Content::with_text(text);
         document.dirty = false;
         document.revision = 2;
         document.active_save = Some(SaveTicket {
@@ -767,6 +832,14 @@ impl RepositoryRuntime {
         runtime
     }
 
+    /// As [`Self::post_persist_warning_fixture`], with no edit since the save.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clean_post_persist_warning_fixture(card: CardId) -> Self {
+        let (mut runtime, completion) = Self::unconfirmed_save_fixture(card, "B\n");
+        let _ = runtime.update(completion);
+        runtime
+    }
+
     /// A runtime whose file list is `Ready` with exactly `paths` and nothing
     /// else: no selection, no open document, no save in flight.
     ///
@@ -787,6 +860,7 @@ impl RepositoryRuntime {
                     status: Some(" M".into()),
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 })
                 .collect(),
         );
@@ -863,6 +937,7 @@ impl RepositoryRuntime {
                     status: Some(" M".into()),
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 })
                 .collect(),
         );
@@ -902,6 +977,42 @@ impl RepositoryRuntime {
             }),
         );
         runtime
+    }
+
+    /// The same file in conflict: changed in `main`, deleted in `topic`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_conflict_fixture(card: CardId) -> (Self, ShownConflict) {
+        let mut runtime = Self::shown_diff_fixture(card);
+        let shown = ShownConflict {
+            base: None,
+            ours: None,
+            theirs: None,
+            file: "absent".into(),
+            head: None,
+            operation: None,
+            progress: None,
+            applying: None,
+        };
+        let text = |text: &str| DiffSide::Text {
+            text: text.into(),
+            bytes: text.len() as u64,
+            executable: false,
+        };
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(RenderedDiff::NoText(DiffContent::Unmerged {
+                base: text("removed\nkept\n"),
+                ours: text("added\nkept\n"),
+                theirs: DiffSide::Absent,
+                worktree: text("added\nkept\n"),
+                conflict: Some(Box::new(Conflict {
+                    shown: shown.clone(),
+                    ours: "main (this branch)".into(),
+                    theirs: "topic (being merged)".into(),
+                })),
+            })),
+        );
+        (runtime, shown)
     }
 
     /// The change at `index` of the comparison on screen, as its controls
@@ -1147,6 +1258,7 @@ impl RepositoryRuntime {
             }
             self.kept_read_attested = false;
             self.selected = None;
+            self.leave_diff_text();
             self.pending_preview_scroll = None;
             self.preview_user_scrolled.set(false);
         }
@@ -1193,13 +1305,28 @@ impl RepositoryRuntime {
         self.load_files(card)
     }
 
+    /// The checkout is known to have changed. A watched file reads itself
+    /// again; one on a device that can't watch it is only read here.
+    pub fn refresh_changed(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !self.host.is_local()
+            && matches!(self.document, DocumentState::Editable(_))
+            && !self.document_watch.as_ref().is_some_and(FileWatch::live)
+        {
+            self.document_reload_pending = true;
+        }
+        Task::batch([
+            self.reload_changed_document(card),
+            self.refresh_visible(card),
+        ])
+    }
+
     /// Whether a file-list read is genuinely still in flight.
     ///
     /// A read whose result the shell dropped would otherwise wedge this card
     /// on `file_list_loading` for the rest of the session, and a card that
     /// silently stops refreshing is a far worse failure than one redundant
     /// Git read a minute.
-    pub(super) fn file_list_read_outstanding(&self) -> bool {
+    pub fn file_list_read_outstanding(&self) -> bool {
         self.file_list_loading
             && self
                 .file_list_started
@@ -1225,7 +1352,7 @@ impl RepositoryRuntime {
         };
         let cancellation = CancellationToken::new();
         // Replacing the job cancels the read it supersedes.
-        self.file_list_read = Some(FileListReadJob(cancellation.clone()));
+        self.file_list_read = Some(CancelOnDrop(cancellation.clone()));
         files_task(
             self.host.clone(),
             identity,
@@ -1247,6 +1374,7 @@ impl RepositoryRuntime {
         // taken as an edit like any other change on disk.
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 // A comparison it shows against the index or `HEAD` may have
                 // moved with the mutation; the one on screen stays until
@@ -1305,6 +1433,11 @@ impl RepositoryRuntime {
         let Some(path) = self.selected.as_ref().map(|file| file.path.clone()) else {
             return Task::none();
         };
+        // Git names no rename for a change that has left its list.
+        let old_path = match self.departed_change() {
+            Some(departed) => departed.old_path.clone(),
+            None => self.comparison_old_path(),
+        };
         // A discarded untracked file or committed deletion can disappear from
         // the list entirely. Keep its buffer, but remove all obsolete Git facts.
         // The row stays the path that was opened. A link's comparisons follow
@@ -1319,21 +1452,403 @@ impl RepositoryRuntime {
         };
         let emptied =
             !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
-        if emptied && self.keeps_comparison() {
+        if self.departed.is_none()
+            && self.followed_commit_is_gone()
+            && subject.holds_change()
+            && let Some(search) = self.find_committed_change(card, old_path.clone())
+        {
+            // What the file has now may be the commit's change, undone.
+            return search;
+        }
+        if !emptied {
+            // The search for a commit doesn't depend on the file's status.
+            if !self.diff_basis.is_immutable() {
+                self.departed = None;
+            }
+        } else if self.keeps_comparison() {
             // The rows it had aren't changes any more.
             self.stale_diff = None;
-        } else if emptied {
-            self.diff_basis = if subject.unstaged {
-                DiffBasis::IndexToWorktree
-            } else {
-                DiffBasis::HeadToIndex
-            };
-            if !subject.changed() {
-                self.set_source_surface(SourceSurface::Editor);
-            }
-            self.reset_diff_viewports();
+            self.departed = None;
+        } else if self
+            .departed_change()
+            .is_some_and(|departed| match departed.search {
+                Search::Running(_) => true,
+                Search::Failed { .. } => false,
+                Search::Nothing => !subject.changed(),
+            })
+        {
+            // Being looked for, or known to be gone.
+        } else if self.shows_diff() && self.kept_comparison_is_shown() {
+            // The person staged it, and it has been committed since.
+            self.kept_comparison = None;
+            self.lose_change(None);
+        } else if old_path.is_none() && !subject.changed() && self.shows_change_taken_back() {
+            // It isn't committed, though the last commit left the file so.
+            self.lose_change(None);
+        } else if (self.diff_basis == DiffBasis::HeadToIndex || !subject.staged)
+            && let Some(search) = self.find_committed_change(card, old_path)
+        {
+            return search;
+        } else {
+            self.leave_emptied_comparison(&subject);
         }
         self.ensure_current_diff(card)
+    }
+
+    /// Goes on from a comparison that has nothing left in it to the file's
+    /// other changes, on the line being read, or to the file without any.
+    fn leave_emptied_comparison(&mut self, subject: &RepositoryFile) {
+        self.departed = None;
+        let basis = if subject.unstaged {
+            DiffBasis::IndexToWorktree
+        } else {
+            DiffBasis::HeadToIndex
+        };
+        if self.shows_diff() && subject.changed() {
+            self.go_over_to(basis, None);
+            return;
+        }
+        if self.shows_diff() && matches!(self.displayed_diff_state(), Some(DiffState::Ready(..))) {
+            self.lose_change(None);
+            return;
+        }
+        self.diff_basis = basis;
+        if !subject.changed() {
+            self.set_source_surface(SourceSurface::Editor);
+        }
+        self.reset_diff_viewports();
+    }
+
+    /// Shows `basis` in place of the comparison on screen, whose change went
+    /// there. The reader keeps their line, and the list the file was opened
+    /// from.
+    fn go_over_to(&mut self, basis: DiffBasis, old_path: Option<PathBuf>) {
+        let Some(path) = self.selected_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let reviewed = self.reviewed_basis().clone();
+        let commit = self.commit_with_change(&basis);
+        self.capture_native_viewport();
+        self.diffs.retain(|(candidate, _)| *candidate != basis);
+        let follows = self.hand_over_rows(&basis);
+        self.diff_basis = basis.clone();
+        if !follows {
+            self.reset_diff_viewports();
+        }
+        self.followed = Some(Followed {
+            path,
+            basis,
+            reviewed,
+            old_path,
+            commit,
+            head: None,
+            failures: 0,
+            gone: false,
+        });
+        self.restore_native_viewport();
+    }
+
+    /// Looks for the change on screen in what is committed: one Git no longer
+    /// lists in the last commit that changed the file, and a commit's in the
+    /// history `HEAD` has now, or undone in the worktree. Its rows stay on
+    /// screen meanwhile. `None` when no comparison's text is on screen, or it
+    /// never had a change.
+    pub(super) fn find_committed_change(
+        &mut self,
+        card: CardId,
+        old_path: Option<PathBuf>,
+    ) -> Option<Task<RepositoryAction>> {
+        if !self.shows_diff() {
+            return None;
+        }
+        self.retain_displayed_diff();
+        let unchecked = self.search_failed();
+        let mut shown = Arc::clone(self.shared_diff_model()?);
+        if shown.sides_match() {
+            // It was read after the change had gone, so it can't tell a commit
+            // of the change from one before it.
+            shown = Arc::clone(self.emptied_model()?);
+        }
+        let path = self.selected_path()?.to_path_buf();
+        let pathspec = self.diff_pathspec()?;
+        let identity = self.current_identity(card, path.clone());
+        let previous = self.diff_basis.clone();
+        let job = CancelOnDrop(CancellationToken::new());
+        let search = ChangeSearch {
+            host: self.host.clone(),
+            git: Arc::clone(&self.git),
+            worktree: identity.worktree.clone(),
+            path: pathspec,
+            old_path: old_path.clone(),
+            shown,
+            commit: self.commit_with_change(&previous),
+            basis: previous.clone(),
+            cancellation: job.0.clone(),
+        };
+        let basis = previous.clone();
+        let (task, running) = cosmic::task::future(async move {
+            // Letting go of the search drops this, which stops Git.
+            let _job = job;
+            let result = tokio::task::spawn_blocking(move || search.run())
+                .await
+                .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
+            RepositoryAction::DiffBasisRefreshed {
+                identity,
+                previous,
+                result,
+            }
+        })
+        .abortable();
+        self.departed = Some(Departed {
+            path,
+            basis,
+            old_path,
+            search: Search::Running(running.abort_on_drop()),
+            head: self.list_head.clone().flatten(),
+            unchecked,
+        });
+        Some(task)
+    }
+
+    /// The commit that `basis` is of, or that the change on screen was in
+    /// before it went to the comparison it is in now.
+    fn commit_with_change(&self, basis: &DiffBasis) -> Option<Oid> {
+        match basis {
+            DiffBasis::CommitToParent { oid, .. } => Some(oid.clone()),
+            _ => self.followed().and_then(|followed| followed.commit.clone()),
+        }
+    }
+
+    /// Takes the answer to [`Self::find_committed_change`].
+    pub(super) fn settle_departed_change(
+        &mut self,
+        identity: &AsyncIdentity,
+        previous: &DiffBasis,
+        result: Result<ResolvedBasis, String>,
+    ) -> Task<RepositoryAction> {
+        // Whatever else was read of the file meanwhile, the answer holds.
+        if identity.worktree != self.descriptor.worktree
+            || self.selected_path() != Some(identity.path.as_path())
+            || self.departed.as_ref().is_none_or(|departed| {
+                !matches!(departed.search, Search::Running(_)) || departed.path != identity.path
+            })
+            || self.diff_basis != *previous
+        {
+            return Task::none();
+        }
+        // A followed commit is still what the pane compares while the file is
+        // open to edit.
+        let stays = self.shows_diff() || previous.is_immutable();
+        if result.is_err() && stays {
+            // That says nothing about the change, so its rows stay.
+            if previous.is_immutable()
+                && let Some(followed) = &mut self.followed
+            {
+                followed.head = None;
+                if followed.failures < MAX_SEARCH_RETRIES {
+                    // The next lists try again before the pane says so.
+                    followed.failures += 1;
+                    self.departed = None;
+                    return Task::none();
+                }
+            }
+            if let Some(departed) = &mut self.departed {
+                departed.search = Search::Failed {
+                    retry_at: Instant::now() + SEARCH_RETRY,
+                };
+            }
+            return Task::none();
+        }
+        let Some(Departed { old_path, head, .. }) = self.departed.take() else {
+            return Task::none();
+        };
+        let Some(subject) = self.subject_file() else {
+            return Task::none();
+        };
+        let found = match &result {
+            // The list says when the file has other changes than were read.
+            Ok(ResolvedBasis::Ready(basis)) if self.file_has_basis(&subject, basis) => Some(basis),
+            _ => None,
+        };
+        // Nothing holds the change now, but `HEAD` may only be passing by, as
+        // in a rebase. The rows stay, and the next `HEAD` is searched too.
+        let gone = previous.is_immutable() && found.is_none();
+        if gone || found == Some(previous) {
+            if let Some(followed) = &mut self.followed {
+                followed.head = head;
+                followed.failures = 0;
+                followed.gone = gone;
+            }
+            // `HEAD` may have moved on while it was searched.
+            return self.refresh_head_basis(identity.card);
+        }
+        if found.is_none()
+            && head != self.list_head.clone().flatten()
+            && let Some(search) = self.find_committed_change(identity.card, old_path.clone())
+        {
+            // The change may be in what `HEAD` has moved to meanwhile.
+            return search;
+        }
+        match result {
+            Ok(ResolvedBasis::Ready(basis)) if stays => {
+                self.go_over_to(basis, old_path);
+                if let Some(followed) = &mut self.followed {
+                    followed.head = head;
+                }
+            }
+            _ if self.shows_diff() && !subject.changed() => self.lose_change(old_path),
+            _ => self.leave_emptied_comparison(&subject),
+        }
+        let load = self.ensure_current_diff(identity.card);
+        Task::batch([load, self.restore_visible_scroll()])
+    }
+
+    /// Says that the change on screen is gone rather than showing it as if it
+    /// were still there.
+    fn lose_change(&mut self, old_path: Option<PathBuf>) {
+        let Some(path) = self.selected_path().map(Path::to_path_buf) else {
+            return;
+        };
+        self.stale_diff = None;
+        self.departed = Some(Departed {
+            path,
+            basis: self.diff_basis.clone(),
+            old_path,
+            search: Search::Nothing,
+            head: None,
+            unchecked: false,
+        });
+    }
+
+    /// What the comparison on screen was before it had no change left.
+    fn emptied_model(&self) -> Option<&Arc<DiffModel>> {
+        self.emptied
+            .as_ref()
+            .filter(|emptied| {
+                emptied.basis == self.diff_basis
+                    && self.selected_path() == Some(emptied.path.as_path())
+            })
+            .map(|emptied| &emptied.model)
+    }
+
+    /// Whether the rows are of the open buffer and have no change left, since
+    /// it was reverted or undone there. The text it was compared with is still
+    /// the same then, where a commit of the change puts the change in it.
+    fn shows_change_taken_back(&self) -> bool {
+        self.shows_diff()
+            && self.editable_working_tree()
+            && self.diff_model().is_some_and(|model| {
+                model.before == model.after
+                    && model.absent == [false; 2]
+                    && model.executable[0] == model.executable[1]
+                    && self
+                        .emptied_model()
+                        .is_none_or(|emptied| emptied.before == model.before)
+                    && self.editor_text().is_some_and(|text| *text == *model.after)
+            })
+    }
+
+    /// The change on screen, once Git no longer lists it.
+    fn departed_change(&self) -> Option<&Departed> {
+        self.departed.as_ref().filter(|departed| {
+            self.shows_diff()
+                && departed.basis == self.diff_basis
+                && self.selected_path() == Some(departed.path.as_path())
+        })
+    }
+
+    /// Whether the change on screen is being looked for in what is committed.
+    pub(super) fn finds_change(&self) -> bool {
+        self.departed_change()
+            .is_some_and(|departed| matches!(departed.search, Search::Running(_)))
+    }
+
+    /// Whether the change that was on screen is neither in the worktree nor
+    /// committed.
+    pub(super) fn lost_change(&self) -> bool {
+        self.departed_change()
+            .is_some_and(|departed| matches!(departed.search, Search::Nothing))
+    }
+
+    /// Whether the change that was on screen is gone, and a step in the open
+    /// buffer's history would show there again.
+    fn lost_working_change(&self) -> bool {
+        self.lost_change() && self.editable_working_tree()
+    }
+
+    /// Whether Git couldn't be asked where the change on screen went, also
+    /// while it is asked again.
+    pub fn search_failed(&self) -> bool {
+        self.departed_change()
+            .is_some_and(|departed| match departed.search {
+                Search::Failed { .. } => true,
+                Search::Running(_) => departed.unchecked,
+                Search::Nothing => false,
+            })
+    }
+
+    /// How long until the change on screen may be looked for again after Git
+    /// couldn't be asked. `None` when that isn't owed.
+    pub fn search_wait(&self) -> Option<Duration> {
+        // A commit is only looked for in the history of a `HEAD`.
+        if self.diff_basis.is_immutable() && !matches!(self.list_head, Some(Some(_))) {
+            return None;
+        }
+        match self.departed_change() {
+            Some(departed) => match departed.search {
+                Search::Failed { retry_at } => {
+                    Some(retry_at.saturating_duration_since(Instant::now()))
+                }
+                Search::Running(_) | Search::Nothing => None,
+            },
+            None => self
+                .followed()
+                .filter(|followed| {
+                    self.shows_diff() && followed.failures > 0 && followed.head.is_none()
+                })
+                .map(|_| Duration::ZERO),
+        }
+    }
+
+    /// Whether to look again for the change on screen though nothing moved
+    /// since Git couldn't be asked.
+    pub(super) fn search_due(&self) -> bool {
+        self.departed_change().is_some_and(|departed| {
+            matches!(departed.search, Search::Failed { retry_at } if Instant::now() >= retry_at)
+        })
+    }
+
+    /// Looks for the change on screen where `HEAD` is now, or again after Git
+    /// couldn't be asked. Does nothing while neither is owed.
+    pub fn recheck_change(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let rebase = self.refresh_head_basis(card);
+        if self.search_due() {
+            Task::batch([rebase, self.refresh_selected_status(card)])
+        } else {
+            rebase
+        }
+    }
+
+    /// The comparison this pane went over to by itself, while it shows it.
+    pub(super) fn followed(&self) -> Option<&Followed> {
+        self.followed.as_ref().filter(|followed| {
+            followed.basis == self.diff_basis
+                && self.selected_path() == Some(followed.path.as_path())
+        })
+    }
+
+    /// Whether the commit the pane followed the change to is no longer in
+    /// `HEAD`'s history, and nothing else holds the change.
+    pub fn followed_commit_is_gone(&self) -> bool {
+        self.followed().is_some_and(|followed| followed.gone)
+    }
+
+    /// The comparison the file was opened as. The pane shows another once an
+    /// agent has staged or committed the change being read; stepping goes on
+    /// through the list it came from.
+    pub fn reviewed_basis(&self) -> &DiffBasis {
+        self.followed()
+            .map_or(&self.diff_basis, |followed| &followed.reviewed)
     }
 
     /// Removes and returns every protocol notification the open buffer has
@@ -1441,6 +1956,7 @@ impl RepositoryRuntime {
     #[must_use]
     pub fn has_editor_results(&self) -> bool {
         !self.language.completions.is_empty()
+            || self.language.refactor.is_some()
             || !self.language.hover_items().is_empty()
             || self.language.hover_diagnostic.is_some()
     }
@@ -1545,6 +2061,7 @@ impl RepositoryRuntime {
         self.language.selected = items.iter().position(|item| item.preselect).unwrap_or(0);
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
+        self.language.close_refactor();
         self.language.hide_hover();
     }
 
@@ -3257,6 +3774,17 @@ impl RepositoryRuntime {
             _ => &[],
         }
     }
+
+    /// The listed files, or why they couldn't be listed. `None` until a
+    /// first read answers.
+    pub fn file_list(&self) -> Option<Result<&[RepositoryFile], &str>> {
+        match &self.files {
+            FileListState::Loading => None,
+            FileListState::Ready(files) => Some(Ok(files.as_slice())),
+            FileListState::Failed(error) => Some(Err(error.as_str())),
+        }
+    }
+
     #[must_use]
     pub fn is_directory_only(&self) -> bool {
         self.directory_only
@@ -3499,28 +4027,22 @@ impl RepositoryRuntime {
 
     /// Shows the line or heading `fragment` names in the open file.
     pub(super) fn show_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
-        if let Some(coordinates) = fragment.strip_prefix('L') {
-            let (line, column) = coordinates
-                .split_once(':')
-                .or_else(|| coordinates.split_once('C'))
-                .unwrap_or((coordinates, "1"));
-            if let (Ok(line), Ok(column)) = (line.parse::<u32>(), column.parse::<u32>()) {
-                self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
-                self.move_cursor_to(LspPosition::new(
-                    line.saturating_sub(1),
-                    column.saturating_sub(1),
-                ));
-                if let DocumentState::Editable(document) = &mut self.document {
-                    document
-                        .content
-                        .restore_scroll_position(text_editor::ScrollPosition {
-                            line: line.saturating_sub(1) as usize,
-                            vertical: 0.0,
-                            horizontal: 0.0,
-                        });
-                }
-                return Task::none();
+        if let Some((line, column)) = crate::document_link::line_fragment(fragment) {
+            self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+            self.move_cursor_to(LspPosition::new(
+                line.saturating_sub(1),
+                column.saturating_sub(1),
+            ));
+            if let DocumentState::Editable(document) = &mut self.document {
+                document
+                    .content
+                    .restore_scroll_position(text_editor::ScrollPosition {
+                        line: line.saturating_sub(1) as usize,
+                        vertical: 0.0,
+                        horizontal: 0.0,
+                    });
             }
+            return Task::none();
         }
         if fragment.is_empty() {
             return self.preview_at(card, 0.0);
@@ -3664,14 +4186,14 @@ impl RepositoryRuntime {
     /// Whether the comparison on screen is the one kept for this file, which
     /// still has changes on the other side of the index.
     fn keeps_comparison(&self) -> bool {
-        self.subject_file().is_some_and(|file| file.changed())
-            && self
-                .kept_comparison
-                .as_ref()
-                .zip(self.selected.as_ref())
-                .is_some_and(|((path, basis), file)| {
-                    *path == file.path && *basis == self.diff_basis
-                })
+        self.subject_file().is_some_and(|file| file.changed()) && self.kept_comparison_is_shown()
+    }
+
+    fn kept_comparison_is_shown(&self) -> bool {
+        self.kept_comparison
+            .as_ref()
+            .zip(self.selected.as_ref())
+            .is_some_and(|((path, basis), file)| *path == file.path && *basis == self.diff_basis)
     }
 
     /// How many other files have changes that aren't staged.
@@ -3732,11 +4254,12 @@ impl RepositoryRuntime {
         match self.diff_basis {
             DiffBasis::IndexToWorktree => HunkOffers {
                 stage: Some(true),
-                // Reverting edits the buffer, so it needs one, and one whose
-                // text this comparison was computed from.
+                // Reverting edits the buffer, so it needs one. While the
+                // comparison is read again it is offered as staging is, and
+                // refused for the same reason.
                 revert: matches!(self.document, DocumentState::Editable(_))
                     && self
-                        .current_diff_model()
+                        .diff_model()
                         .is_some_and(|model| !model.changes_existence()),
             },
             DiffBasis::HeadToIndex => HunkOffers {
@@ -3747,15 +4270,13 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Whether the comparison on screen describes the buffer as it is now.
-    /// A live comparison lags typing by its debounce; a hunk taken from a
-    /// superseded one would name lines that have since moved.
     /// Records that a Git mutation of this worktree was admitted. Hunk
     /// actions stand down until the host reports it finished and the refresh
     /// after it lands: reverting a hunk the mutation is staging would
     /// otherwise leave the index and the file disagreeing.
     pub fn index_mutation_started(&mut self) {
         self.index_mutation_in_flight = true;
+        self.expect_index_change();
     }
 
     /// Records that the admitted Git mutation finished, whatever it did. The
@@ -3764,6 +4285,9 @@ impl RepositoryRuntime {
         self.index_mutation_in_flight = false;
     }
 
+    /// Whether the comparison on screen describes the buffer as it is now.
+    /// A live comparison lags typing by its debounce; a hunk taken from a
+    /// superseded one would name lines that have since moved.
     pub(super) fn hunks_current(&self) -> bool {
         !self.index_mutation_in_flight
             && !self.mutation_refresh_pending
@@ -3771,26 +4295,95 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
-    /// Why no single change can be taken from the comparison on screen: it
-    /// ignores whitespace, and an exact one has other hunks.
-    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+    /// Whether no single change can be taken from the comparison on screen,
+    /// because it ignores whitespace and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> bool {
         self.diff_model()
             .is_some_and(|model| !model.has_exact_hunks())
-            .then_some("Show whitespace to stage, revert or copy one change")
+    }
+
+    /// Why the changes on screen can't be staged or unstaged from here, and
+    /// how to go on: the pane went over to them once those being read were
+    /// staged or unstaged, and a press meant to do that must not undo it.
+    pub fn followed_refusal(&self) -> Option<&'static str> {
+        if self.reviewed_basis() == &self.diff_basis {
+            return None;
+        }
+        let file = self.subject_file();
+        match self.diff_basis {
+            DiffBasis::HeadToIndex | DiffBasis::IndexToWorktree
+                if file.as_ref().is_some_and(|file| file.conflicted) =>
+            {
+                Some("This file has conflicts now. To mark it resolved, open it from Conflicts")
+            }
+            DiffBasis::HeadToIndex => {
+                Some("These changes are staged now. To unstage them, open the file from Staged")
+            }
+            DiffBasis::IndexToWorktree
+                if file
+                    .as_ref()
+                    .is_some_and(|file| file.status.as_deref() == Some("??")) =>
+            {
+                Some("This file isn’t staged now. To stage it, open it from Untracked")
+            }
+            DiffBasis::IndexToWorktree => {
+                Some("These changes aren’t staged now. To stage them, open the file from Unstaged")
+            }
+            _ => None,
+        }
+    }
+
+    /// Why a single change or some of its lines can't be staged, or unstaged
+    /// when `stage` is false, from the comparison on screen just now.
+    pub(super) fn hunk_stage_refusal(&self, stage: bool) -> Option<&'static str> {
+        self.followed_refusal()
+            .or(self.hunks_withheld().then_some(if stage {
+                "Show whitespace to stage part of the file"
+            } else {
+                "Show whitespace to unstage part of the file"
+            }))
+            .or_else(|| {
+                if self.is_saving() {
+                    Some("The file is being saved")
+                } else if self.is_dirty() {
+                    Some("Save the file first")
+                } else if self.blocks_navigation() {
+                    Some("Resolve the file’s save problem first")
+                } else {
+                    self.hunks_behind()
+                }
+            })
+    }
+
+    /// Why a single change or some of its lines can't be reverted from the
+    /// comparison on screen just now.
+    pub(super) fn hunk_revert_refusal(&self) -> Option<&'static str> {
+        if self.hunks_withheld() {
+            Some("Show whitespace to revert part of the file")
+        } else if self.is_saving() {
+            Some("The file is being saved")
+        } else {
+            self.hunks_behind()
+        }
+    }
+
+    /// What the comparison on screen waits for before its hunks can be used.
+    fn hunks_behind(&self) -> Option<&'static str> {
+        if self.index_mutation_in_flight {
+            Some("Waiting for Git to finish the last change")
+        } else {
+            (!self.hunks_current()).then_some(STILL_READING)
+        }
     }
 
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert
-            && self.hunks_current()
-            && self.hunks_withheld().is_none()
-            && !self.is_saving()
+        self.hunk_offers().revert && self.hunk_revert_refusal().is_none()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some()
-            && self.hunks_current()
-            && self.hunks_withheld().is_none()
-            && !self.blocks_navigation()
+        self.hunk_offers()
+            .stage
+            .is_some_and(|stage| self.hunk_stage_refusal(stage).is_none())
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on
@@ -3800,7 +4393,6 @@ impl RepositoryRuntime {
     /// it, which the whole-file action already records with the right mode
     /// and filters; every other hunk is a patch applied to the index alone.
     pub fn hunk_staging(&self, hunk: &HunkRef, stage: bool) -> Option<HunkStaging> {
-        use crate::repository::{IndexPatchRequest, RepoPath};
         if !self.can_stage_hunks() || self.hunk_offers().stage != Some(stage) {
             return None;
         }
@@ -3811,58 +4403,199 @@ impl RepositoryRuntime {
                 .selected_staging_selection(stage)
                 .map(HunkStaging::File);
         }
-        // Staging patches the index shown as the old side, unstaging the
-        // one shown as the new side; staged lines come from the working file.
-        let (target, index_text) = if stage {
-            (PatchTarget::Before, &model.before)
-        } else {
-            (PatchTarget::After, &model.after)
-        };
+        let hunks = model.hunk_patch(index, patch_target(stage))?;
+        self.index_patch(model, hunks, stage)
+    }
+
+    /// What staging (`stage`) or unstaging only the changes among `lines` asks
+    /// Git to do, or `None` when it cannot be done now.
+    pub fn line_staging(&self, lines: &LinesRef, stage: bool) -> Option<HunkStaging> {
+        if self.hunk_offers().stage != Some(stage) {
+            return None;
+        }
+        self.staged_lines(&lines.of(self.current_diff_model()?)?, stage)
+            .ok()
+    }
+
+    /// [`Self::line_staging`] of lines of the comparison on screen, or why
+    /// they can't be staged.
+    pub(super) fn staged_lines(
+        &self,
+        lines: &super::diff_quote::Lines<'_>,
+        stage: bool,
+    ) -> Result<HunkStaging, &'static str> {
+        if let Some(refusal) = self.hunk_stage_refusal(stage) {
+            return Err(refusal);
+        }
+        let model = self.current_diff_model().ok_or(STILL_READING)?;
+        if model.changes_existence() {
+            if lines.takes_every_change() {
+                return self
+                    .selected_staging_selection(stage)
+                    .map(HunkStaging::File)
+                    .ok_or(STILL_READING);
+            }
+            // Only a new file that is in the index has lines to give back.
+            if stage || model.absent[1] {
+                return Err(if model.absent[1] {
+                    "A deleted file can only be staged or unstaged whole"
+                } else {
+                    "A new file can only be staged whole"
+                });
+            }
+        }
+        let hunks = lines.hunks(patch_target(stage))?;
+        self.index_patch(model, hunks, stage).ok_or(STILL_READING)
+    }
+
+    /// `hunks` for the index `model` shows: as its old side when staging, and
+    /// as its new side when unstaging. Staged lines come from the working file.
+    fn index_patch(&self, model: &DiffModel, hunks: String, stage: bool) -> Option<HunkStaging> {
+        use crate::repository::{IndexPatchRequest, RepoPath};
+        let index = if stage { &model.before } else { &model.after };
         Some(HunkStaging::Patch(IndexPatchRequest {
             worktree: self.descriptor.worktree.clone(),
             path: RepoPath::parse(self.diff_pathspec()?.as_os_str()).ok()?,
-            index: index_text.to_string(),
-            hunks: model.hunk_patch(index, target)?,
+            index: index.to_string(),
+            hunks,
             worktree_text: stage.then(|| model.after.to_string()),
         }))
+    }
+
+    /// The conflict on screen, once it is the open file's as last read and
+    /// not one that is being read again.
+    fn shown_conflict(&self) -> Option<&Conflict> {
+        match self.diff_state(&self.diff_basis)? {
+            DiffState::Ready(
+                RenderedDiff::NoText(DiffContent::Unmerged {
+                    conflict: Some(conflict),
+                    ..
+                }),
+                _,
+            ) if !self.index_mutation_in_flight
+                && !self.mutation_refresh_pending
+                && !self.blocks_navigation() =>
+            {
+                Some(conflict)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn can_resolve_conflict(&self) -> bool {
+        self.shown_conflict().is_some()
+    }
+
+    /// What keeping one side of the conflict that was `shown` asks Git to do,
+    /// or `None` when that is no longer the conflict on screen.
+    pub fn conflict_resolution(
+        &self,
+        shown: &ShownConflict,
+        keep: ConflictSide,
+    ) -> Option<ResolveConflictRequest> {
+        let conflict = self.shown_conflict()?;
+        if conflict.shown != *shown {
+            return None;
+        }
+        Some(ResolveConflictRequest {
+            worktree: self.descriptor.worktree.clone(),
+            path: RepoPath::parse(self.diff_pathspec()?.as_os_str()).ok()?,
+            shown: shown.clone(),
+            keep,
+        })
     }
 
     pub(super) fn revert_hunk(&mut self, card: CardId, hunk: &HunkRef) -> Task<RepositoryAction> {
         if !self.can_revert_hunks() {
             return Task::none();
         }
-        let Some(model) = self.current_diff_model() else {
+        let reversal = self.current_diff_model().and_then(|model| {
+            let (span, restored) = model.hunk_reversal(model.hunk_index(hunk)?)?;
+            Some((span, restored.to_owned()))
+        });
+        reversal.map_or_else(Task::none, |(span, restored)| {
+            let what = change_at(&hunk.hunk);
+            self.revert(card, span, &restored, what, None)
+        })
+    }
+
+    /// Takes only the changes among `lines` out of the buffer, as one edit.
+    pub(super) fn revert_lines(
+        &mut self,
+        card: CardId,
+        lines: &LinesRef,
+    ) -> Task<RepositoryAction> {
+        if !self.can_revert_hunks() {
             return Task::none();
-        };
-        let Some((span, restored)) = model
-            .hunk_index(hunk)
-            .and_then(|index| model.hunk_reversal(index))
-        else {
-            return Task::none();
-        };
-        let restored = restored.to_owned();
+        }
+        let reversal = self.current_diff_model().and_then(|model| {
+            let lines = lines.of(model)?;
+            // Named as the menu names them.
+            let what = match lines.change() {
+                Some((index, true)) => change_at(&model.hunks[index]),
+                _ => lines.count()?,
+            };
+            Some((self.reverted_lines(&lines).ok()?, what))
+        });
+        reversal.map_or_else(Task::none, |((span, restored), what)| {
+            self.revert(card, span, &restored, what, Some(lines.clone()))
+        })
+    }
+
+    /// The edit that takes the changes among `lines` out of the buffer, or why
+    /// there is none.
+    pub(super) fn reverted_lines(
+        &self,
+        lines: &super::diff_quote::Lines<'_>,
+    ) -> Result<(Range<usize>, String), &'static str> {
+        match self.hunk_revert_refusal() {
+            Some(refusal) => Err(refusal),
+            None => lines.reversal(),
+        }
+    }
+
+    /// Replaces `span` of the comparison's new side, which is the buffer's
+    /// text while the comparison is current. `what` names what that reverts.
+    fn revert(
+        &mut self,
+        card: CardId,
+        span: Range<usize>,
+        restored: &str,
+        what: String,
+        lines: Option<LinesRef>,
+    ) -> Task<RepositoryAction> {
+        // Git may store a file with other line endings than it checks it out
+        // with, so where all of them differ, a revert keeps the buffer's. It
+        // takes the old ones where they are all there is to revert.
+        let replaced = self
+            .current_diff_model()
+            .filter(|model| model.converts_endings())
+            .and_then(|model| model.after.get(span.clone()))
+            .map(str::to_owned);
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
-        // The comparison is current, so its new side is this buffer's text
-        // and the span addresses it.
         let start = caret_for_offset(&document.content, span.start);
         let end = caret_for_offset(&document.content, span.end);
+        let kept = replaced.and_then(|replaced| {
+            Some(document.with_buffer_endings(start.line, restored))
+                .filter(|kept| **kept != *replaced)
+        });
         self.language
             .retire_completions(&mut self.completion_intent);
-        document.content.move_to(text_editor::Cursor {
-            position: end,
-            selection: ((start.line, start.column) != (end.line, end.column)).then_some(start),
-        });
-        let edit = if restored.is_empty() {
-            text_editor::Edit::Delete
-        } else {
-            text_editor::Edit::Paste(Arc::new(restored))
-        };
-        if let Applied::Changed(protocol) = document.apply(text_editor::Action::Edit(edit)) {
+        let restored = kept.as_deref().unwrap_or(restored);
+        if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
+            self.reverted = Some(what);
+            self.expect_revert(lines);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
+    }
+
+    /// What was reverted since this was last asked, as in "the change at line
+    /// 3" or "2 added lines", for the host to say that it was.
+    pub fn take_reverted(&mut self) -> Option<String> {
+        self.reverted.take()
     }
 
     /// Re-announces the open buffer to a replaced language-server manager.
@@ -4046,7 +4779,7 @@ impl RepositoryRuntime {
         };
         has_step
             && self.shows_diff()
-            && self.editable_working_diff()
+            && (self.editable_working_diff() || self.lost_working_change())
             && self.current_disk_comparison().is_none()
     }
 
@@ -4135,6 +4868,7 @@ impl RepositoryRuntime {
     /// drains, and leak that session.
     pub(super) fn push_lsp_close(&mut self) {
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         self.push_lsp_close_notification();
         // The buffer the strip was searching is going away, and a strip left
         // mounted over the next one would hold it in search mode while
@@ -4186,7 +4920,7 @@ impl RepositoryRuntime {
             return None;
         };
         (*path == document.path
-            && self.source_surface == SourceSurface::Editor
+            && (self.source_surface == SourceSurface::Editor || self.lost_working_change())
             && self.basis_resolution.is_none()
             && !self.diff_basis.is_immutable())
         .then_some(text)
@@ -4565,6 +5299,10 @@ impl RepositoryRuntime {
                             new_label: "Working buffer".into(),
                         }),
                     );
+                    if self.lost_change() {
+                        // Undo brought it back.
+                        self.departed = None;
+                    }
                     self.diff_change = self.diff_change.min(self.change_count().saturating_sub(1));
                     installed = true;
                 }
@@ -4601,6 +5339,7 @@ impl RepositoryRuntime {
                 self.file_has_basis(&file, &self.diff_basis)
                     || self.basis_resolution.is_some()
                     || self.keeps_comparison()
+                    || self.departed_change().is_some()
             })
     }
 
@@ -4620,6 +5359,36 @@ impl RepositoryRuntime {
                     _
                 ))
             )
+    }
+
+    /// Whether a comment that shows above every file shows above this one.
+    pub(crate) fn comment_room(&self) -> CommentRoom {
+        if self.selected.is_none() {
+            return CommentRoom::Elsewhere;
+        }
+        if self.source_surface != SourceSurface::Diff {
+            return CommentRoom::Covered;
+        }
+        if self.working_diff_failure().is_some() {
+            return CommentRoom::Failed;
+        }
+        match &self.basis_resolution {
+            Some(BasisResolution::Resolving(_)) => return CommentRoom::Shown,
+            Some(
+                BasisResolution::NeedsBase(_)
+                | BasisResolution::NoCommits
+                | BasisResolution::Unavailable(_),
+            ) => return CommentRoom::Failed,
+            None => {}
+        }
+        match self.displayed_diff_state() {
+            Some(
+                DiffState::Loading { .. }
+                | DiffState::Ready(RenderedDiff::Text { .. } | RenderedDiff::NoText(_), _),
+            ) => CommentRoom::Shown,
+            // Nothing is left to compare, or nothing could be.
+            None | Some(DiffState::Ready(RenderedDiff::Error(_), _)) => CommentRoom::Failed,
+        }
     }
 
     pub(super) fn can_apply_markdown_mode(&self, preview: bool) -> bool {
@@ -4695,6 +5464,26 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
+    /// Whether the comparison on screen is read and has no change to step to
+    /// after the reader's place, or with `forward` false before it. One that
+    /// is still loading may have some.
+    pub fn ends_changes(&self, forward: bool) -> bool {
+        if !self.shows_diff() || self.is_saving() || self.basis_resolution.is_some() {
+            return false;
+        }
+        match self.diff_state(&self.diff_basis) {
+            Some(DiffState::Ready(..)) => {
+                self.change_count() == 0
+                    || (self.can_navigate_diff() && self.change_target(forward).is_none())
+            }
+            Some(DiffState::Loading { .. }) => false,
+            None if self.search_failed() => {
+                !self.can_navigate_diff() || self.change_target(forward).is_none()
+            }
+            None => self.lost_change() || self.keeps_comparison(),
+        }
+    }
+
     pub(super) fn can_retry_diff(&self) -> bool {
         self.source_surface == SourceSurface::Diff
             && self.basis_resolution.is_none()
@@ -4749,7 +5538,8 @@ impl RepositoryRuntime {
     }
 
     pub fn is_saving(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
+        self.refactor_running()
+            || matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
     }
 
     pub fn blocks_navigation(&self) -> bool {
@@ -4760,19 +5550,41 @@ impl RepositoryRuntime {
             || matches!(&self.document, DocumentState::Editable(document) if document.durability_warning().is_some())
     }
 
+    /// What this editor has to finish before the window's process can be
+    /// replaced by another. Unsaved text is no reason where its copy brings it
+    /// back.
+    pub fn restart_blocker(&self) -> Option<&'static str> {
+        if self.is_saving() || self.reload_holds_edits() {
+            Some("Wait for the open file to be saved or read before updating.")
+        } else if self.has_editor_recovery() {
+            Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+            )
+        } else if self.has_durability_warning() {
+            Some(
+                "The disk didn't confirm the last save of the open file. Save it again before updating.",
+            )
+        } else if self.edits_end_with_process() {
+            Some("Save or discard open editor changes before updating.")
+        } else {
+            None
+        }
+    }
+
     /// Whether abandoning the editor buffer is sufficient to release every
     /// repository navigation fence.
     ///
     /// A post-persist durability warning describes unresolved disk state, not
     /// merely unsaved editor contents. Discarding the buffer cannot resolve it.
+    /// While files are written for a change made here, discarding this one
+    /// would leave the others changed without it.
     pub fn can_abandon_unsaved_changes(&self) -> bool {
         !self.has_editor_recovery()
+            && !self.is_saving()
             && matches!(
                 &self.document,
                 DocumentState::Editable(document)
-                    if document.dirty
-                        && document.active_save.is_none()
-                        && document.durability_warning().is_none()
+                    if document.dirty && document.durability_warning().is_none()
             )
     }
 
@@ -5022,5 +5834,53 @@ impl RepositoryRuntime {
                 }
                 _ => true,
             }
+    }
+
+    /// What saving would do for a reader who is closing the file.
+    pub fn closing_save(&self) -> ClosingSave {
+        if self.save_replaces_disk() {
+            ClosingSave::Overwrite
+        } else if self.has_durability_warning() {
+            ClosingSave::Retry
+        } else {
+            ClosingSave::Save
+        }
+    }
+
+    /// That the file on disk is another version than the text
+    /// [`Self::closing_save`] writes over it, mostly a newer one, unless
+    /// [`Self::save_error`] says so already.
+    pub fn newer_on_disk(&self) -> Option<&'static str> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let version = document.disk_version.as_ref()?;
+        (self.save_replaces_disk() && !document.save_was_refused_for_newer()).then_some(
+            match version.origin {
+                DiskVersionOrigin::Recovered => OTHER_ON_DISK,
+                DiskVersionOrigin::Changed | DiskVersionOrigin::Undone => NEWER_ON_DISK,
+            },
+        )
+    }
+}
+
+/// The save offered to a reader who closes a file with unsaved text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingSave {
+    Save,
+    /// The file holds something the text was not read from, which only this
+    /// replaces: an ordinary save would be refused each time.
+    Overwrite,
+    /// The last save is in the file, but the disk didn't confirm it.
+    Retry,
+}
+
+impl ClosingSave {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Save => "Save and close",
+            Self::Overwrite => "Overwrite and close",
+            Self::Retry => "Retry save and close",
+        }
     }
 }

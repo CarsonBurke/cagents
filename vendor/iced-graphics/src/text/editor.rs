@@ -10,6 +10,7 @@ use crate::text;
 use cosmic_text::Edit as _;
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::{self, Arc, RwLock};
 
@@ -278,7 +279,12 @@ impl editor::Editor for Editor {
         self.buffer().lines.get(index).map(|line| editor::Line {
             text: Cow::Borrowed(line.text()),
             ending: match line.ending() {
-                cosmic_text::LineEnding::Lf => editor::LineEnding::Lf,
+                // Rich text alone ends lines at the other two.
+                cosmic_text::LineEnding::Lf
+                | cosmic_text::LineEnding::NextLine
+                | cosmic_text::LineEnding::ParagraphSeparator => {
+                    editor::LineEnding::Lf
+                }
                 cosmic_text::LineEnding::CrLf => editor::LineEnding::CrLf,
                 cosmic_text::LineEnding::Cr => editor::LineEnding::Cr,
                 cosmic_text::LineEnding::LfCr => editor::LineEnding::LfCr,
@@ -470,6 +476,15 @@ impl editor::Editor for Editor {
 
                 // Selection events
                 Action::Select(motion) => {
+                    // cagents: move from the edge a word or line selection
+                    // shows, not from the hidden point it was made at.
+                    if let Some((fixed, moving)) = shown_ends(editor, motion) {
+                        editor.set_selection(cosmic_text::Selection::Normal(
+                            fixed,
+                        ));
+                        editor.set_cursor(moving);
+                    }
+
                     let cursor = editor.cursor();
 
                     if editor.selection_bounds().is_none() {
@@ -861,15 +876,21 @@ impl editor::Editor for Editor {
             / buffer.metrics().line_height)
             .ceil() as i32;
 
-        let last_visible_line = buffer.lines[scroll.line..]
+        // cagents: the lines may have been edited since the last layout, and
+        // it adds up row heights where this divides by one, so it may have
+        // laid out a row fewer. Nothing is drawn from the first line without
+        // a layout on.
+        let Some(below) = buffer.lines.get(scroll.line..) else {
+            return;
+        };
+        let last_visible_line = below
             .iter()
             .enumerate()
             .find_map(|(i, line)| {
-                let visible_lines = line
-                    .layout_opt()
-                    .as_ref()
-                    .expect("Line layout should be cached")
-                    .len() as i32;
+                let Some(layout) = line.layout_opt() else {
+                    return Some(scroll.line + i);
+                };
+                let visible_lines = layout.len() as i32;
 
                 if window > visible_lines {
                     window -= visible_lines;
@@ -924,6 +945,13 @@ impl editor::Editor for Editor {
         }
 
         internal.editor.shape_as_needed(font_system.raw(), false);
+
+        // cagents: that may have scrolled, which moves the caret on screen.
+        let _ = internal
+            .selection
+            .write()
+            .expect("Write to cursor cache")
+            .take();
 
         self.0 = Some(Arc::new(internal));
     }
@@ -1036,6 +1064,49 @@ fn to_motion(motion: Motion) -> cosmic_text::Motion {
         Motion::DocumentStart => cosmic_text::Motion::BufferStart,
         Motion::DocumentEnd => cosmic_text::Motion::BufferEnd,
     }
+}
+
+/// The bounds of a word or line selection, as the end `motion` leaves and the
+/// end it moves; `None` for any other selection.
+///
+/// The caret's side moves. Where the selection was made at one point, neither
+/// end is the caret's, and the one ahead of the motion moves.
+fn shown_ends<'b>(
+    editor: &impl cosmic_text::Edit<'b>,
+    motion: Motion,
+) -> Option<(cosmic_text::Cursor, cosmic_text::Cursor)> {
+    let (cosmic_text::Selection::Word(anchor)
+    | cosmic_text::Selection::Line(anchor)) = editor.selection()
+    else {
+        return None;
+    };
+    let (start, end) = editor.selection_bounds()?;
+    let caret = editor.cursor();
+
+    let forward =
+        match (caret.line, caret.index).cmp(&(anchor.line, anchor.index)) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => {
+                // Left and right are the screen's, so they swap in a
+                // right-to-left line; the other motions follow the text.
+                let mirrored = matches!(
+                    motion,
+                    Motion::Left
+                        | Motion::Right
+                        | Motion::WordLeft
+                        | Motion::WordRight
+                ) && buffer_from_editor(editor)
+                    .lines
+                    .get(caret.line)
+                    .and_then(cosmic_text::BufferLine::shape_opt)
+                    .is_some_and(|shape| shape.rtl);
+
+                (motion.direction() == Direction::Right) != mirrored
+            }
+        };
+
+    Some(if forward { (start, end) } else { (end, start) })
 }
 
 fn buffer_from_editor<'a, 'b>(

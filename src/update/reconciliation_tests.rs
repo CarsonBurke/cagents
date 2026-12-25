@@ -138,6 +138,38 @@ fn failed_with(message: &str) -> UpdateJob {
     }
 }
 
+/// `cagents daemon reopen-update-windows` opens them from what they saved.
+#[test]
+fn a_failed_update_names_its_windows_until_it_is_settled() {
+    let state = tempfile::tempdir().unwrap();
+    let named = || windows::slots_to_reopen_in(state.path());
+    assert!(named().unwrap().is_empty(), "no update yet");
+    let mut job = failed_with("Some saved windows did not reopen");
+    write_job(state.path(), &job).unwrap();
+    assert!(named().unwrap().is_empty(), "it closed no windows");
+    let slots = vec!["primary".to_owned(), "device-w0123456789abcde".to_owned()];
+    windows::remember_slots(
+        state.path(),
+        &job,
+        slots.clone(),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .unwrap();
+    assert_eq!(named().unwrap(), slots);
+
+    let record = state.path().join(format!("{}.saved-windows.json", job.id));
+    let saved = fs::read(&record).unwrap();
+    fs::write(&record, b"not valid json").unwrap();
+    assert!(named().is_err(), "which windows is unknown, not none");
+    fs::write(&record, saved).unwrap();
+
+    job.phase = UpdatePhase::Complete;
+    write_job(state.path(), &job).unwrap();
+    assert!(named().unwrap().is_empty());
+}
+
 #[test]
 fn structural_settlement_checks_older_worker_no_refusal_and_no_restore_failure() {
     let state = tempfile::tempdir().unwrap();
@@ -811,6 +843,27 @@ fn preview_uncovered_names_top_level_and_session_gaps() {
     assert!(gap.contains("Release triage"), "gap: {gap}");
 }
 
+/// The job once it asks for a review other than `seen_nonce`, and that
+/// review's nonce.
+fn next_review(state: &Path, seen_nonce: Option<&str>) -> (UpdateJob, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(current)) = read_job(state)
+            && current.phase == UpdatePhase::AwaitingConfirmation
+            && let Some(confirmation) = current.active_confirmation()
+            && seen_nonce != Some(confirmation.nonce.as_str())
+        {
+            let nonce = confirmation.nonce.clone();
+            return (current, nonce);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for review"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn widening_session_during_pane_inspection_returns_to_review_naming_the_session() {
     let state = tempfile::tempdir().unwrap();
@@ -931,6 +984,23 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
         }
     }
 
+    let census = {
+        let transaction = job_id.clone();
+        move |generation: usize| -> recovery::Census {
+            let mut source = proof.clone();
+            source.host_incarnation =
+                crate::model::HostIncarnation::new(format!("inc-{generation}"));
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "transaction": transaction,
+                "source": source,
+                "terminals": [],
+                "chats": [],
+            }))
+            .unwrap()
+        }
+    };
+    let last_census = census(2);
     let state_dir = state.path().to_path_buf();
     let released_for_worker = released_guards.clone();
     let worker = std::thread::spawn(move || {
@@ -945,6 +1015,8 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
             |_, _, _| Ok(current.borrow().clone()),
             |_, job, _confirmed, _drain| {
                 attempt += 1;
+                // Each confirmation reads the running work afresh.
+                census(attempt).save_for(&state_dir, &job.id)?;
                 set_phase(
                     &state_dir,
                     job,
@@ -963,24 +1035,7 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
         (result.map(|(confirmed, _, _)| confirmed), attempt)
     });
 
-    let wait_for_review = |seen_nonce: Option<&str>| -> (UpdateJob, String) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(Some(current)) = read_job(state.path())
-                && current.phase == UpdatePhase::AwaitingConfirmation
-                && let Some(confirmation) = current.active_confirmation()
-                && seen_nonce != Some(confirmation.nonce.as_str())
-            {
-                let nonce = confirmation.nonce.clone();
-                return (current, nonce);
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for review"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
+    let wait_for_review = |seen_nonce| next_review(state.path(), seen_nonce);
 
     let (_first_job, first_nonce) = wait_for_review(None);
     confirmation::decide_at(
@@ -1021,4 +1076,400 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
     let confirmed = result.expect("renewed review should succeed even when Beta retires");
     assert_eq!(attempts, 2);
     assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
+    let census_file = recovery::census_path(state.path(), &job_id);
+    let saved = recovery::Census::load(&census_file).unwrap();
+    assert_eq!(
+        saved.source, last_census.source,
+        "the update must act on the inventory it read last"
+    );
+    assert_eq!(
+        crate::digest::sha256_hex(fs::read(&census_file).unwrap()),
+        saved.digest().unwrap(),
+        "a receipt names the inventory by the digest of its file"
+    );
+}
+
+/// Something open in another window sends a confirmed update back to its
+/// review, saying what it is, rather than ending it. Started from a terminal,
+/// which has no window's review to return to, it ends and says so.
+#[test]
+fn a_window_that_refuses_an_update_returns_it_to_review_with_the_reason() {
+    const REASON: &str = "Save or discard open editor changes before updating.";
+    let preview = impact::Preview {
+        from_version: "0.2.15".into(),
+        windows: 2,
+        stopped: vec![],
+        stopped_windows: vec![],
+        labels: Default::default(),
+        editors: vec![],
+        candidate: impact::Candidate {
+            version: "0.2.16".into(),
+            protocol: 210,
+            digest: "digest".into(),
+        },
+        replaces_daemon: false,
+        daemon: None,
+    };
+    for terminal in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let windows = crate::instance::tests::two_windows_one_refusing(runtime.path(), REASON);
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let log_path = state.path().join(format!("{job_id}.log"));
+        fs::write(&log_path, b"").unwrap();
+        confirmation::initialize(state.path(), &job_id).unwrap();
+        let mut job = UpdateJob {
+            id: job_id.clone(),
+            version: "0.2.16".into(),
+            phase: UpdatePhase::Verifying,
+            message: "Verifying".into(),
+            log_path,
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        write_job(state.path(), &job).unwrap();
+
+        let state_dir = state.path().to_path_buf();
+        let runtime_dir = runtime.path().to_path_buf();
+        let reviewed = preview.clone();
+        let worker = std::thread::spawn(move || {
+            let mut attempts = 0usize;
+            let result = confirm_and_inspect_panes(
+                &state_dir,
+                &mut job,
+                terminal,
+                &mut (),
+                (),
+                |_, _, _| Ok(reviewed.clone()),
+                |_, _, _, _| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        crate::instance::tests::guard_in(&runtime_dir)
+                            .prepare_windows_waiting(Duration::from_secs(1), |_| {
+                                Ok::<_, UpdateError>(())
+                            })?;
+                    }
+                    Ok((reviewed.clone(), (), ()))
+                },
+            );
+            (result.map(drop), attempts)
+        });
+        let confirm = |nonce: &str| {
+            confirmation::decide_at(state.path(), &job_id, nonce, confirmation::Choice::Confirm)
+                .unwrap();
+        };
+
+        let (_, first_nonce) = next_review(state.path(), None);
+        confirm(&first_nonce);
+        if terminal {
+            let (result, _) = worker.join().unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(REASON), "{error}");
+        } else {
+            let (renewed, second_nonce) = next_review(state.path(), Some(&first_nonce));
+            assert!(renewed.message.contains(REASON), "{}", renewed.message);
+            confirm(&second_nonce);
+            let (result, attempts) = worker.join().unwrap();
+            result.expect("the update goes on once every window is ready");
+            assert_eq!(attempts, 2);
+        }
+        for window in windows {
+            // One that refuses is asked again for a while.
+            let mut asked = window.join().unwrap();
+            asked.dedup();
+            assert_eq!(asked, ["update-prepare", "update-cancel"]);
+        }
+    }
+}
+
+/// When the background service of [`update_reviewed_again`] runs. It always
+/// does once windows are being saved.
+#[derive(Clone, Copy, Debug)]
+enum Service {
+    Throughout,
+    /// Not yet at the first review.
+    StartsLate,
+    /// Gone from the moment the update was told to wait.
+    Restarts,
+}
+
+/// An update whose chat starts working while its windows are being saved, and
+/// finishes once the update waits for it. A file named `replaced` gives the
+/// chat another owner, which renews the review shown.
+fn update_reviewed_again(
+    state: &Path,
+    service: Service,
+) -> (
+    UpdateJob,
+    std::thread::JoinHandle<(Result<impact::Preview, UpdateError>, usize)>,
+) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let log_path = state.join(format!("{id}.log"));
+    fs::write(&log_path, b"").unwrap();
+    confirmation::initialize(state, &id).unwrap();
+    let initial = UpdateJob {
+        id,
+        version: "0.2.16".into(),
+        phase: UpdatePhase::Verifying,
+        message: "Verifying".into(),
+        log_path,
+        confirmation: None,
+        refusal: None,
+        in_flight: Vec::new(),
+        recorded_by: None,
+    };
+    write_job(state, &initial).unwrap();
+    let chat = crate::model::TerminalId::new();
+    let replaced = state.join("replaced");
+    let preview = move |policy: impact::Policy, served: bool, working: bool| impact::Preview {
+        from_version: "0.2.15".into(),
+        windows: 1,
+        stopped: vec![],
+        stopped_windows: vec![],
+        labels: Default::default(),
+        editors: vec![],
+        candidate: impact::Candidate {
+            version: "0.2.16".into(),
+            protocol: 210,
+            digest: "digest".into(),
+        },
+        replaces_daemon: served,
+        daemon: served.then(|| impact::DaemonImpact {
+            policy,
+            capability: crate::terminal_ipc::ShutdownCapability {
+                proof: proof(),
+                token: "tok".into(),
+                inventory_generation: 1,
+                live_terminals: 0,
+                background_subagents: 0,
+                background_identity: String::new(),
+                expires_at_unix_ms: i64::MAX,
+            },
+            blockers: vec![],
+            sessions: vec![impact::SessionImpact {
+                id: chat,
+                kind: impact::SessionKind::NativeChat,
+                title: "Alpha research".into(),
+                identity: if replaced.exists() { "beta" } else { "alpha" }.into(),
+                disposition: match (working, policy) {
+                    (false, _) => impact::Disposition::Resumes,
+                    (true, impact::Policy::WhenIdle) => impact::Disposition::WaitsForIdle,
+                    (true, impact::Policy::Interrupt) => impact::Disposition::Interrupted,
+                },
+                reason: impact::SessionCause::Detail("Finishing its turn".into()),
+                interrupted_subagents: vec![],
+                paired_input_pending: false,
+                input_only_consent: None,
+            }],
+        }),
+    };
+    let state = state.to_path_buf();
+    let mut job = initial.clone();
+    let worker = std::thread::spawn(move || {
+        let working = std::cell::Cell::new(false);
+        let mut attempts = 0;
+        let result = confirm_and_inspect_panes(
+            &state,
+            &mut job,
+            true,
+            &mut (),
+            (),
+            |_, policy, _| {
+                if read_job(&state)?
+                    .is_some_and(|published| published.phase == UpdatePhase::WaitingForIdle)
+                {
+                    working.set(false);
+                }
+                let served = match service {
+                    Service::Throughout => true,
+                    Service::StartsLate => false,
+                    Service::Restarts => policy == impact::Policy::Interrupt,
+                } || state.join("attempted").exists();
+                Ok(preview(policy, served, working.get()))
+            },
+            |_, job, confirmed, _drain| {
+                attempts += 1;
+                working.set(attempts == 1);
+                set_phase(
+                    &state,
+                    job,
+                    UpdatePhase::ClosingWindows,
+                    "Saving and closing all application windows",
+                )?;
+                fs::write(state.join("attempted"), b"")?;
+                let policy = confirmed
+                    .daemon
+                    .as_ref()
+                    .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy);
+                Ok((preview(policy, true, working.get()), (), ()))
+            },
+        );
+        job.phase = if result.is_ok() {
+            UpdatePhase::Complete
+        } else {
+            UpdatePhase::Failed
+        };
+        job.confirmation = None;
+        write_job(&state, &job).unwrap();
+        (result.map(|(confirmed, (), ())| confirmed), attempts)
+    });
+    (initial, worker)
+}
+
+/// A review that opens again shows what the last answer chose, which waits
+/// for the chat that started working, instead of offering to interrupt it.
+#[test]
+fn a_renewed_review_keeps_the_choice_to_wait() {
+    let state = tempfile::tempdir().unwrap();
+    let (job, worker) = update_reviewed_again(state.path(), Service::Throughout);
+    let review = |seen: &[String]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(current)) = read_job(state.path())
+                && current.phase == UpdatePhase::AwaitingConfirmation
+                && let Some(confirmation) = current.active_confirmation()
+                && !seen.contains(&confirmation.nonce)
+            {
+                let policy = confirmation.preview.daemon.as_ref().unwrap().policy;
+                return (confirmation.nonce.clone(), policy);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for review");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let decide = |nonce: &str, choice| {
+        confirmation::decide_at(state.path(), &job.id, nonce, choice).unwrap();
+    };
+
+    let (first, policy) = review(&[]);
+    assert_eq!(policy, confirmation::DEFAULT_POLICY);
+    decide(
+        &first,
+        confirmation::Choice::Policy(impact::Policy::WhenIdle),
+    );
+    let (chosen, policy) = review(std::slice::from_ref(&first));
+    assert_eq!(policy, impact::Policy::WhenIdle);
+    decide(&chosen, confirmation::Choice::Confirm);
+
+    let (renewed, policy) = review(&[first, chosen]);
+    assert_eq!(policy, impact::Policy::WhenIdle);
+    decide(&renewed, confirmation::Choice::Confirm);
+    let (result, attempts) = worker.join().unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        result.unwrap().daemon.unwrap().policy,
+        impact::Policy::WhenIdle
+    );
+}
+
+/// `--yes --wait-for-idle` answers for a person who is not there, so it never
+/// confirms a review that would interrupt a chat, however many it is shown.
+#[test]
+fn an_unattended_wait_never_confirms_an_interruption() {
+    struct Terminal {
+        state: PathBuf,
+        output: Vec<u8>,
+        confirmed: Vec<Option<impact::Policy>>,
+        /// Renew the review just before the first choice to wait reaches it.
+        renews: bool,
+        deadline: Instant,
+    }
+    impl Write for Terminal {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl TerminalReview for Terminal {
+        fn status(&mut self) -> Result<Option<UpdateJob>, UpdateError> {
+            read_job(&self.state)
+        }
+        fn decide(
+            &mut self,
+            job: &str,
+            nonce: &str,
+            choice: UpdateChoice,
+        ) -> Result<(), UpdateError> {
+            if matches!(choice, UpdateChoice::Policy(_)) && std::mem::take(&mut self.renews) {
+                fs::write(self.state.join("replaced"), b"")?;
+                while self
+                    .status()?
+                    .unwrap()
+                    .active_confirmation()
+                    .is_some_and(|confirmation| confirmation.nonce == nonce)
+                {
+                    self.pause(self.deadline);
+                }
+                let refused = confirmation::decide_at(&self.state, job, nonce, choice);
+                assert!(matches!(refused, Err(UpdateError::DecisionExpired)));
+                return refused;
+            }
+            if matches!(choice, UpdateChoice::Confirm) {
+                let shown = self.status()?.unwrap();
+                let confirmation = shown.active_confirmation().unwrap();
+                assert_eq!(confirmation.nonce, nonce);
+                self.confirmed.push(
+                    confirmation
+                        .preview
+                        .daemon
+                        .as_ref()
+                        .map(|daemon| daemon.policy),
+                );
+            }
+            confirmation::decide_at(&self.state, job, nonce, choice)
+        }
+        fn cancel(&mut self, _: &str) -> Result<bool, UpdateError> {
+            panic!("nobody cancelled")
+        }
+        fn read_line(&mut self, _: &mut String) -> io::Result<usize> {
+            panic!("nobody is there to answer")
+        }
+        fn is_terminal(&self) -> bool {
+            false
+        }
+        fn interrupted(&self) -> bool {
+            false
+        }
+        fn pause(&mut self, _deadline: Instant) {
+            assert!(Instant::now() < self.deadline, "the update stalled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // Without a background service the first review has no turns to treat
+    // either way, nor has one it left; the choice still holds for the review
+    // that finds it running, and for one that replaced the review it answered.
+    for (service, renews) in [
+        (Service::Throughout, false),
+        (Service::StartsLate, false),
+        (Service::Restarts, false),
+        (Service::Throughout, true),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let (job, worker) = update_reviewed_again(state.path(), service);
+        let mut terminal = Terminal {
+            state: state.path().to_path_buf(),
+            output: Vec::new(),
+            confirmed: Vec::new(),
+            renews,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        drive_terminal_review_with(job, true, impact::Policy::WhenIdle, &mut terminal).unwrap();
+        let (result, attempts) = worker.join().unwrap();
+        result.unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            terminal.confirmed,
+            [
+                matches!(service, Service::Throughout).then_some(impact::Policy::WhenIdle),
+                Some(impact::Policy::WhenIdle)
+            ],
+            "{service:?}, renewed: {renews}: {}",
+            String::from_utf8_lossy(&terminal.output)
+        );
+    }
 }
