@@ -42,6 +42,10 @@ mod unsent {
     pub(super) const REOPENED: &str = "This chat reopened before it was sent.";
 }
 
+/// Why a window can't go while only it holds attachments a device didn't
+/// receive.
+pub(super) const UNSENT_BLOCKER: &str = "A chat has attachments its computer hasn't received. Send them again, discard them, or close the chat.";
+
 /// Why a clipboard image was not attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageRefusal {
@@ -240,6 +244,44 @@ struct Arrived {
     attachment: PathBuf,
 }
 
+impl Cagents {
+    /// Whether closing `card` would lose attachments its device didn't
+    /// receive. Only this window holds them, so nothing brings them back.
+    pub(in crate::app) fn close_loses_attachments(&self, card: CardId) -> bool {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        };
+        runtime.is_some_and(|runtime| runtime.attachment_inserts.owes_device())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
+    }
+
+    /// Why this window can't go while a chat without a pane to say so holds
+    /// attachments its device didn't receive.
+    pub(super) fn stashed_attachments_blocker(&self) -> Option<&'static str> {
+        self.chat_ui
+            .unsent_attachments
+            .keys()
+            .any(|card| {
+                self.card_state(*card)
+                    .is_some_and(|state| state.existence.is_open())
+            })
+            .then_some(UNSENT_BLOCKER)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            panic!("the card holds a chat");
+        };
+        runtime.attachment_inserts.keep_unsent(
+            vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            "Stopped.".into(),
+            None,
+        );
+    }
+}
+
 /// What an attachment sent to a device was made from.
 #[derive(Clone, Debug)]
 pub(super) enum Source {
@@ -409,6 +451,15 @@ impl Pending {
             unsent.arrived.extend(self.arrived.iter().cloned());
         }
         unsent
+    }
+
+    /// What the composer says of the attachments that kept a message sent
+    /// with them from going.
+    pub(super) fn kept_send_caption(&self) -> Option<String> {
+        self.unsent
+            .as_ref()
+            .filter(|unsent| unsent.send.is_some())
+            .map(Unsent::caption)
     }
 
     /// Adds `sources` to what wasn't sent, for `reason`.
@@ -1340,6 +1391,7 @@ impl Runtime {
                     sentence(error.to_string()),
                     send,
                 );
+                let _ = self.present();
                 return;
             }
             self.cleanup_attachment_input(cleanup);
@@ -1411,6 +1463,7 @@ impl Runtime {
             return false;
         }
         admission.cancel_send();
+        let _ = self.present();
         self.renew_standing(composer_note::Standing::SendAgain, note);
         true
     }
@@ -1749,6 +1802,7 @@ impl Cagents {
                 sentence(error.to_string()),
                 send,
             );
+            let _ = runtime.present();
         }
         let ready = runtime.settle_attachment_insert(
             receipt,

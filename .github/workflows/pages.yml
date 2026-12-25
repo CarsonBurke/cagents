@@ -53,7 +53,7 @@ jobs:
     name: Build website
     if: github.event_name != 'release'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       indexnow: ${{ steps.indexnow.outputs.submission }}
     steps:
@@ -69,11 +69,15 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
 
+      # GitHub cancels a job at its limit, and main's sentinel takes a cancelled run for
+      # one replaced by a newer. A step that runs out of time fails its job.
       - name: Install dependencies
+        timeout-minutes: 3
         run: npm ci
         working-directory: website
 
       - name: Test and build website
+        timeout-minutes: 5
         run: npm run build
         working-directory: website
         env:
@@ -86,6 +90,7 @@ jobs:
       - name: List the pages this deployment changes
         id: indexnow
         if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
         continue-on-error: true
         run: |
           submission="$(node scripts/indexnow.mjs)"
@@ -112,6 +117,7 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
+        timeout-minutes: 5
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
 
       - name: Announce the changed pages to search engines

@@ -23,7 +23,11 @@ import shutil
 import stat
 import subprocess
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    # Before 3.11, which check_python says.
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parent.parent
 DEVELOPMENT = "docs/development.md#prerequisites"
@@ -347,8 +351,9 @@ def main():
     report = Report()
     check_git(report)
     check_python(report)
-    check_rust(report)
-    check_zig(report)
+    if tomllib is not None:
+        check_rust(report)
+        check_zig(report)
     if not args.no_build_host:
         check_build_host(report)
     check_optional(report)
