@@ -617,28 +617,37 @@ impl Ledger {
 
     fn reserve(&mut self, key: Key, retry: bool) -> rusqlite::Result<Reservation> {
         let (chat, delivery) = key.sql();
-        if let Some((settled, error)) = self
-            .db
-            .query_row(
+        let known = |db: &Connection| {
+            db.query_row(
                 "SELECT settled, error FROM chat_deliveries WHERE chat=?1 AND key=?2",
                 params![chat, delivery],
                 |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
             )
-            .optional()?
-        {
-            let result = match (settled, error) {
-                (true, error) => stored_outcome(error),
-                (false, _) if retry => return Ok(Reservation::New),
-                // A reservation outlives a failed attempt to write its outcome.
-                (false, _) => Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into())),
-            };
-            return Ok(Reservation::Known(result));
+            .optional()
+            .map(|row| {
+                row.map(|(settled, error)| match (settled, error) {
+                    (true, error) => Reservation::Known(stored_outcome(error)),
+                    (false, _) if retry => Reservation::New,
+                    // A reservation outlives a failed attempt to write its outcome.
+                    (false, _) => Reservation::Known(Err(Rejection::Unacknowledged(
+                        LOST_DELIVERY_OUTCOME.into(),
+                    ))),
+                })
+            })
+        };
+        // A known key is answered even while the file can't be written.
+        if let Some(known) = known(&self.db)? {
+            return Ok(known);
         }
 
-        // Reads what it goes by after any write of another daemon.
+        // Reads what it goes by after any write of another daemon, which may
+        // have been given this very key meanwhile.
         let transaction = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(known) = known(&transaction)? {
+            return Ok(known);
+        }
         let in_chat: i64 = transaction.query_row(
             "SELECT count(*) FROM chat_deliveries WHERE chat=?1",
             [&chat],
@@ -1289,6 +1298,33 @@ mod tests {
         for key in [taken, sending, later] {
             assert_eq!(next.deliver(chat, key, WAIT, unknown, do_not_send), Ok(()));
         }
+    }
+
+    /// Told that it wasn't sent, a window would send it a second time.
+    #[test]
+    fn a_key_another_daemon_reserves_meanwhile_is_not_called_unsent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deliveries.sqlite3");
+        let (chat, key) = (TerminalId::new(), DeliveryKey::new_v4());
+        let deliveries = Arc::new(open(&path).unwrap());
+        let other = connect(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+            .execute(
+                "INSERT INTO chat_deliveries(chat, key, settled) VALUES (?1, ?2, 0)",
+                params![chat.to_string(), key.to_string()],
+            )
+            .unwrap();
+        // It isn't there yet when this daemon first looks.
+        let committed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(
+            deliveries.deliver(chat, key, WAIT, unknown, || panic!("the other sent it")),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+        committed.join().unwrap();
     }
 
     #[test]
