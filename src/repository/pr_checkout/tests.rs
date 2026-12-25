@@ -3583,7 +3583,7 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
                 &elsewhere,
                 &[
                     "-c",
-                    "sequence.editor=sed -i 1ibreak",
+                    r#"sequence.editor=f() { { echo break; cat "$1"; } >"$1.new" && mv "$1.new" "$1"; }; f"#,
                     "rebase",
                     "-i",
                     "--update-refs",
