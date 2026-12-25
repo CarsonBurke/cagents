@@ -236,7 +236,6 @@ fn existing_only_resolution_adopts_the_retained_codex_holder() {
         crate::chat::Intent::RestoreExisting,
         None,
         false,
-        None,
         |_| {},
     )
     .unwrap();
@@ -2123,7 +2122,8 @@ fn isolated(name: &str) -> bool {
         process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     };
 
-    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
+    let directory =
+        crate::test_fixture::KeptOnFailure::new(fixture_test::root(".tmp", Path::new("/var/tmp")));
     let root = directory.path();
     for path in ["home/.codex", "project", "bin", "tmp"] {
         fs::create_dir_all(root.join(path)).unwrap();
@@ -2151,16 +2151,12 @@ fn isolated(name: &str) -> bool {
     };
     fs::write(root.join("child-stdout"), out).unwrap();
     fs::write(root.join("child-stderr"), err).unwrap();
-    let retained = directory.keep();
     let output = result.unwrap_or_else(|error| {
         panic!(
             "bounded paired projection child failed at {}: {error}",
-            retained.display()
+            root.display()
         )
     });
-    if !output.success {
-        eprintln!("paired projection evidence at {}", retained.display());
-    }
     fixture_test::assert_passed(&command, output.success, &output.stdout, &output.stderr);
     true
 }

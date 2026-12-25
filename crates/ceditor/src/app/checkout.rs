@@ -203,13 +203,13 @@ impl Editor {
                         .map(|r| format!("Checkout {}: {}", r.operation_id, r.detail))
                         .collect::<Vec<_>>();
                     if !messages.is_empty() {
-                        self.notice = Some(messages.join("\n"));
+                        self.push_notice(messages.join("\n"));
                     }
                     self.checkout_history = reports;
                     self.trim_checkout_history();
                 }
                 Err(error) => {
-                    self.notice = Some(format!("Worktree creation unavailable: {error}"));
+                    self.push_notice(format!("Worktree creation unavailable: {error}"));
                     self.checkout_error = Some(error);
                 }
             },
@@ -266,9 +266,9 @@ impl Editor {
                 }
             }
             Action::Resolve => {
-                if self.checkout_journal.is_none() {
+                let Some(Journal(store)) = self.checkout_journal.clone() else {
                     return Task::none();
-                }
+                };
                 let Some(dialog) = self
                     .checkout_dialog
                     .as_mut()
@@ -284,6 +284,11 @@ impl Editor {
                     let target = dialog.target.clone();
                     return cosmic::task::future(async move {
                         let result = tokio::task::spawn_blocking(move || {
+                            cagents_ui_kit::pull_request_review::checkout::release_interrupted(
+                                store.as_ref(),
+                                &target,
+                                &cancellation,
+                            )?;
                             cagents_ui_kit::pull_request_review::checkout::prepare(
                                 &target,
                                 &cancellation,
@@ -466,6 +471,8 @@ impl Editor {
                 let id = dialog.id;
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
+                        // The checkout may run a hook or a filter such as Git LFS.
+                        cagents::account::probe::ask_shell();
                         cagents_ui_kit::pull_request_review::checkout::create(
                             journal.0.as_ref(),
                             &request,
@@ -533,6 +540,7 @@ impl Editor {
                 } else {
                     self.checkout_dialog = None;
                     self.checkout_history_open = false;
+                    return self.resume_pending_files();
                 }
             }
         }

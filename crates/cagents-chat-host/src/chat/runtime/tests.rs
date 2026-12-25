@@ -784,6 +784,89 @@ fn verified_provider_exit_keeps_complete_queue_outside_the_snapshot() {
     assert!(!final_snapshot.queued_messages[0].editable);
 }
 
+/// A settings change the provider closed on is noted in the conversation,
+/// without standing in for the error the conversation ended with.
+#[test]
+fn a_provider_that_closes_on_a_settings_change_leaves_a_note() {
+    struct Unkept;
+    impl Adapter for Unkept {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Error {
+                        message: "An earlier failure".into(),
+                        fatal: false,
+                    },
+                ],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![serde_json::json!({"change": true})],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn unkept_change_at_exit(&self) -> Option<Item> {
+            Some(Item {
+                id: "unkept".into(),
+                role: Role::System,
+                content: ItemContent::Delivery {
+                    kind: super::super::DeliveryKind::Notice,
+                    from: String::new(),
+                    sender: String::new(),
+                    summary: "The change wasn't kept".into(),
+                    body: String::new(),
+                },
+                at: None,
+                started_at: None,
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "IFS= read -r input".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter = Unkept;
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::RefreshPermissions).unwrap();
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !handle.is_completed() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        handle.is_completed(),
+        "the fixture provider must exit on its own"
+    );
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.exited);
+    assert_eq!(snapshot.error.as_deref(), Some("An earlier failure"));
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.id == "unkept")
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure() {
     struct FinalFrame {
@@ -812,6 +895,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -840,6 +924,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -1555,6 +1640,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
+                by_agent: false,
                 command: Command::Prompt {
                     text: "accepted work".into(),
                     attachments: Vec::new(),
@@ -1755,6 +1841,220 @@ fn a_child_output_delta_without_an_item_does_not_create_work() {
     );
     assert!(state.subagents.is_empty());
     assert!(!state.holds_work());
+}
+
+/// A step of the subagent "child" that is still running.
+fn child_step(id: &str, output: &str) -> Event {
+    Event::SubagentItem {
+        id: "child".into(),
+        item: Item {
+            content: ItemContent::Tool {
+                name: "exec".into(),
+                input: "build".into(),
+                output: output.into(),
+                status: ToolStatus::Running,
+            },
+            ..text(id, "")
+        },
+    }
+}
+
+/// Steps a subagent runs at once each settle in their own row, in any order.
+#[test]
+fn a_long_step_that_ends_among_others_keeps_every_row_of_the_subagent() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("first", ""),
+            child_step("second", ""),
+            child_step("third", ""),
+            Event::ToolSettlement {
+                parent: Some("child".into()),
+                id: "second".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: Some(super::super::ToolSettlementDetail::Output(
+                    "a line of the build\n".repeat(5 * 1024),
+                )),
+            },
+        ],
+    );
+    let items = &state.subagents[0].items;
+    let ids = items.iter().map(|item| item.id.as_str());
+    assert_eq!(ids.collect::<Vec<_>>(), ["first", "second", "third"]);
+    assert!(matches!(
+        &items[1].content,
+        ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }
+            if super::super::is_excerpt(output)
+    ));
+}
+
+/// Prints `lines` of about a kilobyte in the running step "long".
+fn long_step_prints(state: &mut Snapshot, lines: std::ops::Range<usize>) {
+    let line = |line: usize| format!("{line:03} {}\n", "of the build ".repeat(80));
+    let length = line(0).len();
+    let deltas = lines.map(|at| Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "long".into(),
+        offset: at * length,
+        delta: line(at),
+    });
+    project_events_for_test(state, deltas.collect());
+}
+
+fn child_rows(state: &Snapshot) -> Vec<&str> {
+    let items = &state.subagents[0].items;
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+fn child_settles(id: &str, output: String) -> Event {
+    Event::ToolSettlement {
+        parent: Some("child".into()),
+        id: id.into(),
+        status: ToolStatus::Succeeded,
+        exit_code: None,
+        detail: Some(super::super::ToolSettlementDetail::Output(output)),
+    }
+}
+
+#[test]
+fn a_running_step_that_grows_too_long_pushes_out_no_row_beside_it() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("before", ""),
+            child_settles("before", "done\n".repeat(200)),
+            child_step("long", ""),
+            child_step("after", &"starting\n".repeat(200)),
+        ],
+    );
+    long_step_prints(&mut state, 0..200);
+    assert_eq!(child_rows(&state), ["before", "long", "after"]);
+    assert!(matches!(
+        &state.subagents[0].items[1].content,
+        ItemContent::Tool { output, .. }
+            if super::super::is_excerpt(output)
+                && output.rfind("\n199 of the build").is_some_and(|at| at + 2048 > output.len())
+    ));
+}
+
+/// Two long rows are too much even cut.
+#[test]
+fn a_finished_step_makes_way_for_one_that_still_runs() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("long", ""),
+            child_step("finished", ""),
+            child_step("after", ""),
+        ],
+    );
+    long_step_prints(&mut state, 0..100);
+    let output = "a line of the build\n".repeat(5 * 1024);
+    project_events_for_test(&mut state, vec![child_settles("finished", output)]);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+    // Nothing that ran before it is left to make way.
+    long_step_prints(&mut state, 100..200);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+}
+
+/// Alone they are too much, so each shows less of its middle.
+#[test]
+fn long_rows_a_subagent_still_needs_make_room_for_each_other() {
+    let output = "a line of the build\n".repeat(5 * 1024);
+    for second in [
+        // The newest, though it has ended.
+        vec![
+            child_step("second", ""),
+            child_settles("second", output.clone()),
+        ],
+        // It still runs.
+        vec![child_step("second", &output)],
+        // An answer, which has no status.
+        vec![Event::SubagentItem {
+            id: "child".into(),
+            item: text("second", &output),
+        }],
+    ] {
+        let mut state = Snapshot::default();
+        project_events_for_test(&mut state, vec![child_step("long", "")]);
+        long_step_prints(&mut state, 0..100);
+        project_events_for_test(&mut state, second);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        long_step_prints(&mut state, 100..200);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        let items = &state.subagents[0].items;
+        assert!(
+            items
+                .iter()
+                .map(|item| item.content.byte_len())
+                .sum::<usize>()
+                <= MAX_SUBAGENT_HISTORY_BYTES
+        );
+        assert!(matches!(
+            &items[0].content,
+            ItemContent::Tool { output, status: ToolStatus::Running, .. }
+                if super::super::is_excerpt(output) && output.contains("\n199 of the build")
+        ));
+        let (ItemContent::Tool { output, .. } | ItemContent::Text { text: output, .. }) =
+            &items[1].content
+        else {
+            panic!("{:?}", items[1]);
+        };
+        assert!(super::super::is_excerpt(output) && output.ends_with("a line of the build\n"));
+    }
+}
+
+/// The provider counts all of a step's output, of which its row keeps the two
+/// ends.
+#[test]
+fn a_subagents_running_step_goes_on_showing_output_past_what_its_row_keeps() {
+    let mut state = Snapshot::default();
+    let mut events = vec![child_step("long", "")];
+    let mut offset = 0;
+    let mut print = |id: &str, offset, delta: String| {
+        events.push(Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: id.into(),
+            offset,
+            delta,
+        });
+    };
+    for line in 0..200 {
+        let delta = format!("{line} {}\n", "of the build ".repeat(80));
+        let length = delta.len();
+        print("long", offset, delta);
+        offset += length;
+    }
+    print("long", offset, "the last line\n".into());
+    // What isn't an excerpt has to be followed exactly.
+    events.push(child_step("short", "early"));
+    events.push(Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "short".into(),
+        offset: 100,
+        delta: "later".into(),
+    });
+    project_events_for_test(&mut state, events);
+    let outputs = state.subagents[0]
+        .items
+        .iter()
+        .map(|item| match &item.content {
+            ItemContent::Tool { output, .. } => output.as_str(),
+            other => panic!("the step's row was replaced: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let [long, short] = outputs[..] else {
+        panic!("{} rows", outputs.len());
+    };
+    assert!(long.starts_with("0 of the build"));
+    assert!(super::super::is_excerpt(long) && long.len() < offset);
+    let end = long.rfind("\n199 of the build").unwrap();
+    assert!(end > long.len() - 2 * 1024 && long.ends_with("\nthe last line\n"));
+    assert_eq!(short, "early");
 }
 
 #[test]
@@ -2338,6 +2638,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
+                by_agent: false,
                 command: Command::Compact,
             },
             reply,
@@ -4858,6 +5159,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -4879,6 +5181,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -4897,6 +5200,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5001,6 +5305,109 @@ fn actor_publishes_completion_only_after_the_entire_frame_and_late_children() {
     assert_eq!(handle.snapshot(None).unwrap().finished_at, None);
     handle.command(Command::Refresh).unwrap();
     assert!(handle.snapshot(None).unwrap().finished_at.unwrap() >= first);
+    handle.close().unwrap();
+}
+
+#[test]
+fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
+    use crate::chat::{Item, ItemContent, Role};
+    use crate::terminal_ipc::ServerResponse;
+    struct Idle;
+    impl Adapter for Idle {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let message = |n: usize| Item {
+        id: format!("message-{n}"),
+        role: Role::Assistant,
+        content: ItemContent::Text {
+            text: format!("Message {n}"),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step {
+        events: vec![
+            Event::History {
+                items: (0..300).map(message).collect(),
+                has_earlier: false,
+                unfetched: None,
+            },
+            Event::Ready(true),
+        ],
+        ..Step::default()
+    };
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(Idle), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.ready && snapshot.items.len() == store::WINDOW_ITEMS
+    });
+    let chat = crate::model::TerminalId::new();
+    handle.command(Command::Seek { index: 50 }).unwrap();
+    let Some(ServerResponse::ChatSnapshot {
+        snapshot: Some(held),
+        ..
+    }) = handle.presentation(chat, None)
+    else {
+        panic!("the reader is shown their window");
+    };
+    assert!(held.has_later);
+
+    let newest = handle.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
+    assert!(!newest.has_later);
+    assert_eq!(newest.generation, held.generation);
+    assert!(
+        handle.presentation(chat, Some(held.generation)).is_none(),
+        "nothing changed for the reader"
+    );
+
+    // A message arrives, and is read at the conversation's end first.
+    handle
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .apply(Event::Item(message(300)))
+        .unwrap();
+    handle.0.state.lock().unwrap().generation += 1;
+    let newest = handle.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-300");
+    let Some(ServerResponse::ChatUpdate { update, .. }) =
+        handle.presentation(chat, Some(held.generation))
+    else {
+        panic!("the reader is still sent only what changed");
+    };
+    assert_eq!(update.base_generation, held.generation);
+    assert!(update.metadata.has_later);
+    assert_eq!(
+        update.order,
+        held.items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    );
     handle.close().unwrap();
 }
 
@@ -5384,6 +5791,77 @@ fn notification_waiting_context_revises_without_an_activity_transition() {
     handle.close().unwrap();
 }
 
+/// The conversation knows what its provider has yet to record, and no reader
+/// is sent anything for it.
+#[test]
+fn what_the_provider_has_yet_to_record_is_known_and_shown_to_nobody() {
+    #[derive(Default)]
+    struct Steered(Vec<crate::chat::QueuedMessage>);
+    impl Adapter for Steered {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            if let Command::Prompt { text, .. } = command {
+                self.0
+                    .push(crate::chat::QueuedMessage::new("steer".into(), text));
+            }
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn unread_prompts(&self) -> crate::chat::UnreadPrompts {
+            crate::chat::UnreadPrompts::Known(self.0.clone())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Steered::default());
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let before = serde_json::to_value(handle.snapshot(None).unwrap()).unwrap();
+    handle
+        .command(Command::Prompt {
+            text: "don't push".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Steer,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (steered, words) = loop {
+        let newest = handle.newest().unwrap();
+        if let crate::chat::UnreadPrompts::Known(unread) = &newest.unread_prompts
+            && let Some(first) = unread.first()
+        {
+            let words = first.text.clone();
+            break (newest, words);
+        }
+        assert!(Instant::now() < deadline, "the message is not known");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(words, "don't push");
+    let shown = serde_json::to_value(&steered).unwrap();
+    assert_eq!(shown["queued_messages"], before["queued_messages"]);
+    assert!(shown.get("unread_prompts").is_none());
+    handle.close().unwrap();
+}
+
 /// The snapshot says the provider is compacting for as long as its adapter
 /// does, read after each step however the compaction ends, and a reader
 /// patched incrementally or attached afresh sees the same.
@@ -5757,6 +6235,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5778,6 +6257,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5943,6 +6423,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5969,6 +6450,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6088,6 +6570,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6110,6 +6593,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6285,6 +6769,7 @@ impl Adapter for WebSocketFixture {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6638,7 +7123,7 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
         socket.get_mut().write_all(&[0x81, 127]).unwrap();
         socket
             .get_mut()
-            .write_all(&((FRAME_LIMIT + 1) as u64).to_be_bytes())
+            .write_all(&((READ_LIMIT + 1) as u64).to_be_bytes())
             .unwrap();
         // Keep the connection open: rejection cannot rely on EOF or timeout.
         released.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -6659,6 +7144,195 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
     );
     release.send(()).unwrap();
     server.join().unwrap();
+}
+
+/// A provider that starts its next turn by itself, as Codex does for a goal,
+/// and with `asks` is asked for something whenever a turn ends.
+#[derive(Default)]
+struct TurnAfterTurn {
+    asks: bool,
+    running: Option<u64>,
+    interrupted: Option<u64>,
+}
+
+impl Adapter for TurnAfterTurn {
+    fn initialize(&mut self) -> Result<Step, String> {
+        Ok(Step {
+            writes: vec![json!("hello")],
+            ..Step::default()
+        })
+    }
+
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        if command != Command::Interrupt {
+            return Err("fixture only stops turns".into());
+        }
+        self.interrupted = self.running;
+        Ok(Step {
+            writes: vec![json!({"interrupt": self.running})],
+            ..Step::default()
+        })
+    }
+
+    fn unstopped_turn_runs(&self) -> bool {
+        self.running.is_some() && self.running != self.interrupted
+    }
+
+    fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        self.running = frame["turn"].as_u64();
+        let writes = match self.running {
+            None if self.asks => vec![json!("suggest")],
+            _ => Vec::new(),
+        };
+        Ok(Step {
+            writes,
+            events: vec![Event::Status {
+                busy: self.running.is_some(),
+                detail: String::new(),
+            }],
+            ..Step::default()
+        })
+    }
+}
+
+/// Closes the chat during its first turn. Returns how closing failed, as it
+/// does when its time is up with a turn that nothing interrupted.
+fn close_in_the_first_turn(spec: ProcessSpec, asks: bool) -> Option<String> {
+    let mut adapter: Box<dyn Adapter> = Box::new(TurnAfterTurn {
+        asks,
+        ..TurnAfterTurn::default()
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.close().unwrap();
+    handle.failure()
+}
+
+#[test]
+fn closing_interrupts_a_turn_that_starts_in_the_read_that_ends_another() {
+    let peer = r#"
+import json, sys
+def expect(wanted):
+    asked = json.loads(sys.stdin.readline())
+    if asked != wanted:
+        sys.exit(f"{asked} instead of {wanted}")
+def send(*turns):
+    sys.stdout.write("".join(json.dumps({"turn": turn}) + "\n" for turn in turns))
+    sys.stdout.flush()
+expect("hello")
+send(1)
+expect({"interrupt": 1})
+send(None, 2)
+expect("suggest")
+expect({"interrupt": 2})
+send(None)
+sys.stdin.read()
+"#;
+    let spec = json_lines_spec(
+        vec!["-I".into(), "-c".into(), peer.into()],
+        "/usr/bin/python3",
+    );
+    assert_eq!(close_in_the_first_turn(spec, true), None);
+}
+
+/// As [`close_in_the_first_turn`], over a WebSocket. The server answers each
+/// expected request with the turns that then run, and `ends` the connection.
+fn close_a_websocket_in_the_first_turn(
+    asks: bool,
+    exchanges: Vec<(Value, Vec<Option<u64>>)>,
+    ends: impl FnOnce(tungstenite::WebSocket<UnixStream>) + Send + 'static,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    use tungstenite::Message;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("turns.sock");
+    let listener = crate::descriptor::bind(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        for (wanted, turns) in exchanges {
+            let asked = socket.read().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(asked.to_text().unwrap()).unwrap(),
+                wanted
+            );
+            // Flushed together, so one read can bring them all.
+            for turn in turns {
+                let frame = json!({"turn": turn}).to_string();
+                socket.write(Message::Text(frame.into())).unwrap();
+            }
+            socket.flush().unwrap();
+        }
+        ends(socket);
+    });
+    let spec = ProcessSpec {
+        transport: TransportSpec::UnixWebSocket {
+            socket: path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        ..json_lines_spec(Vec::new(), "/nonexistent/codex-websocket-fixture")
+    };
+    let failure = close_in_the_first_turn(spec, asks);
+    server.join().unwrap();
+    failure
+}
+
+#[test]
+fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
+    let asked = (json!("suggest"), Vec::new());
+    for asks in [true, false] {
+        let mut exchanges = vec![
+            (json!("hello"), vec![Some(1)]),
+            (json!({"interrupt": 1}), vec![None, Some(2)]),
+        ];
+        exchanges.extend(asks.then(|| asked.clone()));
+        exchanges.push((json!({"interrupt": 2}), vec![None]));
+        exchanges.extend(asks.then(|| asked.clone()));
+        let failure = close_a_websocket_in_the_first_turn(asks, exchanges, |mut socket| {
+            assert!(matches!(
+                socket.read().unwrap(),
+                tungstenite::Message::Close(_)
+            ));
+        });
+        assert_eq!(failure, None, "asks: {asks}");
+    }
+}
+
+#[test]
+fn a_turn_that_starts_after_the_websockets_close_frame_fails_nothing() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), vec![None]),
+    ];
+    let failure = close_a_websocket_in_the_first_turn(false, exchanges, |mut socket| {
+        assert!(matches!(
+            socket.read().unwrap(),
+            tungstenite::Message::Close(_)
+        ));
+        // Already on its way. Tungstenite sends no text after a close.
+        let start = br#"{"turn":2}"#;
+        let mut frame = vec![0x81, start.len() as u8];
+        frame.extend_from_slice(start);
+        socket.get_mut().write_all(&frame).unwrap();
+    });
+    assert_eq!(failure, None);
+}
+
+#[test]
+fn a_websocket_lost_before_the_interrupted_turn_ends_fails_the_close() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), Vec::new()),
+    ];
+    assert!(close_a_websocket_in_the_first_turn(false, exchanges, drop).is_some());
 }
 
 // Use the real Claude adapter with a private synthetic executable. The
@@ -8421,12 +9095,22 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert_eq!(snapshot.requests, std::slice::from_ref(&request));
     assert_eq!(notes(&snapshot), 0);
 
+    // One the reviewer leaves to the person says why at once, though the
+    // agent, still waiting, says nothing that would publish it.
+    let mut deferred = review(request.clone(), "this one is yours");
+    deferred.answer = None;
+    handle.answer_reviewed(deferred).unwrap();
+    let noted = handle.snapshot(None).unwrap();
+    assert_eq!(noted.requests, std::slice::from_ref(&request));
+    assert_eq!(notes(&noted), 1);
+    assert!(noted.generation > snapshot.generation);
+
     // The request as read answers it, and the note joins the transcript.
     handle
         .answer_reviewed(review(request.clone(), "the task edits config"))
         .unwrap();
     let snapshot = until(&handle, |snapshot| {
-        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 1
+        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 2
     });
     assert!(snapshot.items.iter().any(|item| matches!(
         &item.content,
@@ -8440,7 +9124,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         handle.answer_reviewed(review(request.clone(), "again")),
         Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
     ));
-    assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
+    assert_eq!(notes(&handle.snapshot(None).unwrap()), 2);
 }
 
 #[test]
@@ -8624,18 +9308,12 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
     let store = preflight(&spec, &mut initial).unwrap();
     let handle =
         LocalHandle::start(spec, Box::new(Planning), initial, store, None, |_| {}).unwrap();
-    until(&handle, |snapshot| {
+    let asked = until(&handle, |snapshot| {
         snapshot.waiting && !snapshot.requests.is_empty()
-    });
-    let answer = |action: &str| crate::chat::PendingAnswer {
-        answer: Command::Answer {
-            request_id: "plan".into(),
-            action: action.into(),
-            answers: Vec::new(),
-        },
-        expected: plan(),
-        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
-    };
+    })
+    .requests
+    .remove(0);
+    let answer = |action: &str| pending_answer(&asked, action);
     // A mode that edits without asking is chosen in the conversation.
     assert!(matches!(
         handle.answer_pending(answer("approve:bypassPermissions")),
@@ -8646,9 +9324,343 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
         handle.answer_pending(answer("cancel")),
         Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
     ));
-    assert_eq!(handle.snapshot(None).unwrap().requests, [plan()]);
+    assert_eq!(
+        handle.snapshot(None).unwrap().requests,
+        std::slice::from_ref(&asked)
+    );
     handle.answer_pending(answer("approve:manual")).unwrap();
     until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// A provider that asks everything under one id of its own, and keeps what
+/// it is answered.
+struct Reusing {
+    answered: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// It moves to a new process next.
+    restarts: bool,
+}
+
+impl Reusing {
+    fn new(answered: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        Self {
+            answered: answered.clone(),
+            restarts: false,
+        }
+    }
+    fn asks(what: &str) -> Event {
+        let choice = |id: &str| super::super::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+        };
+        let change = what.strip_prefix("change ");
+        Event::Request(super::super::Request {
+            kind: super::super::RequestKind::Approval,
+            id: "0".into(),
+            title: "Approval".into(),
+            subject: change.map(|end| {
+                Box::new(crate::chat::Subject {
+                    changes: vec![Self::change(end)],
+                    ..Default::default()
+                })
+            }),
+            description: change.map_or(what, |_| "Change a.rs").into(),
+            fields: Vec::new(),
+            actions: vec![choice("allow"), choice("deny")],
+        })
+    }
+    /// The largest change a prompt carries, then `end` past it.
+    fn change(end: &str) -> crate::chat::FileChange {
+        crate::chat::FileChange {
+            path: "/work/a.rs".into(),
+            kind: crate::chat::ChangeKind::Updated,
+            diff: format!(
+                "@@ -1 +1 @@\n-a\n+{}{end}\n",
+                "x".repeat(crate::chat::subject::MAX_CARRIED_PATCH)
+            ),
+            lines: crate::chat::LineOrigin::File,
+            patch_too_large: false,
+        }
+    }
+}
+
+impl Adapter for Reusing {
+    fn initialize(&mut self) -> Result<Step, String> {
+        Ok(Step {
+            events: vec![Event::Ready(true)],
+            ..Default::default()
+        })
+    }
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        let reset = || Event::Reset {
+            reason: "Loading the conversation again.".into(),
+        };
+        let event = match command {
+            Command::Slash { command } if command == "restart" => {
+                self.restarts = true;
+                return Ok(Step::default());
+            }
+            Command::Slash { command } => {
+                let events = if let Some(open) = command.strip_prefix("reload ") {
+                    vec![reset(), Self::asks(open), Event::Ready(true)]
+                } else if let Some(next) = command.strip_prefix("switch ") {
+                    vec![reset(), Event::Ready(true), Self::asks(next)]
+                } else {
+                    vec![Self::asks(&command)]
+                };
+                return Ok(Step {
+                    events,
+                    ..Default::default()
+                });
+            }
+            Command::Answer {
+                request_id, action, ..
+            } => {
+                self.answered
+                    .lock()
+                    .unwrap()
+                    .push(format!("{request_id} {action}"));
+                Event::RequestResolved { id: request_id }
+            }
+            Command::RevisePlan {
+                request_id, text, ..
+            } => {
+                self.answered
+                    .lock()
+                    .unwrap()
+                    .push(format!("{request_id} {text}"));
+                Event::RequestResolved { id: request_id }
+            }
+            _ => return Ok(Step::default()),
+        };
+        Ok(Step {
+            events: vec![event],
+            ..Default::default()
+        })
+    }
+    fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        Ok(Step {
+            events: frame["ask"].as_str().map(Self::asks).into_iter().collect(),
+            ..Default::default()
+        })
+    }
+    fn answer_declines(&self, request_id: &str, action: &str) -> bool {
+        request_id == "0" && action == "deny"
+    }
+    fn answer_lasts(&self, request_id: &str, _: &str) -> Option<bool> {
+        (request_id == "0").then_some(false)
+    }
+    fn take_restart(&mut self) -> Option<Result<super::super::protocol::ProviderRestart, String>> {
+        std::mem::take(&mut self.restarts).then(|| {
+            let mut adapter = Self::new(&self.answered);
+            let initial = adapter.initialize()?;
+            Ok(super::super::protocol::ProviderRestart {
+                remove: Vec::new(),
+                add: Vec::new(),
+                adapter: Box::new(adapter),
+                initial,
+            })
+        })
+    }
+}
+
+#[test]
+fn an_answer_goes_only_to_the_prompt_it_was_read_from() {
+    let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut adapter = Reusing::new(&answered);
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    // The one prompt that waits, once it isn't `earlier`.
+    let ask = |what: &str, earlier: Option<&super::super::Request>| {
+        handle
+            .command(Command::Slash {
+                command: what.into(),
+            })
+            .unwrap();
+        let snapshot = until(&handle, |snapshot| {
+            !snapshot.requests.is_empty() && snapshot.requests.first() != earlier
+        });
+        assert_eq!(snapshot.requests.len(), 1, "{:?}", snapshot.requests);
+        snapshot.requests[0].clone()
+    };
+    let settled = || until(&handle, |snapshot| snapshot.requests.is_empty());
+    let answer = |request_id: &str, action: &str| Command::Answer {
+        request_id: request_id.into(),
+        action: action.into(),
+        answers: Vec::new(),
+    };
+    let revise = |request_id: &str| Command::RevisePlan {
+        request_id: request_id.into(),
+        text: "smaller".into(),
+        attachments: Vec::new(),
+    };
+    let gone = || Err(crate::chat::PROMPT_GONE.to_owned());
+
+    // Asked something else under the same id while the first was being read.
+    let listing = ask("ls", None);
+    let removal = ask("rm -r build", Some(&listing));
+    assert_eq!(removal.description, "rm -r build");
+    for unread in [listing.id.as_str(), "0"] {
+        assert_eq!(handle.command(answer(unread, "allow")), gone());
+        assert_eq!(handle.command(revise(unread)), gone());
+        assert_eq!(handle.decline_answer(answer(unread, "deny")), gone());
+    }
+    assert_eq!(handle.requests(), std::slice::from_ref(&removal));
+    assert!(answered.lock().unwrap().is_empty());
+    handle.command(answer(&removal.id, "allow")).unwrap();
+    settled();
+    assert_eq!(handle.command(answer(&removal.id, "allow")), gone());
+
+    // The same again, once it was answered, is another prompt.
+    let again = ask("rm -r build", None);
+    assert_ne!(again.id, removal.id);
+    assert_eq!(handle.command(answer(&removal.id, "allow")), gone());
+    assert_eq!(
+        handle.decline_answer(answer(&again.id, "allow")),
+        Err(NOT_A_DECLINE.to_owned())
+    );
+    handle.decline_answer(answer(&again.id, "deny")).unwrap();
+    settled();
+    let plan = ask("plan", None);
+    handle.command(revise(&plan.id)).unwrap();
+    settled();
+    assert_eq!(
+        *answered.lock().unwrap(),
+        ["0 allow", "0 deny", "0 smaller"]
+    );
+
+    // Two changes that differ only past what a prompt carries.
+    let one = ask("change one", None);
+    let two = ask("change two", Some(&one));
+    assert_ne!(one.id, two.id);
+    assert_eq!(handle.command(answer(&one.id, "allow")), gone());
+    assert_eq!(answered.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_prompt_keeps_its_id_through_a_reload_and_no_longer() {
+    let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut adapter = Reusing::new(&answered);
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    let slash = |command: &str| {
+        handle
+            .command(Command::Slash {
+                command: command.into(),
+            })
+            .unwrap();
+    };
+    let allow = |request_id: &str| Command::Answer {
+        request_id: request_id.into(),
+        action: "allow".into(),
+        answers: Vec::new(),
+    };
+    let gone = || Err(crate::chat::PROMPT_GONE.to_owned());
+    // The id of the prompt that waits, once it isn't `earlier`.
+    let asked = |earlier: &str| {
+        until(&handle, |snapshot| {
+            snapshot
+                .requests
+                .first()
+                .is_some_and(|request| request.id != earlier)
+        })
+        .requests
+        .remove(0)
+        .id
+    };
+
+    slash("ls");
+    let open = asked("");
+    slash("reload ls");
+    // Taken after the reload, this finds the prompt still waiting.
+    assert_eq!(
+        handle.decline_answer(allow(&open)),
+        Err(NOT_A_DECLINE.to_owned())
+    );
+    // Asked in what follows a reset, the same is another prompt.
+    slash("switch ls");
+    let next = asked(&open);
+    assert_eq!(handle.command(allow(&open)), gone());
+
+    // So is what a new process asks under the id the old one used.
+    slash("restart");
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+    assert_eq!(handle.command(allow(&next)), gone());
+    slash("ls");
+    let restarted = asked("");
+    assert!(restarted != open && restarted != next);
+    for earlier in [&open, &next] {
+        assert_eq!(handle.command(allow(earlier)), gone());
+    }
+    assert!(answered.lock().unwrap().is_empty());
+    handle.command(allow(&restarted)).unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+    assert_eq!(*answered.lock().unwrap(), ["0 allow"]);
+}
+
+/// A shared server outlasts the attachment that showed its prompt, and asks
+/// it again of the next one.
+#[test]
+fn a_prompt_keeps_its_id_for_the_next_attachment_to_its_server() {
+    use std::os::unix::fs::MetadataExt;
+    use tungstenite::Message;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("codex.sock");
+    let listener = crate::descriptor::bind(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket
+                .send(Message::Text(json!({"ask": "ls"}).to_string().into()))
+                .unwrap();
+            // Reading on also answers the attachment's close.
+            while socket.read().is_ok() {}
+        }
+    });
+    let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attach = || {
+        let mut spec = json_lines_spec(Vec::new(), "/nonexistent/shared-codex");
+        spec.transport = TransportSpec::UnixWebSocket {
+            socket: path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let mut adapter = Reusing::new(&answered);
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+        let asked = until(&handle, |snapshot| !snapshot.requests.is_empty())
+            .requests
+            .remove(0);
+        (handle, asked)
+    };
+    let (first, read) = attach();
+    assert_ne!(read.id, "0");
+    first.close().unwrap();
+    let (second, asked) = attach();
+    assert_eq!(asked, read);
+    second
+        .command(Command::Answer {
+            request_id: read.id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    until(&second, |snapshot| snapshot.requests.is_empty());
+    assert_eq!(*answered.lock().unwrap(), ["0 allow"]);
+    second.close().unwrap();
+    server.join().unwrap();
 }
 
 /// An adapter that asks what `inner` asked and reads it as `inner` does,
@@ -8686,8 +9698,14 @@ impl Adapter for Asking {
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         Ok(Step::default())
     }
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
+    fn answer_declines(&self, request_id: &str, action: &str) -> bool {
+        self.inner.answer_declines(request_id, action)
+    }
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
         self.inner.answer_lasts(request_id, action)
+    }
+    fn only_a_person_answers(&self, request: &super::super::Request) -> Option<bool> {
+        self.inner.only_a_person_answers(request)
     }
     fn plain_answer(
         &self,
@@ -8736,15 +9754,18 @@ fn codex_asked(
     let step = adapter
         .receive(json!({"id": 41, "method": method, "params": params}))
         .unwrap();
-    let request = step
-        .events
+    (adapter, asked_in(step))
+}
+
+/// The request `step` shows.
+fn asked_in(step: Step) -> super::super::Request {
+    step.events
         .into_iter()
         .find_map(|event| match event {
             Event::Request(request) => Some(request),
             _ => None,
         })
-        .unwrap();
-    (adapter, request)
+        .unwrap()
 }
 
 fn pending_answer(expected: &super::super::Request, action: &str) -> crate::chat::PendingAnswer {
@@ -8780,7 +9801,7 @@ fn asking(
 }
 
 /// Codex grants a permission for the rest of the turn, past this one
-/// request, so only refusing it is answered outside the conversation.
+/// request, so one tap outside the conversation only refuses it.
 #[test]
 fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
     let directory = tempfile::tempdir().unwrap();
@@ -8790,6 +9811,7 @@ fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
         json!({"permissions": {"network": true}}),
     );
     let (handle, _) = asking(codex, &request);
+    let request = handle.requests()[0].clone();
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     assert!(matches!(
         handle.answer_pending(pending_answer(&request, "grant-session")),
@@ -8801,6 +9823,550 @@ fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
     ));
     handle
         .answer_pending(pending_answer(&request, "deny"))
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+fn reviewed_answer(
+    expected: &super::super::Request,
+    action: Option<&str>,
+    declines: bool,
+) -> crate::chat::ReviewedAnswer {
+    let crate::chat::PendingAnswer {
+        expected,
+        answer,
+        expires_at_ms,
+    } = pending_answer(expected, action.unwrap_or_default());
+    crate::chat::ReviewedAnswer {
+        expected,
+        answer: action.map(|_| answer),
+        declines,
+        note: crate::chat::Item {
+            id: format!("{}test", crate::automations::prompts::NOTE_ID_PREFIX),
+            role: super::super::Role::System,
+            content: ItemContent::Text {
+                text: "Reviewed".into(),
+                thinking: false,
+                phase: Default::default(),
+            },
+            started_at: None,
+            at: None,
+        },
+        expires_at_ms,
+    }
+}
+
+/// What Codex marks for a person, or asks for in a way this version doesn't
+/// know, no reviewer answers, and an agent sent as one may only refuse. The
+/// conversation itself checks, however the answer got there.
+#[test]
+fn only_the_person_answers_what_codex_leaves_to_a_person() {
+    let command = "item/commandExecution/requestApproval";
+    let refused = |answered: Result<(), Rejection>| {
+        assert!(
+            matches!(
+                &answered,
+                Err(Rejection::Refused(reason)) if reason == crate::chat::PERSON_ONLY
+            ),
+            "{answered:?}"
+        );
+    };
+    for (method, params, allow, decline) in [
+        (
+            command,
+            json!({"command": "make release", "kind": "humanCommand"}),
+            "accept",
+            "decline",
+        ),
+        // A kind of request this version doesn't know, whatever it says.
+        (
+            command,
+            json!({"command": "make", "kind": "somethingNew"}),
+            "accept",
+            "decline",
+        ),
+        (
+            command,
+            json!({"kind": "somethingNew", "networkApprovalContext": {"host": "a.example"}}),
+            "accept",
+            "decline",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (codex, request) = codex_asked(directory.path(), method, params.clone());
+        // What the daemon reads of the request says the same.
+        assert!(request.only_a_person_answers(), "{request:?}");
+        let (handle, _) = asking(codex, &request);
+        let request = handle.requests()[0].clone();
+        // A phone's list and a notification offer no tap that would allow it.
+        assert!(
+            handle
+                .request_summary(None)
+                .is_none_or(|summary| summary.quick.iter().all(|quick| quick.action != allow))
+        );
+        let answer = |action: &str| pending_answer(&request, action).answer;
+        for (action, declines) in [(allow, false), (decline, true)] {
+            refused(handle.answer_reviewed(reviewed_answer(&request, Some(action), declines)));
+            refused(handle.answer_by_agent(answer(action)));
+        }
+        assert_eq!(
+            handle.decline_answer(answer(allow)).unwrap_err(),
+            NOT_A_DECLINE
+        );
+        // Leaving it for the person only adds the reviewer's note.
+        handle
+            .answer_reviewed(reviewed_answer(&request, None, false))
+            .unwrap();
+        assert_eq!(
+            handle.snapshot(None).unwrap().requests,
+            std::slice::from_ref(&request)
+        );
+        handle.command(answer(allow)).unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+
+        // Turning it down is open to any agent.
+        let (codex, request) = codex_asked(directory.path(), method, params);
+        let (handle, _) = asking(codex, &request);
+        let request = handle.requests()[0].clone();
+        handle
+            .decline_answer(pending_answer(&request, decline).answer)
+            .unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+    }
+}
+
+/// What Codex offers no way to allow for the one request alone, a reviewer and
+/// an agent may still refuse; more access they give for the turn at most.
+#[test]
+fn what_codex_cant_allow_once_can_be_refused_by_anyone_who_answers() {
+    let files = "item/fileChange/requestApproval";
+    for (method, params, allow, decline, for_the_turn) in [
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command": "make", "availableDecisions": ["acceptForSession", "decline"]}),
+            "decision-0",
+            "decision-1",
+            None,
+        ),
+        (
+            files,
+            json!({"grantRoot": "/work"}),
+            "accept",
+            "decline",
+            None,
+        ),
+        // A folder in a form this version can't read is asked for all the same.
+        (
+            files,
+            json!({"grantRoot": {"paths": ["/"]}}),
+            "accept",
+            "decline",
+            None,
+        ),
+        (
+            "item/permissions/requestApproval",
+            json!({"permissions": {"network": true}}),
+            "grant-session",
+            "deny",
+            Some("grant-turn"),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ask = || {
+            let (codex, request) = codex_asked(directory.path(), method, params.clone());
+            assert!(!request.only_a_person_answers(), "{request:?}");
+            let (handle, _) = asking(codex, &request);
+            let request = handle.requests()[0].clone();
+            (handle, request)
+        };
+        let answer =
+            |request: &super::super::Request, action: &str| pending_answer(request, action).answer;
+        let (handle, request) = ask();
+        for refused in [
+            handle.answer_reviewed(reviewed_answer(&request, Some(allow), false)),
+            handle.answer_by_agent(answer(&request, allow)),
+        ] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+                ),
+                "{refused:?}"
+            );
+        }
+        handle
+            .answer_reviewed(reviewed_answer(&request, Some(decline), true))
+            .unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+        let (handle, request) = ask();
+        handle.answer_by_agent(answer(&request, decline)).unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+        if let Some(turn) = for_the_turn {
+            let (handle, request) = ask();
+            handle
+                .answer_reviewed(reviewed_answer(&request, Some(turn), false))
+                .unwrap();
+            until(&handle, |snapshot| snapshot.requests.is_empty());
+        }
+    }
+}
+
+/// What a reviewer decided of the decisions Codex lists itself is what the
+/// conversation takes it for, so a refusal settles the request as an approval
+/// does.
+#[test]
+fn a_reviewer_answers_with_a_decision_codex_lists() {
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
+    for (action, outcome) in [
+        ("decision-0", Outcome::Approved),
+        ("decision-1", Outcome::Denied),
+        ("decision-2", Outcome::Denied),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (codex, request) = codex_asked(
+            directory.path(),
+            "item/commandExecution/requestApproval",
+            json!({"command": "make", "availableDecisions": ["accept", "decline", "cancel"]}),
+        );
+        let (handle, _) = asking(codex, &request);
+        let request = handle.requests()[0].clone();
+        let resolution = resolve(
+            &request,
+            &Verdict {
+                reference: "P1".into(),
+                decision: VerdictKind::Answer,
+                action: Some(action.into()),
+                answers: Vec::new(),
+                reason: "Read it.".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolution.outcome, outcome, "{action}");
+        let declines = resolution.outcome == Outcome::Denied;
+        // One that says otherwise is still refused.
+        assert!(matches!(
+            handle.answer_reviewed(reviewed_answer(&request, Some(action), !declines)),
+            Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_DECLINES_OTHERWISE
+        ));
+        handle
+            .answer_reviewed(reviewed_answer(&request, Some(action), declines))
+            .unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+    }
+}
+
+/// An agent gives the answers that hold for one request, never one that lasts.
+#[test]
+fn an_agent_answers_a_request_only_for_that_request_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let asked = || {
+        codex_asked(
+            directory.path(),
+            "item/fileChange/requestApproval",
+            json!({"reason": "Fix it"}),
+        )
+    };
+    let (codex, request) = asked();
+    assert!(!request.only_a_person_answers());
+    let (handle, _) = asking(codex, &request);
+    let request = handle.requests()[0].clone();
+    let answer = |action: &str| pending_answer(&request, action).answer;
+    assert!(matches!(
+        handle.answer_by_agent(answer("acceptForSession")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+    ));
+    handle.answer_by_agent(answer("accept")).unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+    // Sent again, it finds nothing to answer.
+    assert!(matches!(
+        handle.answer_by_agent(answer("accept")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::PROMPT_GONE
+    ));
+    let (codex, request) = asked();
+    let (handle, _) = asking(codex, &request);
+    let request = handle.requests()[0].clone();
+    handle
+        .decline_answer(pending_answer(&request, "decline").answer)
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// What the provider doesn't know, a request or an action, is never read as
+/// one anybody may answer: only the person's answer goes to it.
+#[test]
+fn only_the_person_answers_what_the_provider_does_not_know() {
+    let directory = tempfile::tempdir().unwrap();
+    let asked = || {
+        codex_asked(
+            directory.path(),
+            "item/fileChange/requestApproval",
+            json!({"reason": "Fix it"}),
+        )
+    };
+    let refused_to_others = |handle: &LocalHandle, shown: &super::super::Request, action: &str| {
+        for answered in [
+            handle.answer_reviewed(reviewed_answer(shown, Some(action), false)),
+            handle.answer_by_agent(pending_answer(shown, action).answer),
+        ] {
+            assert!(
+                matches!(
+                    &answered,
+                    Err(Rejection::Refused(reason)) if reason == crate::chat::PERSON_ONLY
+                ),
+                "{answered:?}"
+            );
+        }
+        assert_eq!(
+            handle
+                .decline_answer(pending_answer(shown, action).answer)
+                .unwrap_err(),
+            NOT_A_DECLINE
+        );
+        assert_eq!(
+            handle.snapshot(None).unwrap().requests,
+            std::slice::from_ref(shown)
+        );
+    };
+
+    // Shown under an ID that isn't the provider's.
+    let (codex, mut shown) = asked();
+    shown.id = "another-request".into();
+    let (handle, _) = asking(codex, &shown);
+    let shown = handle.requests()[0].clone();
+    for action in ["accept", "decline"] {
+        refused_to_others(&handle, &shown, action);
+    }
+    handle
+        .command(pending_answer(&shown, "accept").answer)
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+
+    // Shown with an action the provider didn't offer: none of it is read.
+    let (codex, mut shown) = asked();
+    shown.actions.push(super::super::Choice {
+        id: "another-action".into(),
+        label: "Another action".into(),
+        description: String::new(),
+    });
+    let (handle, _) = asking(codex, &shown);
+    let shown = handle.requests()[0].clone();
+    for action in ["another-action", "accept"] {
+        refused_to_others(&handle, &shown, action);
+    }
+
+    // An action the request wasn't shown with.
+    let (codex, shown) = asked();
+    let (handle, _) = asking(codex, &shown);
+    let shown = handle.requests()[0].clone();
+    assert!(matches!(
+        handle.answer_by_agent(pending_answer(&shown, "another-action").answer),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::PERSON_ONLY
+    ));
+    handle
+        .answer_by_agent(pending_answer(&shown, "accept").answer)
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// `provider`'s adapter without its process, and a request it shows that can
+/// be allowed once, for longer where the provider offers that, or refused.
+fn provider_asked(
+    provider: crate::agent::Provider,
+    directory: &std::path::Path,
+) -> (Box<dyn Adapter>, super::super::Request) {
+    use crate::agent::Provider;
+    if provider == Provider::Codex {
+        return codex_asked(
+            directory,
+            "item/fileChange/requestApproval",
+            json!({"reason": "Fix it"}),
+        );
+    }
+    let launch = super::super::Launch {
+        // The Agent Client Protocol's test profile reads no provider's records.
+        provider: match provider {
+            Provider::Claude => provider,
+            _ => Provider::Omp,
+        },
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "/nonexistent/provider".into(),
+            arguments: Vec::new(),
+            working_directory: directory.into(),
+            environment: BTreeMap::from([("HOME".into(), directory.to_str().unwrap().into())]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let (mut adapter, frame) = match provider {
+        Provider::Claude => (
+            super::super::protocol::create_for_environment(&launch)
+                .unwrap()
+                .1,
+            json!({"type": "control_request", "request_id": "0", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tool",
+                "input": {"command": "git push"},
+                "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                    "destination": "session",
+                    "rules": [{"toolName": "Bash", "ruleContent": "git push"}]}],
+            }}),
+        ),
+        Provider::Omp => (
+            super::super::protocol::create_for_environment(&launch)
+                .unwrap()
+                .1,
+            json!({"type": "extension_ui_request", "id": "0", "method": "confirm",
+                "title": "Allow write?", "message": "src/main.rs"}),
+        ),
+        // Any agent that speaks the Agent Client Protocol asks alike.
+        _ => {
+            let mut adapter = super::super::protocol::acp::create(
+                &super::super::protocol::acp::TEST_PROFILE,
+                &launch,
+            )
+            .unwrap()
+            .1;
+            let hello = adapter.initialize().unwrap();
+            let open = adapter
+                .receive(
+                    json!({"jsonrpc": "2.0", "id": hello.writes[0]["id"], "result": {
+                    "protocolVersion": 1, "agentCapabilities": {}}}),
+                )
+                .unwrap();
+            adapter
+                .receive(
+                    json!({"jsonrpc": "2.0", "id": open.writes[0]["id"], "result": {
+                    "sessionId": "session"}}),
+                )
+                .unwrap();
+            (
+                adapter,
+                json!({"jsonrpc": "2.0", "id": 0, "method": "session/request_permission",
+                    "params": {"sessionId": "session",
+                        "toolCall": {"toolCallId": "run", "title": "Build", "kind": "execute",
+                            "status": "pending"},
+                        "options": [
+                            {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "keep", "name": "Always allow", "kind": "allow_always"},
+                            {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}}),
+            )
+        }
+    };
+    let request = asked_in(adapter.receive(frame).unwrap());
+    (adapter, request)
+}
+
+/// The conversation shows a request under an id of its own, and each provider
+/// still reads the answer to it: a reviewer and an agent give one that holds
+/// for that request, and neither gives one that lasts.
+#[test]
+fn a_reviewer_and_an_agent_answer_each_provider_by_the_id_shown() {
+    use crate::agent::Provider;
+    for (provider, once, lasting, refusal) in [
+        (Provider::Claude, "allow", Some("allow_session"), "deny"),
+        (
+            Provider::Codex,
+            "accept",
+            Some("acceptForSession"),
+            "decline",
+        ),
+        (Provider::Antigravity, "once", Some("keep"), "no"),
+        (Provider::Omp, "submit", None, "cancel"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ask = || {
+            let (adapter, asked) = provider_asked(provider, directory.path());
+            let (handle, _) = asking(adapter, &asked);
+            let shown = handle.requests()[0].clone();
+            assert_ne!(shown.id, asked.id, "{provider:?}");
+            (handle, shown)
+        };
+        let answered = |handle: &LocalHandle, result: Result<(), Rejection>| {
+            assert!(result.is_ok(), "{provider:?}: {result:?}");
+            until(handle, |snapshot| snapshot.requests.is_empty());
+        };
+        let (handle, shown) = ask();
+        if let Some(lasting) = lasting {
+            for refused in [
+                handle.answer_reviewed(reviewed_answer(&shown, Some(lasting), false)),
+                handle.answer_by_agent(pending_answer(&shown, lasting).answer),
+            ] {
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+                    ),
+                    "{provider:?}: {refused:?}"
+                );
+            }
+        }
+        assert_eq!(handle.requests(), std::slice::from_ref(&shown));
+        let reviewed = handle.answer_reviewed(reviewed_answer(&shown, Some(once), false));
+        answered(&handle, reviewed);
+        let (handle, shown) = ask();
+        let by_agent = handle.answer_by_agent(pending_answer(&shown, once).answer);
+        answered(&handle, by_agent);
+        let (handle, shown) = ask();
+        let reviewed = handle.answer_reviewed(reviewed_answer(&shown, Some(refusal), true));
+        answered(&handle, reviewed);
+        let (handle, shown) = ask();
+        let declined = handle.decline_answer(pending_answer(&shown, refusal).answer);
+        answered(&handle, declined.map_err(Rejection::Refused));
+
+        // One that can't be allowed for itself alone can still be refused.
+        if lasting.is_none() {
+            continue;
+        }
+        let only_lasting = || {
+            let (adapter, mut asked) = provider_asked(provider, directory.path());
+            asked.actions.retain(|choice| choice.id != once);
+            let (handle, _) = asking(adapter, &asked);
+            let shown = handle.requests()[0].clone();
+            (handle, shown)
+        };
+        let (handle, shown) = only_lasting();
+        let reviewed = handle.answer_reviewed(reviewed_answer(&shown, Some(refusal), true));
+        answered(&handle, reviewed);
+        let (handle, shown) = only_lasting();
+        let by_agent = handle.answer_by_agent(pending_answer(&shown, refusal).answer);
+        answered(&handle, by_agent);
+    }
+}
+
+/// An answer that lasts by the provider's reading alone, whatever its words
+/// say, is refused from outside the conversation, to the person as well.
+#[test]
+fn an_answer_the_provider_keeps_is_refused_by_the_id_shown() {
+    let directory = tempfile::tempdir().unwrap();
+    let (acp, mut asked) = provider_asked(crate::agent::Provider::Antigravity, directory.path());
+    for action in &mut asked.actions {
+        action.label.clone_from(&action.id);
+        action.description.clear();
+    }
+    assert!(asked.answers_alone("keep"));
+    let (handle, _) = asking(acp, &asked);
+    let shown = handle.requests()[0].clone();
+    for (refused, why) in [
+        (
+            handle.answer_pending(pending_answer(&shown, "keep")),
+            crate::chat::ANSWER_LASTING,
+        ),
+        (
+            handle.answer_reviewed(reviewed_answer(&shown, Some("keep"), false)),
+            crate::chat::REVIEW_LASTING,
+        ),
+        (
+            handle.answer_by_agent(pending_answer(&shown, "keep").answer),
+            crate::chat::REVIEW_LASTING,
+        ),
+    ] {
+        assert!(
+            matches!(&refused, Err(Rejection::Refused(reason)) if reason == why),
+            "{refused:?}"
+        );
+    }
+    handle
+        .answer_pending(pending_answer(&shown, "once"))
         .unwrap();
     until(&handle, |snapshot| snapshot.requests.is_empty());
 }
@@ -8817,6 +10383,7 @@ fn a_codex_command_is_answered_by_its_reading_until_codex_lets_it_go() {
         json!({"command": "cargo fetch", "cwd": directory.path()}),
     );
     let (handle, forget) = asking(codex, &request);
+    let request = handle.requests()[0].clone();
     let summary = handle.request_summary(Some(directory.path())).unwrap();
     assert_eq!(summary.summary, "Run: cargo fetch");
     assert_eq!(
@@ -11614,6 +13181,7 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
 /// also behind another, while the conversation goes on taking commands.
 #[test]
 fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    use crate::chat::failure::delivery::LOST_DELIVERY_OUTCOME;
     struct Answers(crossbeam_channel::Sender<()>);
     impl Adapter for Answers {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -11638,18 +13206,19 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message `model` names.
-                Command::SetModel { model, .. } => Step {
-                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        result: if model.starts_with("refused") {
-                            Err(format!("fixture refuses {model}"))
-                        } else {
-                            Ok(())
-                        },
-                        request: model,
-                    }),
-                    ..Step::default()
-                },
+                // The provider's answer to each message `model` names.
+                Command::SetModel { model, .. } => {
+                    let mut step = Step::default();
+                    for message in model.split('+') {
+                        let result = match message {
+                            "refused" => Err(format!("fixture refuses {message}")),
+                            "unconfirmed" => Err(LOST_DELIVERY_OUTCOME.into()),
+                            _ => Ok(()),
+                        };
+                        step.settle_prompt(message.into(), result);
+                    }
+                    step
+                }
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -11709,6 +13278,15 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
             refused.join().unwrap(),
             Err(Rejection::Refused("fixture refuses refused".into()))
         );
+        // One frame can answer for several, and not know what became of one.
+        let unconfirmed = send("unconfirmed");
+        let kept = send("kept");
+        answer("unconfirmed+kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert_eq!(
+            unconfirmed.join().unwrap(),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
     }
     // One the provider never answers may have been taken.
     let unanswered = thread::spawn({
@@ -11727,6 +13305,88 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
         unanswered.join().unwrap(),
         Err(Rejection::Unacknowledged(_))
     ));
+}
+
+/// Codex answers a `/goal` later, and none need start a turn, though one sent
+/// as a message between turns first shows as waiting for one.
+#[test]
+fn a_goal_command_between_turns_leaves_the_chat_idle() {
+    struct Goals;
+    impl Adapter for Goals {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let text = match command {
+                Command::Compact => {
+                    return Ok(Step {
+                        events: vec![Event::Ready(true)],
+                        ..Step::default()
+                    });
+                }
+                Command::Prompt { text, .. } => text,
+                Command::Slash { command } => command,
+                _ => return Err("unsupported fixture command".into()),
+            };
+            // `cat` sends it back, as the provider's answer.
+            Ok(Step {
+                writes: vec![serde_json::json!({"answers": text})],
+                prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let request = frame["answers"].as_str().unwrap().to_owned();
+            let result = if request == "/goal pause" {
+                Ok(())
+            } else {
+                Err("No goal is set".to_owned())
+            };
+            Ok(Step {
+                events: vec![Event::Status {
+                    busy: false,
+                    detail: String::new(),
+                }],
+                prompt_acknowledgement: Some(PromptAcknowledgement::Settled { request, result }),
+                ..Step::default()
+            })
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(Goals), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    let steer = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: super::super::PromptMode::Steer,
+    };
+    let slash = |text: &str| Command::Slash {
+        command: text.into(),
+    };
+    let refused = || Err(Rejection::Refused("No goal is set".into()));
+    for (command, answer) in [
+        (steer("/goal pause"), Ok(())),
+        (steer("/goal resume"), refused()),
+        (slash("/goal pause"), Ok(())),
+        (slash("/goal resume"), refused()),
+    ] {
+        assert_eq!(handle.try_command(command), answer);
+        assert!(!handle.snapshot(None).unwrap().busy);
+    }
+    handle.close().unwrap();
 }
 
 #[test]
@@ -11797,6 +13457,167 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
     handle.close().unwrap();
 }
 
+/// A message written while the conversation looked idle can arrive after a
+/// turn began by itself. It waits for the next turn rather than being refused.
+#[test]
+fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
+    use super::super::PromptMode;
+    let command = |text: &str, mode| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode,
+    };
+    let mut state = Snapshot::default();
+    state.capabilities.queue = true;
+    let goes =
+        |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
+            Command::Prompt { mode, .. } => mode,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+    state.busy = true;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
+    assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
+    // Only between turns does a command mean what it was sent for.
+    assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // Nothing would hold it, so the provider says why it can't go.
+    state.capabilities.queue = false;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// A provider that has yet to answer a stop can have begun another turn, which
+/// ends with the stop and takes what joined it along.
+#[test]
+fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
+    use super::super::PromptMode;
+    let mut state = Snapshot::default();
+    for (queue, text, mode, goes) in [
+        (true, "next", PromptMode::Send, PromptMode::Queue),
+        (true, "next", PromptMode::Steer, PromptMode::Queue),
+        (true, "/clear", PromptMode::Send, PromptMode::Send),
+        // The provider says why it can't go.
+        (false, "next", PromptMode::Send, PromptMode::Send),
+        (false, "next", PromptMode::Steer, PromptMode::Steer),
+    ] {
+        state.capabilities.queue = queue;
+        for busy in [false, true] {
+            state.busy = busy;
+            let command = Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            };
+            let Command::Prompt { mode: went, .. } = meets_turn(&state, true, command) else {
+                panic!("still a message");
+            };
+            assert_eq!(went, goes, "{text} {mode:?} {busy} {queue}");
+        }
+    }
+}
+
+/// A message the provider only takes into its queue may run now, later or
+/// not until asked, so the chat waits for the provider to say that it works.
+#[test]
+fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
+    use super::super::PromptMode;
+    struct Queues(crossbeam_channel::Sender<PromptMode>);
+    impl Adapter for Queues {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Capabilities(super::super::Capabilities {
+                            queue: true,
+                            ..Default::default()
+                        }),
+                    ],
+                    ..Step::default()
+                },
+                Command::Prompt { text, mode, .. } => {
+                    self.0.send(mode).unwrap();
+                    Step {
+                        // With nothing ahead of it, a message to queue starts
+                        // the turn itself.
+                        prompt_queued: mode == PromptMode::Queue && text != "alone",
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        request: model,
+                        result: Ok(()),
+                    }),
+                    ..Step::default()
+                },
+                _ => return Err("unsupported fixture command".into()),
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Queues(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    let send = |text: &'static str, mode| {
+        let handle = handle.clone();
+        let sender = thread::spawn(move || {
+            handle.try_command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+        });
+        let went = submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        (sender, went)
+    };
+    let answer = |message: &str| {
+        handle
+            .command(Command::SetModel {
+                model: message.into(),
+                reasoning: None,
+            })
+            .unwrap();
+    };
+    let (behind, _) = send("behind", PromptMode::Queue);
+    answer("behind");
+    assert_eq!(behind.join().unwrap(), Ok(()));
+    assert!(!handle.snapshot(None).unwrap().busy);
+    // One that starts the turn is at work before the provider says so, and
+    // what is sent meanwhile waits for the next.
+    let (alone, _) = send("alone", PromptMode::Queue);
+    let (next, went) = send("next", PromptMode::Send);
+    assert_eq!(went, PromptMode::Queue);
+    assert!(!alone.is_finished(), "its answer is still to come");
+    assert!(handle.snapshot(None).unwrap().busy);
+    answer("alone");
+    answer("next");
+    assert_eq!(alone.join().unwrap(), Ok(()));
+    assert_eq!(next.join().unwrap(), Ok(()));
+    handle.close().unwrap();
+}
+
 #[test]
 fn idle_close_expired_request_leaves_the_actor_available() {
     let (handle, release) = pause_idle_stdio_actor();
@@ -11844,6 +13665,31 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
     let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
     assert!(stopped.error.is_none());
     assert_eq!(handle.0.detached_work.get(), Some(DetachedWork::Spare));
+    handle.close().unwrap();
+}
+
+#[test]
+fn commands_still_queued_when_the_chat_ends_are_refused() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let answer = handle
+        .begin_courier_prompt("hello".into(), CourierEntry::Prompt, Duration::ZERO)
+        .unwrap();
+    let close = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    // Its turn is settled, so the actor ends without reading its queue again.
+    handle.request_stop();
+    release.send(()).unwrap();
+    assert_eq!(
+        answer.wait(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
+    assert_eq!(
+        close.recv().unwrap(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
     handle.close().unwrap();
 }
 
@@ -12033,6 +13879,69 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             grant
         );
     }
+}
+
+/// The other account's process gets the mode this one shows, which isn't yet
+/// the one the person chose last.
+#[test]
+fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
+    struct Choosing;
+    impl Adapter for Choosing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            panic!("no provider output expected")
+        }
+
+        fn mode_pending(&self) -> bool {
+            true
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Choosing.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Choosing), initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
+    let generation = handle.0.state.lock().unwrap().generation;
+    assert_eq!(
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    // What a retained chat's helper runs when the switch spares nothing.
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Changed
+    );
+    assert!(!handle.is_completed());
+    handle.close().unwrap();
 }
 
 #[test]

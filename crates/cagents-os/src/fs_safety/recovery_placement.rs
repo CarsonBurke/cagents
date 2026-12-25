@@ -96,6 +96,44 @@ fn mount_identity(root: &Root) -> io::Result<u64> {
         unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(filesystem_of(root)?.f_fsid) };
     Ok((u64::from(high as u32) << 32) | u64::from(low as u32))
 }
+/// The directories above `source` that `known` names, held open.
+///
+/// A recovery directory for `source` is only ever placed in a directory above
+/// it, so no other known checkout can enclose one. What this holds is bounded
+/// by the depth of `source`, not by how many checkouts the caller knows.
+pub fn enclosing_known_roots(source: &Root, known: &[PathBuf]) -> io::Result<Arc<[Arc<Root>]>> {
+    let mut named = HashSet::new();
+    for path in known {
+        // A pane names its directory as the user reached it, which may be
+        // through their own link (`~/.gemini` into a dotfiles checkout), so
+        // this follows links to the directory it names.
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                named.insert((metadata.dev(), metadata.ino()));
+            }
+            // A path that leads nowhere encloses nothing.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut enclosing = Vec::new();
+    let mut cursor = Arc::new(source.try_clone()?);
+    for _ in 0..MAX_ANCESTORS {
+        let parent = Arc::new(parent_of(&cursor)?);
+        let above = identity(&parent)?;
+        if above == identity(&cursor)? && mount_identity(&parent)? == mount_identity(&cursor)? {
+            return Ok(enclosing.into());
+        }
+        if named.contains(&above) {
+            enclosing.push(parent.clone());
+        }
+        cursor = parent;
+    }
+    Err(unsupported(
+        "Recovery placement exceeds the bounded ancestor inspection; no file was changed.",
+    ))
+}
+
 /// Pre-effect qualification of a retained outside candidate. Unlike final
 /// placement this does not claim a private namespace, create anything, or
 /// authorize payloads. Sticky bootstrap callers must run this before mkdir,
@@ -118,20 +156,16 @@ pub fn validate_recovery_parent(
             "Recovery parent must be on the original source mount",
         ));
     }
-    validate_recovery_ancestry(parent, source_identity, known_roots, &[])
+    validate_recovery_ancestry(parent, source_identity, known_roots)
 }
 
 fn validate_recovery_ancestry(
     start: &Root,
     source_identity: (u64, u64),
     known_roots: &[Arc<Root>],
-    current_roots: &[Arc<Root>],
 ) -> io::Result<()> {
     let mut excluded = HashSet::from([source_identity]);
     for root in known_roots.iter() {
-        excluded.insert(identity(root)?);
-    }
-    for root in current_roots {
         excluded.insert(identity(root)?);
     }
     if excluded.len() > MAX_EXCLUDED_ROOTS {
@@ -224,32 +258,15 @@ impl RecoveryPlacement {
     /// and retry. Failure retains the old authority; it never authorizes a new
     /// root or replacement path. Callers must preserve typed creation failures.
     pub fn validate(&self) -> io::Result<()> {
-        self.validate_against_roots(&[])
-    }
-    /// Include a fresh held negative census without replacing original roots.
-    pub fn validate_against_roots(&self, current_roots: &[Arc<Root>]) -> io::Result<()> {
-        self.validate_from_root(&self.parent, current_roots)
+        self.validate_from_root(&self.parent)
     }
     /// Check the actual retained Published holding before payload writes, file
     /// acquisition/publication and retry. Its original outside parent remaining
     /// safe does not prove that this directory has not moved into a checkout.
     pub fn validate_payload_root(&self, payload: &Root) -> io::Result<()> {
-        self.validate_payload_against_roots(payload, &[])
+        self.validate_from_root(payload)
     }
-    /// Include additional held roots when checking an existing payload.
-    pub fn validate_payload_against_roots(
-        &self,
-        payload: &Root,
-        current_roots: &[Arc<Root>],
-    ) -> io::Result<()> {
-        self.validate_from_root(payload, current_roots)
-    }
-    fn validate_from_root(&self, start: &Root, current_roots: &[Arc<Root>]) -> io::Result<()> {
-        if current_roots.len() > MAX_EXCLUDED_ROOTS {
-            return Err(unsupported(
-                "The current recovery root census exceeds its bounded inspection.",
-            ));
-        }
+    fn validate_from_root(&self, start: &Root) -> io::Result<()> {
         if identity(&self.source)? != self.source_identity
             || identity(&self.parent)? != self.parent_identity
             || mount_identity(&self.source)? != self.source_mount
@@ -266,7 +283,7 @@ impl RecoveryPlacement {
                 "The retained recovery payload is not on the captured source mount; this step was refused.",
             ));
         }
-        validate_recovery_ancestry(start, self.source_identity, &self.excluded, current_roots)
+        validate_recovery_ancestry(start, self.source_identity, &self.excluded)
     }
     /// The consumer's original effect Root must match the captured source;
     /// borrowing a safe placement for another source does not transfer consent.
@@ -371,6 +388,34 @@ mod tests {
         let placement =
             RecoveryPlacement::acquire(outside, source.clone(), Arc::from([source])).unwrap();
         placement.validate().unwrap();
+    }
+    #[test]
+    fn any_number_of_checkouts_leaves_only_the_enclosing_ones_in_the_way() {
+        let (directory, source, outside) = roots();
+        let mut known = vec![source.path().to_owned(), directory.path().join("gone")];
+        for index in 0..300 {
+            let checkout = directory.path().join(format!("checkout-{index}"));
+            std::fs::create_dir(&checkout).unwrap();
+            known.push(checkout);
+        }
+        let enclosing = enclosing_known_roots(&source, &known).unwrap();
+        assert!(enclosing.is_empty());
+        RecoveryPlacement::acquire(outside.clone(), source.clone(), enclosing).unwrap();
+
+        // The checkout around the source is refused as a place for recovery,
+        // also where it is known only through a link.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+        for around in [directory.path().to_owned(), link] {
+            known.push(around);
+            let enclosing = enclosing_known_roots(&source, &known).unwrap();
+            known.pop();
+            assert_eq!(enclosing.len(), 1);
+            assert!(
+                RecoveryPlacement::acquire(outside.clone(), source.clone(), enclosing).is_err()
+            );
+        }
     }
     #[test]
     fn local_recovery_skips_empty_git_directory_until_head_appears() {

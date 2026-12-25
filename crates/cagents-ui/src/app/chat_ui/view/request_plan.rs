@@ -11,45 +11,6 @@ pub(super) const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
 /// an ellipsis, so one long step does not push the rest out of the card.
 pub(super) const PLAN_STEP_LINES: usize = 2;
 
-/// Whether `snapshot`'s plan, last changed in `snapshot.plan_turn` (falling
-/// back to `fallback_plan_turn` for older daemons, as `turn_generation` counts
-/// turns), is pinned over the conversation, and if so whether the agent is at
-/// work on its step in hand.
-///
-/// The plan is pinned through the turn that last changed it. Only that turn
-/// is at work on its step in hand: a later one may be about anything else
-/// until it changes the plan again. A finished plan is put away once a later
-/// turn starts; an unfinished one stays while the next turn runs, which may
-/// take it up again, and is put away once a turn has ended without touching
-/// it.
-pub(in crate::app::chat_ui) fn pinned_plan(
-    snapshot: &chat::Snapshot,
-    fallback_plan_turn: u64,
-) -> Option<bool> {
-    let plan = snapshot.plan.as_slice();
-    if plan.is_empty() {
-        return None;
-    }
-    let plan_turn = snapshot.plan_turn.unwrap_or(fallback_plan_turn);
-    let current = plan_turn == snapshot.turn_generation;
-    let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
-    let resumable = !finished
-        && snapshot.turn_accepted()
-        && snapshot.turn_generation.checked_sub(plan_turn) == Some(1);
-    (current || resumable).then(|| current && works_on_plan(snapshot))
-}
-
-/// Whether the agent is at work on its plan's step in hand. A turn that
-/// ended, or one waiting on the reader, leaves the step pointed at instead:
-/// a spinner there would say work goes on that doesn't.
-/// A turn kept open only by background commands is not at work on it either.
-pub(super) fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
-    snapshot.busy
-        && !snapshot.waiting
-        && snapshot.requests.is_empty()
-        && !snapshot.waits_on_background_work()
-}
-
 /// What stands before a plan step's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlanMarker {

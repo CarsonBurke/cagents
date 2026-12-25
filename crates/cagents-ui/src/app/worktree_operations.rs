@@ -1,3 +1,4 @@
+use super::notice_row::NoticeAction;
 use super::*;
 use crate::{
     model::OperationId,
@@ -43,12 +44,22 @@ pub(super) struct ActiveWorktreeOperation {
     /// Another window, or this one before it was reopened, started it on the
     /// device. That window opens what it makes; this one only shows it.
     elsewhere: bool,
+    /// The pull request it was for, which changed while the device was lost.
+    /// Whoever asked for it is told so when it is ready.
+    outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
 }
 
 impl ActiveWorktreeOperation {
     #[cfg(test)]
     pub(super) fn pr_cancellation_for_test(&self) -> Option<&CancellationToken> {
         self.token.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn outdated_origin_for_test(
+        &self,
+    ) -> Option<&super::pr_checkout_ui::PrCheckoutOrigin> {
+        self.outdated_origin.as_ref()
     }
 
     /// One a device was lost during goes on there, and is found again without
@@ -61,6 +72,19 @@ impl ActiveWorktreeOperation {
         self.draft
             .as_ref()
             .and_then(|draft| draft.pr_checkout.as_ref())
+    }
+
+    /// Lets a creation the device was lost during go on without the pull
+    /// request it was for, now closed or, if `changed`, no longer as it was:
+    /// it becomes an ordinary new worktree. Returns whether it does.
+    pub(super) fn outlive_pull_request(&mut self, changed: bool) -> bool {
+        if self.lost {
+            // Trying it again would create it without the pull request's
+            // checks, so the whole draft goes.
+            let origin = self.draft.take().and_then(|draft| draft.pr_checkout);
+            self.outdated_origin = origin.filter(|_| changed);
+        }
+        self.lost
     }
 
     pub(super) fn project(&self) -> ProjectId {
@@ -93,6 +117,55 @@ impl ActiveWorktreeOperation {
         } else {
             None
         }
+    }
+
+    /// What to tell the person of a creation that ended without a worktree,
+    /// wherever they are: its row may be out of sight. Nothing when they
+    /// stopped it themselves.
+    fn failure_notice(&self, id: OperationId) -> Option<TransientNotice> {
+        if !self.finished || self.state == Some(WorktreeOperationState::Created) {
+            return None;
+        }
+        let detail = self.failure()?;
+        let (reason, rest) = if self.state == Some(WorktreeOperationState::NotCreated) {
+            why(detail)
+        } else {
+            // It starts with what was left behind and what to do about it, and
+            // gives Git's words after that.
+            detail.split_once('\n').map_or_else(
+                || (detail, String::new()),
+                |(said, rest)| (said, rest.trim().to_owned()),
+            )
+        };
+        let branch = self
+            .request
+            .as_ref()
+            .map_or(self.label.as_str(), |request| request.branch.as_str());
+        // Another window's creation is that window's to answer for.
+        let raised = Raised::asked_if(!self.elsewhere);
+        let told = |what: String| match reason {
+            "" => format!("{what}."),
+            reason => format!("{what}: {}", super::worktree_dialog::punctuated(reason)),
+        };
+        let notice = if self.state == Some(WorktreeOperationState::NotCreated) {
+            TransientNotice::error(
+                raised,
+                told(format!("Couldn't create a worktree for {branch}")),
+            )
+        } else {
+            TransientNotice::warning(
+                raised,
+                told(format!(
+                    "Couldn't confirm that a worktree for {branch} was created"
+                )),
+            )
+        };
+        let notice = notice.with_key(NoticeKey::WorktreeCreate(id));
+        Some(if rest.is_empty() {
+            notice
+        } else {
+            notice.with_details(rest)
+        })
     }
 
     /// How the sidebar shows this operation, if at all.
@@ -151,6 +224,25 @@ fn worktree_operation_label(request: Option<&CreateWorktreeRequest>) -> String {
     )
 }
 
+/// The line of `detail` that says why a creation failed, and the others: Git
+/// and its hooks can say much before they give the reason.
+fn why(detail: &str) -> (&str, String) {
+    let mut lines: Vec<_> = detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return ("", String::new());
+    }
+    let reason = lines
+        .iter()
+        .position(|line| line.contains("fatal: ") || line.contains("error: "))
+        .unwrap_or(0);
+    let reason = lines.remove(reason);
+    (reason, lines.join("\n"))
+}
+
 #[derive(Clone)]
 struct ProgressSource(OperationId, async_channel::Receiver<WorktreeProgressEvent>);
 impl std::hash::Hash for ProgressSource {
@@ -175,7 +267,7 @@ fn elapsed_stream(_: &u8) -> Pin<Box<dyn cosmic::iced::futures::Stream<Item = ()
 fn stage_label(stage: WorktreeProgressStage) -> &'static str {
     match stage {
         WorktreeProgressStage::Validating => "Checking the name",
-        WorktreeProgressStage::ResolvingBase => "Finding where to start",
+        WorktreeProgressStage::ResolvingBase => "Getting the starting commit",
         WorktreeProgressStage::RunningGit => "Making the copy",
         WorktreeProgressStage::Reconciling => "Checking the result",
         WorktreeProgressStage::Finished => "Recording the outcome",
@@ -191,14 +283,16 @@ fn stage_order(stage: WorktreeProgressStage) -> u8 {
     }
 }
 impl Cagents {
-    /// Whether this process is creating a worktree. One on a device goes on
-    /// without it.
-    pub(super) fn has_active_worktree_operations(&self) -> bool {
-        !crate::device::is_remote()
-            && self
-                .worktree_operations
-                .values()
-                .any(|operation| !operation.finished)
+    /// The name of a worktree this process is creating. One on a device goes
+    /// on without it.
+    pub(super) fn running_worktree_creation(&self) -> Option<&str> {
+        if crate::device::is_remote() {
+            return None;
+        }
+        self.worktree_operations
+            .values()
+            .find(|operation| !operation.finished)
+            .map(|operation| operation.label.as_str())
     }
 
     pub(super) fn start_worktree_operation(
@@ -261,6 +355,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: false,
                 elsewhere: false,
+                outdated_origin: None,
             },
         );
         self.sync_worktree_operation_rows();
@@ -279,6 +374,8 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The checkout may run a hook or a filter such as Git LFS.
+                crate::account::probe::ask_shell();
                 let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
@@ -294,7 +391,7 @@ impl Cagents {
             })
             .await
             .map_err(|error| {
-                format!("Worker unavailable; journal reconciliation required: {error}")
+                format!("cagents stopped working on it before it was finished: {error}")
             });
             Message::WorktreeOperationFinished {
                 operation: id,
@@ -333,9 +430,27 @@ impl Cagents {
         {
             self.worktree_operations.remove(&id);
             self.device_ui.creations.forget(id);
+            self.resolve_notice(NoticeKey::WorktreeCreate(id));
             self.sync_worktree_operation_rows();
         }
         Task::none()
+    }
+    /// The way back to the dialog, with what was typed, from the notice of a
+    /// creation that made nothing.
+    pub(super) fn worktree_creation_action(
+        &self,
+        id: OperationId,
+        control: String,
+    ) -> Option<NoticeAction> {
+        let operation = self.worktree_operations.get(&id)?;
+        operation.reopenable_draft()?;
+        self.sidebar_model.project(operation.project)?;
+        Some(NoticeAction::new(
+            "Edit…",
+            format!("Edit and retry creating {}", operation.label),
+            control,
+            Message::Sidebar(SidebarAction::EditWorktreeOperation(id)),
+        ))
     }
     /// Forgets the finished creation of a worktree the user has since deleted.
     /// Its row waits for the checkout to list the worktree, which it never
@@ -399,7 +514,10 @@ impl Cagents {
         operation.receiver = None;
         let project_id = operation.project;
         let elsewhere = operation.elsewhere;
-        let origin = operation.pr_origin().cloned();
+        let origin = operation
+            .outdated_origin
+            .take()
+            .or_else(|| operation.pr_origin().cloned());
         let repository = operation
             .request
             .as_ref()
@@ -426,7 +544,11 @@ impl Cagents {
                 None
             }
         };
+        let failure = operation.failure_notice(id);
         self.sync_worktree_operation_rows();
+        if let Some(failure) = failure {
+            self.report_notice(failure);
+        }
         let close = self.complete_closed_projects();
         if elsewhere {
             // Lists it, or shows that nothing was made. The request may have
@@ -576,6 +698,7 @@ impl Cagents {
                             losses: 0,
                             taken_on: true,
                             elsewhere: false,
+                            outdated_origin: None,
                         },
                     );
                 }
@@ -655,7 +778,7 @@ pub(super) fn created_worktree_notice(
     path: &Path,
     warnings: &[crate::process::ProcessFailure],
 ) -> TransientNotice {
-    let created = format!("Created worktree {}", path.display());
+    let created = format!("Created worktree {}", super::display_path(path));
     let mut lines = warnings
         .iter()
         .map(|warning| match warning.stderr_reason() {
@@ -680,11 +803,16 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
     let subject = report.request.as_ref().map_or_else(
         || "A worktree for a project no longer in the sidebar".to_owned(),
         |request| {
-            format!(
-                "Worktree {} in {}",
-                request.branch.as_str(),
-                crate::workspace_model::primary_checkout(&request.repository).display()
-            )
+            let repository = request.repository.as_path();
+            let checkout = crate::workspace_model::primary_checkout(repository);
+            // A Git directory kept apart from its checkout, as a submodule's
+            // is, is no folder the person knows, so only its name is said.
+            let place = if checkout == repository {
+                crate::workspace_model::repository_display_name(repository, None)
+            } else {
+                super::display_path(checkout).into_owned()
+            };
+            format!("Worktree {} in {place}", request.branch.as_str())
         },
     );
     let what = match report.state {
@@ -766,7 +894,14 @@ mod tests {
                     losses: 0,
                     taken_on: false,
                     elsewhere: false,
+                    outdated_origin: None,
                 },
+            );
+            assert_eq!(
+                app.window_update_blocker().as_deref(),
+                Some(
+                    "The worktree review is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
             );
             let _ = app.cancel_worktree_operation(id);
             let _ = app.cancel_worktree_operation(id);
@@ -839,6 +974,7 @@ mod tests {
             losses: 0,
             taken_on: false,
             elsewhere: false,
+            outdated_origin: None,
         };
         let deleted = OperationId::new();
         let other = OperationId::new();
@@ -863,6 +999,13 @@ mod tests {
     }
 
     #[test]
+    fn created_worktree_notice_writes_the_home_folder_as_the_app_does() {
+        let home = crate::ui_controls::home_folder().expect("tests run with a home directory");
+        let notice = created_worktree_notice(&home.join("app/.worktrees/topic"), &[]);
+        assert_eq!(notice.message, "Created worktree ~/app/.worktrees/topic");
+    }
+
+    #[test]
     fn created_worktree_notice_names_a_cached_base() {
         let path = Path::new("/repo/.worktrees/topic");
         let clean = created_worktree_notice(path, &[]);
@@ -875,17 +1018,16 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message:
-                "Could not refresh refs/remotes/origin/topic; created from its last fetched commit"
-                    .into(),
+            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier"
+                .into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
         assert_eq!(cached.severity, NoticeSeverity::Warning);
         assert_eq!(
             cached.message,
-            "Created worktree /repo/.worktrees/topic. Could not refresh refs/remotes/origin/topic; \
-             created from its last fetched commit: fatal: unable to access \
+            "Created worktree /repo/.worktrees/topic. Couldn't fetch origin/topic, so this \
+             starts from the copy fetched earlier: fatal: unable to access \
              'https://git.example.invalid/app.git/'"
         );
         assert_eq!(cached.details, None);

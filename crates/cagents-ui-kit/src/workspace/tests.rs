@@ -2254,6 +2254,32 @@ fn a_resize_keeps_each_neighbour_filled_or_not_until_it_ends() {
     assert_eq!(workspace.geometry().card(chat).unwrap().width(), 1_200.0);
 }
 
+/// The pane being resized is the one looked at, though another has the
+/// keyboard and keeps it.
+#[test]
+fn a_resize_shows_the_pane_it_resizes_and_leaves_the_focus() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 3], 800.0);
+    let [resized, _, focused] = [0, 1, 2].map(|index| workspace.cards()[index].id);
+    workspace.focus(resized).unwrap();
+    settled(&mut workspace);
+    workspace.focus(focused).unwrap();
+    // Read on from the first pane, while the last one has the keyboard.
+    workspace.begin_card_resize(resized);
+    workspace
+        .set_card_width(resized, CardWidth::Fixed(600.0))
+        .unwrap();
+    for finished in [false, true] {
+        if finished {
+            let _ = workspace.finish_card_resize(resized);
+        }
+        settled(&mut workspace);
+        let offset = workspace.camera().target();
+        let card = workspace.geometry().card(resized).unwrap();
+        assert!(card.start >= offset - 0.5 && card.end <= offset + 800.5);
+        assert_eq!(workspace.focused(), Some(focused));
+    }
+}
+
 fn settled(workspace: &mut Workspace) {
     for _ in 0..600 {
         if !workspace.is_animating() {
@@ -3577,4 +3603,21 @@ fn delayed_scroll_feedback_does_not_interrupt_camera_but_manual_scroll_does() {
     workspace.native_scroll(manual_offset, 600.0);
     assert!(!workspace.camera().is_animating());
     assert_eq!(workspace.camera().offset(), manual_offset);
+}
+
+#[test]
+fn a_saved_pane_opens_whatever_its_title_and_width_say() {
+    let id = CardId::new();
+    let card = WorkspaceCard::from_saved(id, "Notes", 0.4);
+    assert_eq!(
+        card,
+        WorkspaceCard::new(id, "Notes", CardWidth::Fraction(0.4)).unwrap()
+    );
+    let unreadable = WorkspaceCard::from_saved(id, " \u{7}\n", 0.4);
+    assert_eq!(unreadable.accessible_name, "Pane");
+    assert_eq!(unreadable.width, CardWidth::Fraction(0.4));
+    for width in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        let card = WorkspaceCard::from_saved(id, "Notes", width);
+        assert_eq!(card.width, CardWidth::Fraction(0.5));
+    }
 }

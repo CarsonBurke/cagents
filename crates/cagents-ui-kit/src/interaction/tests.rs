@@ -1,3 +1,159 @@
+/// A press of `key`, or a repeat of it held down.
+fn press(key: cosmic::iced::keyboard::Key, repeat: bool) -> cosmic::iced::keyboard::Event {
+    use cosmic::iced::keyboard;
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat,
+    }
+}
+
+/// An Enter or Escape that rests does nothing pressed again or held down. Any
+/// other press ends that, and a Space, which types, never rests.
+#[test]
+fn a_resting_key_does_nothing_until_another_is_pressed() {
+    use super::{
+        AnswerKey, answer_key_pressed_last, answer_key_rests, note_answer_key, rest_answer_key,
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let named = |key: Named| press(Key::Named(key), false);
+    let note = |event: keyboard::Event| note_answer_key(&Event::Keyboard(event));
+
+    for (key, other) in [(Named::Enter, Named::Escape), (Named::Escape, Named::Enter)] {
+        note(named(key));
+        assert!(!answer_key_rests(&named(key)), "nothing rested it");
+        rest_answer_key(second_press);
+        note(named(Named::Shift));
+        note(named(key));
+        assert!(answer_key_rests(&named(key)));
+        assert!(!answer_key_rests(&named(other)));
+        note(press(Key::Character("x".into()), false));
+        assert!(!answer_key_rests(&named(key)), "typing ended it");
+        assert_eq!(answer_key_pressed_last(), None);
+    }
+
+    // Once it is over, only the key still held down rests.
+    note(named(Named::Enter));
+    rest_answer_key(Duration::ZERO);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+    assert!(answer_key_rests(&press(Key::Named(Named::Enter), true)));
+
+    let space = press(Key::Character(" ".into()), false);
+    note(space.clone());
+    assert_eq!(answer_key_pressed_last(), Some(AnswerKey::Space));
+    rest_answer_key(second_press);
+    assert!(!answer_key_rests(&space));
+
+    note(named(Named::Enter));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    super::note_pointer_press();
+    rest_answer_key(second_press);
+    assert_eq!(answer_key_pressed_last(), None);
+    assert!(!answer_key_rests(&named(Named::Enter)));
+}
+
+/// The window never sees the key an open menu takes. Pressed again right after
+/// it, that key does nothing behind the menu, and in the menu it goes on
+/// working.
+#[test]
+fn a_key_a_menu_took_does_nothing_behind_it_pressed_again() {
+    use super::{answer_key_pressed_again, note_answer_key, rest_menu_key};
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use cosmic::iced::{Event, mouse};
+    use std::time::Duration;
+
+    super::set_second_press_for_test(Duration::from_secs(60));
+    let enter = Key::Named(Named::Enter);
+    let escape = Key::Named(Named::Escape);
+    let space = Key::Character(" ".into());
+    let pressed = |key: &Key, repeat| Event::Keyboard(press(key.clone(), repeat));
+    for (key, other) in [(&enter, &escape), (&escape, &enter), (&space, &enter)] {
+        rest_menu_key(&pressed(key, false));
+        rest_menu_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} in the menu");
+        for repeat in [false, true] {
+            note_answer_key(&pressed(key, repeat));
+            assert!(answer_key_pressed_again(), "{key:?}, held {repeat}");
+        }
+        note_answer_key(&pressed(other, false));
+        assert!(!answer_key_pressed_again(), "{other:?} after {key:?}");
+        note_answer_key(&pressed(key, false));
+        assert!(!answer_key_pressed_again(), "{key:?} after {other:?}");
+    }
+
+    rest_menu_key(&pressed(&enter, false));
+    note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after a click");
+
+    // An arrow the menu took rests nothing.
+    rest_menu_key(&pressed(&Key::Named(Named::ArrowDown), false));
+    note_answer_key(&pressed(&enter, false));
+    assert!(!answer_key_pressed_again(), "after an arrow");
+}
+
+/// A key that closed something is spent for as long as it is held down.
+#[test]
+fn a_key_that_closed_something_is_spent_until_the_next_press() {
+    use super::{answer_key_spent, note_answer_key, spend_answer_key};
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let note = |key: Named, repeat| {
+        note_answer_key(&Event::Keyboard(press(Key::Named(key), repeat)));
+    };
+    note(Named::Escape, false);
+    assert!(!answer_key_spent());
+    spend_answer_key();
+    note(Named::Escape, true);
+    assert!(answer_key_spent());
+    for next in [Named::Escape, Named::Enter] {
+        spend_answer_key();
+        note(next, false);
+        assert!(!answer_key_spent(), "{next:?}");
+    }
+
+    note(Named::ArrowDown, false);
+    spend_answer_key();
+    assert!(!answer_key_spent(), "it closes nothing");
+}
+
+/// A key pressed a while ago is still the last press, and no longer what just
+/// did something.
+#[test]
+fn an_answer_key_did_only_what_happened_right_after_it() {
+    use super::{
+        AnswerKey, age_answer_key_for_test, answer_key_pressed_last, answer_key_pressed_within,
+        note_answer_key,
+    };
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use std::time::Duration;
+
+    let second_press = Duration::from_secs(60);
+    let escape = Some(AnswerKey::Escape);
+    note_answer_key(&Event::Keyboard(press(Key::Named(Named::Escape), false)));
+    assert_eq!(answer_key_pressed_within(second_press), escape);
+
+    age_answer_key_for_test(second_press);
+    assert_eq!(answer_key_pressed_within(second_press), None);
+    assert_eq!(answer_key_pressed_last(), escape);
+}
+
 /// Whichever press came last, a key's or the pointer's or a finger's or
 /// an assistive technology's action, and wherever it landed, is the one
 /// noted; releases, motion and modifiers change nothing.
@@ -313,6 +469,303 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
         "the saved opener cannot bypass disabled window traversal"
     );
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
+}
+
+/// What a key opened gives the keyboard back to the control the key pressed,
+/// so that control is known until the next press. A Space typed in a field, a
+/// key that presses nothing and the pointer leave none.
+#[test]
+fn the_control_a_key_pressed_is_known_until_the_next_press() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+    use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+    let press = |key: Key, text: Option<&str>| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    };
+    let button = Id::new("button");
+    let field = Id::new("field");
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        super::window_input(
+            cosmic::widget::row::with_children(vec![
+                cosmic::widget::button::custom(crate::design::caption("Open"))
+                    .id(button.clone())
+                    .on_press(())
+                    .into(),
+                cosmic::widget::text_input("", "")
+                    .id(field.clone())
+                    .on_input(|_| ())
+                    .width(100)
+                    .into(),
+                // A surface the keyboard is not in says nothing of the press.
+                super::notes_input(cosmic::iced::widget::Space::new()),
+            ]),
+            true,
+        ),
+        Size::new(600.0, 100.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    // The control known after `event` with `focused` holding the keyboard.
+    let mut after = |focused: &Id, event: Event| {
+        ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
+        let _ = ui.update(
+            &[event],
+            mouse::Cursor::Available(Point::new(590.0, 90.0)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        super::key_pressed_control()
+    };
+    let space = || press(Key::Character(" ".into()), Some(" "));
+    let enter = || press(Key::Named(Named::Enter), None);
+
+    assert_eq!(after(&button, enter()), Some(button.clone()));
+    assert_eq!(
+        after(&button, press(Key::Named(Named::Shift), None)),
+        Some(button.clone()),
+        "a modifier alone changes nothing"
+    );
+    assert_eq!(
+        after(&button, press(Key::Named(Named::ArrowDown), None)),
+        None
+    );
+    assert_eq!(after(&button, space()), Some(button.clone()));
+    assert_eq!(after(&field, space()), None, "typed, not pressed");
+    let _ = after(&button, enter());
+    assert_eq!(
+        after(
+            &button,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        ),
+        None,
+        "the pointer's press"
+    );
+    let named = Id::from(7u64);
+    let click = |action| {
+        Event::A11y(
+            named.clone(),
+            ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(7),
+                data: None,
+            },
+        )
+    };
+    assert_eq!(
+        after(&button, click(Action::Click)),
+        Some(named.clone()),
+        "an assistive technology's"
+    );
+    assert_eq!(after(&button, click(Action::Focus)), None);
+}
+
+/// What a key chooses from the menu a key opened is the control's whose menu
+/// it is, so that control is where the keyboard goes back to. Chosen with the
+/// pointer, it is no key's.
+#[test]
+fn a_menu_a_key_opened_belongs_to_the_control_it_is_of() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse, window};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Open;
+    impl cosmic::widget::menu::Action for Open {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let press = |key: Named| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let thumbnail = Id::new("thumbnail");
+    let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    for (last, chosen, known) in [
+        (press(Named::Enter), vec![2], Some(thumbnail.clone())),
+        (click, vec![], None),
+    ] {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            super::window_input(
+                super::context_menu(
+                    cosmic::widget::button::custom(
+                        cosmic::iced::widget::Space::new().width(100).height(40),
+                    )
+                    .id(thumbnail.clone())
+                    .on_press(1_u8),
+                    cosmic::widget::menu::items(
+                        &std::collections::HashMap::new(),
+                        vec![cosmic::widget::menu::Item::Button("Open", None, Open)],
+                    ),
+                ),
+                true,
+            ),
+            Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus::<()>(thumbnail.clone()));
+        let mut published = Vec::new();
+        let frame = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        for event in [
+            press(Named::ContextMenu),
+            frame,
+            press(Named::ArrowDown),
+            last,
+        ] {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(Point::new(390.0, 390.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+        }
+        assert_eq!(published, chosen);
+        assert_eq!(super::key_pressed_control(), known);
+    }
+}
+
+/// Space or Enter held on a menu's item chooses it once: its repeats neither
+/// choose from the submenu it opened nor go on into what the item opened. The
+/// window hears that a Space was a press, and that it ended in the menu.
+#[test]
+fn a_key_held_on_a_menu_item_chooses_once() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, event::Status, mouse, window};
+    use cosmic::widget::menu::Item;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Rename;
+    impl cosmic::widget::menu::Action for Rename {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let physical_key =
+        keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    let press = |key: &Key, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let release = |key: &Key| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    };
+    let row = Id::new("channel");
+    let space = Key::Character(" ".into());
+    for key in [space.clone(), Key::Named(Named::Enter)] {
+        for folder in [false, true] {
+            let rename = || Item::Button("Rename", None, Rename);
+            let items = if folder {
+                vec![Item::Folder("More", vec![rename()])]
+            } else {
+                vec![rename()]
+            };
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut ui = UserInterface::build(
+                super::window_input(
+                    super::context_menu(
+                        cosmic::widget::button::custom(
+                            cosmic::iced::widget::Space::new().width(100).height(40),
+                        )
+                        .id(row.clone())
+                        .on_press(1_u8),
+                        cosmic::widget::menu::items(&std::collections::HashMap::new(), items),
+                    ),
+                    true,
+                ),
+                Size::new(800.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.operate(&renderer, &mut focusable::focus::<()>(row.clone()));
+            let mut published = Vec::new();
+            let mut send = |event| {
+                let (_, statuses) = ui.update(
+                    &[event],
+                    mouse::Cursor::Available(Point::new(790.0, 390.0)),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut published,
+                );
+                (statuses == [Status::Captured], published.len())
+            };
+            let case = format!("{key:?}, in a submenu: {folder}");
+            send(press(&Key::Named(Named::ContextMenu), false));
+            send(Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )));
+            send(press(&Key::Named(Named::ArrowDown), false));
+            let chosen = usize::from(!folder);
+            assert_eq!(send(press(&key, false)), (true, chosen), "{case}");
+            assert_eq!(super::space_press_held(), key == space, "{case}");
+            for _ in 0..2 {
+                assert_eq!(send(press(&key, true)), (true, chosen), "{case}, held");
+            }
+            send(release(&key));
+            assert!(!super::space_press_held(), "{case}, let go");
+            if folder {
+                assert_eq!(send(press(&key, false)), (true, 1), "{case}, again");
+                send(release(&key));
+            }
+            assert_eq!(published, [2], "{case}");
+        }
+    }
 }
 
 /// Space presses the focused button wherever it is in the window, once however
@@ -1291,6 +1744,85 @@ fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
     assert_eq!(tips.shown(), [true, false], "back up the list");
 }
 
+/// Page Down in a keyboard list goes as far as still shows the row it left,
+/// and stops at the last.
+#[test]
+fn page_keys_step_a_keyboard_list_by_its_view() {
+    use cosmic::iced::keyboard::key::Named;
+    const NAMES: [&str; 8] = [
+        "page.0", "page.1", "page.2", "page.3", "page.4", "page.5", "page.6", "page.7",
+    ];
+    let mut tips = Tips::new(
+        widget::scrollable(keyboard_list(
+            widget::column::with_children(
+                NAMES
+                    .iter()
+                    .map(|name| {
+                        keyboard_list_row(
+                            widget::button::text(*name)
+                                .id(Id::new(*name))
+                                .on_press(1u8)
+                                .height(Length::Fixed(50.0)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            true,
+        ))
+        .height(Length::Fixed(200.0)),
+    );
+    tips.focus(NAMES[0]);
+    for (key, reached) in [
+        (Named::PageDown, 3),
+        (Named::PageDown, 6),
+        (Named::PageDown, 7),
+        (Named::PageDown, 7),
+        (Named::PageUp, 4),
+        (Named::PageUp, 1),
+        (Named::PageUp, 0),
+    ] {
+        tips.key(key);
+        assert_eq!(focused_controls(&mut tips), [Id::new(NAMES[reached])]);
+    }
+}
+
+/// The Menu key and Shift+F10 ask for a row's menu while the row has the
+/// keyboard, and for none while it offers none.
+#[test]
+fn a_rows_menu_opens_by_key_while_the_row_has_the_keyboard() {
+    use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+    let press = |named, modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let row = |menu| {
+        row_menu(
+            widget::button::text("Row")
+                .id(Id::new("menu.row"))
+                .on_press(1u8),
+            menu,
+        )
+    };
+    let mut tips = Tips::new(row(Some(2)));
+    let menu_key = press(Named::ContextMenu, Modifiers::empty());
+    assert!(tips.send(menu_key.clone()).is_empty(), "it has no keyboard");
+    tips.focus("menu.row");
+    assert_eq!(tips.send(menu_key.clone()), [2]);
+    assert_eq!(tips.send(press(Named::F10, Modifiers::SHIFT)), [2]);
+    assert!(tips.send(press(Named::F10, Modifiers::empty())).is_empty());
+    tips.rebuild(row(None));
+    assert!(tips.send(menu_key).is_empty());
+}
+
 /// With the pointer resting on one control and its tip open, Tab to
 /// another opens that one's tip in its place; the pointer moving on
 /// takes over again (#5845).
@@ -1447,6 +1979,32 @@ fn a_control_inside_without_a_tip_to_show_leaves_the_rows_open() {
         tips.frame(2 * TOOLTIP_DELAY);
         assert_eq!(tips.shown(), [true, false]);
     }
+}
+
+/// A menu's control with the pointer resting on it puts its tip away when a
+/// shortcut opens the menu, and shows it again once the menu has closed.
+#[test]
+fn a_menus_control_shows_no_tip_over_its_open_menu() {
+    let control = |open: bool| {
+        menu_tooltip_above(
+            cosmic::widget::button::text("Default").on_press(1u8),
+            "Choose permissions",
+            open,
+        )
+    };
+    let mut tips = Tips::new(control(false));
+    tips.point(tips.node.bounds().center());
+    tips.frame(2 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "while the menu is closed");
+
+    tips.rebuild(control(true));
+    tips.frame(4 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [false], "while it is open");
+
+    tips.rebuild(control(false));
+    tips.frame(5 * TOOLTIP_DELAY);
+    tips.frame(8 * TOOLTIP_DELAY);
+    assert_eq!(tips.shown(), [true], "once it has closed");
 }
 
 /// A focused control that a rebuilt view disables keeps focus, and puts
@@ -2947,51 +3505,6 @@ fn a_fade_runs_on_past_its_opaque_edge_at_full_strength() {
     assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
 }
 
-/// #5712: where an edge cuts a bare label, the fade covers what still
-/// shows of it, growing from nothing as the cut begins, up to a short
-/// name's width; a tab and its own Stop control cut together.
-#[test]
-fn a_label_an_edge_cuts_fades_out_with_it() {
-    let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
-    assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
-    // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
-    // Stop at the far edge lose 28 and show 12.
-    assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
-    assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
-    // Between labels, nothing is cut.
-    assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
-    let mut long = vec![(0.0, 400.0)];
-    assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
-}
-
-/// What the fade covers in full takes no pointer: the hidden label under
-/// it can be neither hovered nor pressed there, only beside it.
-#[test]
-fn a_covered_label_takes_no_pointer() {
-    let state = OverflowState {
-        start: OVERFLOW_FADE,
-        end: OVERFLOW_FADE,
-        start_solid: 20.0,
-        end_solid: 12.0,
-        ..OverflowState::default()
-    };
-    let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
-    let at = |x: f32| {
-        uncovered(
-            &state,
-            bounds,
-            mouse::Cursor::Available(Point::new(x, 10.0)),
-        )
-    };
-    assert!(at(110.0).is_levitating());
-    assert!(at(295.0).is_levitating());
-    assert!(!at(125.0).is_levitating());
-    assert!(!at(280.0).is_levitating());
-    let clear = OverflowState::default();
-    let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
-    assert!(!uncovered(&clear, bounds, cursor).is_levitating());
-}
-
 #[test]
 fn overflow_fades_are_clear_when_content_fits() {
     assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
@@ -3525,6 +4038,45 @@ mod context_menus {
         assert!(frames.menu_is_open(row()));
     }
 
+    /// A menu beneath opens where nothing in front of it has one, and only
+    /// with something in it.
+    #[test]
+    fn a_menu_beneath_leaves_the_click_to_the_menu_of_what_is_there() {
+        let inner = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outer = std::rc::Rc::new(std::cell::Cell::new(0));
+        let view = |own_menu: bool, items: usize| -> Element<'static, Act> {
+            let (inner, outer) = (inner.clone(), outer.clone());
+            let content = if own_menu {
+                context_menu_lazy(bare_row(), move || {
+                    inner.set(inner.get() + 1);
+                    menu(3)
+                })
+            } else {
+                bare_row()
+            };
+            context_menu_beneath(content, move || {
+                outer.set(outer.get() + 1);
+                menu(items)
+            })
+        };
+        let mut frames = Frames::new();
+        frames.frame(view(true, 3), &[], ANCHOR);
+        frames.frame(view(true, 3), &right_click(), ANCHOR);
+        frames.frame(view(true, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(true, 3)));
+        assert!(inner.get() > 0);
+        assert_eq!(outer.get(), 0, "the row's own menu took the click");
+
+        let mut frames = Frames::new();
+        frames.frame(view(false, 0), &[], ANCHOR);
+        frames.frame(view(false, 0), &right_click(), ANCHOR);
+        frames.frame(view(false, 0), &[redraw()], ANCHOR);
+        assert!(!frames.menu_is_open(view(false, 0)), "it has nothing in it");
+        frames.frame(view(false, 3), &right_click(), ANCHOR);
+        frames.frame(view(false, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(false, 3)));
+    }
+
     /// A menu open beneath a front such as the command palette closes as
     /// the front takes the keyboard, though it has no message of its own
     /// to close with: it isn't there once the front closes.
@@ -3649,6 +4201,31 @@ mod context_menus {
         let mut frames = Frames::new();
         frames.open_menu(2);
         assert!(!frames.menu_is_open(row(9)));
+    }
+
+    #[test]
+    fn an_open_menu_whose_submenu_changes_dismisses_itself() {
+        let row = |inner: usize| -> Element<'static, Act> {
+            let button = |index: usize| {
+                widget::menu::Item::Button(format!("Item {index}"), None, Act::Item(index))
+            };
+            let entries = vec![
+                button(0),
+                widget::menu::Item::Folder("More".to_owned(), (1..=inner).map(button).collect()),
+            ];
+            context_menu(
+                bare_row(),
+                widget::menu::items(&std::collections::HashMap::new(), entries),
+            )
+        };
+        for changed in [4, 6] {
+            let mut frames = Frames::new();
+            frames.frame(row(5), &[], ANCHOR);
+            frames.frame(row(5), &right_click(), ANCHOR);
+            frames.frame(row(5), &[redraw()], ANCHOR);
+            assert!(frames.menu_is_open(row(5)));
+            assert!(!frames.menu_is_open(row(changed)));
+        }
     }
 
     #[test]
@@ -4556,4 +5133,394 @@ fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
         assert_eq!(super::chord_held(held, true), macos, "{held:?} on macOS");
         assert_eq!(super::chord_held(held, false), linux, "{held:?} on Linux");
     }
+}
+
+/// Escape is a dialog's ahead of the field that would blur on it. A menu open
+/// in the dialog takes it first, and one held down answers once.
+#[test]
+fn escape_answers_a_dialog_once_the_menu_open_in_it_has_closed() {
+    use cosmic::iced::keyboard::{Event as Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Size, event::Status, keyboard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Entry;
+    impl widget::menu::Action for Entry {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let escape = |repeat| {
+        Event::Keyboard(Key::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let field = Id::from("dialog.field");
+    let content = widget::column::with_children(vec![
+        context_menu(
+            widget::button::custom(cosmic::iced::widget::Space::new().width(100).height(40))
+                .on_press(0_u8),
+            widget::menu::items(
+                &std::collections::HashMap::new(),
+                vec![widget::menu::Item::Button("Copy", None, Entry)],
+            ),
+        ),
+        widget::text_input("", "typed")
+            .id(field.clone())
+            .on_input(|_| 0_u8)
+            .into(),
+    ]);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        dialog(content, || 1_u8),
+        Size::new(400.0, 400.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut send = |events: &[Event]| {
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            events,
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        (messages, statuses)
+    };
+    send(&[
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+    ]);
+    assert!(send(&[escape(false)]).0.is_empty(), "the menu's");
+    assert_eq!(
+        send(&[escape(true)]),
+        (Vec::new(), vec![Status::Captured]),
+        "held from the menu"
+    );
+    assert_eq!(send(&[escape(false)]), (vec![1], vec![Status::Captured]));
+
+    ui.operate(&renderer, &mut operation::focusable::focus::<()>(field));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[escape(false)],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut cosmic::iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert_eq!(messages, [1], "from a field in it");
+}
+
+/// A dialog says what it is by its title, however its header is built. One that
+/// takes its place is the same node, whose new title is said.
+#[test]
+fn a_dialog_is_named_by_its_title() {
+    use cosmic::iced::mouse;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use iced_accessibility::accesskit::{Live, NodeId, Role};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut read = |title: &'static str, cache: &mut Cache| {
+        let content: Element<'_, ()> = widget::column::with_children(vec![
+            // A button ahead of the title, and the title in a wrapper.
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Back")
+                    .on_press(())
+                    .into(),
+                focus_scope(widget::text(title)),
+            ])
+            .into(),
+            widget::text("This can't be undone.").into(),
+            crate::ui_controls::button::secondary("Cancel")
+                .on_press(())
+                .into(),
+        ])
+        .into();
+        let ui = UserInterface::build(
+            dialog(content, || ()),
+            Size::new(400.0, 200.0),
+            std::mem::take(cache),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let dialogs: Vec<_> = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .filter(|node| node.node().role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].node().is_modal());
+        // Only the title is said, not everything else that changes in it.
+        for inside in tree.root().iter().chain(tree.children()) {
+            if dialogs[0]
+                .node()
+                .children()
+                .contains(&NodeId::from(inside.id().clone()))
+            {
+                let quiet = dialogs[0].node().live().map(|_| Live::Off);
+                assert_eq!(inside.node().live(), quiet);
+            }
+        }
+        let found = (
+            NodeId::from(dialogs[0].id().clone()),
+            dialogs[0].node().label().map(str::to_owned),
+            dialogs[0].node().live(),
+        );
+        *cache = ui.into_cache();
+        found
+    };
+    let (first, name, live) = read("Delete it?", &mut cache);
+    assert_eq!(name.as_deref(), Some("Delete it?"));
+    assert_eq!(live, None);
+    for title in ["Delete them all?", "Delete it?"] {
+        let (next, name, live) = read(title, &mut cache);
+        assert_eq!(name.as_deref(), Some(title));
+        assert_eq!(live, Some(Live::Polite));
+        assert_eq!(first, next);
+    }
+}
+
+/// A tooltip never opens for a screen reader, so what it says beyond its
+/// control's name is the control's description: once, and only where the tip
+/// itself would show.
+#[test]
+fn a_tooltip_describes_its_control_once() {
+    use iced_accessibility::accesskit::Role;
+
+    let button = || {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name("Commit")
+            .on_press(())
+    };
+    let greyed = || widget::button::custom(widget::Space::new()).name("Commit");
+    // Each button's description, in order.
+    let described = |element: Element<'_, ()>| -> Vec<Option<String>> {
+        let mut element = element;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().role() == Role::Button)
+            .map(|node| node.node().description().map(str::to_owned))
+            .collect()
+    };
+    let says = |text: &str| vec![Some(text.to_owned())];
+
+    assert_eq!(
+        described(tooltip(button(), "Stage changes first")),
+        says("Stage changes first")
+    );
+    assert_eq!(described(tooltip(button(), "Commit")), [None::<String>]);
+    assert_eq!(
+        described(tooltip(
+            button(),
+            RichTip::new("Commit").shortcut("Shift+F8").note("On main")
+        )),
+        says("Shortcut: Shift F8\nOn main")
+    );
+    assert_eq!(
+        described(tooltip(button().description("Its own words"), "Others")),
+        says("Its own words")
+    );
+    assert_eq!(
+        described(tooltip_above_live(
+            button(),
+            || 1,
+            || TipBody::from("Up to date".to_owned())
+        )),
+        says("Up to date"),
+        "never having opened"
+    );
+
+    // Only a whole phrase of the name counts as said.
+    let named = |name: &'static str| {
+        widget::button::custom(widget::Space::new().width(40).height(20))
+            .name(name)
+            .on_press(())
+    };
+    for (name, tip) in [
+        ("Close other tabs", "Close"),
+        ("Close other tabs", "tabs"),
+        ("Context 15% used", "5% used"),
+        ("Recommit", "commit"),
+    ] {
+        assert_eq!(described(tooltip(named(name), tip)), says(tip), "{name}");
+    }
+    for (name, tip) in [
+        ("Account: Work, 5% left", "Work"),
+        ("Account: Work, 5% left", "5% left"),
+        ("Fix login · Cagents", "Fix login"),
+        ("Open (Ready)", "Ready"),
+        ("Nothing to commit", "Nothing to commit."),
+        (
+            "Runs again at 09:00, show the schedule",
+            "Show the schedule",
+        ),
+        ("Load\nUp to date", "Up to date"),
+    ] {
+        assert_eq!(
+            described(tooltip(named(name), tip)),
+            [None::<String>],
+            "{name}"
+        );
+    }
+
+    // libcosmic's own buttons describe themselves with nothing, which is no
+    // description. A tip that only repeats the label leaves it so.
+    let link = |label: &'static str| widget::button::link(label).on_press(());
+    let address = "https://example.test/plan.md";
+    assert_eq!(
+        described(tooltip(link("Open artifact: Plan"), address)),
+        says(address)
+    );
+    assert_eq!(
+        described(tooltip(link("Turn on").description(" "), "Offer it again")),
+        says("Offer it again")
+    );
+    assert_eq!(described(tooltip(link(address), address)), says(""));
+    assert_eq!(
+        described(tooltip(
+            link("Open artifact: https://example.test/plan.md"),
+            address
+        )),
+        says("")
+    );
+    assert_eq!(
+        described(tooltip(link("Open").description("Its own words"), "Others")),
+        says("Its own words")
+    );
+
+    // A row can show what the name says in other words.
+    let picker = RichTip::new("Choose a model")
+        .row(TipRow::new("Model", "Synthetic").named())
+        .note("Applies from the next turn");
+    assert!(
+        TipBody::from(picker.clone())
+            .plain()
+            .contains("Model: Synthetic")
+    );
+    assert_eq!(
+        described(tooltip(named("Choose a model, now Synthetic"), picker)),
+        says("Applies from the next turn")
+    );
+
+    // A tip can come with the words to say, or with none.
+    assert_eq!(
+        described(tooltip_described(button(), "Commit\nmain", "On main")),
+        says("On main")
+    );
+    assert_eq!(
+        described(tooltip_described(button(), "On main", "")),
+        [None::<String>]
+    );
+
+    // A disabled control's tip shows only to say why it is.
+    assert_eq!(
+        described(tooltip(greyed(), "Stage changes")),
+        [None::<String>]
+    );
+    assert_eq!(
+        described(disabled_tooltip(greyed(), "Nothing to commit")),
+        says("Nothing to commit")
+    );
+
+    // The tip speaks for the control it is on, not for its neighbours, and
+    // one around several controls for none of them.
+    let pair =
+        |first: Element<'static, ()>| widget::row::with_children(vec![first, button().into()]);
+    assert_eq!(
+        described(pair(tooltip(button(), "First")).into()),
+        [Some("First".to_owned()), None]
+    );
+    assert_eq!(
+        described(tooltip(pair(button().into()), "Both")),
+        [None::<String>, None]
+    );
+    // An icon button names and describes itself by the same tip.
+    assert_eq!(
+        described(
+            crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Close,
+                RichTip::new("Close").shortcut("F8"),
+            )
+            .on_press(())
+            .into()
+        ),
+        says("Shortcut: F8")
+    );
+}
+
+/// What a key does from a control is heard after what the control says of
+/// itself, once, and not on one that is off.
+#[test]
+fn a_controls_own_description_comes_before_what_a_key_does() {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use iced_accessibility::accesskit::Role;
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let button = |name: &'static str| crate::ui_controls::button::secondary(name).on_press(());
+    let controls: Element<'_, ()> = widget::column::with_children(vec![
+        button("Copy").into(),
+        button("Copy all").description("Copies every line").into(),
+        button("Close")
+            .description("Closes it\nEscape: Closes it")
+            .into(),
+        crate::ui_controls::button::secondary::<()>("Send")
+            .description("Nothing is written")
+            .into(),
+        // libcosmic's own describes itself with nothing.
+        widget::button::link("Open").on_press(()).into(),
+    ])
+    .into();
+    let ui = UserInterface::build(
+        describe_controls(controls, Some("Escape: Deny".into())),
+        Size::new(400.0, 400.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    let said: Vec<_> = tree
+        .root()
+        .iter()
+        .chain(tree.children())
+        .filter(|node| node.node().role() == Role::Button)
+        .map(|node| {
+            let node = node.node();
+            (
+                node.label().unwrap_or_default(),
+                node.description().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("Copy", "Escape: Deny"),
+            ("Copy all", "Copies every line\nEscape: Deny"),
+            ("Close", "Closes it\nEscape: Closes it"),
+            ("Send", "Nothing is written"),
+            ("Open", "Escape: Deny"),
+        ]
+    );
 }

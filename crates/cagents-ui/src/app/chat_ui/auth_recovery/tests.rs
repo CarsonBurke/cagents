@@ -192,6 +192,13 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
         .unwrap()
         .replace_draft(text_editor::Content::new());
 
+    // So is a file that still waits for its device.
+    app.leave_attachment_unsent(card);
+    assert!(!offers_to_send_again(&app, card));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+    drop(app.handle_chat_ui(Action::DiscardUnsentAttachments(target)));
+
     drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     let runtime = chat_runtime(&app, card);
     let sent: Vec<_> = runtime
@@ -202,6 +209,19 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
     assert_eq!(sent, ["Tidy the notes"], "{:?}", runtime.composer_note());
     assert!(runtime.composer_is_untouched());
     assert_eq!(runtime.unanswered(), None);
+}
+
+/// Signing in puts the keyboard on Send again, so this is where Enter leads.
+#[test]
+fn a_key_that_sends_it_again_leaves_the_keyboard_in_the_message_box() {
+    let (mut app, card, target, handle, id) = expired();
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    let sent = app.handle_chat_ui(Action::SendUnanswered(target));
+    assert!(chat_runtime(&app, card).composer_keys_rest());
+    let composer = card_control_id(card, "chat-composer");
+    assert!(crate::app::tests::task_focuses(sent, &composer).0);
 }
 
 #[test]
@@ -484,10 +504,11 @@ fn a_finished_sign_in_that_cannot_close_stays_quietly_behind_the_chat() {
     let (mut app, card, target, _, id) = expired();
     let sign_in = open_sign_in(&mut app, target, &id);
     app.status = None;
+    app.notices.clear();
     end_sign_in(&mut app, sign_in, 0);
     released(&mut app, sign_in, Err("the daemon went away".into()));
     assert!(is_open(&app, sign_in));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert!(!app.terminal_close_dialog_visible());
     assert_eq!(app.workspace.focused(), Some(card));
     assert_eq!(offers_relaunch(&app, sign_in), "Back to chat");
@@ -1075,9 +1096,10 @@ fn a_failed_sign_in_that_may_still_run_something_stays_and_says_it_is_settled() 
         let (mut app, card, target, _, id) = expired();
         let failed = settled_by_another(&mut app, card, target, &id);
         app.status = None;
+        app.notices.clear();
         release_answered(&mut app, failed, kept);
         assert!(is_open(&app, failed));
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
         assert!(!app.terminal_close_dialog_visible());
         assert_eq!(app.workspace.focused(), Some(card));
         assert_eq!(offers_relaunch(&app, failed), "Back to chat");
@@ -1136,12 +1158,13 @@ fn a_sign_in_whose_slot_the_chat_took_back_closes_only_once_nothing_runs() {
         let sign_in = open_sign_in(&mut app, target, &id);
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), [sign_in]);
         app.status = None;
+        app.notices.clear();
         end_sign_in(&mut app, sign_in, 0);
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), [card]);
         assert!(is_open(&app, sign_in), "the daemon hasn't answered");
         release_answered(&mut app, sign_in, answer);
         assert_eq!(is_open(&app, sign_in), !closes);
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
         assert_eq!(app.workspace.focused(), Some(card));
         assert_eq!(app.terminal_close_state.completed_release, None);
     }
@@ -1154,11 +1177,12 @@ fn a_finished_sign_in_stays_while_the_shared_views_have_not_answered() {
     let (mut app, card, target, _, id) = expired();
     let sign_in = open_sign_in(&mut app, target, &id);
     app.status = None;
+    app.notices.clear();
     app.shared_views.registry_unavailable = false;
     assert!(app.shared_views_unanswered());
     end_sign_in(&mut app, sign_in, 0);
     assert_eq!(app.workspace.focused(), Some(card));
     assert_eq!(app.terminal_close_state.completed_release, None);
     assert!(is_open(&app, sign_in));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
 }

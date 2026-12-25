@@ -380,6 +380,7 @@ impl Cagents {
             return false;
         }
         let seen = &self.pull_request_observations;
+        let forgot = self.merge_pull_request.forget_merged(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
@@ -400,6 +401,10 @@ impl Cagents {
                 }
                 _ => {}
             }
+        }
+        // Else a restart would bring back the edit of one that has merged.
+        if forgot {
+            self.save_snapshot();
         }
         true
     }
@@ -889,12 +894,27 @@ impl Cagents {
     /// Scrolls `card`'s inspector to its source control, with the keyboard
     /// on its header when the keyboard asked.
     fn reveal_source_control(&self, card: CardId) -> Task<Message> {
-        crate::ui_controls::reveal_at_top(
-            context_sections::section_header_id(card, context_sections::Section::Workspace),
-            super::pane_inspector::card_sections_id(card),
-            !crate::interaction::pointer_pressed_last(),
-        )
-        .map(cosmic::Action::App)
+        let header =
+            context_sections::section_header_id(card, context_sections::Section::Workspace);
+        let list = super::pane_inspector::card_sections_id(card);
+        let focus = !crate::interaction::pointer_pressed_last();
+        if self.workspace_heads(card) {
+            // Its header stays above the list, which its changes start.
+            let start = iced::widget::scrollable::scroll_to(
+                list,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App);
+            if !focus {
+                return start;
+            }
+            let focus = iced::widget::operation::focus(header).map(cosmic::Action::App);
+            return Task::batch([start, focus]);
+        }
+        crate::ui_controls::reveal_at_top(header, list, focus).map(cosmic::Action::App)
     }
 
     /// The conversation a chat pane holds.
@@ -1091,13 +1111,56 @@ impl Cagents {
     pub(super) fn work_summary(&self, card: CardId) -> WorkSummary {
         let mut summary = self.conversation_work_summary(card);
         // A pane whose channel's worktree was removed runs in another
-        // checkout; it has no worktree of its own to show.
+        // checkout; it has no worktree of its own to show. An editor on a
+        // worktree that is still there does.
         if summary.scope == WorkScope::Focus
             && let Some(missing) = self.card_missing_checkout(card)
+            && !self.edits_listed_worktree(card, &missing.path)
         {
             summary.scope = WorkScope::Removed(Box::new(missing));
         }
         summary
+    }
+
+    /// Whether `card` is an editor on a file in a worktree Projects lists,
+    /// other than the one its channel is `missing`: a channel held in this
+    /// window is missing a worktree that may still be listed.
+    fn edits_listed_worktree(&self, card: CardId, missing: &Path) -> bool {
+        let Some(CardKind::Repository(view)) = self.card_state(card).map(|card| &card.kind) else {
+            return false;
+        };
+        let Some(checkout) = self.editor_checkout(view) else {
+            return false;
+        };
+        // The missing worktree may be nested in the listed one.
+        !view
+            .worktree
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(checkout))
+            .any(|ancestor| {
+                ancestor == missing || self.known_worktree_roots.is_alias(missing, ancestor)
+            })
+    }
+
+    /// The listed checkout holding an editor's file. An editor opened on one
+    /// file names the file's folder, which may be anywhere in its worktree.
+    fn editor_checkout(&self, view: &RepositoryView) -> Option<&Path> {
+        self.worktree_paths
+            .checkout_holding(&view.worktree, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
+    }
+
+    /// The directory whose worktree `card`'s inspector shows and acts on: the
+    /// checkout holding an editor's file, and otherwise the pane's own.
+    pub(super) fn inspected_directory(&self, card: CardId) -> Option<&Path> {
+        let state = self.card_state(card)?;
+        if let CardKind::Repository(view) = &state.kind
+            && let Some(checkout) = self.editor_checkout(view)
+        {
+            return Some(checkout);
+        }
+        super::worktree_ui::card_directory(state)
     }
 
     fn conversation_work_summary(&self, card: CardId) -> WorkSummary {
@@ -1162,10 +1225,9 @@ impl Cagents {
         );
         match self.work_summary(owner).scope {
             WorkScope::Worktree { path, .. } => Some(path),
-            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => self
-                .card_state(owner)
-                .and_then(super::worktree_ui::card_directory)
-                .map(Path::to_path_buf),
+            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => {
+                self.inspected_directory(owner).map(Path::to_path_buf)
+            }
             WorkScope::Focus | WorkScope::Removed(_) => None,
         }
     }

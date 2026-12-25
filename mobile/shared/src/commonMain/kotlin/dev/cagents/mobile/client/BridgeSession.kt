@@ -65,10 +65,17 @@ class BridgeSession(
     private val clientName: String,
     private val clientVersion: String,
     private val timeSource: TimeSource = TimeSource.Monotonic,
+    /** See [RemoteController]'s. */
+    private val ages: TimeSource = timeSource,
 ) {
     /** When the bridge last sent a line, of any kind. */
     @kotlin.concurrent.Volatile
     var lastHeard: TimeMark = timeSource.markNow()
+        private set
+
+    /** [lastHeard] on the clock that people are told ages by. */
+    @kotlin.concurrent.Volatile
+    var heardAt: TimeMark = ages.markNow()
         private set
 
     /** When this side last sent a line. */
@@ -188,6 +195,7 @@ class BridgeSession(
         while (true) {
             val line = channel.readLine() ?: return closing ?: "The computer closed the connection."
             lastHeard = timeSource.markNow()
+            heardAt = ages.markNow()
             if (line.isBlank()) continue
             val decoded = try {
                 decode(line)

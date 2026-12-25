@@ -62,6 +62,7 @@ pub(super) fn item() -> Item {
             title: None,
             state: cagents::agent::ActivityState::Working,
             background: None,
+            standing: None,
         }],
         last_activity: Some(Activity {
             at_unix_ms: NOW - 60_000,
@@ -241,6 +242,7 @@ fn a_cards_sessions_are_counted_busiest_first() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     assert_eq!(sessions(&[]), "-");
     assert_eq!(
@@ -255,7 +257,53 @@ fn a_cards_sessions_are_counted_busiest_first() {
             session(Scheduled),
             session(LeftRunning),
         ]),
-        "2 working, 1 waiting, 1 background, 1 left running, 1 scheduled, 2 idle, 1 running"
+        "2 working, 1 waiting, 1 background, 1 left running, 1 scheduled, 2 idle, 1 unknown"
+    );
+}
+
+/// What the daemon knows of a session comes before what its provider last
+/// said, in the words of `cagents ls`.
+#[test]
+fn a_cards_sessions_are_counted_by_what_they_really_do() {
+    use cagents::agent::{
+        ActivityState::{self, Idle, Unknown, Working},
+        standing::{Failure, Standing},
+    };
+    let session = |state: ActivityState, standing| Session {
+        id: cagents::model::TerminalId::new(),
+        provider: Some(cagents::agent::Provider::Claude),
+        title: None,
+        state,
+        background: None,
+        standing: Some(standing),
+    };
+    let mut card = item();
+    card.sessions = vec![
+        session(Idle, Standing::Idle),
+        session(Idle, Standing::Starting),
+        session(Idle, Standing::Failed(Failure::CutOff)),
+        session(Working, Standing::Limited),
+        session(Working, Standing::Stopping),
+        session(Unknown, Standing::NotConnected),
+        // It was tried again between the two reads.
+        session(Working, Standing::Failed(Failure::Failed)),
+    ];
+    assert_eq!(
+        sessions(&card.sessions),
+        "1 working, 1 stopping, 1 starting, 1 cut off, 1 limited, 1 idle, 1 unknown"
+    );
+    let rows = card_json(&card, None, None, None, Detail::Sparse, NOW);
+    let states = rows["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["state"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        states,
+        [
+            "idle", "starting", "cut_off", "limited", "stopping", "unknown", "working"
+        ]
     );
 }
 
@@ -270,6 +318,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     let shell = || session(None, Unknown);
     let claude = Some(cagents::agent::Provider::Claude);
@@ -281,7 +330,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
             shell(),
             session(claude, Unknown)
         ]),
-        "1 working, 1 running, 2 shells"
+        "1 working, 1 unknown, 2 shells"
     );
     let mut card = item();
     card.sessions = vec![shell(), session(claude, Unknown)];
@@ -702,6 +751,10 @@ fn a_listing_says_which_problems_went_back_or_need_the_user() {
     assert_eq!(json["cards"][1].get("sent_back"), None);
     let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
     assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
+    // `--fields` takes every name a card reports.
+    for field in json["cards"][0].as_object().unwrap().keys() {
+        assert!(FIELDS.contains(&field.as_str()), "{field}");
+    }
 }
 
 /// The listing's own options carry into its hints: the device, the
@@ -916,12 +969,22 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
         deleted_branch: None,
         branch_error: None,
     };
-    let restore = format!(
-        "Removed /repo/.worktrees/login\n\
-         Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
-        super::super::format::program()
-    );
-    assert_eq!(removed_human(&removed("/repo/.git")), restore);
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    for (verdict, held) in [
+        (unsaved, "Unsaved work is"),
+        (Verdict::Landed, "Commits it had moved away from are"),
+    ] {
+        let restore = format!(
+            "Removed /repo/.worktrees/login\n\
+             {held} in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
+            super::super::format::program()
+        );
+        assert_eq!(removed_human(&removed("/repo/.git"), &verdict), restore);
+    }
 }
 
 #[test]
@@ -1271,7 +1334,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     // A failing command returns work_setup_failed and preserves the worktree and copies.
     std::fs::write(
         primary.join(".cagents/worktree.toml"),
-        "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+        "copy = [\".env\"]\nsetup = \"seq 1 30; echo boom >&2; exit 7\"\n",
     )
     .unwrap();
     execute_with_context(
@@ -1298,7 +1361,16 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         Ok(_) => panic!("failing setup command must return error"),
     };
     assert_eq!(failed.kind, "work_setup_failed");
-    assert!(failed.message.contains("boom"));
+    assert!(failed.message.ends_with("\n29\n30\nstderr:\nboom"));
+    assert!(
+        failed
+            .message
+            .contains("\nstdout, its last 20 lines:\n11\n")
+    );
+    let details = failed.details.as_ref().unwrap();
+    assert_eq!(details["exit_code"], 7);
+    assert_eq!(details["stderr"], "boom\n");
+    assert!(details["stdout"].as_str().unwrap().starts_with("1\n2\n"));
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.

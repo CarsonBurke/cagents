@@ -150,6 +150,18 @@ impl std::error::Error for ReadError {}
 /// Result of a clipboard read.
 pub type ReadResult<T> = Result<Option<T>, ReadError>;
 
+/// Why the system clipboard didn't take what was written to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    /// The application didn't have the keyboard focus that Wayland requires.
+    Unfocused,
+    /// The clipboard is missing, failed, or can't hold this kind of contents.
+    Refused,
+}
+
+/// Result of a clipboard write.
+pub type WriteResult = Result<(), WriteError>;
+
 /// Text reads waiting to be applied by a widget in request order.
 #[derive(Debug, Default)]
 pub struct PendingText(VecDeque<(Kind, Receiver<Option<String>>)>);

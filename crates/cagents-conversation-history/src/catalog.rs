@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 4;
+const STORE_FORMAT: u32 = 5;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {
@@ -48,6 +48,28 @@ pub struct Candidate {
     pub path: PathBuf,
     modified_ms: i64,
     version: FileVersion,
+    /// The number its file system has now.
+    #[cfg(feature = "host")]
+    device: u64,
+}
+
+#[cfg(feature = "host")]
+impl Candidate {
+    /// The file system it is on, and which file there it is.
+    pub(crate) fn file(&self) -> (u64, u64) {
+        (self.device, self.version.inode)
+    }
+
+    /// The version of the file it was found as, to tell whether it changed.
+    pub(crate) fn stamp(&self) -> Vec<u8> {
+        self.version.stamp()
+    }
+}
+
+/// The [`Candidate::stamp`] of the file `metadata` is of.
+#[cfg(feature = "host")]
+pub(crate) fn stamp(metadata: &std::fs::Metadata) -> Vec<u8> {
+    FileVersion::new(metadata).stamp()
 }
 
 /// A saved conversation as listed, without the session it would resume as.
@@ -81,26 +103,33 @@ impl Found {
 
 /// File identity and nanosecond change stamps distinguish replacement and
 /// same-size rewrites too; the millisecond UI timestamp is not a cache key.
+///
+/// The number of the file system is left out, since the same one can have
+/// another after a restart. Versions are only compared for one path, so files
+/// that two file systems give the same inode are never taken for each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FileVersion {
-    device: u64,
     inode: u64,
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 impl FileVersion {
+    #[cfg(feature = "host")]
+    fn stamp(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
     /// Whether both versions are of the same file, however it changed, so a
     /// transcript replaced at its path is read from its start. Only a
     /// heuristic: a file deleted and created again can reuse the inode, so a
     /// scan also confirms the bytes it read before it is reused.
     fn same_file(&self, other: &Self) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
+        self.inode == other.inode
     }
 
     fn new(metadata: &std::fs::Metadata) -> Self {
         Self {
-            device: metadata.dev(),
             inode: metadata.ino(),
             len: metadata.len(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
@@ -341,6 +370,8 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
                 path,
                 modified_ms,
                 version: FileVersion::new(&metadata),
+                #[cfg(feature = "host")]
+                device: metadata.dev(),
             });
         }
     }
@@ -382,7 +413,7 @@ fn collect(
     }
 }
 
-fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
+pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
     metadata
         .modified()
         .ok()?
@@ -492,6 +523,26 @@ impl Cache {
         for (path, entry) in loaded.into_iter().take(CACHE_LIMIT) {
             entries.entry(path).or_insert(entry);
         }
+    }
+
+    /// The transcripts held beside `found` that were not deleted.
+    pub(crate) fn existing_beside(&self, found: &HashSet<&Path>) -> Vec<PathBuf> {
+        let beside: Vec<PathBuf> = {
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            entries
+                .keys()
+                .filter(|path| !found.contains(path.as_path()))
+                .cloned()
+                .collect()
+        };
+        let deleted = |path: &PathBuf| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        };
+        beside.into_iter().filter(|path| !deleted(path)).collect()
     }
 
     /// Persists changed and pruned entries incrementally to the WAL SQLite
@@ -698,6 +749,8 @@ mod tests {
             path: path.to_path_buf(),
             modified_ms: modified_ms(&metadata).unwrap(),
             version: FileVersion::new(&metadata),
+            #[cfg(feature = "host")]
+            device: metadata.dev(),
         }
     }
 
@@ -1382,6 +1435,54 @@ mod tests {
         assert!(damaged.entries.lock().unwrap().is_empty());
     }
 
+    /// A file system can have another number after a restart. Kept with a row,
+    /// the number it had then would have every transcript read again.
+    #[test]
+    fn a_saved_catalog_does_not_go_by_the_number_of_the_file_system() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat.jsonl");
+        std::fs::write(&path, format!("{}\n", json!({"type":"user","sessionId":"00000000-0000-4000-8000-000000000001","cwd":directory.path(),"message":{"content":"Question"}}))).unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let cache = Cache::default();
+        assert!(cache.find(Provider::Claude, &candidate(0, &path)).is_some());
+        cache.save(&store, None).unwrap();
+        let columns: Vec<String> = rusqlite::Connection::open(&store)
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('entries')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "inode"), "{columns:?}");
+        assert!(!columns.iter().any(|name| name == "device"), "{columns:?}");
+    }
+
+    /// Two disks can give their files the same inode, size and times.
+    #[test]
+    fn histories_on_two_disks_are_told_apart_by_their_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let mut files = ["one", "two"].map(|title| {
+            let path = directory.path().join(format!("{title}.jsonl"));
+            std::fs::write(&path, format!("{}\n", json!({"type":"user","sessionId":"00000000-0000-4000-8000-000000000001","cwd":directory.path(),"message":{"content":title}}))).unwrap();
+            candidate(0, &path)
+        });
+        files[1].version = files[0].version;
+        let titles = |cache: &Cache| {
+            files
+                .each_ref()
+                .map(|file| cache.find(Provider::Claude, file).unwrap().summary)
+                .map(|summary| summary.first_prompt.clone().unwrap())
+        };
+        let cache = Cache::default();
+        assert_eq!(titles(&cache), ["one", "two"]);
+        cache.save(&store, None).unwrap();
+        let next = Cache::default();
+        next.restore(&store);
+        assert_eq!(titles(&next), ["one", "two"]);
+    }
+
     #[test]
     fn the_disk_budget_keeps_the_newest_catalog_entries() {
         let directory = tempfile::tempdir().unwrap();
@@ -1391,7 +1492,6 @@ mod tests {
                 PathBuf::from(name),
                 Entry {
                     version: FileVersion {
-                        device: 0,
                         inode: 0,
                         len: 0,
                         modified: (modified, 0),
@@ -1714,7 +1814,6 @@ mod tests {
                 PathBuf::from(name),
                 Entry {
                     version: FileVersion {
-                        device: 0,
                         inode: 0,
                         len: 0,
                         modified: (modified, 0),
@@ -1761,7 +1860,6 @@ mod tests {
                 PathBuf::from(format!("/sessions/project/sub/transcript-{idx:04}.jsonl")),
                 Entry {
                     version: FileVersion {
-                        device: 1,
                         inode: idx as u64,
                         len: 1024,
                         modified: (idx, 0),
@@ -1839,7 +1937,6 @@ mod tests {
                 PathBuf::from(name),
                 Entry {
                     version: FileVersion {
-                        device: 1,
                         inode: 1,
                         len: 1,
                         modified: (1, 0),
@@ -1891,7 +1988,6 @@ mod tests {
                  PRAGMA journal_mode = WAL;
                  CREATE TABLE entries (
                      path BLOB PRIMARY KEY,
-                     device INTEGER NOT NULL,
                      inode INTEGER NOT NULL,
                      len INTEGER NOT NULL,
                      mtime_sec INTEGER NOT NULL,
@@ -1914,7 +2010,6 @@ mod tests {
                     PathBuf::from(format!("/legacy/transcript-{idx:04}.jsonl")),
                     Entry {
                         version: FileVersion {
-                            device: 1,
                             inode: idx as u64,
                             len: 1024,
                             modified: (idx, 0),
@@ -1956,7 +2051,6 @@ mod tests {
                 PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")),
                 Entry {
                     version: FileVersion {
-                        device: 1,
                         inode: idx as u64,
                         len: 1024,
                         modified: (idx, 0),
@@ -1991,13 +2085,15 @@ mod tests {
         let deletes: Vec<_> = (1..=130)
             .map(|idx| PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")))
             .collect();
-        let err = sqlite_store::save_incremental(
+        // The reader never lets go, so waiting longer for it proves nothing.
+        let err = sqlite_store::save_waiting(
             &path,
             &[],
             &deletes,
             CACHE_LIMIT,
             file_limit,
             file_limit,
+            std::time::Duration::from_millis(10),
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
@@ -2026,7 +2122,6 @@ mod tests {
                 PathBuf::from(name),
                 Entry {
                     version: FileVersion {
-                        device: 0,
                         inode: 0,
                         len: 0,
                         modified: (modified, 0),

@@ -47,6 +47,45 @@ pub fn attended<'a, Message: 'a>(
     })
 }
 
+/// `words` for a screen reader alone, which hears them as they come or change.
+/// It takes no room and, like [`attended`], stays in place without any.
+pub fn said<'a, Message: 'a>(id: Id, words: Option<String>) -> Element<'a, Message> {
+    Element::new(Said { id, words })
+}
+
+struct Said {
+    id: Id,
+    words: Option<String>,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Said {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+        layout::Node::new(Size::ZERO)
+    }
+    fn draw(
+        &self,
+        _: &Tree,
+        _: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+    }
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> A11yTree {
+        let mut node = Node::new(Role::Status);
+        node.set_live(Live::Polite);
+        if let Some(words) = &self.words {
+            node.set_label(words.as_str());
+        }
+        A11yTree::leaf(node, self.id.clone())
+    }
+}
+
 struct Attended<'a, Message> {
     id: Id,
     content: Element<'a, Message>,
@@ -341,5 +380,25 @@ mod tests {
         let words = Some("Couldn't rename the channel.".to_owned());
         assert_eq!(region(said(false)), (words.clone(), Some(Live::Polite)));
         assert_eq!(region(said(true)), (words, Some(Live::Assertive)));
+    }
+
+    #[test]
+    fn words_for_a_screen_reader_alone_take_no_room() {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for words in [None, Some("Allow it?")] {
+            let ui = UserInterface::build(
+                said::<()>(Id::new("question"), words.map(str::to_owned)),
+                Size::new(400.0, 40.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+            let [node] = tree.root().as_slice() else {
+                panic!("one region");
+            };
+            assert_eq!(node.node().role(), Role::Status);
+            assert_eq!(node.node().live(), Some(Live::Polite));
+            assert_eq!(node.node().label(), words);
+        }
     }
 }

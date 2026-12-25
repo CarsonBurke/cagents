@@ -38,6 +38,12 @@ impl Cagents {
                     card,
                 }))
             }
+            GlobalShortcut::ReviewNextFile
+                if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if runtime.selected_path().is_none()) =>
+            {
+                self.open_first_review_file(card)
+            }
             GlobalShortcut::ReviewNextFile => self.step_review_file(card, true),
             GlobalShortcut::ReviewPreviousFile => self.step_review_file(card, false),
             _ => Task::none(),
@@ -224,8 +230,7 @@ impl Cagents {
 
     /// Opens the pull request after the one `card` shows, or the one before,
     /// in the list it was opened from: the candidates or the pane's own. The
-    /// pane's is covered meanwhile, so what keeps a step from going anywhere
-    /// is said here.
+    /// pane's is covered meanwhile, so where it ends is said here.
     pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
         use pull_request_review::{Action, Step};
         if let Some(stepped) = self.step_candidate(card, forward) {
@@ -242,19 +247,13 @@ impl Cagents {
             Step::Open(number) => self.handle_pull_request_review(card, Action::OpenNumber(number)),
             Step::More | Step::End | Step::Empty => Task::none(),
         };
-        let width = self.pull_request_card_width(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return opened;
         };
         if let Step::Open(number) = step
             && !pane.review.is_on(number)
         {
-            // The pane says why above its files, unless they are hidden.
-            if review_files_collapsed(pane, width)
-                && let Some(notice) = pane.review.notice_text()
-            {
-                self.status = Some(TransientNotice::warning(Raised::Asked, notice));
-            }
+            // The pane says why.
             return opened;
         }
         let ahead = pane
@@ -284,10 +283,17 @@ impl Cagents {
     }
 
     /// [`Self::focused_pane`] as `event`, the latest key press, meets it, which
-    /// may have gone to the sidebar or an inspector.
+    /// may have gone to the sidebar or an inspector. A terminal that has just
+    /// ended keeps the chords typed for its shell.
     pub(super) fn pressed_pane(&self, event: &keyboard::Event) -> workspace_widget::FocusedPane {
-        self.focused_pane()
-            .with_keyboard(self.input_focus.input_trace.keyboard(event))
+        let pane = if self.shell_just_ended() {
+            workspace_widget::FocusedPane::Terminal {
+                keeps_shell_keys: self.settings.terminal_keeps_shell_keys,
+            }
+        } else {
+            self.focused_pane()
+        };
+        pane.with_keyboard(self.input_focus.input_trace.keyboard(event))
     }
 
     /// Whether the find field of `card`'s terminal has the keyboard.
@@ -344,6 +350,10 @@ impl Cagents {
     ) -> Task<Message> {
         let action = {
             let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+                // The pane closed before GitHub answered for marks made there.
+                if let Some(said) = action.refused_marks() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, said));
+                }
                 return Task::none();
             };
             let Some(action) = pane.review.resolve_action(action, |number| {
@@ -355,6 +365,7 @@ impl Cagents {
             action
         };
         let narrow = narrow_review(self.pull_request_card_width(card));
+        let holds_keyboard = self.card_holds_keyboard(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -413,6 +424,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
         ];
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        // Someone typing in another pane goes on there.
+        if holds_keyboard {
+            tasks.push(
+                applied
+                    .focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App),
+            );
+        }
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
@@ -434,7 +454,7 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
-        if let Some(said) = applied.marks_refused {
+        if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
         if !observed_reads.is_empty() {
@@ -655,37 +675,20 @@ impl Cagents {
     /// Creates the open dialog's pull request: with this computer's gh, or,
     /// in a `remote` device window, with the device's gh in its checkout.
     pub(super) fn submit_pull_request(&mut self, remote: bool) -> Task<Message> {
-        if self
-            .dialogs
-            .pull_request
-            .as_ref()
-            .is_some_and(|dialog| !dialog.can_submit())
-        {
+        // The draft is fenced on identity, not on liveness: a refresh that
+        // completes while the dialog is open and confirms the same repository,
+        // or fails, has changed nothing the user authored against. The dialog
+        // says what else refuses it.
+        if !self.pull_request_submission_allowed() {
+            return Task::none();
+        }
+        if self.pull_request_waits_for_dictation() {
             return Task::none();
         }
         let Some(dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
         self.pull_request_dictation_forget();
-        // The draft is fenced on identity, not on liveness: a refresh
-        // that completes while the dialog is open and confirms the same
-        // repository has changed nothing the user authored against, so
-        // only a changed key or a completed refresh that revoked
-        // authority may reject the submission.
-        if self
-            .repository_load
-            .github_availability
-            .get(&dialog.project_id)
-            .and_then(GitHubAvailability::repository_key)
-            != Some(&dialog.repository)
-        {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "Your GitHub sign-in may have changed. Refresh, then open Create pull request again.",
-            ));
-            self.dialogs.pull_request = Some(dialog);
-            return Task::none();
-        }
         let request = CreatePullRequestRequest {
             repository: dialog.repository.clone(),
             base: dialog.base.clone(),
@@ -727,6 +730,13 @@ impl Cagents {
         } else {
             None
         };
+        self.pull_request_sending(&dialog);
+        let submission = uuid::Uuid::new_v4();
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::PullRequestCreation(submission),
+            "Creating the pull request…",
+        ));
         let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
@@ -739,6 +749,7 @@ impl Cagents {
             let result = joined_creation(result);
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
+                submission,
                 generation,
                 result,
             }
@@ -794,7 +805,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
 }
 
 /// The picture a pull request's description shows, from the commit in the
-/// repository `checkout` is in. Called off the UI thread.
+/// repository `checkout` is in, on the device in a device window. Called off
+/// the UI thread.
 pub(super) fn read_picture(
     checkout: &Path,
     picture: &crate::chat_pictures::CommittedPicture,
@@ -807,12 +819,8 @@ pub(super) fn read_picture(
     /// Its own, so a description can't take the memory chats show pictures in.
     static BUDGET: std::sync::LazyLock<Budget> =
         std::sync::LazyLock::new(|| Budget::new(ENCODED, PIXELS));
-    // A device window's checkout is on the device.
-    if crate::device::is_remote() {
-        return None;
-    }
     let limit = crate::chat::MAX_INLINE_IMAGE_BYTES;
-    let bytes = picture.read(checkout, limit).ok()?;
+    let bytes = cagents_source_control::window_picture(checkout, picture, limit).ok()?;
     match decode_handle(&bytes, &BUDGET, Some(BOUND), limit, DecodeAdmission::Wait) {
         Loaded::Ready(handle) => Some(handle),
         Loaded::Unavailable | Loaded::Failed(_) | Loaded::Deferred(_) => None,
@@ -854,9 +862,30 @@ impl PullRequestNotSent {
     }
 }
 
-/// What `gh` said when it created no pull request. Exit status 4 is how it
-/// says it isn't signed in, which only signing in fixes.
+/// What `gh` said when it created no pull request: what GitHub refused, with
+/// what to do about it. Exit status 4 is how it says it isn't signed in,
+/// which only signing in fixes.
 pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
+    use crate::github::CreationRefusal;
+    if let Some(refusal) = CreationRefusal::of(failure) {
+        let message = match refusal {
+            CreationRefusal::AlreadyOpen { url: Some(url) } => {
+                format!("Your text is kept. This branch already has an open pull request: {url}")
+            }
+            CreationRefusal::AlreadyOpen { url: None } => {
+                "Your text is kept. This branch already has an open pull request. Refresh to see it.".into()
+            }
+            CreationRefusal::HeadMissing => "GitHub doesn't have this head branch. Check its name, or publish it from Changes, then try again.".into(),
+            CreationRefusal::BaseMissing => {
+                "GitHub doesn't have this base branch. Check its name, then try again.".into()
+            }
+            CreationRefusal::NothingToMerge => "The head branch has no commits that the base doesn't have. Commit and push your changes, then try again.".into(),
+            CreationRefusal::NotAllowed => {
+                "This GitHub sign-in isn't allowed to create pull requests here. Check its access.".into()
+            }
+        };
+        return TransientNotice::failure(Raised::Asked, message, failure);
+    }
     if failure.exit_code == Some(4) {
         TransientNotice::failure(
             Raised::Asked,
@@ -945,6 +974,34 @@ mod tests {
             "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
         );
         card
+    }
+
+    #[test]
+    fn marks_refused_after_the_pane_closed_are_said() {
+        use pull_request_review::ViewedOutcome;
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.cards.remove(&card);
+        app.notices.clear();
+        let answered = |outcome| Message::PullRequestReview {
+            card,
+            action: Action::ViewedApplied {
+                sending: 1,
+                number: 7,
+                results: vec![(review::path("a.rs"), true, outcome)],
+            },
+        };
+        drop(app.update(answered(ViewedOutcome::Applied)));
+        assert!(app.notices.is_empty());
+        let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+        drop(app.update(answered(refused)));
+        let said: Vec<_> = (app.notices.recent())
+            .map(|entry| entry.notice.message.as_str())
+            .collect();
+        assert_eq!(
+            said,
+            ["Pull request #7: Could not mark a.rs as viewed. GitHub refused."]
+        );
     }
 
     /// The pull requests around the open one open from the keyboard.
@@ -1126,6 +1183,15 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         app.settings_path = Some(directory.path().join("settings.toml"));
         app.settings_write_blocked = false;
+        // Beside the files, where the description has a toolbar of its own.
+        let open_review = |app: &mut Cagents| {
+            let card = open_review(app);
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            pane.file_panel_collapsed = Some(false);
+            card
+        };
         let (chosen, other) = (open_review(&mut app), open_review(&mut app));
         assert!(offers(&app, chosen, "Expand all sections"));
         let saves = app.settings_persistence.save_generation;
@@ -1236,6 +1302,58 @@ mod tests {
         assert_eq!(app.focused_findable_repository_card(), None);
     }
 
+    /// The keys and the toolbar both go on from a file's last change to the next
+    /// file, and holding the key stops at the file's end.
+    #[test]
+    fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
+        use super::super::tests::KeyPress;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let read = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(&mut open.runtime, "old\n", "new\n");
+        };
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        let shown = |app: &Cagents| {
+            let path = pane(app, card).review.selected()?;
+            Some(path.display().into_owned())
+        };
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        read(&mut app);
+        let button = |forward| {
+            Message::Repository(if forward {
+                RepositoryAction::NextChange { card }
+            } else {
+                RepositoryAction::PreviousChange { card }
+            })
+        };
+        for (message, shows) in [
+            (press("j", true), "a.rs"),
+            (press("j", false), "b.rs"),
+            (press("k", true), "b.rs"),
+            (press("k", false), "a.rs"),
+            (button(true), "b.rs"),
+            (button(false), "a.rs"),
+        ] {
+            let before = shown(&app);
+            drop(app.update(message));
+            assert_eq!(shown(&app).as_deref(), Some(shows));
+            if shown(&app) != before {
+                read(&mut app);
+            }
+        }
+    }
+
     /// What a refresh brings under a pane left open is read once the person
     /// does something there.
     #[test]
@@ -1291,6 +1409,40 @@ mod tests {
             generation: 1,
             outcome: Outcome::Unknown(String::new()),
         })));
+    }
+
+    /// What a review says is above what is on show while its files are
+    /// hidden, a file's changes included, and only once.
+    #[test]
+    fn a_review_says_what_it_has_to_with_its_files_hidden() {
+        for file in [None, Some("a.rs")] {
+            for collapsed in [true, false] {
+                let (mut app, _) = pull_request_test_app(&[7]);
+                let card = open_review(&mut app);
+                if let Some(file) = file {
+                    let action = Action::SelectFile(RepoPath::parse(file).unwrap());
+                    drop(app.update(Message::PullRequestReview { card, action }));
+                }
+                drop(app.update(Message::ReviewFilePanelToggle { card, collapsed }));
+                let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                    panic!("a pull request pane");
+                };
+                pull_request_review::discussion_ui::test_support::unconfirm(&mut open.review);
+                let nodes = accessible_nodes(
+                    &mut app.pull_request_card_view(card, pane(&app, card)),
+                    &headless_renderer(),
+                    iced::Size::new(900.0, 900.0),
+                );
+                let answers = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.node().role() == iced_accessibility::accesskit::Role::Button
+                            && node.node().label() == Some("It's there")
+                    })
+                    .count();
+                assert_eq!(answers, 1, "{file:?}, hidden: {collapsed}");
+            }
+        }
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for
@@ -1370,14 +1522,17 @@ mod tests {
         );
         assert_eq!(refused.details.as_deref(), Some("rate limited until 12:00"));
 
-        let mut signed_out = crate::process::process_failure(
-            &crate::process::CommandSpec::new("gh"),
-            crate::process::ProcessFailureKind::Exit,
-            "authentication required",
-            true,
-        );
-        signed_out.exit_code = Some(4);
-        let signed_out = not_created_notice(&signed_out);
+        let signed_out_failure = || {
+            let mut failure = crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Exit,
+                "authentication required",
+                true,
+            );
+            failure.exit_code = Some(4);
+            failure
+        };
+        let signed_out = not_created_notice(&signed_out_failure());
         assert!(
             signed_out.message.contains("Run gh auth login"),
             "{}",
@@ -1393,6 +1548,24 @@ mod tests {
             .message
             .contains("gh auth login")
         );
+
+        let mut refused = signed_out_failure();
+        refused.exit_code = Some(1);
+        for (stderr, says) in [
+            (
+                "a pull request for branch \"topic\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7\n",
+                "already has an open pull request: https://github.com/o/r/pull/7",
+            ),
+            (
+                "pull request create failed: GraphQL: Head ref must be a branch (createPullRequest)",
+                "publish it from Changes",
+            ),
+        ] {
+            refused.stderr = stderr.into();
+            let notice = not_created_notice(&refused);
+            assert!(notice.message.contains(says), "{}", notice.message);
+            assert!(notice.details.is_some(), "gh's own words stay beneath");
+        }
 
         let outdated = PullRequestNotSent::DeviceOutdated(None).notice();
         assert_eq!(

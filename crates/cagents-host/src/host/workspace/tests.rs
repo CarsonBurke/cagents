@@ -370,7 +370,12 @@ fn hidden_primary_chat_names_its_channel_and_follows_provider_renames() {
         title: "Release checklist".into(),
     });
     handle.command(Command::Compact).unwrap();
-    super::titles::refresh(&host, super::titles::Target::Chat(session.id)).unwrap();
+    super::titles::refresh(
+        &host,
+        super::titles::Target::Chat(session.id),
+        &mut Default::default(),
+    )
+    .unwrap();
     assert_eq!(name(), ("Release checklist".into(), Manual));
     commit(ModelEdit::RetitleChannel {
         id,

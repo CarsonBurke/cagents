@@ -3,12 +3,13 @@
 use super::DiffTextCommand;
 use crate::text_selection::document::{Document, selected_text_where};
 use cosmic::iced::Length;
+use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::widget::menu::{self, Item, KeyBind, key_bind::Modifier};
 use cosmic::{Element, widget};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 /// An entry's name, what it does, and why it can't be used, if it can't.
-pub type Entry = (&'static str, DiffTextCommand, Option<&'static str>);
+pub type Entry = (Cow<'static, str>, DiffTextCommand, Option<&'static str>);
 
 /// The entries that copy, with why each of the copies that name lines can't
 /// be used. `mixed` is whether removed lines are selected beside others.
@@ -19,18 +20,18 @@ pub fn copy_entries(
     patch: Option<&'static str>,
     reference: Option<&'static str>,
 ) -> Vec<Entry> {
-    let mut entries = vec![("Copy", DiffTextCommand::Copy, copy)];
+    let mut entries = vec![("Copy".into(), DiffTextCommand::Copy, copy)];
     if mixed {
         entries.push((
-            "Copy without removed lines",
+            "Copy without removed lines".into(),
             DiffTextCommand::CopyWithoutRemoved,
             None,
         ));
     }
     entries.extend([
-        ("Copy as patch", DiffTextCommand::CopyPatch, patch),
+        ("Copy as patch".into(), DiffTextCommand::CopyPatch, patch),
         (
-            "Copy line reference",
+            "Copy line reference".into(),
             DiffTextCommand::CopyReference,
             reference,
         ),
@@ -54,7 +55,7 @@ pub fn text_menu<M: Clone + 'static>(
             items.push(match refusal {
                 None => Item::Button(label, None, choice),
                 Some(refusal) => {
-                    refused.push((items.len(), label, refusal));
+                    refused.push((items.len(), label.clone(), refusal));
                     Item::ButtonDisabled(label, None, choice)
                 }
             });
@@ -63,18 +64,24 @@ pub fn text_menu<M: Clone + 'static>(
     let chord = |key: &str, command| {
         let chord = KeyBind {
             modifiers: vec![Modifier::Ctrl],
-            key: cosmic::iced::keyboard::Key::Character(key.into()),
+            key: Key::Character(key.into()),
         };
         (chord, Choice(command, on_command))
     };
+    let alone = |key, command| {
+        let modifiers = Vec::new();
+        (KeyBind { modifiers, key }, Choice(command, on_command))
+    };
     let keys = HashMap::from([
+        alone(Key::Character(" ".into()), DiffTextCommand::StageLines),
+        alone(Key::Named(Named::Delete), DiffTextCommand::RevertLines),
         chord("c", DiffTextCommand::Copy),
         chord("a", DiffTextCommand::SelectAll),
         chord("f", DiffTextCommand::Find),
     ]);
     let mut trees = menu::items(&keys, items);
     for (index, label, refusal) in refused {
-        trees[index] = refused_entry(label, refusal);
+        trees[index] = refused_entry(label, refusal, None);
     }
     trees
 }
@@ -97,12 +104,22 @@ pub fn text_without_removed<D: Document + ?Sized>(
 }
 
 /// A greyed menu entry with the reason it can't be used beneath its name.
-fn refused_entry<M: Clone + 'static>(label: &'static str, refusal: &'static str) -> menu::Tree<M> {
+pub(crate) fn refused_entry<M: Clone + 'static>(
+    label: impl Into<Cow<'static, str>>,
+    refusal: impl Into<Cow<'static, str>>,
+    icon: Option<widget::icon::Handle>,
+) -> menu::Tree<M> {
+    let (label, refusal) = (label.into(), refusal.into());
+    let name = format!("{label}. {refusal}");
     menu::Tree::from(Element::from(
         menu::menu_button(vec![
-            // The room the menu's own entries leave for an icon.
+            // An icon takes the room the menu's own entries leave for one.
+            match icon {
+                Some(icon) => widget::icon(icon).size(14).into(),
+                None => widget::space::horizontal().width(14).into(),
+            },
             widget::space::horizontal()
-                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
+                .width(cosmic::theme::spacing().space_xxs)
                 .into(),
             widget::column::with_children([
                 widget::text(label).into(),
@@ -110,9 +127,11 @@ fn refused_entry<M: Clone + 'static>(label: &'static str, refusal: &'static str)
             ])
             .into(),
         ])
-        .height(Length::Fixed(48.0)),
+        // As tall as its words, since a long reason wraps.
+        .height(Length::Shrink)
+        .padding([6, 16]),
     ))
-    .named(format!("{label}. {refusal}"))
+    .named(name)
 }
 
 /// A command as the native menu takes one.

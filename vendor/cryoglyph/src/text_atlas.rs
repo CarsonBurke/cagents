@@ -28,9 +28,12 @@ pub(crate) struct InnerAtlas {
 
 impl InnerAtlas {
     const INITIAL_SIZE: u32 = 256;
+    /// cagents: a device may take far larger textures than an atlas should
+    /// grow to; one this size already holds 256 MB of color glyphs.
+    const MAX_SIZE: u32 = 8192;
 
     fn new(device: &Device, _queue: &Queue, kind: Kind) -> Self {
-        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.min(Self::MAX_SIZE);
         let size = Self::INITIAL_SIZE.min(max_texture_dimension_2d);
 
         let packer = BucketedAtlasAllocator::new(size2(size as i32, size as i32));
@@ -148,7 +151,10 @@ impl InnerAtlas {
                 GpuCacheStatus::SkipRasterization => continue,
             };
 
-            let image = cache.get_image_uncached(font_system, cache_key).unwrap();
+            // cagents: a glyph that can no longer be drawn stays blank.
+            let Some(image) = cache.get_image_uncached(font_system, cache_key) else {
+                continue;
+            };
 
             let width = image.placement.width as usize;
             let height = image.placement.height as usize;

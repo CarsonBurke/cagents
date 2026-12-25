@@ -253,8 +253,12 @@ impl Acp {
             }
         };
         const MAX_ANSWERS: usize = 16;
-        let offered = params["options"].as_array().map_or(0, Vec::len);
-        let mut options = params["options"]
+        let mut offered = params["options"].as_array().map_or(0, Vec::len);
+        let mut options: Vec<(String, String, String)> = Vec::new();
+        // One answer sent twice is one answer. One id for two answers leaves
+        // no way to say which was chosen, so none can be offered.
+        let mut unclear = false;
+        for option in params["options"]
             .as_array()
             .into_iter()
             .flatten()
@@ -265,7 +269,13 @@ impl Acp {
                     option["kind"].as_str().unwrap_or_default().to_owned(),
                 ))
             })
-            .collect::<Vec<_>>();
+        {
+            match options.iter().find(|(id, _, _)| *id == option.0) {
+                None => options.push(option),
+                Some(same) if *same == option => offered -= 1,
+                Some(_) => unclear = true,
+            }
+        }
         // Among all that are offered: one that isn't listed can still make
         // it unclear which allows the least.
         let (allows, refuses) = (
@@ -279,7 +289,8 @@ impl Acp {
         // Explicit Stop takes background requests with it when the
         // profile's session cancellation also stops background work.
         let stopping = self.outcome_pending();
-        if options.is_empty()
+        if unclear
+            || options.is_empty()
             || (stopping && (!background || self.profile.cancel_stops_background))
             || self.permissions.len() >= MAX_PERMISSIONS
         {
@@ -287,6 +298,14 @@ impl Acp {
                 rpc,
                 json!({"outcome": {"outcome": "cancelled"}}),
             ));
+            if unclear && !stopping {
+                step.events.push(Event::Error {
+                    message: "The agent offered two answers under one name, so its request was \
+                              declined."
+                        .into(),
+                    fatal: false,
+                });
+            }
             self.declined(&call_id, ToolStatus::Stopped, &mut step.events);
             if background && !self.has_request(&call_id) {
                 step.events
@@ -329,7 +348,7 @@ impl Acp {
                         )
                     }
                     "allow_always" | "reject_always" => chat::ACP_LASTING_DESCRIPTION.into(),
-                    _ => String::new(),
+                    _ => chat::subject::UNKNOWN_ANSWER.into(),
                 },
             })
             .collect();
@@ -599,7 +618,7 @@ impl Acp {
 
     /// Notes that the call `id`, the parent's or a subagent's, will not run:
     /// the reader refused it, or its request was cancelled. A subagent it
-    /// would have started ends as `status`.
+    /// would have started never ran either.
     pub(super) fn declined(&mut self, id: &str, status: ToolStatus, events: &mut Vec<Event>) {
         if !self.subagents.declined(id) {
             self.calls.declined(id);
@@ -959,11 +978,15 @@ impl Acp {
         events: &mut Vec<Event>,
     ) {
         let content = &update["content"];
-        // A file the reader sent reads as that file, as an image does.
+        // A file the reader sent reads as that file, as an image does, also
+        // when the agent was given what it says.
+        let file = match content["type"].as_str() {
+            Some("resource_link") => content["uri"].as_str(),
+            Some("resource") => content["resource"]["uri"].as_str(),
+            _ => None,
+        };
         if role == Role::User
-            && content["type"] == "resource_link"
-            && let Some(path) = content["uri"]
-                .as_str()
+            && let Some(path) = file
                 .and_then(prompt::uri_path)
                 .filter(|path| path.starts_with('/'))
         {
@@ -975,10 +998,24 @@ impl Acp {
         }
         let delta = match content["type"].as_str() {
             Some("text") => content["text"].as_str().map(str::to_owned),
-            Some("resource_link") => content["uri"]
-                .as_str()
-                .map(|uri| prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned())),
-            Some("resource") => content["resource"]["text"].as_str().map(str::to_owned),
+            Some(kind @ ("resource" | "resource_link")) => {
+                let said = if kind == "resource" {
+                    content["resource"]["text"].as_str().map(str::to_owned)
+                } else {
+                    content["uri"]
+                        .as_str()
+                        .map(|uri| prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned()))
+                };
+                if role == Role::User {
+                    // It isn't the reader's words, though it is in the middle
+                    // of their message.
+                    said.as_deref()
+                        .and_then(chat::quotation::words)
+                        .map(|text| format!("\n\n{text}\n\n"))
+                } else {
+                    said
+                }
+            }
             Some("image") => {
                 let (Some(mime), Some(data)) =
                     (content["mimeType"].as_str(), content["data"].as_str())
@@ -1020,6 +1057,13 @@ impl Acp {
                 && segment.voice == voice
                 && (message.is_none() || segment.message == message)
         });
+        if continues
+            && role == Role::User
+            && message.is_none()
+            && let Some(replay) = &mut self.replay
+        {
+            replay.may_begin_message();
+        }
         if !continues {
             let base = message.as_ref().map(|message| {
                 format!(

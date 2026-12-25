@@ -174,3 +174,77 @@ fn command_run_accepts_and_replays_an_exact_existing_agent_receipt() {
     drop(client);
     server.join().unwrap();
 }
+
+/// A `--separate-git-dir` project is keyed by a directory that holds only
+/// Git's own data, and nothing there names its checkout.
+#[test]
+fn a_command_is_refused_where_only_gits_own_data_is_known() {
+    let directory = crate::fixture_tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let output = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["init", "--template=", "--separate-git-dir", "kept", "work"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let project = root.join("kept");
+    let mut registry = Registry::at(&root.join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "work".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("commands-separate"),
+        boot_id: BootId::new("commands-separate-boot"),
+        host_incarnation: HostIncarnation::new("commands-separate-host"),
+    });
+    assert!(state.install_model(registry));
+    let host = Arc::new(HostLock::new(state));
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || serve(peer, 1, host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let mut request = |operation| client.command(Authority::default(), operation).unwrap();
+    let command = Uuid::new_v4();
+    let definition = Definition {
+        name: "Summarize".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        prompt: "Summarize this project".into(),
+        input_label: None,
+        variants: vec![Variant {
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        }],
+        accounts: Accounts::Auto,
+        session: Session::Background,
+    };
+    assert!(matches!(
+        request(Request::Create {
+            request: command,
+            definition
+        }),
+        Response::Command(_)
+    ));
+    assert_eq!(
+        request(Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: Some(project),
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: None,
+        })),
+        Response::Refused(RunError::InvalidRequest(
+            crate::project_location::NO_MAIN_CHECKOUT.into()
+        ))
+    );
+    drop(client);
+    server.join().unwrap();
+}

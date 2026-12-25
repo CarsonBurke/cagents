@@ -3,8 +3,10 @@
 //! A session that needs another's attention, or the user at their own CLI,
 //! leaves a message for that session's lineage, so it still arrives after the
 //! session is relaunched or recovered. The daemon hands a message to a live
-//! conversation as a prompt once it is idle; a session that runs in a terminal
-//! reads its messages with `cagents inbox`.
+//! conversation as a prompt once it is idle, or steers it into the running turn
+//! where the agent takes messages mid-turn. A session that runs in a terminal
+//! reads its messages with `cagents inbox`, or gets them through cagents' hook
+//! where its provider runs it.
 //!
 //! A delivered message is ordinary prompt text, framed so that the agent knows
 //! who sent it and how to answer. The daemon records delivery evidence apart
@@ -92,6 +94,7 @@ impl Outgoing {
 /// One end of a message: a session's lineage, the user's own CLI, or cagents
 /// itself, which only ever sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Party {
     /// Absent for the user, at a CLI outside every cagents session.
     pub lineage: Option<Lineage>,
@@ -100,11 +103,43 @@ pub struct Party {
     pub title: Option<String>,
     /// The linked computer or device the party is on, as the receiving
     /// daemon's link names it, when that is not the receiving daemon's own.
-    /// The receiving daemon records it and writes it into the frame; it
-    /// never crosses the wire, so a device never names itself.
+    /// The receiving daemon records it and writes it into the frame. It
+    /// crosses no wire as itself, so a device never names itself; a client
+    /// reads it in the title.
     #[serde(skip)]
     pub device: Option<String>,
 }
+
+/// As derived, except that the title of a party on another computer names
+/// that computer first, whatever title it gave itself: a client would
+/// otherwise list it as a session of this one. One that is no session there
+/// is given a lineage, without which a client reads the person or cagents.
+impl Serialize for Party {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(device) = &self.device else {
+            return Self::serialize(self, serializer);
+        };
+        let named = Self {
+            lineage: self.lineage.or(Some(NO_SESSION)),
+            session: self.session,
+            title: Some(match self.title.as_deref().map(title) {
+                Some(title) if !title.is_empty() => format!("on {device}: {title}"),
+                _ => format!("on {device}"),
+            }),
+            device: None,
+        };
+        Self::serialize(&named, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Party {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
+}
+
+/// What a sender on another computer that is no session there is known by.
+pub const NO_SESSION: Lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::nil()));
 
 impl Party {
     pub fn user() -> Self {
@@ -126,13 +161,21 @@ impl Party {
         }
     }
 
-    /// Whether this is the person, at a CLI outside every cagents session.
+    /// Whether this is the person, at a CLI outside every cagents session of
+    /// this computer. Another computer's word that they wrote something is
+    /// not theirs.
     pub fn is_user(&self) -> bool {
-        self.lineage.is_none() && self.session.is_none() && !self.is_cagents()
+        self.is_no_session_here() && !self.is_cagents()
     }
 
     pub fn is_cagents(&self) -> bool {
-        self.lineage.is_none() && self.session.is_none() && self.title.as_deref() == Some(CAGENTS)
+        self.is_no_session_here() && self.title.as_deref() == Some(CAGENTS)
+    }
+
+    /// Whether this is on this computer and no session, as only the person
+    /// and cagents itself are.
+    fn is_no_session_here(&self) -> bool {
+        self.lineage.is_none() && self.session.is_none() && self.device.is_none()
     }
 
     /// The short ID a person or an agent would type back.
@@ -146,6 +189,8 @@ impl Party {
     pub fn label(&self) -> String {
         match (self.short(), self.title.as_deref().map(title)) {
             (None, _) if self.is_cagents() => CAGENTS.into(),
+            // Read as a session's, which every window opens as one.
+            (None, _) if self.device.is_some() => "session unknown".into(),
             (None, _) => "the user".into(),
             (Some(id), Some(title)) if !title.is_empty() => format!("session {id} \"{title}\""),
             (Some(id), _) => format!("session {id}"),
@@ -180,7 +225,8 @@ pub struct Message {
 /// How a sent message will reach its recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Reach {
-    /// A live conversation receives it as a prompt once it is idle.
+    /// A live conversation receives it as a prompt once it is idle, or in its
+    /// running turn where its agent takes messages mid-turn.
     Conversation,
     /// A session in a terminal reads it with `cagents inbox`.
     Inbox,
@@ -463,6 +509,26 @@ pub const CAGENTS_FRAMES_CAPABILITY: &str = "cagents-frames-1";
 #[cfg(feature = "host")]
 pub const OWNER_FRAMES_CAPABILITY: &str = "owner-frames-1";
 
+/// How long after it was sent a message says its age: what it asks for may
+/// have been done, or changed, since.
+const LATE_MS: u64 = 10 * 60 * 1000;
+
+/// What the first line of a message given at `now` adds when the recipient
+/// can't tell from its words alone: that it was sent long ago, as when it
+/// waited behind a long turn or a restart, and that the recipient read it in
+/// its inbox meanwhile, so that nothing it asks for is done twice.
+pub fn given_late(message: &Message, now: u64) -> String {
+    let mut note = String::new();
+    let age = now.saturating_sub(message.created_ms);
+    if age >= LATE_MS {
+        note = format!("; sent {} ago", crate::chat::schedule::ago(age));
+    }
+    if message.state == State::Read {
+        note.push_str("; you already read it in your inbox");
+    }
+    note
+}
+
 /// The prompt a message becomes at `now`, before the final bracket. The first line says
 /// who sent it, the last how to answer; the body between them is the sender's
 /// own.
@@ -472,12 +538,13 @@ pub fn frame(message: &Message, now: u64) -> String {
     framed(
         message,
         message.wait_until_ms.is_some_and(|until| until > now),
+        &given_late(message, now),
     )
 }
 
 /// The prompt `message` becomes, saying the sender waits for the reply only
-/// when `waiting`.
-fn framed(message: &Message, waiting: bool) -> String {
+/// when `waiting`, and `late`, what [`given_late`] says of it.
+fn framed(message: &Message, waiting: bool, late: &str) -> String {
     let kind = if message.reply_to.is_some() {
         "reply"
     } else if message.wait_until_ms.is_some() {
@@ -491,11 +558,12 @@ fn framed(message: &Message, waiting: bool) -> String {
     }
     if let Some(device) = &message.from.device {
         // After the party, which a window reads up to the first `; `.
-        heading.push_str(&format!("; sent from {}", title(device)));
+        heading.push_str(&sent_from(device));
     }
     if waiting {
         heading.push_str("; they are waiting for your reply");
     }
+    heading.push_str(late);
     if message.from.is_cagents() {
         return format!("{heading}]\n{}\n{CAGENTS_FOOTER}", message.body.trim_end());
     }
@@ -510,13 +578,20 @@ fn framed(message: &Message, waiting: bool) -> String {
 /// with `cagents agent spawn`, gives it another run with `cagents agent
 /// send`, before the final bracket. The agent learns that the session, not
 /// the person, wrote it, and a window shows it as that session's message:
-/// shown as the person's own, it read as words they never typed.
+/// shown as the person's own, it read as words they never typed. One on
+/// another computer is named with that computer, as in [`frame`].
 pub fn owner_frame(from: &Party, body: &str) -> String {
+    let device = from.device.as_deref().map_or_else(String::new, sent_from);
     format!(
-        "{OPENING}message from {}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
+        "{OPENING}message from {}{device}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
         from.label(),
         body.trim_end()
     )
+}
+
+/// What a frame says after its sender of the other computer it is on.
+fn sent_from(device: &str) -> String {
+    format!("; sent from {}", title(device))
 }
 
 /// A complete prompt and the boundaries of the frames the courier wrote.
@@ -556,6 +631,17 @@ impl FramedPrompt {
             lengths.push((text.len() - start) as u32);
         }
         Self { text, lengths }
+    }
+
+    /// Adds what [`given_late`] says to the first line of a run's stored
+    /// message: how late it is given is known only then.
+    pub fn given_late(mut self, note: &str) -> Self {
+        // No name in the first line holds a bracket; see `title`.
+        if let ([length], Some(end)) = (self.lengths.as_mut_slice(), self.text.find("]\n")) {
+            self.text.insert_str(end, note);
+            *length += note.len() as u32;
+        }
+        self
     }
 
     pub fn evidence(&self, seal: &Seal, recipient: TerminalId) -> FrameEvidence {
@@ -664,6 +750,17 @@ fn parse(framed: &str) -> Option<Opened> {
         }
         _ => (party, None),
     };
+    // The computer a sender is on, where it is not this one, follows the
+    // party; the frame's own words come after that.
+    let device = heading
+        .split("; ")
+        .find_map(|part| part.strip_prefix("sent from "));
+    // Frames from before a device's mail always named a session could say
+    // the person or cagents sent it, which only this computer's can.
+    let party = match party {
+        "the user" | CAGENTS if device.is_some() => "session unknown",
+        party => party,
+    };
     let (from, sender) = if party == "the user" {
         ("you".to_owned(), String::new())
     } else if party == CAGENTS {
@@ -679,11 +776,6 @@ fn parse(framed: &str) -> Option<Opened> {
             Some((id, title)) => (title.trim_matches('"').to_owned(), id),
             None => (format!("agent {party}"), party),
         };
-        // The computer a sender is on, where it is not this one, follows
-        // the party; the frame's own words come after that.
-        let device = heading
-            .split("; ")
-            .find_map(|part| part.strip_prefix("sent from "));
         let sender = match device {
             Some(device) => format!("{id} on {device}"),
             None => id.to_owned(),
@@ -1008,7 +1100,7 @@ impl Seal {
     /// The prompt of the agent run that delivers `message`. A run can start
     /// long after it is accepted, so it never says the sender is waiting.
     pub fn seal_run(&self, message: &Message) -> String {
-        self.sealed(framed(message, false))
+        self.sealed(framed(message, false, ""))
     }
 
     /// The prompt of the run `from`, the session that started the agent,
@@ -1168,18 +1260,8 @@ impl Recognizer {
         open_recorded(text, &lengths)
     }
 
-    /// A user prompt the daemon sealed, as the delivery a window shows.
-    /// Whether it was one.
-    pub fn recognize(&self, item: &mut crate::chat::Item) -> bool {
-        if let Some(content) = self.recognized_content(item) {
-            item.content = content;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A recognized delivery from a borrowed transcript item.
+    /// A user prompt the daemon sealed, as the delivery a window shows, or
+    /// `None` for any other item.
     pub fn recognized(&self, item: &crate::chat::Item) -> Option<crate::chat::Item> {
         let content = self.recognized_content(item)?;
         Some(with_content(item, content))
@@ -1427,9 +1509,32 @@ pub fn may_need_receipt(item: &crate::chat::Item) -> bool {
 }
 
 /// Whether `text` opens as a frame does, whatever follows.
-#[cfg(feature = "host")]
 pub fn opens_as_frame(text: &str) -> bool {
     text.starts_with(OPENING)
+}
+
+/// Whether `text` opens with the last line of a message cagents itself sent,
+/// which begins as a frame does.
+pub fn opens_as_footer(text: &str) -> bool {
+    text.starts_with(CAGENTS_FOOTER)
+}
+
+/// Whether `text` is frames and nothing else, as far as their last lines tell.
+/// Otherwise words that are nobody's in them may stand after one. A frame that
+/// quotes another at the start of a line isn't known to be alone either.
+pub fn is_only_frames(text: &str) -> bool {
+    let text = text.trim();
+    let opened = text
+        .match_indices(OPENING)
+        .filter(|(at, _)| {
+            (*at == 0 || text[..*at].ends_with('\n')) && !opens_as_footer(&text[*at..])
+        })
+        .count();
+    let ended = open_all(text, &SealShaped).map_or_else(
+        || usize::from(looks_like_recorded(text)),
+        |frames| frames.len(),
+    );
+    ended > 0 && ended == opened
 }
 
 #[cfg(feature = "host")]
@@ -1525,6 +1630,46 @@ mod tests {
     }
 
     #[test]
+    fn a_message_given_late_says_so_and_whether_it_was_read() {
+        let mut message = message();
+        let open = |text: &str| {
+            let opened = parse(text).unwrap();
+            (opened.from, opened.sender, opened.body)
+        };
+        let prompt = frame(&message, LATE_MS - 1);
+        let heading = prompt.lines().next().unwrap().trim_end_matches(']');
+        assert!(!heading.contains("; "), "{heading}");
+        let late = frame(&message, 98 * 60_000);
+        assert!(
+            late.starts_with(&format!("{heading}; sent 1 hour ago]\n")),
+            "{late}"
+        );
+        assert_eq!(open(&late), open(&prompt));
+        message.state = State::Read;
+        assert_eq!(
+            given_late(&message, LATE_MS),
+            "; sent 10 minutes ago; you already read it in your inbox"
+        );
+        assert_eq!(
+            given_late(&message, 0),
+            "; you already read it in your inbox"
+        );
+
+        // A run's message is stored when it is accepted and given later.
+        #[cfg(feature = "host")]
+        {
+            let seal = Seal::new([7; 32]);
+            let stored = seal.seal_run(&message);
+            let note = given_late(&message, LATE_MS);
+            let given = seal.unseal_run(&stored).unwrap().given_late(&note);
+            assert_eq!(given.text, format!("{}]", frame(&message, LATE_MS)));
+            assert!(looks_like_recorded(&given.text));
+            let opened = open_recorded(&given.text, &given.lengths).unwrap();
+            assert_eq!(opened[0].body, message.body.trim_end());
+        }
+    }
+
+    #[test]
     fn titles_cannot_break_out_of_a_frame() {
         assert_eq!(title("a\"b]c[d;e\n\tf"), "abcde f");
         assert_eq!(title("evil\u{202E}txt.exe\u{200B}"), "eviltxt.exe");
@@ -1609,6 +1754,107 @@ mod tests {
             let id = short(session.from.session.unwrap());
             assert_eq!(opened.from, format!("agent {id}"));
         }
+    }
+
+    /// Only this computer says that the person or cagents wrote a message:
+    /// another one naming no session is neither.
+    #[test]
+    fn mail_from_another_computer_is_never_the_persons_or_cagents_own() {
+        for claimed in [Party::user(), Party::cagents()] {
+            let mut sent = message();
+            sent.from = Party {
+                device: Some("desktop".into()),
+                ..claimed
+            };
+            assert!(!sent.from.is_user() && !sent.from.is_cagents());
+            let opened = parse(&frame(&sent, 0)).unwrap();
+            assert_eq!(opened.from, "agent unknown");
+            assert_eq!(opened.sender, "unknown on desktop");
+
+            // `cagents inbox`, of any version, reads it off the wire.
+            let listed: Message =
+                postcard::from_bytes(&postcard::to_stdvec(&sent).unwrap()).unwrap();
+            assert!(!listed.from.is_user() && !listed.from.is_cagents());
+            assert!(listed.from.label().contains("\"on desktop"));
+        }
+        let mut named = message();
+        named.from.device = Some("desktop".into());
+        let json = serde_json::to_value(&named).unwrap();
+        assert_eq!(json["from"]["title"], "on desktop: Fix login bug");
+        assert_eq!(
+            json["from"]["session"],
+            serde_json::to_value(named.from.session).unwrap()
+        );
+    }
+
+    /// Conversations keep frames from before a device's mail always named a
+    /// session.
+    #[test]
+    fn an_earlier_frame_from_another_computer_is_not_the_persons_or_cagents_own() {
+        for party in ["the user", "cagents"] {
+            let opened = parse(&format!(
+                "[cagents message from {party}; sent from desktop]\nGo on\n[Reply in a shell: cagents reply 1234abcd \"…\""
+            ))
+            .unwrap();
+            assert_eq!(opened.from, "agent unknown");
+            assert_eq!(opened.sender, "unknown on desktop");
+            assert_eq!(opened.body, "Go on");
+        }
+    }
+
+    /// A daemon from before a linked computer's sessions were named with it
+    /// knows only the lineage they are kept under, in a message as in the run
+    /// of a prompt. That is another session's to it, never the person's.
+    #[test]
+    fn a_linked_sender_without_its_computer_is_still_not_the_person() {
+        let here = Lineage(TerminalId::new());
+        let linked = crate::device_trust::peer_lineage(uuid::Uuid::new_v4(), here);
+        let id = short(linked.0);
+        // Mail keeps no session; a run's key gives the lineage as one.
+        for session in [None, Some(linked.0)] {
+            let from = Party {
+                lineage: Some(linked),
+                session,
+                title: None,
+                device: None,
+            };
+            assert!(!from.is_user() && !from.is_cagents());
+            let mail = Message {
+                from: from.clone(),
+                reply_to: None,
+                ..message()
+            };
+            for framed in [frame(&mail, 0), owner_frame(&from, "Build on it")] {
+                assert!(
+                    framed.starts_with(OPENING) && framed.contains(&format!(" from session {id}")),
+                    "{framed}"
+                );
+                assert_eq!(parse(&framed).unwrap().from, format!("agent {id}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_owner_on_another_computer_is_named_with_it() {
+        let lineage = Lineage(TerminalId::new());
+        let owner = Party {
+            lineage: Some(lineage),
+            session: None,
+            title: None,
+            device: Some("lap; [top]".into()),
+        };
+        let framed = owner_frame(&owner, "Build on it");
+        let id = short(lineage.0);
+        assert!(
+            framed.starts_with(&format!(
+                "[cagents message from session {id}; sent from lap top; it started you as its agent]\n"
+            )),
+            "{framed}"
+        );
+        let opened = parse(&framed).unwrap();
+        assert_eq!(opened.from, format!("agent {id}"));
+        assert_eq!(opened.sender, format!("{id} on lap top"));
+        assert_eq!(opened.body, "Build on it");
     }
 
     /// A session that started an agent and gives it another run is named as
@@ -1756,7 +2002,7 @@ mod tests {
         let stored = seal.seal_run(&question);
         let prompt = seal.unseal_run(&stored).unwrap();
         assert_eq!(prompt.text, FramedPrompt::batch([&question], 10).text);
-        let earlier = seal.sealed(framed(&question, false).replace(REPLY, EARLIER_REPLY));
+        let earlier = seal.sealed(framed(&question, false, "").replace(REPLY, EARLIER_REPLY));
         assert_eq!(seal.unseal_run(&earlier).unwrap().text, prompt.text);
         assert!(
             seal.unseal_run(&stored.replace("Hold off", "Go ahead"))
@@ -1879,16 +2125,17 @@ mod tests {
             started_at: None,
             at: None,
         };
-        let mut prompt = item(Role::User, &text);
-        seal.recognizer().recognize(&mut prompt);
+        let prompt = seal
+            .recognizer()
+            .recognized(&item(Role::User, &text))
+            .unwrap();
         assert!(matches!(
             prompt.content,
             ItemContent::Delivery { kind: DeliveryKind::Message, ref from, .. } if from == "Fix login bug"
         ));
         // The agent quoting a message is not the message arriving again.
-        let mut quoted = item(Role::Assistant, &text);
-        seal.recognizer().recognize(&mut quoted);
-        assert!(matches!(quoted.content, ItemContent::Text { .. }));
+        let quoted = item(Role::Assistant, &text);
+        assert!(seal.recognizer().recognized(&quoted).is_none());
     }
 
     #[cfg(feature = "host")]
@@ -1949,7 +2196,7 @@ mod tests {
         assert!(recognizer.open_all(&format!("Look:\n\n{sealed}")).is_none());
         assert!(Seal::new([6; 32]).recognizer().open_all(&sealed).is_none());
 
-        let mut item = Item {
+        let item = Item {
             id: "item".into(),
             role: Role::User,
             content: ItemContent::Text {
@@ -1960,7 +2207,7 @@ mod tests {
             started_at: None,
             at: None,
         };
-        assert!(recognizer.recognize(&mut item));
+        let item = recognizer.recognized(&item).unwrap();
         let ItemContent::Delivery {
             kind: DeliveryKind::Message,
             from,

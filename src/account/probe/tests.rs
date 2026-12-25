@@ -524,6 +524,7 @@ async fn a_full_claude_read_budgets_both_serial_observations() {
     for (timeout, completes) in [
         (probe_timeout(Provider::Claude, Reuse::Reading), true),
         (probe_timeout(Provider::Claude, Reuse::Never), true),
+        (probe_timeout(Provider::Claude, Reuse::Refresh), true),
         (probe_timeout(Provider::Claude, Reuse::Login), false),
         (TIMEOUT, false),
     ] {
@@ -1083,7 +1084,8 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
                         }
                     );
                     assert_eq!(catalog.unwrap().observed_at, 30);
-                    assert_eq!(identity.is_some(), account_kind == 0);
+                    // A key is a sign-in, though it names nobody.
+                    assert_eq!(identity.is_some(), matches!(account_kind, 0 | 2));
                 }
                 (_, other) => panic!("unexpected sparse-quota/account result: {other:?}"),
             }
@@ -1208,6 +1210,52 @@ cat >/dev/null
     assert_eq!(models.len(), 1, "a signed-out Codex still lists its models");
     assert_eq!(snapshot.status, UsageStatus::NeedsLogin);
     assert!(snapshot.windows.is_empty());
+}
+
+/// A check that can be killed at any moment asks Codex to renew nothing, and
+/// each way Codex 0.177.1 answers for a dead login still asks for a sign-in.
+#[tokio::test]
+async fn a_routing_check_finds_a_dead_codex_login_without_renewing_it() {
+    let account = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com","planType":"plus"},"requiresOpenaiAuth":true}}"#;
+    let unauthorized = r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery unauthorized (401)"}}"#;
+    let revoked = r#"{"id":2,"error":{"code":-32603,"message":"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."}}"#;
+    let limits = include_str!("../../../fixtures/accounts/codex-rate-limits-401.json").trim();
+    for (answer, identified) in [(account, true), (unauthorized, false), (revoked, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("codex");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+read initialize
+echo '{{"id":1,"result":{{}}}}'
+read initialized
+read account
+case "$account" in *refresh*) exit 7 ;; esac
+printf '%s\n' '{answer}'
+read limits
+printf '%s\n' '{limits}'
+read models
+echo '{{"id":4,"result":{{"data":[]}}}}'
+read config
+echo '{{"id":5,"result":{{}}}}'
+cat >/dev/null
+"#
+            ),
+        )
+        .unwrap();
+        make_executable(&script);
+        let probed = probe_codex_with_path(
+            &Account::system(Provider::Codex),
+            &script,
+            current_search_path().as_deref(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.snapshot.status, UsageStatus::NeedsLogin, "{answer}");
+        assert_eq!(probed.identity.is_some(), identified, "{answer}");
+    }
 }
 
 #[tokio::test]
@@ -1530,6 +1578,7 @@ fn only_a_complete_cached_reading_answers_an_ordinary_probe_for_usage() {
     let partial = Some(observed_at - 2 * STALE_AFTER);
     assert!(answers_from_cache(Some(observed_at), Reuse::Reading));
     assert!(!answers_from_cache(Some(observed_at), Reuse::Never));
+    assert!(!answers_from_cache(Some(observed_at), Reuse::Refresh));
     assert!(!answers_from_cache(partial, Reuse::Reading));
     assert!(!answers_from_cache(None, Reuse::Reading));
     // Asking only who is signed in, any recent answer serves.
@@ -1612,6 +1661,7 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
     store(UsageStatus::Ok);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::Ok));
     assert_eq!(reused(Reuse::Never), None);
+    assert_eq!(reused(Reuse::Refresh), None);
     store(UsageStatus::NeedsLogin);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::NeedsLogin));
     // No allowance changes with a subscription bought elsewhere.
@@ -1634,10 +1684,12 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         _ => panic!("an Antigravity that never ran was started"),
     }
     // The reader asking, or a sign-in's check, asks the agent anyway.
-    assert!(matches!(
-        prepare(&agy, Some(&cache), Reuse::Never, now, path),
-        Prepared::Probe { .. }
-    ));
+    for reuse in [Reuse::Refresh, Reuse::Never] {
+        assert!(matches!(
+            prepare(&agy, Some(&cache), reuse, now, path),
+            Prepared::Probe { .. }
+        ));
+    }
     // A cached sign-in stands when the home is absent. Once the usage
     // schedule is due, even an old input fingerprint cannot skip the probe.
     let mut snapshot = UsageSnapshot::state(
@@ -1686,6 +1738,18 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         prepare(&agy, Some(&cache), Reuse::Routing, now, path),
         Prepared::Probe { .. }
     ));
+}
+
+/// Trying again by hand must not cost the reader the figures they had, while
+/// a sign-in's check can't pass off another login's as its own.
+#[test]
+fn only_a_check_that_may_find_another_login_drops_earlier_figures() {
+    for reuse in [Reuse::Reading, Reuse::Refresh, Reuse::Routing] {
+        assert!(reuse.keeps_figures(), "{reuse:?}");
+    }
+    for reuse in [Reuse::Never, Reuse::Login] {
+        assert!(!reuse.keeps_figures(), "{reuse:?}");
+    }
 }
 
 #[test]

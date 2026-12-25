@@ -4819,6 +4819,305 @@ fn entirely_replaced_window_starts_at_its_newest_boundary() {
     );
 }
 
+/// The end carries a reader as far as the first line of an answer taller
+/// than the pane and leaves them there to read it.
+mod resting {
+    use super::*;
+
+    const FADE: f32 = crate::interaction::OVERFLOW_FADE;
+
+    /// The reader's top once `entries` are laid out in `size`, `at` being
+    /// where they scrolled since the last layout.
+    fn lays_out(
+        anchor: &mut Anchor,
+        entries: &[(&str, f32, f32)],
+        size: Geometry,
+        at: Option<f32>,
+        answer: Option<&str>,
+    ) -> f32 {
+        let history = History {
+            answer: answer.map(Cow::Borrowed),
+            ..History::default()
+        };
+        let laid_out = rows(entries);
+        let placed = anchor.layout_following(
+            None,
+            &laid_out,
+            &Names::default(),
+            size,
+            at,
+            true,
+            true,
+            &history,
+        );
+        assert!(matches!(placed, Placement::Settled(_)));
+        anchor.contexts[0].top.unwrap()
+    }
+
+    /// The question and an answer `height` tall, 1000 down.
+    fn asked(height: f32) -> [(&'static str, f32, f32); 2] {
+        [("work", 0.0, 1_000.0), ("answer", 1_000.0, height)]
+    }
+
+    fn grows(anchor: &mut Anchor, height: f32, at: Option<f32>) -> f32 {
+        lays_out(
+            anchor,
+            &asked(height),
+            geometry(1_000.0 + height),
+            at,
+            Some("answer"),
+        )
+    }
+
+    #[test]
+    fn an_answer_is_followed_until_its_first_line_would_leave() {
+        let mut anchor = Anchor::default();
+        assert_eq!(grows(&mut anchor, 100.0, None), 700.0);
+        assert_eq!(grows(&mut anchor, 300.0, Some(700.0)), 900.0);
+        assert!(anchor.contexts[0].resting().is_none());
+        let rest = 1_000.0 - FADE;
+        assert_eq!(grows(&mut anchor, 900.0, Some(900.0)), rest);
+        assert_eq!(anchor.contexts[0].resting().unwrap().message, "answer");
+        // They read on from there while the rest of it arrives.
+        assert_eq!(grows(&mut anchor, 2_000.0, Some(rest)), rest);
+        assert!(anchor.contexts[0].resting().is_some());
+        assert_eq!(grows(&mut anchor, 2_000.0, Some(rest + 80.0)), rest + 80.0);
+        assert!(anchor.contexts[0].resting().is_none());
+    }
+
+    #[test]
+    fn one_who_was_away_follows_what_came_after_the_message_they_were_left_at() {
+        let more = [
+            ("work", 0.0, 1_000.0),
+            ("answer", 1_000.0, 900.0),
+            ("more", 1_900.0, 500.0),
+            ("last", 2_400.0, 700.0),
+        ];
+        let rest = 1_000.0 - FADE;
+        let left = || {
+            let memory = Memory::default();
+            assert_eq!(grows(&mut memory.0.borrow_mut(), 900.0, None), rest);
+            memory
+        };
+        // In sight, the work after it leaves them to read.
+        let memory = left();
+        let worked = |memory: &Memory| {
+            let mut anchor = memory.0.borrow_mut();
+            lays_out(&mut anchor, &more[..3], geometry(2_400.0), Some(rest), None)
+        };
+        assert_eq!(worked(&memory), rest);
+        assert_eq!(memory.resting().unwrap().message, "answer");
+        // Out of sight it takes them along, to the end.
+        let seen = |last: &str| Seen {
+            last: last.into(),
+            token: ChangeToken::of(&ItemContent::Text {
+                text: last.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            }),
+            later: 0,
+        };
+        memory.look_away(Some(seen("answer")));
+        assert_eq!(worked(&memory), rest);
+        // Gone again before it showed them anything, it is as they saw it.
+        memory.look_away(Some(seen("more")));
+        assert_eq!(memory.resting().unwrap().away.unwrap().last, "answer");
+        memory.catch_up();
+        // Not before the window holds the end, where it was held for them.
+        {
+            let mut anchor = memory.0.borrow_mut();
+            anchor.layout_following(
+                None,
+                &rows(&more[..3]),
+                &Names::default(),
+                geometry(2_400.0),
+                Some(rest),
+                false,
+                true,
+                &History::default(),
+            );
+            assert_eq!(anchor.contexts[0].top, Some(rest));
+        }
+        assert_eq!(worked(&memory), 2_000.0);
+        // Or to the next long message, where a second pass leaves them too.
+        let memory = left();
+        memory.catch_up();
+        for at in [rest, 2_400.0 - FADE] {
+            let mut anchor = memory.0.borrow_mut();
+            let size = geometry(3_100.0);
+            assert_eq!(
+                lays_out(&mut anchor, &more, size, Some(at), Some("last")),
+                2_400.0 - FADE
+            );
+        }
+        assert_eq!(memory.resting().unwrap().message, "last");
+        // Even one laid out below them before the window counted as newest.
+        let memory = left();
+        let size = geometry(3_100.0);
+        lays_out(&mut memory.0.borrow_mut(), &more, size, Some(rest), None);
+        memory.catch_up();
+        assert_eq!(
+            lays_out(
+                &mut memory.0.borrow_mut(),
+                &more,
+                size,
+                Some(rest),
+                Some("last")
+            ),
+            2_400.0 - FADE
+        );
+    }
+
+    #[test]
+    fn one_who_goes_elsewhere_is_not_taken_along() {
+        let left = || {
+            let memory = Memory::default();
+            grows(&mut memory.0.borrow_mut(), 900.0, None);
+            memory.catch_up();
+            assert!(memory.catching_up());
+            memory
+        };
+        let memory = left();
+        memory.0.borrow_mut().contexts[0].goes_elsewhere();
+        assert!(!memory.catching_up());
+        let more = [
+            ("work", 0.0, 1_000.0),
+            ("answer", 1_000.0, 900.0),
+            ("last", 1_900.0, 700.0),
+        ];
+        let size = geometry(2_600.0);
+        assert_eq!(
+            lays_out(
+                &mut memory.0.borrow_mut(),
+                &more,
+                size,
+                Some(800.0),
+                Some("last")
+            ),
+            800.0
+        );
+        let memory = left();
+        memory.land(3, 0.0);
+        assert!(!memory.catching_up());
+        let memory = left();
+        memory.request_edge(None, Edge::Start);
+        assert!(!memory.catching_up());
+    }
+
+    #[test]
+    fn an_answer_arrives_whatever_the_rows_before_it_are_estimated_at() {
+        let mut anchor = Anchor::default();
+        let work = [("work", 0.0, 3_000.0)];
+        lays_out(&mut anchor, &work, geometry(3_000.0), None, None);
+        // The transcript is shorter than it was, its answer included.
+        assert_eq!(grows(&mut anchor, 900.0, Some(2_600.0)), 1_000.0 - FADE);
+    }
+
+    #[test]
+    fn a_reader_who_goes_to_the_end_follows_it_from_there() {
+        let mut anchor = Anchor::default();
+        grows(&mut anchor, 300.0, None);
+        let rest = grows(&mut anchor, 900.0, Some(900.0));
+        assert!(rest < 1_500.0);
+        assert_eq!(grows(&mut anchor, 1_000.0, Some(1_500.0)), 1_600.0);
+        let mut anchor = Anchor::default();
+        grows(&mut anchor, 900.0, None);
+        assert_eq!(grows(&mut anchor, 900.0, Some(1_500.0)), 1_500.0);
+        assert_eq!(grows(&mut anchor, 1_200.0, Some(1_500.0)), 1_800.0);
+        // Even where the end was only a line past the place they rested at.
+        let mut anchor = Anchor::default();
+        let rest = grows(&mut anchor, 390.0, None);
+        assert_eq!(rest, 1_000.0 - FADE);
+        assert_eq!(grows(&mut anchor, 390.0, Some(990.0)), 990.0);
+        assert_eq!(grows(&mut anchor, 450.0, Some(990.0)), 1_050.0);
+    }
+
+    #[test]
+    fn a_long_answer_opens_at_its_first_line_and_a_short_one_at_its_end() {
+        let rest = 1_000.0 - FADE;
+        assert_eq!(grows(&mut Anchor::default(), 900.0, None), rest);
+        assert_eq!(grows(&mut Anchor::default(), 200.0, None), 800.0);
+        // One that came while the reader was elsewhere, all at once.
+        let mut anchor = Anchor::default();
+        let work = [("work", 0.0, 1_000.0)];
+        lays_out(&mut anchor, &work, geometry(1_000.0), None, None);
+        assert_eq!(grows(&mut anchor, 900.0, Some(600.0)), rest);
+    }
+
+    #[test]
+    fn a_smaller_pane_keeps_the_end_in_view() {
+        let mut anchor = Anchor::default();
+        assert_eq!(grows(&mut anchor, 350.0, None), 950.0);
+        let shorter = Geometry {
+            viewport: Size::new(400.0, 300.0),
+            content: Size::new(400.0, 1_350.0),
+        };
+        assert_eq!(
+            lays_out(
+                &mut anchor,
+                &asked(350.0),
+                shorter,
+                Some(950.0),
+                Some("answer")
+            ),
+            1_050.0
+        );
+        let narrower = Geometry {
+            viewport: Size::new(300.0, 300.0),
+            content: Size::new(300.0, 1_450.0),
+        };
+        assert_eq!(
+            lays_out(
+                &mut anchor,
+                &asked(450.0),
+                narrower,
+                Some(1_050.0),
+                Some("answer")
+            ),
+            1_150.0
+        );
+    }
+
+    #[test]
+    fn work_that_follows_an_answer_carries_the_reader_on() {
+        let mut anchor = Anchor::default();
+        grows(&mut anchor, 300.0, None);
+        let next = [
+            ("work", 0.0, 1_000.0),
+            ("answer", 1_000.0, 300.0),
+            ("more", 1_300.0, 400.0),
+        ];
+        assert_eq!(
+            lays_out(&mut anchor, &next, geometry(1_700.0), Some(900.0), None),
+            1_300.0
+        );
+    }
+
+    #[test]
+    fn an_answer_only_estimated_is_measured_before_the_reader_is_placed() {
+        let mut anchor = Anchor::default();
+        let laid_out = rows(&asked(900.0));
+        let mut placeholders = Names::default();
+        placeholders.insert("answer");
+        let history = History {
+            answer: Some(Cow::Borrowed("answer")),
+            ..History::default()
+        };
+        let placed = anchor.layout_following(
+            None,
+            &laid_out,
+            &placeholders,
+            geometry(1_900.0),
+            None,
+            true,
+            false,
+            &history,
+        );
+        assert!(matches!(placed, Placement::Estimated(bottom) if bottom == 500.0 + FADE));
+        assert_eq!(grows(&mut anchor, 1_200.0, None), 1_000.0 - FADE);
+    }
+}
+
 /// A reader who moved into unloaded history lands on the item they asked
 /// for once a window holds it, unless rows they still see place them. With
 /// no such item, their distance into the conversation is kept rather than
@@ -4988,6 +5287,13 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
     assert_eq!(memory.returning(), None);
     assert_eq!(memory.landing(), None);
 
+    // A row they go to themselves needn't be one they saw.
+    memory.go_to("c", 24.0);
+    settle(&memory, &window, Some(1_100.0), None);
+    assert_eq!(top(&memory), Some(1_976.0));
+    assert_eq!(memory.offsets()["b"], -976.0);
+    assert!(!memory.at_edge(Edge::Start) && !memory.at_edge(Edge::End));
+
     // Whatever else takes the reader somewhere goes before it.
     memory.go_back(reading.clone());
     memory.land(9, 0.0);
@@ -4995,6 +5301,148 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
     memory.go_back(reading);
     memory.request_edge(None, Edge::Latest);
     assert_eq!(memory.returning(), None);
+}
+
+/// A reader brought back stays on the way to their place until it can hold
+/// them: while a window that was asked for before can still take it away, and
+/// while what is below it is too short for it, whose end they don't follow.
+#[test]
+fn a_reader_brought_back_is_held_until_their_place_is_there() {
+    let lay = |memory: &Memory, laid: &[(&str, Rectangle)], height: f32, top: Option<f32>| {
+        let mut anchor = memory.0.borrow_mut();
+        anchor.layout(None, laid, geometry(height), top);
+        anchor.contexts[0].top.unwrap()
+    };
+    let window = rows(&[("a", 0.0, 2_000.0), ("b", 2_000.0, 2_000.0)]);
+    let memory = Memory::default();
+    lay(&memory, &window, 4_000.0, None);
+    lay(&memory, &window, 4_000.0, Some(3_000.0));
+    let mut reading = memory.reading(None).unwrap();
+    assert!(!reading.at_end);
+    lay(&memory, &window, 4_000.0, Some(500.0));
+
+    memory.go_back(reading.clone());
+    let cold = rows(&[("a", 0.0, 600.0), ("b", 600.0, 400.0)]);
+    memory.0.borrow_mut().unprepared = Some(1_000.0);
+    assert_eq!(lay(&memory, &cold, 1_000.0, Some(500.0)), 600.0);
+    assert!(memory.bound_for().is_some() && !memory.at_edge(Edge::End));
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(600.0)), 3_000.0);
+    assert!(memory.bound_for().is_none());
+
+    lay(&memory, &window, 4_000.0, Some(500.0));
+    // What was folded meanwhile stays shorter, so its end is where they are.
+    memory.0.borrow_mut().unprepared = None;
+    memory.go_back(reading.clone());
+    assert_eq!(lay(&memory, &cold, 1_000.0, Some(500.0)), 600.0);
+    assert!(memory.bound_for().is_none());
+
+    // The daemon can answer for each window before either arrives.
+    lay(&memory, &window, 4_000.0, Some(500.0));
+    reading.awaits = Some(Awaited::after(200));
+    memory.go_back(reading);
+    memory.window_came(200, false);
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(500.0)), 3_000.0);
+    let away = rows(&[("x", 0.0, 4_000.0)]);
+    let elsewhere = lay(&memory, &away, 4_000.0, Some(3_000.0));
+    memory.window_came(36, true);
+    assert!(memory.bound_for().is_some());
+    memory.window_came(200, false);
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(elsewhere)), 3_000.0);
+    assert!(memory.bound_for().is_none());
+
+    // One gone to near the end comes as near as it can, and that is it.
+    memory.go_to("b", -1_900.0);
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(3_000.0)), 3_600.0);
+    assert!(memory.bound_for().is_none());
+}
+
+/// Where no measured row is in view, the one nearest the reader says where
+/// they are: in the space for unloaded history, and once rows are prepared
+/// anew while they scroll.
+#[test]
+fn a_reader_who_sees_no_row_is_still_somewhere() {
+    let window = rows(&[("a", 2_000.0, 500.0), ("b", 2_500.0, 1_500.0)]);
+    let memory = Memory::default();
+    assert!(memory.reading(None).is_none());
+    let lay = |top| {
+        let mut anchor = memory.0.borrow_mut();
+        anchor.layout(None, &window, geometry(4_000.0), top);
+        anchor.contexts[0].top.unwrap()
+    };
+    let named = || {
+        let reading = memory.reading(None).unwrap();
+        assert!(reading.is_known());
+        let rows = reading.rows();
+        rows.map(|(id, at)| (id.to_owned(), at)).collect::<Vec<_>>()
+    };
+    lay(None);
+    lay(Some(1_000.0));
+    assert_eq!(named(), [("a".to_owned(), 1_000.0)]);
+
+    lay(Some(2_600.0));
+    memory.pass_unprepared(50.0);
+    memory.pass_unprepared(50.0);
+    assert_eq!(named(), [("b".to_owned(), -200.0)]);
+    let reading = memory.reading(None).unwrap();
+    lay(Some(2_000.0));
+    memory.go_back(reading);
+    assert_eq!(lay(Some(2_000.0)), 2_700.0);
+    assert!(memory.bound_for().is_none());
+}
+
+/// Wherever the reader was to be brought back to, they stay where they scroll
+/// to, also while the rows there are still being prepared.
+#[test]
+fn a_reader_who_scrolls_is_not_brought_back() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let make = |pending| {
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(2_000.0).width(Length::Fill),
+        ))
+    };
+    let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut ready = make(false);
+    let mut tree = Tree::new(&ready);
+    let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    operated(&mut ready, &mut tree, &node, &renderer, SetBottom(1_600.0));
+    let place = memory.reading(None).unwrap();
+    memory.go_back(place.clone());
+    operated(&mut ready, &mut tree, &node, &renderer, SetBottom(800.0));
+    assert!(memory.bound_for().is_none(), "an operation moved them");
+
+    memory.go_back(place);
+    let mut pending = make(true);
+    let mut tree = Tree::new(&pending);
+    let node = pending
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert!(tree.state.downcast_ref::<ReaderState>().revealing);
+    pending.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut vec![]),
+        &viewport,
+    );
+    assert!(memory.bound_for().is_none(), "a wheel moved them");
 }
 
 /// A list that comes over the top of the transcript, grows and goes covers

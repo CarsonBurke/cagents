@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::device_service;
+use crate::host::control_gate::{ControlGate, Shared};
 
 pub(super) fn relay_statuses(
     host: &SharedHost,
@@ -69,6 +70,129 @@ pub(super) fn relay(
     reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
 }
 
+pub(super) fn sessions(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::{Sessions, SessionsReply};
+    // Each kind is admitted by itself.
+    let answer = match payload::<Sessions>(frame)? {
+        Sessions::Watch(watch) => SessionsReply::News(relay_watch(host, client_id, watch)?),
+        Sessions::Elsewhere { authority } => {
+            SessionsReply::Elsewhere(elsewhere(host, client_id, authority)?)
+        }
+    };
+    reply::<Sessions>(frame, proof, answer, Vec::new())
+}
+
+/// Waits, as [`relay`]'s watch does, for mail and changes to the sessions
+/// here.
+fn relay_watch(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: crate::device_trust::RelayWatch,
+) -> Result<crate::device_trust::RelayNews, ProtocolError> {
+    use crate::device_trust::Relay;
+    // Only waits and reads, so it is admitted as the watch it extends.
+    let watch = Relay::Watch {
+        refused: Vec::new(),
+    };
+    crate::host::recovery_admission::admit_relay(host, &watch)?;
+    crate::host::agent_execution::mailbox::relay::serve_watch(host, client_id, request)
+}
+
+/// The sessions on the devices agents here may use, for this computer's own
+/// sessions and person. A linked computer's session is refused. An agent it
+/// started here is a session of this computer, and may ask.
+fn elsewhere(
+    host: &SharedHost,
+    client_id: ClientId,
+    authority: crate::agent_execution::Authority,
+) -> Result<Vec<crate::device_trust::DeviceSessions>, ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Scope};
+    // Its connection says so even where it presents no capability.
+    if crate::host::device_trust::is_peer_capability(&authority) || host.peers().linked(client_id) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "Only this computer's own sessions can list its devices' sessions",
+            false,
+        ));
+    }
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as a listing of the sessions here is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: Operation::SessionsWithPlacement(Scope::All),
+        },
+    )?;
+    crate::host::agent_execution::mailbox::elsewhere(host, &authority)
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))
+}
+
+/// Admits an operation on the device file `path` in `root` for as long as the
+/// answer is held. Reads and fenced saves of a file both use the baseline
+/// Device file admission; the versioned operation itself runs only under it.
+fn admit_file<'a>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'a ControlGate,
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<Shared<'a>, ProtocolError> {
+    let baseline = ClientRequest::DeviceOperation {
+        operation: device_service::Operation::Read {
+            root: root.to_owned(),
+            path: path.to_owned(),
+        },
+    };
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    let shared = gate.shared();
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, &baseline)?;
+    crate::host::account_lifecycle::admit(host, &baseline)?;
+    crate::host::worktree_removal::admit(host, &baseline)?;
+    Ok(shared)
+}
+
+/// Looks at, or saves over, a device file by its digest, admitted as the
+/// editor's saves are, again as the save is published.
+pub(super) fn replace_file(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use device_service::file_replace::Request;
+    let request = payload::<Request>(frame)?;
+    let (Request::Look { root, path } | Request::Replace { root, path, .. }) = &request;
+    let (root, path) = (root.clone(), path.clone());
+    let gate = control_gate(host);
+    // A large file takes a while to read and copy, which must not hold back
+    // shutdown or an upgrade: only publishing it is done under admission.
+    drop(admit_file(host, client_id, &gate, &root, &path)?);
+    let mut refused = None;
+    let replaced = device_service::file_replace::execute(request, || {
+        admit_file(host, client_id, &gate, &root, &path).map_err(|error| {
+            let message = error.message.clone();
+            refused = Some(error);
+            message
+        })
+    });
+    let replaced = replaced.map_err(|error| {
+        refused
+            .unwrap_or_else(|| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))
+    })?;
+    reply::<Request>(frame, proof, replaced, Vec::new())
+}
+
 pub(super) fn edit_file(
     host: &SharedHost,
     client_id: ClientId,
@@ -86,23 +210,8 @@ pub(super) fn edit_file(
     let (root, path) = match &request {
         Request::Read { root, path } | Request::Write { root, path, .. } => (root, path),
     };
-    // Both editor operations use the baseline Device file admission.
-    // The versioned operation itself runs only under that admission.
-    let baseline = ClientRequest::DeviceOperation {
-        operation: device_service::Operation::Read {
-            root: root.clone(),
-            path: path.clone(),
-        },
-    };
-    ensure_request_open(host, &baseline)?;
-    ensure_startup_recovery_request(host, &baseline)?;
     let gate = control_gate(host);
-    let _shared = gate.shared();
-    ensure_request_open(host, &baseline)?;
-    ensure_startup_recovery_request(host, &baseline)?;
-    crate::host::agent_execution::terminals::admit(host, client_id, &baseline)?;
-    crate::host::account_lifecycle::admit(host, &baseline)?;
-    crate::host::worktree_removal::admit(host, &baseline)?;
+    let _shared = admit_file(host, client_id, &gate, root, path)?;
     let saved = device_service::editor::execute(request)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     reply::<Request>(frame, proof, saved, Vec::new())

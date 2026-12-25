@@ -404,11 +404,19 @@ where
                     paragraph.align_y(),
                 );
 
-                let rects = paragraph.highlight(
-                    0,
-                    (lo_byte, text::Affinity::After),
-                    (hi_byte, text::Affinity::Before),
-                );
+                let rects = lines(content)
+                    .enumerate()
+                    .skip_while(|(_, line)| line.end < lo_byte)
+                    .take_while(|(_, line)| line.start < hi_byte)
+                    .flat_map(|(index, line)| {
+                        let lo = lo_byte.max(line.start) - line.start;
+                        let hi = hi_byte.min(line.end) - line.start;
+                        paragraph.highlight(
+                            index,
+                            (lo, text::Affinity::After),
+                            (hi, text::Affinity::Before),
+                        )
+                    });
 
                 for r in rects {
                     renderer.fill_quad(
@@ -1144,6 +1152,29 @@ const DEFAULT_SELECTION_COLOR: Color = Color {
     a: 0.3,
 };
 
+/// The byte range of each line of `content`, without its ending, split as a
+/// [`Paragraph`] splits it: at `\n`, `\r`, `\r\n` and `\n\r`.
+fn lines(content: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next?;
+        let rest = &content[start..];
+        let Some(end) = rest.find(['\r', '\n']) else {
+            next = None;
+            return Some(start..content.len());
+        };
+        let ending = &rest[end..];
+        let length = if ending.starts_with("\r\n") || ending.starts_with("\n\r")
+        {
+            2
+        } else {
+            1
+        };
+        next = Some(start + end + length);
+        Some(start..start + end)
+    })
+}
+
 fn grapheme_to_byte(content: &str, grapheme_index: usize) -> usize {
     content
         .graphemes(true)
@@ -1159,7 +1190,7 @@ fn hit_to_grapheme<P: Paragraph>(
 ) -> usize {
     match paragraph.hit_test(point) {
         Some(hit) => {
-            let byte_offset = hit.cursor().min(content.len());
+            let byte_offset = content.floor_char_boundary(hit.cursor());
             content[..byte_offset].graphemes(true).count()
         }
         None => content.graphemes(true).count(),

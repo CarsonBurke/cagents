@@ -216,7 +216,10 @@ mod tests {
             panic!("expected a note");
         };
         assert_eq!(title, "No text diff between Index and Working tree");
-        assert_eq!(detail, "Working tree: 3000000 bytes, too large to compare");
+        assert_eq!(
+            detail,
+            "Index: 6 bytes of text\nWorking tree: 3000000 bytes, too large to compare"
+        );
         let Prepared::Note { title, detail } = prepare(
             &comparison(text("last\n"), text("last")),
             Path::new("unended.txt"),

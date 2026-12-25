@@ -17,6 +17,10 @@ use super::{
     span_label, status_for,
 };
 
+/// Why a check failed when Codex gave no reason: that it did is all this
+/// says.
+pub const USAGE_UNREAD: &str = "Codex could not read usage just now";
+
 /// The bucket `rateLimits` describes when it does not name one.
 const DEFAULT_LIMIT_ID: &str = "codex";
 /// JSON-RPC's code for a method the server does not have.
@@ -35,8 +39,9 @@ pub fn parse_account(result: &Value) -> Result<Identity, UsageStatus> {
             UsageStatus::NeedsLogin
         });
     }
-    if account["type"].as_str() != Some("chatgpt") {
-        return Err(UsageStatus::Unavailable);
+    if !on_a_plan(result) {
+        // Signed in with a key or a cloud account, which names nobody.
+        return Ok(Identity::default());
     }
     let text = |key: &str| {
         account[key]
@@ -51,6 +56,12 @@ pub fn parse_account(result: &Value) -> Result<Identity, UsageStatus> {
         plan: text("planType").filter(|plan| plan != "unknown"),
         disputed_by: None,
     })
+}
+
+/// Whether the login `account/read` reports is a ChatGPT one, whose plan has
+/// limits to read.
+pub fn on_a_plan(result: &Value) -> bool {
+    result["account"]["type"].as_str() == Some("chatgpt")
 }
 
 /// The snapshot an `account/rateLimits/read` result describes.
@@ -199,7 +210,7 @@ pub(super) fn probe_rate_limits(
         && snapshot.status != UsageStatus::Limited
         && !ordinary_quota
     {
-        Err("Codex could not read usage just now")
+        Err(USAGE_UNREAD)
     } else {
         Ok(snapshot)
     }
@@ -493,6 +504,7 @@ pub fn error_status(error: &Value) -> Option<UsageStatus> {
         "log in again",
         "not logged in",
         "login required",
+        "codex account authentication required",
         "token expired",
         "refresh token",
     ]
@@ -612,10 +624,12 @@ mod tests {
             parse_account(&json!({"account": null, "requiresOpenaiAuth": false})),
             Err(UsageStatus::Unavailable)
         );
-        assert_eq!(
-            parse_account(&json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true})),
-            Err(UsageStatus::Unavailable)
-        );
+        for kind in ["apiKey", "amazonBedrock"] {
+            assert_eq!(
+                parse_account(&json!({"account": {"type": kind}, "requiresOpenaiAuth": true})),
+                Ok(Identity::default())
+            );
+        }
     }
 
     /// Every bucket is reported, the default one first, each window keyed by
@@ -1156,6 +1170,12 @@ mod tests {
     fn an_unauthorized_rate_limit_read_asks_for_a_login() {
         let error = fixture("codex-rate-limits-401.json");
         assert_eq!(error_status(&error["error"]), Some(UsageStatus::NeedsLogin));
+        // Codex 0.177.1's answer when it finds no login to read them with.
+        assert_eq!(
+            error_status(&json!({"code": -32600,
+                "message": "codex account authentication required to read rate limits"})),
+            Some(UsageStatus::NeedsLogin)
+        );
         assert_eq!(
             error_status(&json!({"code": -32601, "message": "method not found"})),
             Some(UsageStatus::Unavailable)

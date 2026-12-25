@@ -39,11 +39,27 @@ pub(super) struct RecoveryState {
     pub(super) recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     pub(super) retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
-    pub(super) pending_handoffs: HashMap<TerminalId, TerminalSession>,
+    /// Terminals whose handoff the daemon has yet to be told is saved, each
+    /// with the daemon that hosted it, or none once it ended.
+    pub(super) pending_handoffs: HashMap<TerminalId, Option<HostSessionProof>>,
+    /// The handoffs above recorded while an acknowledgement was under way. Its
+    /// flush may predate them, so its answer doesn't settle them.
+    pub(super) handoffs_since_commit: HashSet<TerminalId>,
     /// The handoffs above that a user's return to terminal started, with their
     /// cards, until a flush has saved them. Others are ordinary terminal starts.
     pub(super) unsaved_chat_returns: HashMap<TerminalId, CardId>,
     pub(super) handoff_commit_inflight: bool,
+}
+
+impl RecoveryState {
+    /// Records that `session` awaits a flush and then an acknowledgement.
+    pub(super) fn owe_handoff(&mut self, session: &TerminalSession) {
+        self.pending_handoffs
+            .insert(session.id, session.continuity.live_proof());
+        if self.handoff_commit_inflight {
+            self.handoffs_since_commit.insert(session.id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +72,7 @@ mod recovery_state_tests {
         assert!(state.recovery_attempts.is_empty());
         assert!(state.retained_outputs.is_empty());
         assert!(state.pending_handoffs.is_empty());
+        assert!(state.handoffs_since_commit.is_empty());
         assert!(state.unsaved_chat_returns.is_empty());
         assert!(!state.handoff_commit_inflight);
     }
@@ -341,9 +358,9 @@ impl Cagents {
 }
 
 /// The card a rejoining pane centers, naming its `device`. Its words keep
-/// the room of the longer state's, so the card holds its width as its
+/// the width of the longer state's, so the card holds its width as its
 /// device goes away and comes back; its button comes and goes with the
-/// reader's choice.
+/// reader's choice, right beneath the words it belongs to.
 fn terminal_rejoin_card<'a>(
     card: CardId,
     state: TerminalRejoin,
@@ -354,10 +371,9 @@ fn terminal_rejoin_card<'a>(
         TerminalRejoin::Reconnecting { attempting: false },
     ]
     .map(|state| terminal_rejoin_words(state, device));
-    let mut rows = vec![crate::ui_controls::reserving(
+    let mut rows = vec![crate::ui_controls::reserving_width(
         terminal_rejoin_words(state, device),
         states,
-        cosmic::iced::alignment::Vertical::Top,
     )];
     // Between looks, the reader may look now; while one is out, a press
     // could only make the same one.
@@ -810,17 +826,18 @@ mod tests {
         use cosmic::iced::advanced::{layout, widget::Tree};
         let (_app, card, _peer) = fixture();
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let size = |mut element: Element<'_, Message>| {
+        let size_in = |mut element: Element<'_, Message>, width| {
             let mut tree = Tree::new(&element);
             element
                 .as_widget_mut()
                 .layout(
                     &mut tree,
                     &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(1200.0, 900.0)),
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
                 )
                 .size()
         };
+        let size = |element: Element<'_, Message>| size_in(element, 1200.0);
         let card_size = |state| size(terminal_rejoin_card(card, state, "the device"));
         let waiting = card_size(TerminalRejoin::Waiting);
         let between = card_size(TerminalRejoin::Reconnecting { attempting: false });
@@ -833,6 +850,30 @@ mod tests {
         assert!(
             words(TerminalRejoin::Reconnecting { attempting: false })
                 < words(TerminalRejoin::Waiting)
+        );
+
+        // In a narrow pane the waiting words take more lines, whose room
+        // doesn't stay behind as a gap above the button.
+        let device = "a workstation with quite a long name";
+        let narrow = |state| {
+            let words = size_in(terminal_rejoin_words(state, device), 260.0);
+            let padding = 2.0 * space::XL;
+            let whole = size_in(terminal_rejoin_card(card, state, device), 260.0 + padding);
+            (words.height, whole.height - padding)
+        };
+        let button = size(
+            crate::ui_controls::button::secondary("Reconnect now")
+                .on_press(Message::TerminalRejoinNow(card))
+                .into(),
+        );
+        let (waiting_words, waiting) = narrow(TerminalRejoin::Waiting);
+        let (words, between) = narrow(TerminalRejoin::Reconnecting { attempting: false });
+        assert!(words < waiting_words, "{words} {waiting_words}");
+        assert!((waiting - waiting_words).abs() < 0.5);
+        assert!(
+            (between - (words + space::M + button.height)).abs() < 0.5,
+            "{between} {words} {}",
+            button.height
         );
     }
 

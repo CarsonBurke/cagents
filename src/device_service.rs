@@ -1,7 +1,12 @@
 //! Filesystem and Git operations executed by the selected daemon, rather than
 //! interpreting a remote path on the computer displaying the window.
 #[cfg(feature = "host")]
-use crate::worktree_cleanup::WORKTREE_CHANGED;
+use crate::{
+    worktree_cleanup::WORKTREE_CHANGED,
+    worktree_snapshot::{self, KeptCommits},
+};
+#[cfg(feature = "host")]
+use cagents_os::credentials::lines_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -45,8 +50,10 @@ pub mod copy_edits;
 pub mod editor;
 pub mod editor_save;
 pub mod file_download;
+pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+pub mod project_trust;
 pub mod stored_image;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -323,9 +330,10 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
              `cagents device update {device}` and recreate it again, or make it on a new branch \
              below."
         ),
-        None => "This computer's cagents service is older than this window. Restart cagents \
-                 and recreate the worktree again, or make it on a new branch below."
-            .to_owned(),
+        None => format!(
+            "{} You can also make it on a new branch below.",
+            device_outdated(None, "can't recreate a worktree where it was")
+        ),
     }
 }
 
@@ -337,10 +345,71 @@ pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
         Some(device) => format!(
             "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
         ),
-        None => format!(
-            "This computer's cagents service is older than this window and {cannot}. Restart \
-             cagents."
+        None => older_service(
+            None,
+            &format!("This computer's cagents service is older than this window and {cannot}."),
         ),
+    }
+}
+
+/// [`device_outdated`] of the service this process works with.
+pub fn selected_outdated(cannot: &str) -> String {
+    device_outdated(selected_name(), cannot)
+}
+
+fn selected_name() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
+}
+
+/// `state`, which says that the background service this process works with is
+/// older, and then what updates it.
+pub fn selected_older_service(state: &str) -> String {
+    older_service(selected_name(), state)
+}
+
+/// `state`, which says that this computer's background service is older, and
+/// then what updates it, whichever device this process works with.
+pub fn local_older_service(state: &str) -> String {
+    older_service(None, state)
+}
+
+fn older_service(device: Option<&str>, state: &str) -> String {
+    match device {
+        Some(device) => format!("{state} Run `cagents device update {device}`."),
+        None => with_update(state, "in a terminal outside cagents"),
+    }
+}
+
+/// `state`, which says that this computer's background service is older, and
+/// then what updates it, for somebody who reads it on their phone.
+pub fn older_service_on_phone(state: &str) -> String {
+    with_update(state, "in a terminal on the computer, outside cagents")
+}
+
+/// Opening the windows again changes nothing: a service that answers is kept.
+fn with_update(state: &str, terminal: &str) -> String {
+    // The `cagents` a terminal finds isn't a development build, and has a
+    // service of its own.
+    if crate::instance::IS_DEVELOPMENT {
+        return state.to_owned();
+    }
+    // Views ask too, and this process stays where it was started from.
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed = *INSTALLED.get_or_init(crate::update::runs_from_installation);
+    // Only an installation on Linux can go on to one already installed.
+    let update = update_command(cfg!(target_os = "linux") && installed, terminal);
+    format!("{state} {update}")
+}
+
+fn update_command(upgrades: bool, terminal: &str) -> String {
+    if upgrades {
+        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+    } else {
+        // It starts the service that belongs to the command.
+        format!(
+            "Run `cagents daemon restart` {terminal} to update it. It asks before it ends open \
+             chats and terminals."
+        )
     }
 }
 
@@ -496,7 +565,29 @@ pub struct NavigationWorktree {
     pub bare: bool,
     pub locked: bool,
     pub lock_reason: Option<String>,
+    /// Why Git would drop its record of the worktree, in Git's words. That may
+    /// be a disk that isn't mounted or a broken `.git` file, so where the
+    /// device found that the folder itself is gone, it says
+    /// [`WORKTREE_FOLDER_GONE`] here instead.
     pub prunable_reason: Option<String>,
+}
+
+/// The device's word, in [`NavigationWorktree::prunable_reason`], that a
+/// worktree Git still records has no folder left. Older devices never say it,
+/// and older windows read it as any other reason.
+const WORKTREE_FOLDER_GONE: &str = "cagents: the worktree's folder is gone";
+
+impl NavigationWorktree {
+    /// Whether the device looked and found the worktree's folder gone, rather
+    /// than only out of Git's reach.
+    pub fn folder_gone(&self) -> bool {
+        self.prunable_reason.as_deref() == Some(WORKTREE_FOLDER_GONE)
+    }
+
+    /// Records that the device found the worktree's folder gone.
+    pub fn mark_folder_gone(&mut self) {
+        self.prunable_reason = Some(WORKTREE_FOLDER_GONE.into());
+    }
 }
 
 /// JSON's self-describing value visitor cannot run on Postcard. Keep JSON
@@ -895,10 +986,61 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     {
         primary.path = root;
     }
+    mark_gone_folders(&repository, &mut worktrees);
     Ok(Navigation {
         repository,
         worktrees,
     })
+}
+
+/// Marks the linked worktrees whose folders are gone. Git's record of each
+/// stays: it names the branch, and may be all that holds commits made on none.
+///
+/// Git calls no locked worktree prunable, and locking is how it is told that
+/// one's disk comes and goes, so those are left alone.
+#[cfg(feature = "host")]
+fn mark_gone_folders(repository: &std::path::Path, worktrees: &mut [NavigationWorktree]) {
+    let Some((primary, linked)) = worktrees.split_first_mut() else {
+        return;
+    };
+    let project = [repository, primary.path.as_path()]
+        .into_iter()
+        .filter_map(|folder| folder.canonicalize().ok())
+        .collect::<Vec<_>>();
+    for row in linked {
+        if row.prunable_reason.is_some() && worktree_folder_gone(&row.path, &project) {
+            row.mark_folder_gone();
+        }
+    }
+}
+
+/// Whether nothing is at `path` because the folder is gone, not because the
+/// disk that holds it isn't mounted.
+///
+/// A disk that isn't mounted leaves the folder it was mounted on empty, or
+/// missing. So the folder above must still hold something, unless what is
+/// left of the path is inside one of the `project`'s own folders, which are
+/// there. Anything else, such as a folder that can't be read, is no answer.
+#[cfg(feature = "host")]
+fn worktree_folder_gone(path: &std::path::Path, project: &[PathBuf]) -> bool {
+    let missing = |path: &std::path::Path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !missing(path) {
+        return false;
+    }
+    let beside = path
+        .parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .and_then(|mut entries| entries.next());
+    if matches!(beside, Some(Ok(_))) {
+        return true;
+    }
+    path.ancestors()
+        .find(|folder| !missing(folder))
+        .and_then(|folder| folder.canonicalize().ok())
+        .is_some_and(|left| project.iter().any(|folder| left.starts_with(folder)))
 }
 
 #[cfg(any(feature = "host", test))]
@@ -1017,18 +1159,35 @@ fn verify_editor_text(
 
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
-    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    use crate::process::{
+        CancellationToken, ProcessExecutor, ProcessFailureKind, SystemProcessExecutor,
+    };
+    // Waiting for another change to the repository counts too.
+    let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let lock = mutation_lock(root.clone());
+    let lock = match &operation {
+        GitOperation::Worktrees
+        | GitOperation::CreateWorktree { .. }
+        | GitOperation::CreateWorktreeFromBranch { .. }
+        | GitOperation::RecreateWorktree { .. }
+        | GitOperation::CheckWorktreeRemoval { .. } => worktrees_lock(&root),
+        _ => mutation_lock(root.clone()),
+    };
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
+    // The folder of a worktree this makes, whose answer is only text.
+    let mut made = None;
     command = match operation {
         GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
         GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
-            create_worktree_command(command, &name, &branch, None)?
+            made = Some(
+                root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
+                    .join(&name),
+            );
+            create_worktree_command(command, &name, &branch, None, deadline)?
         }
         GitOperation::CreateWorktreeFromBranch {
             repository,
@@ -1047,7 +1206,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
                 root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
                     .join(&name),
             );
-            create_worktree_command(command, &name, &branch, Some(&base))?
+            create_worktree_command(command, &name, &branch, Some(&base), deadline)?
         }
         GitOperation::RecreateWorktree {
             repository,
@@ -1061,7 +1220,8 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             if actual != repository {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
-            let command = recreate_worktree_command(command, &service, &repository, &path, branch)?;
+            let command =
+                recreate_worktree_command(command, &service, &repository, &path, branch, deadline)?;
             created = Some(path);
             command
         }
@@ -1122,25 +1282,120 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         }
     };
     command.stdout_limit = MAX_TEXT_BYTES as usize;
-    let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
-        .map_err(|error| error.to_string())?;
+    let checkout = created.as_deref().or(made.as_deref());
+    let written_before = checkout.is_some_and(crate::project_location::files_written);
+    let ran = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+    // Still under the lock, which whoever asks for the same worktree again
+    // waits for before going to work in it.
+    let setup = checkout.and_then(|path| {
+        let until = deadline + CHECKOUT_CLEANUP;
+        set_up_checkout(&root, path, written_before, &ran, until)
+    });
+    let output = ran.map_err(|error| match checkout {
+        Some(path) if error.kind == ProcessFailureKind::TimedOut => stopped_checkout(path),
+        _ => error.to_string(),
+    })?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &output.stderr,
+        )));
     }
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
     }
-    String::from_utf8(output.stdout)
-        .map(Reply::Text)
-        .map_err(|_| "Git output is not UTF-8".into())
+    let mut text =
+        String::from_utf8(output.stdout).map_err(|_| "Git output is not UTF-8".to_owned())?;
+    if let Some(setup) = setup {
+        text.push_str(&setup);
+        text.push('\n');
+    }
+    Ok(Reply::Text(text))
 }
+
+/// [`copy_setup_files`] for the worktree at `path` if the checkout that `ran`
+/// made it. Git fails when a post-checkout hook does or is stopped, with the
+/// worktree there, which a phone goes to work in. One that was
+/// `written_before` is somebody else's.
+#[cfg(feature = "host")]
+fn set_up_checkout(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    written_before: bool,
+    ran: &Result<crate::process::ProcessOutput, crate::process::ProcessFailure>,
+    until: std::time::Instant,
+) -> Option<String> {
+    let made = ran.as_ref().is_ok_and(|output| output.success)
+        || (!written_before && crate::project_location::files_written(path));
+    made.then(|| copy_setup_files(root, path, until)).flatten()
+}
+
+/// Copies what the project's setup names into the worktree just made at
+/// `path`, until `deadline`, and answers what is missing from that setup. The
+/// worktree is there whatever becomes of it. Its commands need a terminal to
+/// run in, which nobody has here.
+#[cfg(feature = "host")]
+fn copy_setup_files(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use crate::process::CancellationToken;
+    use crate::worktree_setup::{SetupError, SetupPlan, load, prepare, primary_checkout};
+    use std::sync::mpsc;
+    let cancel = CancellationToken::new();
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    if time_left.is_zero() {
+        cancel.cancel();
+    }
+    let copied = std::thread::scope(|scope| -> Result<Option<SetupPlan>, SetupError> {
+        // Dropped with this closure, which ends the wait.
+        let (_copying, done) = mpsc::channel::<()>();
+        let late = cancel.clone();
+        std::thread::Builder::new()
+            .name("worktree-setup-limit".into())
+            .spawn_scoped(scope, move || {
+                if done.recv_timeout(time_left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    late.cancel();
+                }
+            })
+            .map_err(|error| SetupError::Invalid(error.to_string()))?;
+        let primary = match primary_checkout(root, &cancel) {
+            Ok(primary) => primary,
+            Err(_) if cancel.is_cancelled() => return Err(SetupError::Cancelled),
+            // A bare repository has no main checkout to set up from.
+            Err(error) => {
+                tracing::debug!(%error, "found no main checkout to set a worktree up from");
+                return Ok(None);
+            }
+        };
+        let Some(plan) = load(&primary)? else {
+            return Ok(None);
+        };
+        prepare(&primary, path, &plan, false, &cancel)?;
+        Ok(Some(plan))
+    });
+    match copied {
+        Ok(plan) => plan
+            .is_some_and(|plan| !plan.commands.is_empty())
+            .then(|| "The project's setup commands weren't run.".into()),
+        Err(error) => {
+            tracing::warn!(%error, worktree = %path.display(), "could not copy a worktree's setup files");
+            Some(if cancel.is_cancelled() {
+                "Copying the project's setup files took too long, so some are missing.".into()
+            } else {
+                format!("The project's setup files weren't all copied. {error}")
+            })
+        }
+    }
+}
+
 #[cfg(feature = "host")]
 fn create_worktree_command(
     command: crate::process::CommandSpec,
     name: &str,
     branch: &str,
     base: Option<&str>,
+    deadline: std::time::Instant,
 ) -> Result<crate::process::CommandSpec, String> {
     worktree_name(name)?;
     let root = command
@@ -1164,7 +1419,26 @@ fn create_worktree_command(
     };
     let directory = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
     prepare_managed_directory(&root, &directory)?;
-    let mut command = command.args(["worktree", "add"]);
+    // A checkout that was stopped keeps the branch it made. Asking for the
+    // same again means that branch; Git refuses one another worktree has. One
+    // at another commit may be anybody's, with older files.
+    let kept = branch_oid(&command, &root, branch)?;
+    if let Some(kept) = &kept {
+        let start = match &start {
+            Some(start) => Some(start.clone()),
+            None => reference_oid(&command, &root, "HEAD")?,
+        };
+        if start.as_ref() != Some(kept) {
+            return Err(format!(
+                "The branch {branch} already exists at another commit, so the worktree wasn't \
+                 made. Choose another name, or delete that branch if you don't need it."
+            ));
+        }
+    }
+    let mut command = checking_out(command, deadline)?.args(["worktree", "add"]);
+    if kept.is_some() {
+        return Ok(command.arg("--").arg(directory.join(name)).arg(branch));
+    }
     if start.is_some() {
         command = command.arg("--no-track");
     }
@@ -1188,6 +1462,7 @@ fn recreate_worktree_command(
     repository: &std::path::Path,
     path: &std::path::Path,
     branch: Option<String>,
+    deadline: std::time::Instant,
 ) -> Result<crate::process::CommandSpec, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     use std::path::Component;
@@ -1244,9 +1519,11 @@ fn recreate_worktree_command(
     // recreated worktree takes over. A locked record is kept as Git keeps it.
     if recorded.is_some_and(|worktree| worktree.locked) {
         return Err(format!(
-            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
-             unlock {path}`, then recreate it again.",
-            path = path.display()
+            "Git keeps a locked record of a worktree at {}. Unlock it with `git -C {} worktree \
+             unlock -- {}`, then recreate it again.",
+            path.display(),
+            crate::process::shell_quote(&root.to_string_lossy()),
+            crate::process::shell_quote(&path.to_string_lossy())
         ));
     }
     let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
@@ -1278,24 +1555,114 @@ fn recreate_worktree_command(
             elsewhere.path.display()
         ));
     }
+    let kept = if replaces_missing {
+        Some(keep_missing(service, &root, repository, path)?)
+    } else {
+        None
+    };
+    // Before the record goes, which nothing would replace if this refused, and
+    // after what it held was saved, which may have used up the time.
+    let add = checking_out(command.clone(), deadline).map_err(|error| match &kept {
+        Some(kept) => kept.after_failure(error),
+        None => error,
+    })?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
-    if replaces_missing {
-        let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
+    if let Some(kept) = kept {
+        let mut remove = command.args(["worktree", "remove", "--"]).arg(path);
         remove.stdout_limit = MAX_TEXT_BYTES as usize;
         let output = SystemProcessExecutor
             .execute(&remove, &CancellationToken::new())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| kept.after_failure(error.to_string()))?;
         if !output.success {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            let error = lines_without_credentials(String::from_utf8_lossy(&output.stderr).trim());
+            return Err(kept.after_failure(error));
         }
+        kept.after_removal(path);
     }
-    Ok(command
+    // What the record's removal took is no longer there for the checkout.
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    Ok(add
+        .timeout(time_left)
         .args(["worktree", "add", "--"])
         .arg(path)
         .arg(branch))
+}
+
+/// Saves the commits that go with the record of the missing worktree at
+/// `path`, or refuses while it holds what can't be saved.
+#[cfg(feature = "host")]
+fn keep_missing(
+    service: &crate::repository::RepositoryService,
+    root: &std::path::Path,
+    common: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<KeptCommits, String> {
+    let cancellation = crate::process::CancellationToken::new();
+    let records = service
+        .list_worktrees(root, &cancellation)
+        .map_err(|error| error.to_string())?;
+    let record = records
+        .iter()
+        .find(|record| record.path == path)
+        .ok_or("Git no longer records a worktree there. Try again.")?;
+    crate::repository::MissingWorktree::check(
+        service,
+        root,
+        common,
+        record,
+        "To leave it as it is, make the new worktree in a folder with another name.",
+        &cancellation,
+    )?
+    .save()
+}
+
+/// Why a worktree stays whose abandoned commits can't be kept, and the way out.
+#[cfg(feature = "host")]
+fn unkept(error: worktree_snapshot::ContentError) -> String {
+    format!("{error}. To discard them, run git worktree remove in a terminal on the device.")
+}
+
+/// `command`, a checkout, which takes as long as its files, filters and hooks
+/// do, with what is left until `deadline`. Nobody can cancel it here, and
+/// nobody hears of one that ends after whoever asked has stopped waiting. It
+/// is over when Git is, not when what a hook left running in the background
+/// is.
+#[cfg(feature = "host")]
+fn checking_out(
+    command: crate::process::CommandSpec,
+    deadline: std::time::Instant,
+) -> Result<crate::process::CommandSpec, String> {
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    if time_left < DEVICE_GIT_TIMEOUT {
+        return Err(
+            "Another change to this repository took too long, so the worktree wasn't started. \
+             Try again."
+                .into(),
+        );
+    }
+    Ok(command
+        .timeout(time_left)
+        .termination_grace(CHECKOUT_CLEANUP)
+        .keep_output_ends())
+}
+
+/// What became of the worktree at `path`, whose checkout ran out of time. Git
+/// takes back a folder it was still filling, but not one a hook was setting
+/// up.
+#[cfg(feature = "host")]
+fn stopped_checkout(path: &std::path::Path) -> String {
+    if crate::project_location::files_written(path) {
+        "The worktree was made with all its files, but a hook that sets it up took too long and \
+         was stopped, so what it sets up may be missing."
+            .into()
+    } else {
+        "Writing the worktree's files took too long, so Git was stopped before the worktree was \
+         made."
+            .into()
+    }
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand
@@ -1338,10 +1705,21 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
+    reference_oid(command, root, &format!("refs/heads/{branch}"))
+}
+
+/// The object `reference`, a full name or `HEAD`, names in `root`, or `None`
+/// when there is no such reference.
+#[cfg(feature = "host")]
+fn reference_oid(
+    command: &crate::process::CommandSpec,
+    root: &std::path::Path,
+    reference: &str,
+) -> Result<Option<String>, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
-        .arg(format!("refs/heads/{branch}"));
+        .arg(reference);
     find.timeout = command.timeout;
     let output = SystemProcessExecutor
         .execute(&find, &CancellationToken::new())
@@ -1378,6 +1756,19 @@ fn prepare_managed_directory(
 
 #[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a checkout told to stop may take to remove the folder it began,
+/// which Git does itself. What is left of it goes to copying the setup files
+/// of a worktree that was made all the same.
+#[cfg(feature = "host")]
+const CHECKOUT_CLEANUP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a request for a worktree may take before its checkout is told to
+/// stop. With [`CHECKOUT_CLEANUP`] and the answer, that stays within
+/// [`crate::control::DEVICE_OPERATION_DEADLINE`], which windows and phones
+/// wait.
+#[cfg(feature = "host")]
+const CHECKOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(105);
 
 #[cfg(feature = "host")]
 fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
@@ -1426,12 +1817,13 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
 ///
 /// The removal runs without `--force`, so this refuses what Git would, and
 /// more: Git's own check follows `status.showUntrackedFiles`, which can hide
-/// untracked files it would then delete, while this counts every one.
+/// untracked files it would then delete, while this counts every one. It also
+/// finds the commits that a removal has to save first.
 #[cfg(feature = "host")]
 fn check_removable_worktree(
     root: &std::path::Path,
     destination: &std::path::Path,
-) -> Result<Option<String>, String> {
+) -> Result<RemovableWorktree, String> {
     use crate::process::CancellationToken;
     crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
@@ -1495,11 +1887,33 @@ fn check_removable_worktree(
                 .into(),
         );
     }
-    Ok(if record.detached {
-        record.head_oid.clone()
-    } else {
-        None
+    if let Some(file) = worktree_snapshot::hidden_edit(destination, &cancellation)
+        .map_err(|error| error.to_string())?
+    {
+        return Err(format!(
+            "{file} was edited, though Git is told to ignore changes to it. Copy what you need \
+             from it, then put the file back as it was, or use git worktree remove in a terminal \
+             on the device."
+        ));
+    }
+    let git = crate::project_location::git_directories(destination).ok_or(WORKTREE_CHANGED)?;
+    // No removal here takes the branch along.
+    let abandoned =
+        worktree_snapshot::abandoned(root, &git.common, &git.private, true, &cancellation)
+            .map_err(unkept)?;
+    Ok(RemovableWorktree {
+        record: record.clone(),
+        abandoned,
     })
+}
+
+/// What [`check_removable_worktree`] allows to go.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+struct RemovableWorktree {
+    record: crate::repository::WorktreeRecord,
+    /// Commits that only the worktree's own log still reaches.
+    abandoned: Vec<String>,
 }
 
 /// The checkout and administrative directory inspected before any session
@@ -1535,7 +1949,7 @@ impl PreparedWorktreeRemoval {
     ) -> Result<Self, String> {
         let root = root.canonicalize().map_err(worktree_path_error)?;
         let path = managed_worktree_path(&root, name)?;
-        let lock = mutation_lock(root.clone());
+        let lock = worktrees_lock(&root);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         Self::prepare_locked(root, &path, expected)
     }
@@ -1618,7 +2032,7 @@ impl PreparedWorktreeRemoval {
     /// Check the content after the daemon reserves the checkout and before
     /// it closes any sessions.
     pub fn ensure_removable(&self) -> Result<(), String> {
-        let lock = mutation_lock(self.root.clone());
+        let lock = worktrees_lock(&self.root);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let result = check_removable_worktree(&self.root, self.checkout.path());
         self.ensure_current()?;
@@ -1684,11 +2098,12 @@ impl PreparedWorktreeRemoval {
         check_occupancy: impl FnOnce() -> Result<(), String>,
         service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
     ) -> Result<Reply, String> {
-        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+        use crate::process::CancellationToken;
         let path = self.checkout.path();
-        // Worktree creation and deletion address the main checkout. Source
-        // control writes, including detached commits, address the linked one.
-        let root_lock = mutation_lock(self.root.clone());
+        // Creating and deleting worktrees takes the project's lock for them.
+        // Source control writes, including detached commits, take the
+        // checkout's own.
+        let root_lock = worktrees_lock(&self.root);
         let checkout_lock = mutation_lock(path.to_owned());
         let _root_guard = root_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _checkout_guard = checkout_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1699,49 +2114,67 @@ impl PreparedWorktreeRemoval {
         let cancellation = CancellationToken::new();
         let prepared = service
             .lock_worktree_head(path, &self.admin, &cancellation)
-            .and_then(|head| check_removable_worktree(&self.root, path).map(|tip| (head, tip)));
+            .and_then(|head| check_removable_worktree(&self.root, path).map(|found| (head, found)));
         if prepared.is_err() {
             self.ensure_current()?;
         }
-        let (mut head, detached_head) = prepared?;
+        let (mut head, removable) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
         let run = |command: crate::process::CommandSpec| {
-            SystemProcessExecutor
+            // Deleting a large worktree's files can take most of the request.
+            let command = command.timeout(time_left());
+            service
+                .executor()
                 .execute(&command, &cancellation)
                 .and_then(|output| output.require_success(&command.program))
                 .map_err(|error| error.reported_detail())
         };
-        if let Some(oid) = detached_head {
-            self.ensure_current()?;
-            head.check()?;
+        self.ensure_current()?;
+        head.check()?;
+        if removable.record.detached
+            && let Some(oid) = &removable.record.head_oid
+        {
             let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
             if budget.is_zero() {
                 return Err(too_late.into());
             }
             service.preserve_detached_removal_head(
                 &self.root,
-                &oid,
+                oid,
                 budget.min(DEVICE_GIT_TIMEOUT),
                 &cancellation,
             )?;
         }
-        check_occupancy()?;
-        self.ensure_current()?;
-        head.check()?;
-        let records = service
-            .list_worktrees(&self.root, &cancellation)
-            .map_err(|error| error.to_string())?;
-        crate::repository::refuse_nested_worktrees(path, &records)?;
-        let command = remove_worktree_command(&self.root, path);
-        // Git will remove by path. Recheck after reading its registrations,
-        // which can still point to the same admin dir after a checkout swap.
-        self.ensure_directories_current()?;
-        if time_left() < DEVICE_GIT_TIMEOUT {
-            return Err(too_late.into());
-        }
-        let output = run(command)?;
+        // HEAD's lock keeps its log as the check read it.
+        let kept = KeptCommits::save(
+            &self.root,
+            self.admin.path(),
+            &removable.record,
+            &removable.abandoned,
+        )?;
+        let output = (|| -> Result<_, String> {
+            check_occupancy()?;
+            self.ensure_current()?;
+            head.check()?;
+            let records = service
+                .list_worktrees(&self.root, &cancellation)
+                .map_err(|error| error.to_string())?;
+            crate::repository::refuse_nested_worktrees(path, &records)?;
+            let command = remove_worktree_command(&self.root, path);
+            // Git will remove by path. Recheck after reading its registrations,
+            // which can still point to the same admin dir after a checkout swap.
+            self.ensure_directories_current()?;
+            if time_left() < DEVICE_GIT_TIMEOUT {
+                return Err(too_late.into());
+            }
+            run(command)
+        })()
+        .map_err(|error| kept.after_failure(error))?;
         head.retired_with_directory();
+        if let Some(saved) = kept.after_removal(path) {
+            return Ok(Reply::Text(saved));
+        }
         String::from_utf8(output.stdout)
             .map(Reply::Text)
             .map_err(|_| "Git output is not UTF-8".into())
@@ -1847,7 +2280,7 @@ pub fn check_worktree_removal(
         Ok(path) => path,
         Err(refusal) => return Ok(worktree_removal::CheckOutcome::Refused(refusal)),
     };
-    let lock = mutation_lock(root.clone());
+    let lock = worktrees_lock(&root);
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let removal = match PreparedWorktreeRemoval::prepare_locked(root.clone(), &path, None) {
         Ok(removal) => removal,
@@ -1964,7 +2397,9 @@ fn unstage_command(
         .args(["--literal-pathspecs", "ls-files", "--cached", "-z", "--"])
         .args(paths))?;
     if !indexed.success {
-        return Err(String::from_utf8_lossy(&indexed.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &indexed.stderr,
+        )));
     }
     if !indexed.stdout.is_empty() && !indexed.stdout.ends_with(b"\0") {
         return Err(
@@ -1990,7 +2425,17 @@ mod tests;
 /// Convenience boundary for background UI/CLI tasks; all paths are interpreted
 /// by the daemon selected for this process.
 pub fn request(operation: Operation) -> Result<Reply, String> {
-    let authority = crate::agent_execution::Authority::from_environment();
+    request_with(
+        operation,
+        crate::agent_execution::Authority::from_environment(),
+    )
+}
+
+/// [`request`] for a caller that has settled whose authority it acts with.
+pub fn request_with(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, String> {
     request_as(
         operation,
         authority,
@@ -2138,7 +2583,15 @@ pub struct FileSaveFailure {
 /// file. A later edit requires a revision from a daemon that can fence saves.
 #[cfg(feature = "ui")]
 pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
-    let mut client = editor_client()?;
+    editor_read_on(&mut editor_client()?, root, path)
+}
+
+#[cfg(feature = "ui")]
+fn editor_read_on(
+    client: &mut crate::control::ControlClient,
+    root: PathBuf,
+    path: PathBuf,
+) -> Result<editor::Loaded, String> {
     let reply = client
         .device_editor_operation(editor::Request::Read {
             root: root.clone(),
@@ -2158,6 +2611,49 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
             }),
             _ => Err("Unexpected device editor reply".into()),
         },
+    }
+}
+
+/// What the selected device's file holds now, with the revision a save of a
+/// copy of it is fenced on: as the device's editor reads it, or, for
+/// anything the editor doesn't, by its digest.
+#[cfg(feature = "ui")]
+pub fn request_observed(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    request_observed_unless(root, path, &crate::process::CancellationToken::new())
+}
+
+/// [`request_observed`] that `cancel` ends, however long the device needs to
+/// read the file.
+#[cfg(feature = "ui")]
+pub fn request_observed_unless(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    cancel: &crate::process::CancellationToken,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    use copy_edits::{Content, Observed, ReadOnly};
+    let read = connect_unless(cancel, reader_message).and_then(|(mut client, _hang_up)| {
+        editor_read_on(&mut client, root.to_owned(), path.to_owned())
+    });
+    let unread = match read {
+        Ok(loaded) => return Ok(loaded.into()),
+        Err(unread) if ReadRefusal::recognize(&unread).is_none() => {
+            return Err(ReadOnly::Unreadable(unread));
+        }
+        Err(unread) => unread,
+    };
+    tracing::debug!(%unread, "looking at a device file its editor doesn't read");
+    match file_replace::request_look(root.to_owned(), path.to_owned(), cancel) {
+        Ok(looked) => Ok(Observed {
+            content: Content::File(looked.sha256),
+            revision: Some(looked.revision),
+        }),
+        Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
+        Err(
+            file_replace::Failure::Failed(message) | file_replace::Failure::Unanswered(message),
+        ) => Err(ReadOnly::Unreadable(message)),
     }
 }
 
@@ -2266,6 +2762,36 @@ fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
     }
 }
 
+/// An authenticated connection to the selected daemon that closes when
+/// `cancel` is cancelled, for as long as the waker is held. A device is given
+/// up while it is still being reached; starting this computer's own daemon
+/// isn't cut short.
+#[cfg(feature = "ui")]
+fn connect_unless<'token, E: From<String>>(
+    cancel: &'token crate::process::CancellationToken,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    E,
+> {
+    let authority = crate::agent_execution::Authority::from_environment();
+    let no_start = crate::control::daemon_autostart_disabled();
+    let socket = || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string());
+    if crate::device::is_remote() || authority.token().is_some() || no_start {
+        let (mut client, hang_up) =
+            crate::control::ControlClient::connect_unless(&socket()?, cancel)
+                .map_err(&mut describe)?;
+        client.authenticate(authority).map_err(describe)?;
+        return Ok((client, hang_up));
+    }
+    let mut client = connect_described(authority, no_start, socket, ready_client, &mut describe)?;
+    let hang_up = client.hang_up_on(cancel).map_err(describe)?;
+    Ok((client, hang_up))
+}
+
 #[cfg(feature = "ui")]
 fn editor_client() -> Result<crate::control::ControlClient, String> {
     connect_described(
@@ -2301,6 +2827,20 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// [`request_worktree_deletion`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_worktree_deletion_unless(
+    request: crate::worktree_deletion::Request,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Option<crate::worktree_deletion::Reply>, WorktreeDeletionError> {
+    let (mut client, _hang_up) =
+        connect_unless(cancel, reader_message).map_err(WorktreeDeletionError::Unreachable)?;
+    client
+        .worktree_deletion(request)
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
@@ -2328,12 +2868,14 @@ pub fn request_worktree_restore(
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons
 /// fall back to [`GitOperation::CheckWorktreeRemoval`] with no identity.
+/// `cancel` ends the wait.
 #[cfg(feature = "ui")]
 pub fn request_worktree_removal_check(
     root: PathBuf,
     name: String,
+    cancel: &crate::process::CancellationToken,
 ) -> Result<worktree_removal::CheckResult, String> {
-    let mut client = editor_client()?;
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
     request_worktree_removal_check_on(&mut client, root, name)
 }
 
@@ -2742,6 +3284,20 @@ impl ReadConnection {
         .map_err(read_failure)
     }
 
+    /// [`Self::open`] for reads the caller may stop wanting; see
+    /// [`connect_unless`].
+    fn open_unless<'token>(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<(Self, crate::process::CancellationWaker<'token>), ReadFailure> {
+        let (client, hang_up) = connect_unless(cancel, read_failure)?;
+        Ok((
+            Self::after_handshake(client, since, outdated, None)?,
+            hang_up,
+        ))
+    }
+
     /// The protocol of the daemon answering, for a reader that asks an
     /// older one in the form it understands.
     pub fn protocol(&self) -> u16 {
@@ -2756,7 +3312,8 @@ pub enum Unanswered {
     /// The daemon predates the operation, so it wasn't asked, in what the
     /// caller's `outdated` says.
     Outdated(String),
-    /// The daemon carried the operation out and refused it, in its own words.
+    /// The daemon refused the operation, or carried it out and it failed, in
+    /// its own words. Asking again gets the same answer.
     Refused(String),
     /// The daemon wasn't reached, or didn't take the operation up, as when it
     /// is busy; asking again may do.
@@ -2801,12 +3358,11 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     .map_err(|error| Unanswered::Unreached(error.to_string()))?;
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
-        Ok(None) => Err(Unanswered::Outdated(device_outdated(
-            crate::device::selected().map(|device| device.name.as_str()),
-            cannot,
-        ))),
+        Ok(None) => Err(Unanswered::Outdated(selected_outdated(cannot))),
         Err(crate::control::ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
             message,
             ..
         }) => Err(Unanswered::Refused(message)),
@@ -3000,11 +3556,14 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(operation: Operation) -> Result<Reply, Failure> {
+/// [`request_with`] that tells a refusal from a failure to reach the device.
+pub(crate) fn request_refusable(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+) -> Result<Reply, Failure> {
     request_described(
         operation,
-        crate::agent_execution::Authority::from_environment(),
+        authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
@@ -3130,7 +3689,7 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
 
 /// Whether `account`'s last reading shows it can work: signed in, whether or
 /// not it has usage left, or set up and answering without saying who is
-/// signed in, as Codex does on an API key.
+/// signed in, as Codex does with a model provider of its own.
 #[cfg(feature = "host")]
 fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
     use crate::account::UsageStatus;
@@ -3437,7 +3996,11 @@ fn probe_account(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let outcome = runtime.block_on(crate::account::probe::run(account, cache, force));
+    let outcome = if force && login_changed {
+        runtime.block_on(crate::account::probe::run_after_sign_in(account, cache))
+    } else {
+        runtime.block_on(crate::account::probe::run(account, cache, force))
+    };
     serde_json::to_value(outcome)
         .map(Reply::AccountProbe)
         .map_err(|error| error.to_string())
@@ -3518,6 +4081,14 @@ pub fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
     let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
     locks.insert(path, std::sync::Arc::downgrade(&lock));
     lock
+}
+
+/// Orders what makes, lists and removes the worktrees of the main checkout
+/// `root`. It is not the lock of that checkout's own files, whose status,
+/// staging and commits must not wait minutes for another worktree's files.
+#[cfg(feature = "host")]
+fn worktrees_lock(root: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    mutation_lock(root.join(".git/worktrees"))
 }
 
 /// Checks a worktree name the device creates or removes under `.worktrees`.

@@ -2157,6 +2157,166 @@ for line in sys.stdin:
     restored_handle.close().unwrap();
 }
 
+/// The pane's launch is a shell, so nothing saved says which conversation the
+/// agent typed into it was started on. Its arguments do, and would stop the
+/// restore after the update had already ended the old daemon.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_agent_typed_into_a_shell_refuses_an_update_that_restarts_its_first_conversation() {
+    if !upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    use crate::{
+        agent::Provider,
+        chat::{Launch, Session},
+        model::LaunchRecipe,
+        terminal_ipc::ClientRequest,
+        upgrade::handoff::Store,
+    };
+    const LEFT: &str = "12345678-1234-4234-8234-123456789abc";
+    const OTHER: &str = "98765432-1234-4234-8234-123456789abc";
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let executable = cwd.join("claude");
+    fs::write(
+        &executable,
+        r#"#!/usr/bin/python3
+import json, sys
+identity = next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--resume="))
+print(json.dumps({"type": "system", "subtype": "init", "session_id": identity}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": request["request_id"], "response": {}}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let config = cwd.join("config");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = config.join("projects").join(project);
+    fs::create_dir_all(&history).unwrap();
+    fs::write(history.join(format!("{LEFT}.jsonl")), "").unwrap();
+    let mut environment: BTreeMap<String, String> = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.to_string_lossy().into_owned(),
+    )]);
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+
+    // A chat this update has to restart.
+    let chat = Session {
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        id: TerminalId::new(),
+        launch: Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe {
+                unset_environment: Default::default(),
+                program: executable.to_string_lossy().into_owned(),
+                arguments: vec!["--resume".into(), LEFT.into()],
+                working_directory: cwd.clone(),
+                environment: environment.clone(),
+            },
+            session_id: Some(LEFT.into()),
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+    };
+    super::super::chat::process(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: chat.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    let conversation = host.lock().unwrap().chats[&chat.id].handle().clone();
+    wait_for_local_fixture_identity(&conversation, LEFT, &executable);
+
+    // An agent whose arguments name the same conversation, with nothing to
+    // confirm it is still in it, as after `/clear`.
+    environment.insert("HOME".into(), cwd.to_string_lossy().into_owned());
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/bash".into(),
+        arguments: vec![
+            "-c".into(),
+            format!("exec -a claude /bin/bash -c 'read -r _' --resume {LEFT}"),
+        ],
+        working_directory: cwd.clone(),
+        environment,
+    };
+    let typed = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    spawn_terminal(&host, 0, typed.clone(), TerminalSpawnOptions::default()).unwrap();
+    let pane = host.lock().unwrap().terminals[&typed.id].handle.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let agent = loop {
+        if let Some(agent) = pane.observe_agent_process() {
+            break agent;
+        }
+        assert!(Instant::now() < deadline, "agent never became foreground");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(agent.launched_into(uuid::Uuid::parse_str(LEFT).unwrap()));
+    assert!(!agent.launched_into(uuid::Uuid::parse_str(OTHER).unwrap()));
+
+    // Settle the pane's hint and its inventory event before the capability.
+    let _ = pane.observe_agent().unwrap();
+    crate::terminal::flush_archived_notices();
+    let capability = host
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    let refusal =
+        prepare_upgrade_with_policy(&host, capability, false, Some(&cwd.join("holders")), || {
+            Store::open(&cwd)
+        })
+        .unwrap_err();
+    assert!(
+        refusal.message.contains(&typed.id.to_string())
+            && refusal.message.contains("open elsewhere")
+            && refusal.message.contains("The update was not carried out.")
+            && refusal
+                .message
+                .contains("Quit that agent or close the other conversation"),
+        "{refusal:?}"
+    );
+    assert!(Store::open(&cwd).unwrap().load().unwrap().is_none());
+    assert!(!pane.is_completed() && !conversation.is_completed());
+
+    conversation.close().unwrap();
+    assert_eq!(
+        pane.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Closed
+    );
+}
+
 pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
     // Capability validation consults process-global retained child custody,
     // and any terminal test may legitimately hold some. These fixtures need
@@ -2178,9 +2338,7 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                     let _ = self.0.wait();
                 }
             }
-            let mut output = tempfile::tempdir().unwrap();
-            output.disable_cleanup(true);
-            eprintln!("Upgrade fixture output: {}", output.path().display());
+            let output = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
             let runtime = output.path().canonicalize().unwrap().join("run");
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
@@ -2213,10 +2371,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                 if Instant::now() >= deadline {
                     let _ = child.0.kill();
                     let _ = child.0.wait();
-                    let retained = output.keep();
                     panic!(
                         "upgrade fixture timed out; retained at {}; stdout: {}; stderr: {}",
-                        retained.display(),
+                        output.path().display(),
                         fs::read_to_string(&stdout_path).unwrap_or_default(),
                         fs::read_to_string(&stderr_path).unwrap_or_default()
                     );
@@ -2237,10 +2394,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             let qualified = summaries.len() == 1
                 && summaries[0].starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;");
             if !status.success() || !named || !qualified {
-                let retained = output.keep();
                 panic!(
                     "upgrade fixture child failed: {status}; retained at {}; stdout: {stdout}; stderr: {stderr}",
-                    retained.display()
+                    output.path().display()
                 );
             }
             output.close().unwrap();
@@ -2531,14 +2687,9 @@ pub(super) fn a_carried_terminal_survives_a_failed_recovery_after_adoption() {
 fn carried_terminal_across_upgrade(invalid_successor: bool) {
     use crate::upgrade::handoff::{Phase, Store};
     use std::os::fd::AsRawFd;
-    let mut directory = tempfile::tempdir().unwrap();
-    // Preserve the exact detached socket/checkpoint namespace on success
-    // and panic until the outer original-family guardian has settled it.
-    directory.disable_cleanup(true);
-    eprintln!(
-        "Retained terminal carry fixture: {}",
-        directory.path().display()
-    );
+    // Every case ends by closing the detached terminal, so a pass leaves
+    // nothing that uses its sockets and checkpoint.
+    let directory = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
     let holders = directory.path().join("holders");
     let empty_proc = directory.path().join("proc");
     fs::create_dir(&empty_proc).unwrap();
@@ -4935,6 +5086,36 @@ fn held_followups_queries_do_not_block_on_host_state_mutex() {
 }
 
 #[test]
+fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
+    use crate::host::agent_execution::EXECUTION_CLIENT;
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let [chat, next] = [(); 2].map(|()| TerminalId::new());
+    // The daemon holds mail back with this, not a person.
+    held.set_held(chat, EXECUTION_CLIENT, true);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.set_held(chat, 12, false);
+    assert_eq!(held.lined_up(chat), LinedUp::Held);
+    held.release_client(11);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+    assert!(
+        !held.expects(chat),
+        "a window that holds more wrote it since"
+    );
+    held.set_held(chat, EXECUTION_CLIENT, false);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+
+    held.expect(next, Duration::from_secs(60));
+    assert!(held.expects(next));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+    held.expect(next, Duration::ZERO);
+    assert!(!held.expects(next));
+    assert_eq!(held.lined_up(next), LinedUp::No);
+}
+
+#[test]
 fn shared_watchers_do_not_block_on_host_mutex() {
     use crate::notifications::{Application, Presence, Target};
     use crate::terminal_ipc::MobileWatch;
@@ -5061,7 +5242,6 @@ fn model_and_terminal_watcher_broadcasts_do_not_block_on_host_mutex() {
         worker_host.watchers().watch_terminals(2);
         assert!(worker_host.watchers().has_other_terminal_watcher(1));
         assert!(!worker_host.watchers().has_other_terminal_watcher(2));
-        assert!(worker_host.watchers().any_model_watcher(|id| id == 1));
 
         let mut effects = crate::workspace_model::delta::EditEffects::default();
         effects.removed_agents.push(crate::model::AgentId::new());

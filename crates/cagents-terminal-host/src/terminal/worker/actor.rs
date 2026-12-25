@@ -29,6 +29,11 @@ impl Worker {
             max_scrollback: config.max_scrollback_bytes,
         })
         .map_err(|error| format!("create Ghostty terminal: {error}"))?;
+        // What a handover needs to continue a sequence its last read cut in
+        // two. An image or a copied text can be longer than is worth keeping.
+        terminal
+            .keep_unfinished_input(64 << 10)
+            .map_err(|error| format!("configure terminal parser: {error}"))?;
         apply_theme(&mut terminal, config.theme)
             .map_err(|error| format!("configure terminal theme: {error}"))?;
         let scrollback_compression = scrollback_compression::IdleCompression::new(&terminal);
@@ -298,6 +303,11 @@ impl Worker {
                 (adopted.held, adopted.output, adopted.screen_lost && parked)
             }
             None => {
+                if config.launch_directory.is_none()
+                    && let Some(directory) = prior_output::last_directory(&session)
+                {
+                    command.cwd(directory);
+                }
                 let environment = crate::account::Account::PROVIDERS
                     .into_iter()
                     .filter_map(|provider| {
@@ -1792,6 +1802,11 @@ impl Worker {
                         .map_err(InputHandoffRefusal::refused)
                     })
                     .and_then(|(active, family)| {
+                        if family.has_unstoppable() {
+                            return Err(InputHandoffRefusal::refused(
+                                "Terminal runs a command as another user",
+                            ));
+                        }
                         self.checkpointable(active, |agent| family.only_agent_tree(agent))
                             .map_err(InputHandoffRefusal::refused)?;
                         Ok(UpgradeSnapshot {
@@ -1988,9 +2003,6 @@ impl Worker {
                     .among_kept(pruned)
                     .ok_or_else(search::unavailable)
                     .and_then(|selection| search::selected_text(&self.terminal, selection));
-                if result.is_err() {
-                    self.set_agent_activity(None);
-                }
                 self.emit(TerminalEvent::ClipboardText { request, result });
             }
             Command::Reveal => self.reveal(),
@@ -3231,11 +3243,32 @@ impl Worker {
                     .unwrap_or_else(|p| p.into_inner())
                     .cleanup_sealed = true;
                 self.checked_close_started = true;
-                return CheckedClose::Finished(match family.kill(deadline) {
-                    Ok(()) => {
+                let left = family
+                    .kill(deadline)
+                    .and_then(|()| family.left_running(deadline));
+                return CheckedClose::Finished(match left {
+                    Ok(processes) if processes.is_empty() => {
                         self.checked_shutdown = true;
                         self.holder.prove_cleanup();
                         TerminalCloseResult::Closed
+                    }
+                    Ok(processes) => {
+                        // The root is gone and all else was killed, so this is
+                        // now a terminal whose root exited and left jobs. Its
+                        // cleanup waits for their pins.
+                        self.child.record_pinned_family(family.pinned_jobs());
+                        self.checked_close_started = false;
+                        let mut order = self
+                            .published
+                            .input_order
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        order.cleanup_sealed = false;
+                        order.handoff = false;
+                        TerminalCloseResult::Unconfirmed {
+                            reason: close_processes::left_reason(&processes),
+                            processes,
+                        }
                     }
                     Err(detail) => TerminalCloseResult::Unknown(detail),
                 });
@@ -3400,7 +3433,16 @@ impl Worker {
 
     pub(super) fn adopt_agent_process(&mut self, process: Option<AgentProcess>) {
         let changed = process != self.agent_process;
-        if process.is_none() || process != self.agent_process {
+        if changed {
+            // Before the activity edge: whoever hears of an agent reads its
+            // process here.
+            *self
+                .published
+                .agent_process
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = process.clone();
+        }
+        if process.is_none() || changed {
             self.set_agent_activity(process.as_ref().map(|process| {
                 crate::agent::Activity::new(process.provider, crate::agent::ActivityState::Unknown)
             }));
@@ -3418,13 +3460,6 @@ impl Worker {
             self.set_conversation_title(None);
         }
         let waiting_ended = self.prove_waiting_agent_exit();
-        if changed {
-            *self
-                .published
-                .agent_process
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = process;
-        }
         if (changed || waiting_ended)
             && let Some(observer) = self.published.agent_observer.get()
         {

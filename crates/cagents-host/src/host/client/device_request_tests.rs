@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod device_files;
+mod project_trust;
 mod worktree_creation;
 mod worktree_deletion;
 
@@ -903,8 +905,7 @@ fn invalid_removal(root: &Path) -> ClientRequest {
                 repository: root.join("repository"),
                 path: root.join("worktree"),
                 branch: "feature".into(),
-                // checked_record rejects this before filesystem/Git/GitHub work.
-                // The old early dispatch swallowed that error into Ok(None).
+                // Whatever an older window names, nothing is read or removed.
                 head_oid: "not-an-object-id".into(),
                 source_repository: source.clone(),
                 pull_request: PullRequestKey {
@@ -1230,15 +1231,13 @@ fn device_removal_preserves_an_outside_terminal_with_a_moved_or_stale_directory(
     enter();
     wait_until(|| host.lock().unwrap().terminals[&id].current_directory() == worktree);
 
-    for close_sessions in [false, true] {
+    for (close_sessions, refusal) in [
+        (false, "A terminal is running in this worktree"),
+        (true, "is working in this worktree"),
+    ] {
         let error =
             process_request(&host, USER, remove_request(&root, close_sessions)).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("A terminal is running in this worktree"),
-            "{error:?}"
-        );
+        assert!(error.message.contains(refusal), "{error:?}");
         assert!(worktree.is_dir());
         assert!(host.lock().unwrap().terminals.contains_key(&id));
     }
@@ -1386,6 +1385,73 @@ fn project_close_honors_the_device_windows_saved_ownership() {
         state.terminals[&protected.id].handle.clone()
     };
     worker.shutdown().unwrap();
+}
+
+/// The window can't read the device's disk, so the answer names the worktree.
+#[test]
+fn project_close_keeps_the_worktree_of_a_missing_repository() {
+    use crate::{
+        device_service::{Reply, SessionCloseScope},
+        model::ProjectKind,
+        workspace_model::ModelEdit,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let worktree = project.join("other-fix");
+    let gone = root.join("other/.git");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", gone.join("worktrees/other-fix").display()),
+    )
+    .unwrap();
+    let host = fixture();
+    let model = root.join("model.sqlite3");
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&model).unwrap());
+    process_request(
+        &host,
+        USER,
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::OpenProject {
+                repository: gone,
+                name: "Other".into(),
+                kind: ProjectKind::Git,
+            },
+        },
+    )
+    .unwrap();
+    let owned = spawn(&host, &project);
+    let other = spawn(&host, &worktree);
+
+    let reply = super::project_sessions::close(
+        &host,
+        USER,
+        SessionCloseScope::Project {
+            repository: project.clone(),
+            kind: ProjectKind::Folder,
+            roots: vec![project.clone()],
+            ownership: Default::default(),
+            only_if_closed: false,
+        },
+        || Ok(Vec::new()),
+    )
+    .unwrap();
+    let Reply::SessionsClosed(Some(closure)) = reply else {
+        panic!("expected the scope to be returned to the window");
+    };
+    let worker = {
+        let state = host.lock().unwrap();
+        assert!(!state.terminals.contains_key(&owned.id));
+        state.terminals[&other.id].handle.clone()
+    };
+    worker.shutdown().unwrap();
+    std::fs::remove_file(worktree.join(".git")).unwrap();
+    assert!(!closure.scope.contains(&worktree));
+    assert!(closure.scope.contains(&project));
 }
 
 /// The proof reads the device's lease and processes and may end a lost agent's

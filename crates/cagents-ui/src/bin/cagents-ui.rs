@@ -31,25 +31,33 @@ enum StartupTrouble {
     OpenElsewhere,
     /// The disk had no room for what opening it writes.
     DiskFull,
+    /// An update stopped partway, and no daemon starts until it is abandoned.
+    UpdateInterrupted,
 }
 
 impl StartupTrouble {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Failed,
         Self::StillStarting,
         Self::OpenElsewhere,
         Self::DiskFull,
+        Self::UpdateInterrupted,
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
-        if cagents::terminal_ipc::says_disk_is_full(&error.to_string())
-            || cagents::instance::daemon_had_no_disk_space(error)
-        {
+        if cagents::terminal_ipc::says_disk_is_full(&error.to_string()) {
             Self::DiskFull
         } else if cagents::instance::state_claim::state_in_use(error)
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
         {
             Self::OpenElsewhere
+        } else if std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+            matches!(
+                error.downcast_ref(),
+                Some(cagents::terminal::HostedTerminalStartError::UpdateInterrupted)
+            )
+        }) {
+            Self::UpdateInterrupted
         } else if cagents::instance::is_daemon_still_starting(error) {
             Self::StillStarting
         } else {
@@ -64,6 +72,15 @@ impl StartupTrouble {
             Self::StillStarting => "--still-starting",
             Self::OpenElsewhere => "--open-elsewhere",
             Self::DiskFull => "--disk-full",
+            Self::UpdateInterrupted => "--update-interrupted",
+        }
+    }
+
+    /// What the dialog's main button does about it.
+    fn action(self) -> &'static str {
+        match self {
+            Self::UpdateInterrupted => "Open cagents",
+            _ => "Retry",
         }
     }
 
@@ -74,8 +91,8 @@ impl StartupTrouble {
                 "cagents could not start",
                 message.to_owned(),
                 vec![
-                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
-                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
+                    "Retry starts cagents again. Close leaves no window open.",
+                    "If it keeps happening, report it with this message and what cagents diagnostics prints in a terminal. That includes your home folder's path, but no project names or chats.",
                 ],
             ),
             Self::StillStarting => (
@@ -92,7 +109,14 @@ impl StartupTrouble {
                 "cagents needs some disk space to open",
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
-                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                    "Everything saved so far is kept, and opens again once there is space.",
+                ],
+            ),
+            Self::UpdateInterrupted => (
+                "An update was interrupted",
+                "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
+                vec![
+                    "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
                 ],
             ),
         }
@@ -210,7 +234,6 @@ pub(crate) fn main_with_before_start(
         return report(Err(error));
     }
     // SAFETY: no thread has been started yet.
-    #[cfg(target_os = "macos")]
     let ask_login_shell_again = unsafe { cagents::account::probe::login_path::adopt_in_window() };
 
     // Diagnostics come before every other statement. The startup sequence
@@ -227,6 +250,13 @@ pub(crate) fn main_with_before_start(
     let main_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
+        // Text that made the shaper panic is drawn another way: no crash, and
+        // nothing the launcher waiting for this window should hear of.
+        if cosmic::iced::advanced::graphics::text::cosmic_text::is_containing_panics() {
+            let _recovered = cagents::instance::recovered_panic_scope();
+            previous_hook(panic);
+            return;
+        }
         // The launcher is blocked reading the startup handshake; a main-thread
         // panic has to release it before this process dies. The crash record
         // itself is written by the hook installed above, which runs next.
@@ -247,7 +277,6 @@ pub(crate) fn main_with_before_start(
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
-    #[cfg(target_os = "macos")]
     if let Some(ask) = ask_login_shell_again {
         std::thread::spawn(ask);
     }
@@ -734,6 +763,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     let slot = scoped_slot.as_deref();
     if let (Some(device), Some(slot)) = (cagents::device::selected(), slot) {
         let _ = DEVICE_WINDOW.set((device.name.clone(), slot.to_owned()));
+        if let Err(error) = cagents::instance::mark_window_opening(slot) {
+            tracing::warn!(%error, slot, "could not mark this window's saved state as in use");
+        }
     }
     prepare_device(caller_reports_startup_failure)?;
     if !first_frame_probe
@@ -777,6 +809,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+            cagents_ui::window_scope::start();
         }
         // The installed fonts can be read during the daemon check and the
         // workspace read. The application waits for this before it shapes any
@@ -823,12 +856,50 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 })
                 .ok()
         };
-        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        #[cfg(feature = "development")]
+        if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
+            tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
+        }
+        // Where only a window that is saved already may open, as while an
+        // update is undone, its files stay as they are.
+        let repair = !first_frame_probe
+            && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
+        let opening = (!first_frame_probe && !fixture)
+            .then(cagents_ui::session::SessionRuntime::default_database_path)
+            .and_then(Result::ok)
+            .and_then(|database| {
+                cagents_ui::app::Opening::of(&database)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "could not mark this window as opening");
+                    })
+                    .ok()
+            });
+        let restored = cagents_ui::app::Cagents::load_startup(
+            first_frame_probe,
+            repair,
+            repair
+                && opening
+                    .as_ref()
+                    .is_some_and(cagents_ui::app::Opening::keeps_stopping),
+        );
+        if restored.is_err()
+            && let Some(opening) = &opening
+        {
+            opening.over();
+        }
+        let restored = restored?;
         cagents_ui_kit::ui_trace::startup("workspace read");
-        Ok((lease, (listener, activation_rx), restored, termination))
+        Ok((
+            lease,
+            (listener, activation_rx),
+            restored,
+            termination,
+            opening,
+        ))
     })();
-    let (_application_lease, activation, restored, termination) = startup?;
+    let (_application_lease, activation, restored, termination, opening) = startup?;
     let restored = std::cell::RefCell::new(Some(restored));
+    let shown = std::cell::RefCell::new(opening.clone());
     let activation = Some(activation);
 
     // The pinned COSMIC run helper does not wire its scale_factor callback
@@ -853,7 +924,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     };
     let activation_rx = activation.as_ref().map(|(_, rx)| rx.clone());
     let _activation = activation;
-    iced::daemon(
+    let ended = iced::daemon(
         move || {
             let window_settings = iced::window::Settings {
                 size: iced::Size::new(1440.0, 900.0),
@@ -894,7 +965,11 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
             } else {
                 #[cfg(target_os = "linux")]
                 let mut pending_gpu_wake = gpu_wake.take();
+                let mut shown = shown.take();
                 open.map(move |window| {
+                    if let Some(opening) = shown.take() {
+                        opening.shown();
+                    }
                     // Iced acknowledges the open after the compositor is ready.
                     #[cfg(target_os = "linux")]
                     drop(pending_gpu_wake.take());
@@ -928,8 +1003,12 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     .theme(Shell::theme)
     .scale_factor(Shell::scale_factor)
     .settings(settings)
-    .run()?;
-    Ok(())
+    .run();
+    // A crash never gets here.
+    if let Some(opening) = opening {
+        opening.over();
+    }
+    Ok(ended?)
 }
 
 /// Minimal standalone shell that tells the user why nothing opened. It runs in
@@ -946,7 +1025,7 @@ struct StartupError {
     core: Core,
     message: String,
     trouble: StartupTrouble,
-    /// Why the last retry could not even start the launcher, shown in place
+    /// Why the last press could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
 }
@@ -993,13 +1072,22 @@ impl cosmic::Application for StartupError {
     fn update(&mut self, message: StartupErrorMessage) -> cosmic::app::Task<StartupErrorMessage> {
         match message {
             StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
-            StartupErrorMessage::Retry => match relaunch() {
-                Ok(()) => iced::exit().map(cosmic::Action::App),
-                Err(error) => {
-                    self.retry_failure = Some(error);
-                    cosmic::app::Task::none()
+            StartupErrorMessage::Retry => {
+                let started = if self.trouble == StartupTrouble::UpdateInterrupted {
+                    cagents::upgrade::abandon_interrupted().and_then(|()| {
+                        relaunch().map_err(|error| format!("cagents could not be opened: {error}"))
+                    })
+                } else {
+                    relaunch().map_err(|error| format!("Retry failed: {error}"))
+                };
+                match started {
+                    Ok(()) => iced::exit().map(cosmic::Action::App),
+                    Err(error) => {
+                        self.retry_failure = Some(error);
+                        cosmic::app::Task::none()
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -1015,11 +1103,11 @@ impl cosmic::Application for StartupError {
                 .map(|line| cagents_ui_kit::design::body(line).into()),
         );
         if let Some(failure) = &self.retry_failure {
-            rows.push(cagents_ui_kit::design::body(format!("Retry failed: {failure}")).into());
+            rows.push(cagents_ui_kit::design::body(failure.as_str()).into());
         }
         rows.push(
             cosmic::widget::row::with_children(vec![
-                cagents_ui::ui_controls::button::primary("Retry")
+                cagents_ui::ui_controls::button::primary(self.trouble.action())
                     .on_press(StartupErrorMessage::Retry)
                     .into(),
                 cagents_ui::ui_controls::button::secondary("Close")
@@ -1189,6 +1277,7 @@ fn relaunch() -> Result<(), String> {
         .arg("ui")
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env(cagents::instance::UI_LAUNCH_FROM_APP_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1198,17 +1287,31 @@ fn relaunch() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Some refusals take a paragraph and name a path, and the dialog doesn't
+/// scroll.
+fn startup_error_height(message: &str) -> f32 {
+    const LINE_CHARACTERS: usize = 75;
+    const LINE_HEIGHT: f32 = 20.0;
+    let further = (message.chars().count() / LINE_CHARACTERS).min(20) as u8;
+    280.0 + LINE_HEIGHT * f32::from(further)
+}
+
 fn run_startup_error_dialog(
     message: &str,
     trouble: StartupTrouble,
 ) -> Result<(), Box<dyn std::error::Error>> {
     type Shell = Cosmic<StartupError>;
     let message = message.to_owned();
+    // Room for what "Open cagents" says when it refuses.
+    let height = match trouble {
+        StartupTrouble::UpdateInterrupted => 360.0,
+        _ => startup_error_height(&message),
+    };
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     iced::daemon(
         move || {
             let (window, open) = iced::window::open(iced::window::Settings {
-                size: iced::Size::new(620.0, 280.0),
+                size: iced::Size::new(620.0, height),
                 exit_on_close_request: false,
                 // The startup task runs alongside window creation. Supply the
                 // icon here so no update can be dropped before the window opens.
@@ -1370,8 +1473,30 @@ mod startup_trouble_tests {
             assert_eq!(trouble, StartupTrouble::DiskFull);
             assert_eq!(trouble.words(reported).1, cagents::terminal_ipc::DISK_FULL);
         }
+        let daemon = cagents::terminal::HostedTerminalStartError::DiskFull;
+        assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::DiskFull);
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn a_longer_message_gets_a_taller_dialog() {
+        assert_eq!(startup_error_height("no such file"), 280.0);
+        assert_eq!(startup_error_height(&"a".repeat(450)), 400.0);
+        assert_eq!(
+            startup_error_height(&"a".repeat(MAX_REPORTED_ERROR_BYTES)),
+            680.0
+        );
+    }
+
+    #[test]
+    fn an_interrupted_update_offers_to_open_without_it() {
+        let error: Box<dyn std::error::Error> =
+            cagents::terminal::HostedTerminalStartError::UpdateInterrupted.into();
+        let trouble = StartupTrouble::of(error.as_ref());
+        assert_eq!(trouble, StartupTrouble::UpdateInterrupted);
+        assert_eq!(trouble.action(), "Open cagents");
+        assert_eq!(StartupTrouble::Failed.action(), "Retry");
     }
 
     #[test]

@@ -121,6 +121,19 @@ inline_padding_survives_a_same_font_ligature_edge and
 inline_padding_of_ltr_code_in_an_rtl_paragraph cover it. Monospace width matching rounds advances to the cell width, so the
 room is not meant for monospace-matched editors.
 
+Breaks in inline code
+
+Under Wrap::WordOrGlyph a word wider than the line is broken at the last glyph
+that fits, which cut a name such as receipts_account_created_idx two letters
+from its end. In a span with inline padding, which cagents gives to inline code
+alone, such a word is broken after the last separator that fits (`_`, `/`, `.`,
+`-` or `::`), and at the last glyph only where no separator does.
+ShapeLine::mark_code_breaks marks ShapeGlyph::break_after once per shaped line;
+layout_to_buffer goes back to the last mark. Words that fit a line, other spans,
+other wrap modes and spans against their paragraph's direction wrap as upstream.
+tests/richtext_layout.rs a_long_name_in_code_breaks_after_its_separators
+covers it.
+
 Inline box (cagents#6610)
 
 Attrs::inline_box lays a span out as one atomic box of a width in EM, like a
@@ -227,3 +240,75 @@ still measure from its first line. `LayoutProjection::top` is unchanged.
 Covered by `tests/projection_line_origin.rs` (run through
 `cagents-cosmic-text-contracts`, `mise run test:contracts`) and,
 in cagents-ui, `projected_lines_land_on_the_same_device_pixels_at_any_first_row`.
+
+Rich text records the separator that ended each paragraph
+
+`Buffer::set_rich_text` splits at every Unicode paragraph separator but
+recorded each as `LineEnding::Lf`. U+0085 and U+2029 are two and three bytes,
+so an offset summed from the lines and their endings, as `LayoutSnapshot` and
+the application's text selection sum it, fell short of the text after one and
+could land inside a character, where slicing panics. `LineEnding` now has
+`NextLine` and `ParagraphSeparator`. Remove this patch when upstream records
+the separator.
+
+A line's paragraphs may run opposite ways
+
+`Buffer::set_text` splits only at CR and LF, so a line of plain text can hold
+several bidi paragraphs, and shaping asserted that all run the same way. A
+line whose paragraphs differ is now shaped in the direction of its first.
+Remove this patch when upstream drops the assertion.
+
+An edit marks the buffer for layout
+
+`Editor` changed lines without setting a dirty flag, and a line that was never
+laid out counts as clean. An edit that brought such a line into view while the
+line it changed had been laid out again, as Backspace at the start of a line
+and then Up does, left the viewport short of layouts, which iced's highlighter
+relies on. Edits now set the flag that scrolling sets. Remove this patch when
+upstream lays out the viewport after an edit.
+
+The first two are covered by the `richtext_layout` contract, the last by
+`an_edit_followed_by_a_move_lays_out_what_it_brought_into_view` in
+cagents-ui-kit.
+
+A word selection made at a word's edge takes that word alone
+
+`Selection::Word` looked for a word start before its first index and a word end
+after its last, never at them. A double click on the outer half of a word's
+first or last letter puts the caret on that edge, so it took the neighbouring
+word too. An index where one word starts, or one ends, now stays as that side's
+bound. Where two words meet with nothing between, as Chinese characters do, the
+selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
+in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
+keeps to the word.
+
+The two bounds are the public `word_selection_start` and `word_selection_end`,
+so that libcosmic's single-line `text_input`, which has no `Buffer` editor,
+selects the same word (see vendor/libcosmic/PATCH.md).
+
+A caret that reaches the word's edge therefore no longer takes the next word, so
+extending the selection has to start from that edge: `Action::Select` in
+vendor/iced-graphics does (see its README.cagents.md). Keep the two together.
+
+A panic over some text or a glyph stays with that text or glyph
+
+Text is shaped, laid out and rasterized on the thread that draws, and comes from
+files and messages nobody has checked, so a panic in harfrust, skrifa, swash or
+this crate closed the application, or failed every draw after it.
+`FontSystem::contain` catches one and renews the scratch state it interrupted.
+`BufferLine` then shapes that text with `Shaping::Basic`, and leaves the line
+blank if that panics as well; `SwashCache` leaves the glyph out. The font
+system remembers what panicked, so the next frame does not repeat it. A panic
+hook can ask `is_containing_panics`. Without the `std` feature nothing is caught.
+
+`BidiParagraphs::new` runs outside `FontSystem::contain`, so it no longer calls
+`BidiInfo::new`. It needs only where paragraphs end, which is after each
+character of class B. `tests/bidi_paragraphs.rs` compares it with `BidiInfo`.
+
+Fallback glyphs are merged in one pass
+
+`shape_run` searched and spliced the glyphs of a word once per character for
+each fallback font, so a long word no installed font has stalled for minutes.
+`take_fallback_glyphs` walks both lists once, with the same result. Both changes
+are covered by `tests/contained_panics.rs` (`mise run test:contracts`). Remove
+each when upstream does the same.

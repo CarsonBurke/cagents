@@ -100,6 +100,12 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold.
+    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        self.nav.listed_under(project)
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     pub(super) fn draws_pane_rows(&self) -> bool {
@@ -551,6 +557,7 @@ impl SidebarState {
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
             || self.usage_waits.contains(&card)
+            || self.stopping.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -559,6 +566,7 @@ impl SidebarState {
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
                 state.usage_waits.remove(&card);
+                state.stopping.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -752,6 +760,7 @@ impl SidebarState {
             limited: entry.is_some_and(|entry| entry.limited)
                 || self.usage_waits.contains(&card)
                     && activity != Some(crate::agent::ActivityState::Working),
+            stopping: self.stopping.contains(&card),
             ..Evidence::default()
         }
     }
@@ -880,6 +889,24 @@ impl SidebarState {
             });
         }
         !changed.is_empty()
+    }
+
+    /// Replaces the cards whose agent was asked to stop the turn it works on.
+    pub fn set_stopping(&mut self, cards: BTreeSet<CardId>) {
+        let changed: Vec<_> = self
+            .stopping
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.stopping.insert(card);
+                } else {
+                    state.stopping.remove(&card);
+                }
+            });
+        }
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -2108,11 +2135,6 @@ impl SidebarState {
         }
     }
 
-    pub(super) fn revise_commit_draft(&mut self) {
-        self.commit_generation = self.commit_generation.wrapping_add(1);
-        self.commit_draft.revision = self.commit_generation;
-    }
-
     pub(super) fn revise_commit_draft_for(&mut self, key: &ActiveWorktreeKey) {
         self.commit_generation = self.commit_generation.wrapping_add(1);
         let revision = self.commit_generation;
@@ -2121,11 +2143,6 @@ impl SidebarState {
 
     /// Replaces the draft with `message`: its first line the subject, the
     /// rest the description.
-    pub(super) fn fill_commit_draft(&mut self, message: &str) {
-        self.revise_commit_draft();
-        fill_commit_draft_entry(&mut self.commit_draft, message);
-    }
-
     pub(super) fn fill_commit_draft_for(&mut self, key: &ActiveWorktreeKey, message: &str) {
         self.revise_commit_draft_for(key);
         fill_commit_draft_entry(self.commit_draft_mut_for(key), message);
@@ -2134,7 +2151,7 @@ impl SidebarState {
     /// Fills an empty commit draft with the message Git prepared for the
     /// merge, cherry-pick or revert in progress, which is the message
     /// `git commit` would have opened its editor on. Called once a read of
-    /// the bound worktree is in.
+    /// a worktree the panel or an inspector shows is in.
     ///
     /// The message is adopted once per operation: a draft the user emptied
     /// stays empty. A draft still holding exactly the adopted text is
@@ -2142,37 +2159,37 @@ impl SidebarState {
     /// this application, so a finished merge's message is not left behind
     /// for an unrelated commit.
     pub fn adopt_operation_message(&mut self, source: &SourceControlModel) {
-        if !matches!(source.data_state, SidebarDataState::Ready)
-            || self.active_worktree.as_ref() != Some(&source.key)
-        {
+        let key = &source.key;
+        if !matches!(source.data_state, SidebarDataState::Ready) || !self.is_active_worktree(key) {
             return;
         }
         if source.operation.is_some() {
             // Read for an amend, which isn't on offer now. The next commit is
             // the operation's.
-            self.release_amended_message(&source.key);
+            self.release_amended_message(key);
         }
         let prepared = source
             .operation
             .as_ref()
             .and_then(|operation| operation.message.as_deref());
-        let draft = &self.commit_draft;
+        let draft = self.commit_draft_for(key);
         let adopted = draft.adopted.as_ref();
         let untouched = adopted.is_some_and(|(_, revision)| *revision == draft.revision);
         if untouched && adopted.map(|(message, _)| message.as_str()) != prepared {
-            self.commit_draft = CommitDraft::default();
+            *self.commit_draft_mut_for(key) = CommitDraft::default();
         }
-        let draft = &self.commit_draft;
         let Some(prepared) = prepared else {
             return;
         };
+        let draft = self.commit_draft_for(key);
         // Amend is hidden while an operation is stopped, so a tick left
         // from before does not keep the prepared message out.
         if draft.message.is_empty()
             && draft.adopted.as_ref().map(|(message, _)| message.as_str()) != Some(prepared)
         {
-            self.fill_commit_draft(prepared);
-            self.commit_draft.adopted = Some((prepared.to_owned(), self.commit_draft.revision));
+            self.fill_commit_draft_for(key, prepared);
+            let draft = self.commit_draft_mut_for(key);
+            draft.adopted = Some((prepared.to_owned(), draft.revision));
         }
     }
 
@@ -2360,16 +2377,22 @@ impl SidebarState {
         // carries to another one, where it would act on what is not shown.
         self.git_confirmation = None;
         self.panel_selection = None;
+        self.change_selection = None;
         true
     }
 
-    /// Which Git view the panel is showing.
+    /// The Git view chosen for the panel, or picked for it.
     ///
-    /// Public because opening `History` is the only request that view makes:
-    /// the application asks for the first page when this becomes
-    /// [`ChangesTab::History`], and nothing else in the panel asks for one.
+    /// Public because showing `History` is the only request that view makes:
+    /// see [`Self::shows_history`].
     pub fn changes_tab(&self) -> ChangesTab {
         self.changes_tab
+    }
+
+    /// Whether the panel shows `source` as History, chosen or in place of a
+    /// Branch view it isn't offered.
+    pub fn shows_history(&self, source: &SourceControlModel) -> bool {
+        PanelView::Git(self.changes_tab).shown(source) == PanelView::Git(ChangesTab::History)
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its
@@ -2697,6 +2720,10 @@ impl SidebarState {
             SidebarAction::ChangePage { scope, page, .. } => {
                 self.change_pages.insert(*scope, *page);
             }
+            SidebarAction::ClearPickedChanges { key } => {
+                self.change_selection
+                    .take_if(|selection| selection.is_in(key));
+            }
             SidebarAction::RequestDiscard { key, request } => {
                 self.discard = Some(DiscardConfirmation {
                     key: key.clone(),
@@ -2794,6 +2821,7 @@ impl SidebarState {
             | SidebarAction::Fetch { .. }
             | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
+            | SidebarAction::CopyCommand { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
@@ -2838,6 +2866,8 @@ impl SidebarState {
             | SidebarAction::SkipOperation { .. }
             | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }

@@ -113,8 +113,8 @@ pub(super) fn retire_before(
         "DELETE FROM automation_notifications WHERE automation=?1 AND sequence<?2",
         params![automation.to_string(), sequence],
     )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    super::automation_sign_ins::withdrawn(tx, automation)
 }
 
 fn validate(event: &LifecycleEvent) -> Result<(), String> {
@@ -552,6 +552,7 @@ mod tests {
                 skipped_occurrences: None,
                 account: None,
                 said: None,
+                stopped_by: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

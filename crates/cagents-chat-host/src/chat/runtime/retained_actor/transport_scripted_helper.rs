@@ -17,9 +17,21 @@ pub struct Script {
     pub session_id: Option<String>,
     /// What the provider does now; idle until the test says otherwise.
     pub activity: Option<crate::agent::ActivityState>,
+    /// The provider has yet to come up.
+    pub starting: bool,
+    /// The turn the agent itself is in, rather than only a subagent of its,
+    /// or was in last.
+    pub busy: bool,
+    pub turn: u64,
+    /// How often the agent became free for a message.
+    pub prompts: u64,
+    pub failure: Option<String>,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
+    /// What a helper that shows its provider's own ids says the provider
+    /// asks, and how it reads each; none for one that makes its own.
+    pub unbound_requests: Option<(Vec<chat::Request>, BTreeMap<String, chat::RequestReading>)>,
     /// The provider's process ended by itself.
     pub exited: bool,
     /// What a helper that records it says of that end, from when it begins
@@ -180,9 +192,21 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             if let Some(activity) = script.activity {
                 resident.activity = activity;
             }
+            resident.ready &= !script.starting;
+            resident.busy |= script.busy;
+            resident.close.turn_generation = resident.close.turn_generation.max(script.turn);
+            resident.prompt_revision = script.prompts;
+            if script.failure.is_some() {
+                resident.failure.clone_from(&script.failure);
+            }
             resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();
             resident.worked_at_exit = script.worked_at_exit;
+            if let Some((requests, readings)) = &script.unbound_requests {
+                resident.requests.clone_from(requests);
+                resident.request_readings.clone_from(readings);
+                resident.binds_requests = false;
+            }
             if script.exited {
                 resident.activity = crate::agent::ActivityState::Unknown;
                 resident.completed = true;

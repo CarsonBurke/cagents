@@ -7,17 +7,19 @@ use cosmic::{
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, LazyLock},
 };
 
-use crate::design::space;
+use crate::{
+    design::space,
+    document_render::{
+        RENDER_TIMEOUT,
+        diagram::{self, Drawing},
+    },
+};
 
 const MAX_DIAGRAMS: usize = 24;
-const MAX_SOURCE_BYTES: usize = 32 * 1024;
-const MAX_ELEMENTS: usize = 256;
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
-static WORKERS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub struct CancellationGuard(pub tokio_util::sync::CancellationToken);
 impl Drop for CancellationGuard {
@@ -81,104 +83,56 @@ pub async fn render(
     available: usize,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Vec<(blake3::Hash, Diagram)> {
-    let permit = tokio::select! {
-        _ = cancel.cancelled() => return Vec::new(),
-        permit = WORKERS.clone().acquire_owned() => permit.expect("diagram semaphore remains open"),
-    };
-    let keys: Vec<_> = sources
-        .iter()
-        .map(|source| blake3::hash(source.as_bytes()))
-        .collect();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let helper = crate::process::current_executable();
+    let work = async {
+        let _permit = WORKERS
+            .acquire()
+            .await
+            .expect("diagram semaphore remains open");
         let mut bytes = 0;
-        sources
-            .into_iter()
-            .take_while(|_| !cancel.is_cancelled())
-            .map(|source| {
-                let key = blake3::hash(source.as_bytes());
-                let result =
-                    render_one_cancellable(&source, dark, available - bytes, Some(&cancel));
-                if let Diagram::Ready { bytes: size, .. } = &result {
-                    bytes += size;
-                }
-                (key, result)
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_else(|error| {
-        keys.into_iter()
-            .map(|key| {
-                (
-                    key,
-                    Diagram::Error(format!("Diagram worker failed: {error}")),
-                )
-            })
-            .collect()
-    })
+        let mut rendered = Vec::with_capacity(sources.len());
+        for source in sources {
+            let key = blake3::hash(source.as_bytes());
+            let drawing = match &helper {
+                Ok(helper) => diagram::render(helper, &source, dark, RENDER_TIMEOUT).await,
+                Err(error) => Err(format!("This diagram could not be rendered: {error}.")),
+            };
+            let left = available - bytes;
+            // A panic in the decoder costs this diagram.
+            let result = tokio::task::spawn_blocking(move || rasterize(drawing, left))
+                .await
+                .unwrap_or_else(|_| Diagram::Error("This diagram could not be drawn.".into()));
+            if let Diagram::Ready { bytes: size, .. } = &result {
+                bytes += size;
+            }
+            rendered.push((key, result));
+        }
+        rendered
+    };
+    // Nobody waits for a cancelled preview. Dropping the work ends its helper,
+    // so a slow diagram gives its worker to the next document.
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Vec::new(),
+        rendered = work => rendered,
+    }
 }
 
 #[cfg(test)]
 fn render_one(source: &str, dark: bool, available: usize) -> Diagram {
-    render_one_cancellable(source, dark, available, None)
+    rasterize(diagram::draw(source, dark), available)
 }
 
-fn render_one_cancellable(
-    source: &str,
-    dark: bool,
-    available: usize,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Diagram {
-    let render = || -> Result<Diagram, String> {
-        if source.len() > MAX_SOURCE_BYTES || source.lines().count() > 512 {
-            return Err("Diagram exceeds the native preview limit (32 KiB / 512 lines).".into());
-        }
-        let parsed =
-            mermaid_rs_renderer::parse_mermaid_strict(source).map_err(|error| error.to_string())?;
-        let g = &parsed.graph;
-        let elements = g.nodes.len()
-            + g.edges.len()
-            + g.subgraphs.len()
-            + g.sequence_frames.len()
-            + g.sequence_notes.len()
-            + g.sequence_activations.len()
-            + g.pie_slices.len()
-            + g.quadrant.points.len()
-            + g.gantt_tasks.len()
-            + g.gitgraph.commits.len()
-            + g.c4.shapes.len()
-            + g.c4.rels.len()
-            + g.mindmap.nodes.len()
-            + g.xychart
-                .series
-                .iter()
-                .map(|s| s.values.len())
-                .sum::<usize>()
-            + g.timeline.events.len()
-            + g.block.as_ref().map_or(0, |b| b.nodes.len());
-        if elements > MAX_ELEMENTS {
-            return Err("Diagram exceeds the native preview limit of 256 elements.".into());
-        }
-        let theme = if dark {
-            mermaid_rs_renderer::Theme::dark()
-        } else {
-            mermaid_rs_renderer::Theme::modern()
-        };
-        let config = mermaid_rs_renderer::LayoutConfig::default();
-        let layout = mermaid_rs_renderer::compute_layout(g, &theme, &config);
-        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
-            return Err("Rendering cancelled.".into());
-        }
-        let svg = mermaid_rs_renderer::render_svg(&layout, &theme, &config);
+fn rasterize(drawing: Result<Drawing, String>, available: usize) -> Diagram {
+    let rasterize = || -> Result<Diagram, String> {
+        let Drawing { width, height, svg } = drawing?;
         // Bound the surface before allocating a raster. The existing decoder
         // also refuses external resources, effects and recursive references.
-        let dimensions = mermaid_rs_renderer::measure_svg_dimensions(&layout, &config, None);
-        let required = (dimensions.width as f64 * dimensions.height as f64 * 4.0).ceil();
+        let required = (width as f64 * height as f64 * 4.0).ceil();
         if !required.is_finite() || required > available as f64 {
             return Err("Diagrams exceed this document's 32 MiB preview budget.".into());
         }
-        let (width, height, rgba) = crate::editor::decode_svg_rgba(svg.as_bytes())?;
+        let (width, height, rgba) = crate::editor::decode_svg_rgba(&svg)?;
         let bytes = rgba.len();
         if bytes > available {
             return Err("Diagrams exceed this document's preview budget.".into());
@@ -192,7 +146,7 @@ fn render_one_cancellable(
             bytes,
         })
     };
-    render().unwrap_or_else(Diagram::Error)
+    rasterize().unwrap_or_else(Diagram::Error)
 }
 
 pub struct Viewer<'a> {
@@ -241,6 +195,15 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
             self.marks(super::preview_find::text_key(text)),
             Self::on_link_click,
         )
+    }
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        _url: &'a markdown::Uri,
+        _title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::image(settings, alt, Self::on_link_click)
     }
     fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
         crate::text_selection::markdown_blocks::task(settings, done)
@@ -345,7 +308,7 @@ mod tests {
         }
         for source in [
             "this is not a diagram".to_owned(),
-            "x".repeat(MAX_SOURCE_BYTES + 1),
+            "x".repeat(32 * 1024 + 1),
             format!(
                 "flowchart LR\n{}",
                 (0..300)

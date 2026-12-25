@@ -64,7 +64,8 @@ class InstallerDesktopEntries(unittest.TestCase):
             "import json, os, sys\n"
             "receipt = os.environ['TRIAGE_LAUNCH']\n"
             "with open(receipt + '.tmp', 'w') as output:\n"
-            "    json.dump({'argv': sys.argv, 'cwd': os.getcwd()}, output)\n"
+            "    json.dump({'argv': sys.argv, 'cwd': os.getcwd(),\n"
+            "               'from_menu': os.environ.get('CAGENTS_FROM_MENU')}, output)\n"
             "os.replace(receipt + '.tmp', receipt)\n"
         )
         executable.chmod(0o755)
@@ -93,15 +94,17 @@ class InstallerDesktopEntries(unittest.TestCase):
         document.touch()
         for name, suffix in CASES:
             prefix, executable, entries = self.make_entries(name, suffix)
-            for kind, program, arguments, files in (
-                ("application", executable, ["ui"], []),
-                ("autostart", executable, ["daemon", "start"], []),
-                ("editor", prefix / ".ceditor-launcher", [str(document)], [str(document)]),
+            # The background service reads the login shell wherever it started.
+            for kind, program, arguments, files, from_menu in (
+                ("application", executable, ["ui"], [], "1"),
+                ("autostart", executable, ["daemon", "start"], [], None),
+                ("editor", prefix / ".ceditor-launcher", [str(document)], [str(document)], "1"),
             ):
                 with self.subTest(prefix=suffix, entry=kind):
                     receipt = self.directory / f"{name}-{kind}-actual-launch.json"
                     environment = os.environ.copy()
                     environment["TRIAGE_LAUNCH"] = str(receipt)
+                    environment.pop("CAGENTS_FROM_MENU", None)
                     environment["XDG_DATA_HOME"] = str(self.directory / "private-data")
                     result = subprocess.run(
                         [gio, "launch", str(entries[kind]), *files],
@@ -116,6 +119,7 @@ class InstallerDesktopEntries(unittest.TestCase):
                     actual = json.loads(receipt.read_text())
                     self.assertEqual(actual["argv"], [str(program), *arguments])
                     self.assertEqual(actual["cwd"], str(self.directory))
+                    self.assertEqual(actual["from_menu"], from_menu)
 
     @unittest.skipUnless(shutil.which("desktop-file-validate"),
                          "desktop-file-validate is required to check generated entry syntax")

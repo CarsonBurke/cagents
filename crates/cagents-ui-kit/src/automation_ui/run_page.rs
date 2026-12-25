@@ -107,11 +107,11 @@ impl State {
         if let Some(skip) = firing
             .skip
             .as_ref()
-            .filter(|_| firing.state == FiringState::Skipped)
+            .filter(|_| firing.state == FiringState::Skipped && !firing.awaited_answer())
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        let diagnostic = firing.diagnostic.as_deref();
+        let diagnostic = firing.note();
         reasons.extend(diagnostic.map(&reason));
         // What else its agent's process reported.
         reasons.extend(
@@ -128,12 +128,22 @@ impl State {
                 .as_ref()
                 .filter(|selected| blocking_run(selected) == Some(firing.id))
                 .and_then(|selected| selected.blocked.as_deref());
-            reasons.push(
-                crate::design::body(stuck.unwrap_or(
-                    "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
-                ))
-                .into(),
-            );
+            // A run cut off holds its automation, unless that carries on
+            // without it or the chat is the person's now.
+            let cut_off = firing.state == FiringState::Interrupted
+                && !run.chat_detached
+                && !run.definition.when.outlives_interruption();
+            let note = stuck.or(if cut_off {
+                Some("Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.")
+            } else if firing.awaits_subagents() {
+                // Its own note says what keeps it open.
+                None
+            } else {
+                Some("Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.")
+            });
+            if let Some(note) = note {
+                reasons.push(crate::design::body(note).into());
+            }
         }
         if firing
             .account
@@ -174,8 +184,12 @@ impl State {
         Some(part.into())
     }
 
-    /// What the run's agent said last.
+    /// What the run's agent said last, once it is the last: until then the
+    /// reasons say what it waits for.
     fn run_answer<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+        if run.firing.awaits_subagents() {
+            return Vec::new();
+        }
         let Some(result) = run.run.as_ref().map(|run| &run.result) else {
             return Vec::new();
         };

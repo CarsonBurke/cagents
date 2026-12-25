@@ -474,16 +474,21 @@ pub fn archived_console_matches(
 /// Whether `reader` is the saved transcript of a finished run of `agent`. It
 /// carries the proof of the daemon that opened it, while its agent keeps the
 /// proof of the one that ran it, so the two differ from then on. A reader
-/// starts nothing.
+/// starts nothing. Only an automation's run is read this way, but once a
+/// person opened or answered one, the daemon calls its agent theirs, so the
+/// origin can't tell.
+///
+/// A Codex conversation is `ReconnectOnly` while it runs too, so only the
+/// proof tells its reader from the process. Whoever starts or sends from the
+/// pane is held to the agent's exact process by the daemon, not by this.
 pub fn reads_finished_run(
     agent: &crate::agent_execution::Agent,
     reader: &crate::chat::Session,
 ) -> bool {
-    use crate::agent_execution::{HostedSession, Origin};
-    matches!(agent.origin, Origin::Automation { .. })
-        && matches!(&agent.session, Some(HostedSession::Chat(original))
-            if original.native_continuity.retains_provider()
-                && reader.is_saved_history_projection_of(original))
+    use crate::agent_execution::HostedSession;
+    matches!(&agent.session, Some(HostedSession::Chat(original))
+        if (original.native_continuity.retains_provider() || original.owns_codex_listener())
+            && reader.is_saved_history_projection_of(original))
 }
 
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
@@ -665,23 +670,41 @@ impl View {
             .map(|pane| pane.id)
     }
 
-    /// Whether `card` may name this view's channel: its first chat or, while
-    /// it holds none, any of its terminals.
+    /// Whether `card` may name this view's channel: its first chat or a
+    /// terminal that leads it. The daemon decides which of them does.
     pub fn may_name_channel(&self, card: CardId) -> bool {
-        match self.primary_chat() {
-            Some(chat) => chat == card,
-            None => self.terminals().any(|(pane, _)| pane == card),
-        }
+        self.primary_chat() == Some(card) || self.leading_terminals().any(|(pane, _)| pane == card)
+    }
+
+    /// The open terminals left of the first chat, or all of them without one,
+    /// in pane order. An agent in one names the channel before that chat does.
+    pub fn leading_terminals(
+        &self,
+    ) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        let chat = self.primary_chat();
+        self.panes
+            .iter()
+            .take_while(move |pane| Some(pane.id) != chat)
+            .filter_map(move |pane| self.open_terminal(pane))
     }
 
     /// The open terminals, in pane order.
     pub fn terminals(&self) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
-        self.panes.iter().filter_map(|pane| match &pane.kind {
+        self.panes
+            .iter()
+            .filter_map(move |pane| self.open_terminal(pane))
+    }
+
+    fn open_terminal<'a>(
+        &self,
+        pane: &'a Pane,
+    ) -> Option<(CardId, &'a crate::model::TerminalSession)> {
+        match &pane.kind {
             CardKind::Terminal(session) if !self.retired.contains(&pane.id) => {
                 Some((pane.id, session))
             }
             _ => None,
-        })
+        }
     }
 
     pub fn empty(scope: impl Into<Scope>) -> Self {
@@ -2281,7 +2304,9 @@ mod managed_display_tests {
         agent.origin = Origin::Automation {
             id: uuid::Uuid::new_v4(),
         };
-        let retained = NativeContinuity::retained_actor_for(crate::agent::Provider::Claude);
+        let retained = NativeContinuity::RetainedClaudeActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
             unreachable!()
         };
@@ -2297,6 +2322,14 @@ mod managed_display_tests {
         };
         assert!(shows(&agent, &reader));
 
+        // The daemon calls the agent of a run somebody opened theirs.
+        let run = std::mem::replace(&mut agent.origin, Origin::User);
+        assert!(shows(&agent, &reader));
+        let mut theirs = reader.clone();
+        theirs.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!shows(&agent, &theirs), "another conversation is not it");
+        agent.origin = run;
+
         let mut live = reader.clone();
         live.native_continuity = retained;
         assert!(
@@ -2306,11 +2339,40 @@ mod managed_display_tests {
         let mut other = reader.clone();
         other.launch.recipe.working_directory = "/different".into();
         assert!(!shows(&agent, &other));
-        agent.origin = Origin::User;
-        assert!(
-            !shows(&agent, &reader),
-            "only a run's pane is read this way"
-        );
+    }
+
+    #[test]
+    fn a_finished_codex_run_read_under_a_later_daemon_is_still_its_agents_pane() {
+        use crate::{agent_execution::HostedSession, chat::NativeContinuity};
+        let (mut agent, mut pane, _) = fixture();
+        let runtime = tempfile::tempdir().unwrap();
+        let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        original.launch.provider = crate::agent::Provider::Codex;
+        original.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        original.native_continuity = NativeContinuity::ReconnectOnly;
+        let thread = original.launch.session_id.take();
+        let proof = original.proof.clone().unwrap();
+        assert!(original.claim_owned_codex_listener(runtime.path(), &proof));
+        original.launch.session_id = thread;
+        assert!(original.owns_codex_listener());
+        let mut reader = original.clone();
+        reader.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-daemon");
+        let model = super::super::WorkspaceModel::default();
+        let index = ManagedDisplayIndex::new(&model);
+        let mut shows = |session: &crate::chat::Session| {
+            pane.kind = CardKind::Chat(session.clone());
+            index.permits_projection(&agent, &pane)
+        };
+        assert!(shows(&reader));
+
+        let mut theirs = reader.clone();
+        theirs.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!shows(&theirs), "another conversation is not it");
+        let mut served = reader.clone();
+        served.owned_codex_listener = None;
+        assert!(!shows(&served), "another server's thread is not it");
     }
 
     #[test]

@@ -19,9 +19,7 @@ fn outdated(device: Option<&str>) -> String {
             "{device} runs an older cagents that can't list the conversations kept there. Run \
              `cagents device update {device}`, then open Resume again."
         ),
-        None => "This computer's cagents service is older than this window. Restart cagents, \
-                 then open Resume again."
-            .to_owned(),
+        None => crate::device_service::device_outdated(None, "can't list saved conversations"),
     }
 }
 
@@ -293,6 +291,41 @@ pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String
         Reply::DraftModel(model) => Ok(model),
         _ => Err(unexpected()),
     }
+}
+
+/// Which conversations had some of `query`'s words said in them, on the
+/// computer this window shows, this one included: its daemon keeps what was
+/// said.
+pub fn messages(query: String) -> Result<crate::wire::Messages, Unheard> {
+    let too_old = std::cell::Cell::new(false);
+    let connection = ReadConnection::open(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        |device| {
+            too_old.set(true);
+            outdated(device)
+        },
+    );
+    let reply = connection
+        .map_err(connection_failure)
+        .and_then(|mut daemon| ask(&mut daemon, &Request::Messages { query }));
+    match reply {
+        Ok(Reply::Messages(messages)) => Ok(messages),
+        Err(error) if too_old.get() || error.contains(crate::wire::UNKNOWN) => {
+            Err(Unheard::Outdated)
+        }
+        reply => {
+            tracing::warn!(error = ?reply.err(), "what was said in chats was not searched");
+            Err(Unheard::Failed)
+        }
+    }
+}
+
+/// Why nobody looked through what was said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unheard {
+    /// The daemon is from before it kept what was said.
+    Outdated,
+    Failed,
 }
 
 /// Resolve an inherited permission against policy on the selected device.

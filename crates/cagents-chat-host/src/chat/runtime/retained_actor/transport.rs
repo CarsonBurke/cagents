@@ -48,6 +48,7 @@ use std::{
 pub mod startup_observation;
 
 mod commands;
+pub use commands::RetirementUnconfirmed;
 mod server;
 use server::Server;
 mod wire;
@@ -191,6 +192,10 @@ enum InputPayload {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// See [`super::super::ActorCommand::Provider`]. The daemon checks
+        /// the request before it sends this, and the helper checks it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_agent: bool,
     },
     Mailbox {
         run: Option<crate::model::RunId>,
@@ -305,6 +310,15 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Whether the helper shows and takes its requests under ids cagents
+    /// makes. One that predates them reports false and uses its provider's
+    /// own, which the attachment replaces before anyone reads them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binds_requests: bool,
+    /// The provider's own id for each request of such a helper, by the id it
+    /// is shown under.
+    #[serde(skip)]
+    raw_requests: BTreeMap<String, String>,
     /// Always empty. The helper words each notice itself, when it records it,
     /// and no daemon has read these; but every released daemon refuses a
     /// reply without the field, and one can adopt a newer helper.
@@ -438,9 +452,51 @@ pub struct Resident {
     /// The proxy found the helper's process gone. A helper never sets it.
     #[serde(skip)]
     pub helper_lost: bool,
+    /// The proxy lost its attachment, whether or not the helper lives on, so
+    /// nothing here says what the provider does. A helper never sets it.
+    #[serde(skip)]
+    pub attachment_lost: bool,
     changed: u64,
 }
 impl Resident {
+    /// Shows a helper's requests under ids made for `actor`'s provider
+    /// process, when the helper doesn't.
+    fn bind_requests(&mut self, actor: uuid::Uuid) {
+        if !self.binds_requests {
+            let provider = self.provider_name(actor);
+            self.raw_requests = super::super::request_ids::bind_published(
+                &provider,
+                &mut self.requests,
+                &mut self.request_readings,
+            );
+        }
+    }
+    /// As [`Self::bind_requests`], for what the same helper said of its
+    /// conversation in a transcript.
+    fn bind_snapshot(&self, actor: uuid::Uuid, snapshot: &mut Snapshot) {
+        if !self.binds_requests {
+            super::super::request_ids::bind_published(
+                &self.provider_name(actor),
+                &mut snapshot.requests,
+                &mut snapshot.request_readings,
+            );
+        }
+    }
+    fn provider_name(&self, actor: uuid::Uuid) -> String {
+        match &self.provider_process {
+            Some(process) => format!("{actor}:{}:{}", process.pid, process.start),
+            None => actor.to_string(),
+        }
+    }
+    /// The id the helper knows the request shown as `shown` by. One that
+    /// binds its requests judges that itself.
+    fn helper_request(&self, shown: &str) -> Option<String> {
+        if self.binds_requests {
+            Some(shown.to_owned())
+        } else {
+            self.raw_requests.get(shown).cloned()
+        }
+    }
     /// What the conversation is doing, with what goes on for an agent that
     /// does nothing itself.
     pub(crate) fn status(&self) -> (ActivityState, Option<Background>) {
@@ -920,6 +976,22 @@ impl RemoteActor {
         remote.launch_account_scope = scope;
         actor
     }
+    /// The helper opens the frames of mail and of what cagents itself sends,
+    /// as an installed one does. Only before the proxy is shared.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_opens_frames(&mut self) {
+        let remote = Arc::get_mut(&mut self.0).expect("the fixture proxy is unshared");
+        let record = &mut remote.identity.record;
+        let build = record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native));
+        for capability in [
+            crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
+            crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+        ] {
+            build.capabilities.push(capability.into());
+        }
+    }
     /// A fixture proxy whose helper socket is `socket`. The in-process peer
     /// authenticates, because the fixture names this process as its holder.
     #[cfg(any(test, feature = "test-support"))]
@@ -946,6 +1018,8 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
+            binds_requests: true,
+            raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
             prompt_revision: 0,
             completed: false,
@@ -1004,6 +1078,7 @@ impl RemoteActor {
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -1759,21 +1834,22 @@ impl RemoteActor {
             .spawn(move || {
                 if let Ok(mut child) = incoming.recv() {
                     let status = child.wait();
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-                    if let Some(observed) = reaped {
-                        let waited = status.as_ref().copied().map_err(ToString::to_string);
-                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
-                    }
-                    if let Ok(status) = status {
+                    if let Ok(status) = &status {
                         let mut progress =
                             watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
                         progress.reaped = true;
-                        progress.exit = HelperExit::from_status(status);
+                        progress.exit = HelperExit::from_status(*status);
                         if progress.exit.is_some() {
                             progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
                         }
                         drop(progress);
                         crate::daemon::wake();
+                    }
+                    // Only now can who waits for it ask how it ended.
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    if let Some(observed) = reaped {
+                        let waited = status.map_err(|error| error.to_string());
+                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
                     watcher.finished.notify_all();
                 }
@@ -1976,12 +2052,13 @@ impl RemoteActor {
         Self::from_attached_at(attached, proof, startup, socket, notify)
     }
     fn from_attached_at(
-        attached: Attached,
+        mut attached: Attached,
         proof: HostSessionProof,
         startup: Option<StartupConnection>,
         socket: PathBuf,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        attached.resident.bind_requests(attached.identity.instance);
         let recovering_inputs = attached.resident.has_retirable_inputs();
         let remote = Self(Arc::new(Remote {
             close_only: attached.close_only,
@@ -2235,6 +2312,7 @@ impl RemoteActor {
         allow_closed: bool,
         before_request: Option<&Resident>,
     ) -> bool {
+        resident.bind_requests(self.0.identity.instance);
         // Serialize metadata admission and all notifications together. Notify
         // callbacks enqueue host updates; the resident lock is never held
         // while invoking them, so consumers may read the accepted projection.
@@ -2415,7 +2493,15 @@ impl RemoteActor {
     fn publish_closed(&self, snapshot: Snapshot) {
         self.publish_closed_inner(snapshot, None);
     }
-    fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+    fn publish_closed_inner(&self, mut snapshot: Snapshot, mut resident: Option<Resident>) {
+        let actor = self.0.identity.instance;
+        match &mut resident {
+            Some(resident) => {
+                resident.bind_requests(actor);
+                resident.bind_snapshot(actor, &mut snapshot);
+            }
+            None => self.state().bind_snapshot(actor, &mut snapshot),
+        }
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
         *self
@@ -2500,6 +2586,7 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
             state.helper_lost = dead;
+            state.attachment_lost = true;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {

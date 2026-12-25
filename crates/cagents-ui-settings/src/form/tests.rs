@@ -235,6 +235,36 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             "Font must be at most 128 bytes.",
         ),
         (
+            SettingsField::EditorFontSize,
+            "100",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontSize,
+            "big",
+            "Font size must be 8–40, or empty to follow the terminal.",
+        ),
+        (
+            SettingsField::EditorFontFamily,
+            long_family.as_str(),
+            "Font must be at most 128 bytes.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "https://example.com/search",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "example.com/search?q={query}",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
+            SettingsField::BrowserSearchUrl,
+            "file:///{query}",
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go.",
+        ),
+        (
             SettingsField::ManagedWorktreeDirectory,
             " ",
             "Enter a folder for worktrees.",
@@ -324,6 +354,19 @@ fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
     }
     assert_eq!(grouped_digits(1_000_000), "1,000,000");
     assert_eq!(grouped_digits(999), "999");
+}
+
+#[test]
+fn an_experiment_settings_does_not_offer_keeps_its_choice() {
+    let withheld = settings::Experiment::MultiDeviceWindow;
+    assert!(!settings::Experiment::ALL.contains(&withheld));
+    let mut settings = AppSettings::default();
+    settings.set_experiment(withheld, true);
+    let offered = SettingsField::Experiment(settings::Experiment::WorkspaceView);
+    let SettingsDecision::Persist(updated) = settings_update(&settings, offered, "true") else {
+        panic!("turning an experiment on must request persistence");
+    };
+    assert!(updated.experiment(withheld));
 }
 
 #[test]
@@ -452,7 +495,6 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::DefaultWorktreePane, "terminal"),
         (SettingsField::DefaultChannelPane, "terminal"),
         (SettingsField::EditorAutoSave, "false"),
-        (SettingsField::EditorAutoClose, "false"),
         (SettingsField::EditorFontFamily, "Iosevka"),
         (SettingsField::EditorFontSize, "13.5"),
         (SettingsField::ConfirmMultilinePaste, "false"),

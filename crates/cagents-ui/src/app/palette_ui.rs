@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction::{Ends, ListStep};
 use sidebar::{
     SelectionRow,
     navigation::{Activation, Current},
@@ -143,6 +144,9 @@ struct Entry {
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -407,18 +411,6 @@ const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
     padding: 0.0,
     rail_in_padding: true,
 };
-
-/// How many results PageUp and PageDown move by: a view of them, less the
-/// one kept in view from the page before.
-const PAGE: usize = (RESULTS_HEIGHT / (ROW_HEIGHT + ROW_SPACING)) as usize - 1;
-
-/// Where a key other than Up or Down moves the selection.
-#[derive(Clone, Copy, Debug)]
-enum Jump {
-    First,
-    Last,
-    Page { backwards: bool },
-}
 
 /// The results' list box, which the search field controls.
 fn results_id() -> widget::Id {
@@ -921,9 +913,10 @@ impl Cagents {
                         self.retry_shortcut_drafts();
                         self.palette.recording = None;
                         self.palette.recording_error = None;
+                        let save = self.save_settings_task(false);
                         self.refresh_settings_feedback();
                         Task::batch([
-                            self.save_settings_task(false),
+                            save,
                             self.synchronize_settings(&previous),
                             self.return_recorder_focus(),
                         ])
@@ -1253,6 +1246,12 @@ impl Cagents {
             };
             return self.open_palette_pane_in_slot(card, placement);
         }
+        if let Message::Palette(Action::FocusPane(card)) = &message
+            && self.refuse_palette_pane(*card)
+        {
+            self.refuse_in_palette();
+            return Task::none();
+        }
         if matches!(
             message,
             Message::RunCommand(Command::NextDecision | Command::PreviousDecision)
@@ -1566,7 +1565,11 @@ impl Cagents {
             && !modifiers.logo()
         {
             return Some((
-                self.step_palette_selection(modifiers.shift()),
+                self.step_palette_selection(if modifiers.shift() {
+                    ListStep::Previous
+                } else {
+                    ListStep::Next
+                }),
                 Projection::Unchanged,
             ));
         }
@@ -1642,55 +1645,22 @@ impl Cagents {
                 Projection::Full,
             ));
         }
-        // PageUp and PageDown move a page of results at a time; Home and End
-        // go to the first and last, while the field has no text for its
-        // caret to move through, and with Ctrl (Cmd on macOS) always.
-        if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modifiers,
-            ..
-        } = event
-        {
-            use keyboard::key::Named;
-            let typed = self
-                .palette
-                .query
-                .as_deref()
-                .is_some_and(|query| !query.is_empty());
-            let jump = match (key, *modifiers) {
-                (Named::PageUp, keyboard::Modifiers::NONE) => Some(Jump::Page { backwards: true }),
-                (Named::PageDown, keyboard::Modifiers::NONE) => {
-                    Some(Jump::Page { backwards: false })
-                }
-                (Named::Home, keyboard::Modifiers::COMMAND) => Some(Jump::First),
-                (Named::End, keyboard::Modifiers::COMMAND) => Some(Jump::Last),
-                (Named::Home, keyboard::Modifiers::NONE) if !typed => Some(Jump::First),
-                (Named::End, keyboard::Modifiers::NONE) if !typed => Some(Jump::Last),
-                _ => None,
-            };
-            if let Some(jump) = jump {
-                return Some((self.jump_palette_selection(jump), Projection::Unchanged));
-            }
+        let typed = self
+            .palette
+            .query
+            .as_deref()
+            .is_some_and(|query| !query.is_empty());
+        if let Some(step) = ListStep::pressed_in_field(event, !typed) {
+            return Some((self.step_palette_selection(step), Projection::Unchanged));
         }
         if let keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
             modifiers,
             ..
         } = event
             && modifiers.is_empty()
         {
-            match key {
-                keyboard::key::Named::ArrowDown => {
-                    return Some((self.step_palette_selection(false), Projection::Unchanged));
-                }
-                keyboard::key::Named::ArrowUp => {
-                    return Some((self.step_palette_selection(true), Projection::Unchanged));
-                }
-                keyboard::key::Named::Enter => {
-                    return Some((self.update_palette(Action::Submit), Projection::Full));
-                }
-                _ => {}
-            }
+            return Some((self.update_palette(Action::Submit), Projection::Full));
         }
         Some((Task::none(), Projection::Unchanged))
     }
@@ -1799,43 +1769,17 @@ impl Cagents {
         }
     }
 
-    /// Moves the selection to the next result, or the previous one,
-    /// wrapping around, and scrolls it into view.
-    fn step_palette_selection(&mut self, backwards: bool) -> Task<Message> {
-        let count = self.palette.matches.len();
-        if count == 0 {
+    /// Moves the selection by `step`, an arrow wrapping around, and scrolls
+    /// it into view.
+    fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
+        let Some(next) = ROWS.step(
+            step,
+            self.selected_palette_index(),
+            self.palette.matches.len(),
+            self.palette.results.view_or(RESULTS_HEIGHT),
+            Ends::Wrap,
+        ) else {
             return Task::none();
-        }
-        let next = match (self.selected_palette_index(), backwards) {
-            (None, false) => 0,
-            (None, true) => count - 1,
-            (Some(index), false) => (index + 1) % count,
-            (Some(index), true) => (index + count - 1) % count,
-        };
-        let selected = self
-            .palette
-            .results()
-            .nth(next)
-            .and_then(|entry| entry.identity.clone());
-        self.palette.selected = selected;
-        self.reveal_palette_selection()
-    }
-
-    /// Moves the selection by a page of results, or to the first or the
-    /// last, without wrapping, and scrolls it into view.
-    fn jump_palette_selection(&mut self, jump: Jump) -> Task<Message> {
-        let count = self.palette.matches.len();
-        if count == 0 {
-            return Task::none();
-        }
-        let current = self.selected_palette_index();
-        let next = match jump {
-            Jump::First => 0,
-            Jump::Last => count - 1,
-            Jump::Page { backwards: true } => current.map_or(0, |index| index.saturating_sub(PAGE)),
-            Jump::Page { backwards: false } => {
-                current.map_or(0, |index| (index + PAGE).min(count - 1))
-            }
         };
         let selected = self
             .palette
@@ -1954,7 +1898,29 @@ impl Cagents {
             .into_iter()
             .map(|candidate| self.palette_entry(candidate, moving, true, &recents))
             .collect();
+        self.follow_selected_workspace();
         self.filter_palette();
+    }
+
+    /// Keeps the highlight on its workspace when a repository read has since
+    /// learned more of the checkout, which changes the result's identity.
+    /// One that is no longer the workspace chosen isn't followed.
+    fn follow_selected_workspace(&mut self) {
+        let Some(EntryIdentity::Workspace(selected)) = &self.palette.selected else {
+            return;
+        };
+        if selected.resolve(&self.sidebar_model).is_none() {
+            return;
+        }
+        let row = selected.row();
+        let current = self.palette.entries.iter().find_map(|entry| {
+            entry.identity.as_ref().filter(|identity| {
+                matches!(identity, EntryIdentity::Workspace(current) if current.row() == row)
+            })
+        });
+        if let Some(current) = current.cloned() {
+            self.palette.selected = Some(current);
+        }
     }
 
     /// Shows the saved commands just read. The first is highlighted if none
@@ -2024,6 +1990,7 @@ impl Cagents {
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -2044,6 +2011,19 @@ impl Cagents {
                 _ => (recent, common),
             },
             message,
+        }
+    }
+
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
         }
     }
 
@@ -2086,7 +2066,10 @@ impl Cagents {
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                    (
+                        ranked.rate(&entry.search, entry.also, entry.choices)?,
+                        entry.kind,
+                    )
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
@@ -2518,7 +2501,7 @@ impl Cagents {
             };
             (
                 command.name.clone(),
-                command_run::detail(command, context).into(),
+                command_run::detail(command, context, &anywhere).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
@@ -3084,7 +3067,22 @@ impl Cagents {
         ])
         .spacing(design::list::GAP)
         .align_y(Alignment::Center);
-        let button: Element<'_, Message> =
+        // A reader going through the results hears only the options, not the
+        // key caps drawn in them.
+        let shortcut = match &entry.detail {
+            Detail::Shortcut { chords, .. } if hold.is_none() && !chords.is_empty() => {
+                Some(format!(
+                    "Shortcut: {}",
+                    crate::interaction::spoken_chords(
+                        chords
+                            .iter()
+                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str()))
+                    )
+                ))
+            }
+            _ => None,
+        };
+        let mut button =
             widget::button::custom(
                 widget::container(row)
                     .height(Length::Fill)
@@ -3102,8 +3100,10 @@ impl Cagents {
             .height(ROW_HEIGHT)
             .on_press_maybe(hold.is_none().then(|| {
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
-            }))
-            .into();
+            }));
+        if let Some(shortcut) = shortcut {
+            button = button.description(shortcut);
+        }
         // Shift+Enter on a row an assistive technology focused edits its
         // saved command, as it does from the field.
         let edit = match &entry.message {
@@ -3273,8 +3273,15 @@ impl Cagents {
             self.recently_closed.remove(index);
             return self.open_utility_card(card.kind);
         }
+        // Asked for from another folder than it was closed in, as from the
+        // notice of its close, a chat goes back to its own.
+        let elsewhere = saved_scope != scope
+            && matches!(
+                saved_scope,
+                Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_))
+            );
         if let Some(entry) = self.kept_chat_entry(id)
-            && self.kept_chat_lost_checkout(&entry)
+            && (elsewhere || self.kept_chat_lost_checkout(&entry))
         {
             return self.reopen_kept_chat(entry);
         }
@@ -3381,7 +3388,7 @@ impl Cagents {
     }
 
     /// The draft a closed terminal came from, where it is kept, or `card`.
-    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+    pub(super) fn returned_reopen_origin(&self, card: &CardState) -> CardId {
         match &card.kind {
             CardKind::Terminal(terminal) => self
                 .terminal_return_draft(terminal.id, None)
@@ -3403,17 +3410,27 @@ impl Cagents {
             .map(|entry| entry.card)
     }
 
+    /// Whether the terminal the chat `card` was switched to is still open. It
+    /// gives back what the chat kept once it is switched back.
+    pub(super) fn kept_beside_open_terminal(&self, card: CardId) -> bool {
+        self.durable
+            .kept_chat_drafts
+            .get(&card)
+            .and_then(|draft| draft.returned_terminal)
+            .is_some_and(|returned| {
+                self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+                })
+            })
+    }
+
     fn can_reopen_kept_chat_here(
         &self,
         entry: &crate::persistence::SavedConversation,
         scope: Option<WorkspaceDestination>,
     ) -> bool {
-        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
-            && self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
-            })
-        {
+        if self.kept_beside_open_terminal(entry.card) {
             return false;
         }
         let directory = &entry.session.launch.recipe.working_directory;

@@ -75,8 +75,8 @@ pub enum Action {
     Failed(String),
 }
 
-/// Unavailable receipts retain the existing historical fallback. A permission
-/// refusal instead explains why this window cannot read the notice.
+/// Why the pause a notice is about couldn't be read: it is no longer kept, or
+/// this window may not read it, which the refusal explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleReadError {
     Unavailable,
@@ -114,6 +114,10 @@ const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
 struct AttentionUpdates {
     /// The cards with news.
     unread: BTreeSet<CardId>,
+    /// The notices that were read elsewhere since the last look.
+    reads: Vec<uuid::Uuid>,
+    /// The cards those leave without news.
+    read: BTreeSet<CardId>,
     /// For each card whose news says a run failed or ended without an
     /// outcome, the worst it says.
     concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
@@ -246,8 +250,22 @@ struct Pending {
 pub(super) struct Preview {
     pub notice: uuid::Uuid,
     pub rank: usize,
+    /// The notice's title, then its body on the lines after it.
     pub text: String,
     seen: u64,
+}
+
+impl Preview {
+    /// What it says to someone who already knows it is about `title`: a
+    /// notice is usually titled as the chat it is from.
+    pub(super) fn beyond(&self, title: &str) -> &str {
+        match self.text.split_once('\n') {
+            Some((about, body)) if about == crate::notifications::presentation::title(title) => {
+                body
+            }
+            _ => &self.text,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,7 +282,8 @@ pub(super) struct State {
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
-    /// The chats off screen that could not start, and why.
+    /// The chats off screen that could not start or send their message, and
+    /// why.
     refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
@@ -282,6 +301,12 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// The notices read here, those read elsewhere that already took the mark
+    /// off their card, and those read before this window heard the journal.
+    /// Each does so once at most: it says nothing of later news.
+    applied_reads: BTreeSet<uuid::Uuid>,
+    /// Whether this window heard what the journal holds.
+    heard_journal: bool,
     /// See [`AttentionUpdates::background_failures`].
     background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
@@ -336,6 +361,8 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            applied_reads: BTreeSet::new(),
+            heard_journal: false,
             background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
@@ -438,6 +465,7 @@ impl State {
     }
 
     pub(super) fn acknowledge(&mut self, id: uuid::Uuid) {
+        self.applied_reads.insert(id);
         if self.acknowledged.insert(id) {
             // Explicit local reads must retire their excerpt immediately,
             // including while the broker acknowledgement is disconnected.
@@ -956,7 +984,7 @@ impl Cagents {
     /// list marks the paused ones. The daemon retires the first once the
     /// automation is edited, enabled or removed, and opening the automation in
     /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
-    /// Opening a historical receipt doesn't. It retires a failed run once a
+    /// It retires a failed run once a
     /// later one of the same work ends, and seeing the run listed or opening
     /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {
@@ -1331,6 +1359,7 @@ impl Cagents {
             self.notification_ui.inbox_activation = None;
         }
         if matches!(&action, Action::Activated(_)) {
+            self.asked_from_outside();
             self.notification_ui.lifecycle_activation = None;
             self.notification_ui.session_activation = None;
             self.notification_ui.merged_worktree_activation = None;
@@ -1441,38 +1470,14 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let result = match result {
-                    Err(LifecycleReadError::Refused(failure)) => {
-                        self.status = Some(failure.into_notice(Raised::Asked));
-                        return self.activate_main_window(None);
-                    }
-                    result => result.map_err(|_| ()),
-                };
-                // What was sent while nothing paused the automation is about
-                // the automation as it is now, such as that it waits for a
-                // sign-in, so that is what opens.
-                if let Ok(page) = &result
-                    && let [event] = page.events.as_slice()
-                    && event.automation == activation.id
-                    && event.sequence == activation.sequence
-                    && event.cause.pause_reason().is_none()
-                {
-                    self.automation_ui.make_way();
-                    let open = self.open_utility_card(CardKind::Automations);
-                    let read = self
-                        .update_automation_ui(crate::automation_ui::Action::Select(activation.id));
-                    return Task::batch([open, read, self.activate_main_window(None)]);
+                if let Err(LifecycleReadError::Refused(failure)) = result {
+                    self.status = Some(failure.into_notice(Raised::Asked));
+                    return self.activate_main_window(None);
                 }
-                if !self.automation_ui.show_lifecycle_receipt(
-                    activation.id,
-                    activation.sequence,
-                    result,
-                ) {
-                    return Task::none();
-                }
-                // Reading a historical receipt is not run attention retirement
-                // or a claim that this system condition still holds now.
-                let open = self.open_utility_card(CardKind::Automations);
+                // Its page says why it is paused, or what it waits for, as it
+                // stands now. A receipt that is gone changes nothing of that.
+                self.automation_ui.make_way();
+                let open = self.open_automation(activation.id);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {
@@ -1549,14 +1554,36 @@ impl Cagents {
                         .iter()
                         .any(|notice| notice.id == *id && !notice.acknowledged)
                 });
+                // A daemon that has yet to open its journal says it is empty.
+                if !snapshot.notices.is_empty() {
+                    let noticed: BTreeSet<_> =
+                        snapshot.notices.iter().map(|notice| notice.id).collect();
+                    let state = &mut self.notification_ui;
+                    state.applied_reads.retain(|id| noticed.contains(id));
+                    if !std::mem::replace(&mut state.heard_journal, true) {
+                        // Whether these were read before or after the marks
+                        // this window restored is unknown, and a mark may be
+                        // of news without a notice, as a terminal bell is.
+                        state.applied_reads.extend(
+                            snapshot
+                                .notices
+                                .iter()
+                                .filter(|notice| notice.acknowledged)
+                                .map(|notice| notice.id),
+                        );
+                    }
+                }
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
                 self.sync_merged_worktree_notices();
                 let AttentionUpdates {
                     unread,
+                    reads,
+                    read,
                     concerns,
                     background_failures,
                 } = self.notification_attention_updates(&self.notification_ui.snapshot);
+                self.apply_reads_elsewhere(reads, read);
                 self.sidebar_state.set_update_concerns(concerns);
                 self.notification_ui.background_failures = background_failures;
                 self.refresh_automation_attention();
@@ -1918,7 +1945,12 @@ impl Cagents {
         }
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
-            self.durable.cards.iter().find(|card| card.id == canonical)
+            // One a save only left out is mounted again like one never shown.
+            self.durable
+                .cards
+                .iter()
+                .find(|card| card.id == canonical)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.
@@ -2049,21 +2081,29 @@ impl Cagents {
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
-            if notice.acknowledged || self.notification_ui.acknowledged.contains(&notice.id) {
+            if self.notification_ui.acknowledged.contains(&notice.id)
+                || (notice.acknowledged && self.notification_ui.applied_reads.contains(&notice.id))
+            {
                 continue;
             }
-            let Some(card) = notice
+            let card = notice
                 .event
                 .source_session()
-                .and_then(|session| cards.get(&session).copied().flatten())
-            else {
-                if let Target::AgentRun(run) = notice.event.target
+                .and_then(|session| cards.get(&session).copied().flatten());
+            let Some(card) = card else {
+                if !notice.acknowledged
+                    && let Target::AgentRun(run) = notice.event.target
                     && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
                 {
                     updates.background_failures.insert(notice.id, run);
                 }
                 continue;
             };
+            if notice.acknowledged {
+                updates.reads.push(notice.id);
+                updates.read.insert(card);
+                continue;
+            }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
                 Kind::Failed => UpdateConcern::Failed,
@@ -2076,7 +2116,17 @@ impl Cagents {
                 .and_modify(|kept| *kept = (*kept).max(concern))
                 .or_insert(concern);
         }
+        updates.read.retain(|card| !updates.unread.contains(card));
         updates
+    }
+
+    /// Takes the mark off the cards whose news was read in another window or
+    /// on a phone. It comes before the rest of what the notices say, so the
+    /// Attention list keeps their rows in place as it does for a read here.
+    /// Nothing is sent back: the journal is where these reads come from.
+    fn apply_reads_elsewhere(&mut self, reads: Vec<uuid::Uuid>, read: BTreeSet<CardId>) {
+        self.notification_ui.applied_reads.extend(reads);
+        self.read_card_updates(&read.into_iter().collect::<Vec<_>>());
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
@@ -2085,15 +2135,19 @@ impl Cagents {
     pub(super) fn reproject_notification_unread(&mut self) {
         let AttentionUpdates {
             unread: cards,
+            reads,
+            read,
             concerns,
             background_failures,
         } = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let read_elsewhere = !read.is_empty();
+        self.apply_reads_elsewhere(reads, read);
         let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
         if self.notification_ui.background_failures != background_failures {
             self.notification_ui.background_failures = background_failures;
             self.refresh_automation_attention();
         }
-        if cards.is_empty() && !concerns_changed {
+        if cards.is_empty() && !concerns_changed && !read_elsewhere {
             return;
         }
         for card in cards {

@@ -15,6 +15,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
 
 class ConversationTest {
     private val s = "session"
@@ -138,7 +139,7 @@ class ConversationTest {
         // cannot know how many turns passed while the watch was away.
         val active = loaded().apply(ConversationUpdate(s, state = busy, items = listOf(answer))).conversation
         assertEquals("answer", active.apply(reset).conversation.streamingTextId)
-        val reloaded = active.copy(stale = true).apply(reset).conversation
+        val reloaded = active.copy(staleSince = TimeSource.Monotonic.markNow()).apply(reset).conversation
         assertEquals(null, reloaded.streamingTextId)
 
         val updateTime = ConversationUpdate(s, state = busy, items = listOf(answer.copy(at = 2)))

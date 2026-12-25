@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=83
+gate_version=86
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -128,7 +128,9 @@ scripts/build-disk-guard runs scripts/prune-build-dirs, which removes Cargo
 build output nothing has used for a week, and native-evidence builds unused
 for 12 hours, and has scripts/cargo-offload bound the offload build slots
 here that no lease holds, as their leases do. Below a floor it refuses the
-build.
+build. All of this is for builds that run here; the executables an offloaded
+build brings back into a linked worktree's target are listed, and removed a
+week after a build last brought any there.
 
 Environment:
   CAGENTS_BUILD_REMOTE   Host that compiles (default fw16); `local` builds here

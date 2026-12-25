@@ -100,8 +100,9 @@ impl ApprovalLine {
         known.then(|| Self {
             tool: tool.to_owned(),
             target: ApprovalTarget::Argument(value.to_owned()),
-            // Spaces around the value go to the call but not into the line.
-            whole: value.trim() == value,
+            // Spaces around the value go to the call but not into the line, and
+            // a name that has to be quoted is one to read before answering.
+            whole: value.trim() == value && !super::readable::misleads(key),
         })
     }
 }
@@ -1437,13 +1438,21 @@ fn secret(key: &str) -> bool {
         .any(|word| plain.contains(word))
 }
 
+/// `line` with the value of each credential assignment, option or header and
+/// the sign-in of each address replaced by `[redacted]`, or `None` when it
+/// has none.
+pub fn redact_credentials(line: &str) -> Option<String> {
+    let named = redact_named(line);
+    cagents_os::credentials::without_sign_ins(named.as_deref().unwrap_or(line)).or(named)
+}
+
 /// `line` with the value of each credential assignment, option or header
 /// replaced by `[redacted]`, or `None` when it names none. The rest of the
 /// command stays readable: a value ends where the shell's word would, or for
 /// a header at the end of the quoted argument holding it. A value whose end
 /// can't be found, such as an unclosed quote, takes the rest of the line
 /// with it.
-pub fn redact_credentials(line: &str) -> Option<String> {
+fn redact_named(line: &str) -> Option<String> {
     let name_char =
         |character: char| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.');
     let mut redacted = String::new();
@@ -1476,13 +1485,13 @@ pub fn redact_credentials(line: &str) -> Option<String> {
                 Some(quote @ ('\'' | '"')) if !line[after..].trim_start().starts_with(quote) => {
                     line[value..].find(quote).map(|at| value + at)
                 }
-                // A quoted value, as JSON writes one, ends at its quote.
-                _ => line[value..]
-                    .chars()
-                    .next()
-                    .filter(|&quote| matches!(quote, '\'' | '"'))
-                    .and_then(|quote| line[value + 1..].find(quote))
-                    .map(|at| value + 1 + at + 1),
+                _ => match line[value..].chars().next() {
+                    // A quoted value, as JSON writes one, ends at its quote.
+                    Some(quote @ ('\'' | '"')) => {
+                        line[value + 1..].find(quote).map(|at| value + 1 + at + 1)
+                    }
+                    _ => argument_end(line, value),
+                },
             }
         } else {
             word_end(line, value)
@@ -1502,6 +1511,39 @@ pub fn redact_credentials(line: &str) -> Option<String> {
         redacted.push_str(&line[copied..]);
         redacted
     })
+}
+
+/// Where the double-quoted argument holding `value` ends, as in
+/// `-m "fix cache-key: …" --amend`. `None` when `value` isn't plainly inside
+/// one, or nothing shows that its next quote is the closing one.
+fn argument_end(line: &str, value: usize) -> Option<usize> {
+    let starts_argument = |at: usize| {
+        let before = line[..at].chars().next_back();
+        before.is_none_or(|character| character.is_whitespace() || character == '=')
+    };
+    let ends_argument = |at: usize| {
+        let after = line[at + 1..].chars().next();
+        after.is_none_or(char::is_whitespace)
+    };
+    let mut open = None;
+    let mut characters = line.char_indices();
+    while let Some((at, character)) = characters.next() {
+        if at >= value && !matches!(open, Some((_, '"'))) {
+            return None;
+        }
+        match (character, open) {
+            ('\\', None | Some((_, '"'))) => {
+                characters.next();
+            }
+            ('"', Some((start, '"'))) if at >= value => {
+                return (starts_argument(start) && ends_argument(at)).then_some(at);
+            }
+            (quote, Some((_, opened))) if quote == opened => open = None,
+            ('\'' | '"', None) => open = Some((at, character)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where the shell word starting at `start` ends: at the first whitespace
@@ -1526,20 +1568,29 @@ fn word_end(line: &str, start: usize) -> Option<usize> {
 
 fn credential_name(name: &str) -> bool {
     let words = words_of(name);
-    if words == ["pgpassword"] || words == ["mysql", "pwd"] {
-        return true;
-    }
-    let mut parts = words.iter().rev().map(String::as_str);
-    match parts.next().unwrap_or_default() {
-        "token" | "password" | "passwd" | "secret" | "credential" | "credentials"
-        | "authorization" | "cookie" | "apikey" | "accesskey" | "privatekey" | "clientsecret"
-        | "accesstoken" | "refreshtoken" | "authtoken" => true,
-        "key" => matches!(
-            parts.next(),
-            None | Some("api" | "access" | "private" | "secret")
-        ),
-        _ => false,
-    }
+    words == ["pgpassword"]
+        || words == ["mysql", "pwd"]
+        || words.last().is_some_and(|word| {
+            matches!(
+                word.as_str(),
+                "token"
+                    | "password"
+                    | "passwd"
+                    | "secret"
+                    | "credential"
+                    | "credentials"
+                    | "authorization"
+                    | "cookie"
+                    | "key"
+                    | "apikey"
+                    | "accesskey"
+                    | "privatekey"
+                    | "clientsecret"
+                    | "accesstoken"
+                    | "refreshtoken"
+                    | "authtoken"
+            )
+        })
 }
 
 /// What the request is called, or the start of what it says, when nothing

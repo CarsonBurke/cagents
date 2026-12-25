@@ -885,8 +885,9 @@ fn disabling_before_dispatch_atomically_cancels_and_releases_unused_agent() {
             params![current.id.to_string(), encode(&current).unwrap()],
         )
         .unwrap();
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 201)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 202).unwrap());
     let pending = registry.pending_automation_attention(100).unwrap();
@@ -1043,7 +1044,12 @@ fn authority_failure_closes_only_an_unclaimed_launch_and_pauses_its_schedule() {
         .unwrap();
     let accepted = claim.accepted.unwrap();
     registry
-        .fail_automation_start(claim.firing.id, "Target was replaced".into(), 201, true)
+        .fail_automation_start(
+            claim.firing.id,
+            "Target was replaced".into(),
+            201,
+            Some(StartProblem::Folder),
+        )
         .unwrap();
     let pending = registry.pending_automation_attention(100).unwrap();
     assert_eq!(pending.len(), 1);
@@ -1084,7 +1090,12 @@ fn authority_failure_closes_only_an_unclaimed_launch_and_pauses_its_schedule() {
     assert!(registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert!(
         registry
-            .fail_automation_start(second.firing.id, "Late error".into(), 204, true)
+            .fail_automation_start(
+                second.firing.id,
+                "Late error".into(),
+                204,
+                Some(StartProblem::Folder)
+            )
             .is_err()
     );
     assert_eq!(
@@ -1125,8 +1136,9 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             .unwrap();
         let accepted = claim.accepted.unwrap();
         if dispatch_cancellation {
+            let enabled = enable_fixture(&mut registry, &automation);
             registry
-                .set_automation_enabled(automation.id, 1, None, false, 201)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
                 .unwrap();
         }
         let before_model = registry.model().unwrap();
@@ -1144,7 +1156,12 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
         } else {
             assert!(
                 registry
-                    .fail_automation_start(claim.firing.id, "Rejected".into(), 202, true)
+                    .fail_automation_start(
+                        claim.firing.id,
+                        "Rejected".into(),
+                        202,
+                        Some(StartProblem::Folder)
+                    )
                     .is_err()
             );
         }
@@ -1174,7 +1191,12 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             crate::notifications::Kind::Cancelled
         } else {
             registry
-                .fail_automation_start(claim.firing.id, "Rejected".into(), 202, true)
+                .fail_automation_start(
+                    claim.firing.id,
+                    "Rejected".into(),
+                    202,
+                    Some(StartProblem::Folder),
+                )
                 .unwrap();
             crate::notifications::Kind::Failed
         };
@@ -1510,8 +1532,9 @@ fn disabling_after_dispatch_claim_cannot_cancel_committed_work() {
     let accepted = claim.accepted.unwrap();
     // Manual confirmation authorizes this single run while disabled.
     assert!(registry.claim_agent_dispatch(&accepted, 201).unwrap());
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 202)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 202)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert_eq!(
@@ -1566,10 +1589,11 @@ fn execution_reconciliation_keeps_waiting_active_and_uses_exact_durable_outcome(
     let automation = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
+    let automation = enable_fixture(&mut registry, &automation);
     let claimed = registry
         .claim_automation(
             automation.id,
-            1,
+            automation.execution_revision,
             None,
             crate::automations::Trigger::Manual {
                 request: Uuid::new_v4(),
@@ -1767,6 +1791,9 @@ fn bind_fixture_agent(
         boot_id: crate::model::BootId::new("boot"),
         host_incarnation: crate::model::HostIncarnation::new("host"),
     });
+    session.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+        protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+    };
     registry
         .bind_agent(agent.id, None, HostedSession::Chat(session))
         .unwrap()
@@ -1999,9 +2026,9 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
-fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
+fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
-        agent_execution::{HostedSession, MAX_CHILDREN},
+        agent_execution::HostedSession,
         model::{CardId, CardKind},
         workspace_model::views::{Change, Pane},
     };
@@ -2015,7 +2042,7 @@ fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
     let mut previous = None;
     let mut first = None;
     let mut first_channel = None;
-    for index in 0..=MAX_CHILDREN {
+    for index in 0..=8 {
         let now = 200 + (index as u64) * 50;
         let claim = registry
             .claim_automation(
@@ -2544,11 +2571,40 @@ fn explicitly_opening_a_reused_automation_chat_detaches_it() {
     }
 }
 
+/// Saves the read-only attachment a window opened under a later daemon, while
+/// the agent still names the process that ran.
+fn save_reader(registry: &mut Registry, card: crate::model::CardId) {
+    use crate::{
+        model::{CardKind, HostSessionProof},
+        workspace_model::views::Change,
+    };
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    let CardKind::Chat(reader) = &mut pane.kind else {
+        unreachable!("the run pane holds a chat");
+    };
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: "new-boot".into(),
+        host_incarnation: "new-incarnation".into(),
+    });
+    reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: view.scope,
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+}
+
 #[test]
 fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
     use crate::{
         agent_execution::HostedSession,
-        model::{CardId, CardKind, HostSessionProof, TerminalId},
+        model::{CardId, CardKind, TerminalId},
         workspace_model::views::{self, Change, Pane},
     };
 
@@ -2596,32 +2652,7 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
             .unwrap();
 
         if saved_reader {
-            // An earlier window may have saved its read-only attachment
-            // under a new daemon proof while the agent still names the writer.
-            let view = registry.pane_view(run_pane).unwrap().unwrap();
-            let before = view
-                .panes
-                .into_iter()
-                .find(|pane| pane.id == run_pane)
-                .unwrap();
-            let mut pane = before.clone();
-            let CardKind::Chat(reader) = &mut pane.kind else {
-                unreachable!("the run pane holds a chat");
-            };
-            reader.proof = Some(HostSessionProof {
-                host_session_id: "restarted-daemon".into(),
-                boot_id: "new-boot".into(),
-                host_incarnation: "new-incarnation".into(),
-            });
-            reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
-            registry
-                .apply(&ModelEdit::ChangeView {
-                    scope: scope.clone(),
-                    expected_revision: view.revision,
-                    operation: Uuid::new_v4(),
-                    change: Change::Update { before, pane },
-                })
-                .unwrap();
+            save_reader(&mut registry, run_pane);
         }
 
         // The UI claims the actual dragged run before sending its layout.
@@ -2692,6 +2723,74 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
                 .any(|pane| pane.id.as_uuid() == next_agent.id.as_uuid())
         );
     }
+}
+
+/// A daemon restart leaves the run's pane with the transcript a window read
+/// from it. The computer restarting after that must not take the reader for a
+/// conversation that went on, or opening the run would start its provider.
+#[test]
+fn a_finished_run_read_after_a_restart_stays_finished_over_a_reboot() {
+    use crate::{
+        agent_execution::HostedSession,
+        chat::NativeContinuity,
+        model::{BootId, CardId, CardKind, HostSessionProof},
+        workspace_model::views::{Change, ManagedDisplayIndex},
+    };
+
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let source = agent.session.clone().unwrap();
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    registry.stop_agent_process(&source, 225).unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let HostedSession::Chat(ran) = &source else {
+        panic!("expected the run's chat");
+    };
+    let mut reader = ran.clone();
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: ran.proof.as_ref().unwrap().boot_id.clone(),
+        host_incarnation: "restarted-incarnation".into(),
+    });
+    reader.native_continuity = NativeContinuity::ReconnectOnly;
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    pane.kind = CardKind::Chat(reader);
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: agent.placement.clone(),
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+
+    let after_reboot = BootId::new("after-the-reboot");
+    assert_eq!(registry.adopt_reopened_panes(&after_reboot).unwrap(), 0);
+    assert!(registry.agent_process_ended(agent.id).unwrap());
+    let agent = registry.agent(agent.id).unwrap();
+    assert_eq!(agent.session, Some(source));
+    let pane = registry
+        .pane_view(card)
+        .unwrap()
+        .unwrap()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == card)
+        .unwrap();
+    let model = registry.model().unwrap();
+    assert!(
+        ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane),
+        "the run can still be read"
+    );
 }
 
 #[test]
@@ -2798,6 +2897,12 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
 
 #[test]
 fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
+    for saved_reader in [false, true] {
+        moves_across_firings(saved_reader);
+    }
+}
+
+fn moves_across_firings(saved_reader: bool) {
     use crate::{
         agent_execution::Origin,
         model::{CardId, ChannelId},
@@ -2827,6 +2932,9 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
             checkout: None,
         })
         .unwrap();
+    if saved_reader {
+        save_reader(&mut registry, card);
+    }
     let source = registry.pane_view(card).unwrap().unwrap();
     let applied = registry
         .apply(&ModelEdit::ChangeView {
@@ -2847,6 +2955,7 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
             .iter()
             .any(|item| item.id == agent.id && item.origin == Origin::User)
     );
+    assert!(registry.agent_process_ended(agent.id).unwrap());
     let next = registry
         .claim_automation(
             automation.id,
@@ -2877,6 +2986,54 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
     assert_eq!(
         registry.automation(automation.id).unwrap().channel,
         agent.channel()
+    );
+}
+
+#[test]
+fn a_reader_of_a_run_whose_end_is_not_recorded_does_not_move() {
+    use crate::{
+        model::{CardId, ChannelId},
+        workspace_model::views::{Change, Scope},
+    };
+    let (mut registry, directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    save_reader(&mut registry, card);
+    let destination = ChannelId::new();
+    registry
+        .apply(&ModelEdit::CreateChannel {
+            id: destination,
+            repository: directory.path().into(),
+            title: "Elsewhere".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let source = registry.pane_view(card).unwrap().unwrap();
+    let refused = registry
+        .apply(&ModelEdit::ChangeView {
+            scope: source.scope.clone(),
+            expected_revision: source.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Transfer {
+                id: card,
+                destination: Scope::Channel(destination),
+                before: None,
+            },
+        })
+        .unwrap_err();
+    assert!(
+        refused.contains("The agent pane changed process"),
+        "{refused}"
+    );
+    assert_eq!(
+        registry.pane_view(card).unwrap().unwrap().scope,
+        source.scope
     );
 }
 
@@ -4067,10 +4224,11 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     let created = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
+    let created = enable_fixture(&mut registry, &created);
     let claim = registry
         .claim_automation(
             created.id,
-            1,
+            created.execution_revision,
             None,
             crate::automations::Trigger::Manual {
                 request: Uuid::new_v4(),
@@ -4087,6 +4245,10 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     let blocked = registry.automation_audit(created.id, None, 100).unwrap();
     assert_eq!(blocked.events[0].cause, LifecycleCause::PrecheckInterrupted);
     assert!(blocked.events[0].blocked);
+    assert_eq!(
+        why_paused(&registry, created.id).as_deref(),
+        LifecycleCause::PrecheckInterrupted.why_paused(None)
+    );
     assert!(
         registry
             .finish_automation_precheck(
@@ -4106,6 +4268,10 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     let current = registry.automation(created.id).unwrap();
     assert!(!current.enabled && current.blocked.is_none() && current.active_firing.is_none());
     assert_eq!(recovered.revision, current.revision);
+    assert_eq!(
+        why_paused(&registry, created.id).as_deref(),
+        Some(crate::automations::NOTHING_HOLDS_IT)
+    );
 }
 
 #[test]
@@ -4221,6 +4387,7 @@ fn precheck_block_and_exact_cleanup_attention_roll_back_with_their_lifecycle_wri
     let created = registry
         .create_automation(definition, 100, test_identity())
         .unwrap();
+    let created = enable_fixture(&mut registry, &created);
     let claim = registry
         .claim_automation(
             created.id,
@@ -4278,13 +4445,14 @@ fn precheck_block_and_exact_cleanup_attention_roll_back_with_their_lifecycle_wri
         .interrupt_automation_precheck(claim.firing.id, "newer private diagnostic".into(), 301)
         .unwrap();
     let pending = registry.pending_automation_notifications(100).unwrap();
+    let [notice] = pending.as_slice() else {
+        panic!("one notice: {pending:?}");
+    };
     assert_eq!(
-        pending.len(),
-        1,
-        "newer causal state replaces only current actionable attention"
+        notice.event(),
+        &first,
+        "off already, it isn't said to have been paused again"
     );
-    let latest = pending[0].event().clone();
-    assert!(latest.sequence > first.sequence);
     let blocked = registry.automation(created.id).unwrap();
     let audit = registry.automation_audit(created.id, None, 100).unwrap();
     registry.db.execute_batch(
@@ -4302,7 +4470,7 @@ fn precheck_block_and_exact_cleanup_attention_roll_back_with_their_lifecycle_wri
     );
     assert_eq!(
         registry.pending_automation_notifications(100).unwrap()[0].event(),
-        &latest
+        &first
     );
     registry
         .db
@@ -4564,6 +4732,273 @@ fn accepted_run_interruption_keeps_execution_attention_without_a_second_automati
     );
 }
 
+/// What the list and the automation's own page say of its pause, which is
+/// never saved with it.
+fn why_paused(registry: &Registry, id: Uuid) -> Option<String> {
+    let mut shown = registry.automation(id).unwrap();
+    assert_eq!(shown.paused_because, None);
+    registry.explain_pause(&mut shown);
+    let listed = registry.automations(None, 10).unwrap();
+    let row = listed.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.paused_because, shown.paused_because);
+    shown.paused_because
+}
+
+fn enable_fixture(registry: &mut Registry, automation: &Automation) -> Automation {
+    registry
+        .set_automation_enabled(
+            automation.id,
+            automation.revision,
+            Some(Occurrence {
+                due_ms: 60_000,
+                local: "future fixture minute".into(),
+            }),
+            true,
+            150,
+        )
+        .unwrap()
+}
+
+fn run_by_hand(registry: &mut Registry, automation: Uuid, now_ms: u64) -> Claimed {
+    let revision = registry.automation(automation).unwrap().execution_revision;
+    registry
+        .claim_automation(
+            automation,
+            revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now_ms,
+        )
+        .unwrap()
+}
+
+/// What the one notice waiting to be told of a run says beneath its name.
+fn run_notice(registry: &Registry) -> String {
+    let mut pending = registry.pending_automation_attention(100).unwrap();
+    assert_eq!(pending.len(), 1);
+    pending.remove(0).event.content.unwrap().preview
+}
+
+#[test]
+fn the_notice_of_a_run_that_paused_its_automation_says_so() {
+    use crate::agent_execution::{State, Update};
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let automation = enable_fixture(&mut registry, &created);
+    let accepted = run_by_hand(&mut registry, automation.id, 200)
+        .accepted
+        .unwrap();
+    registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            Update::Finished {
+                state: State::Interrupted,
+                result: Default::default(),
+            },
+            300,
+        )
+        .unwrap();
+    // The notice can go out before the pause is written.
+    assert!(registry.automation(automation.id).unwrap().enabled);
+    let told = run_notice(&registry);
+    assert!(told.starts_with("Its automation is paused."), "{told}");
+    let firing = registry
+        .reconcile_automation_run(accepted.run.id, 301)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run_notice(&registry), told);
+    let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
+    assert_eq!(why_paused(&registry, automation.id).as_deref(), interrupted);
+
+    // That its chat can't be closed either is no news, nor why it is paused.
+    let blocked = registry.automation(automation.id).unwrap();
+    let audit = registry.automation_audit(automation.id, None, 100).unwrap();
+    registry
+        .block_automation_release(firing.id, "Its chat could not be closed".into(), 302)
+        .unwrap();
+    assert_eq!(registry.automation(automation.id).unwrap(), blocked);
+    assert_eq!(
+        registry.automation_audit(automation.id, None, 100).unwrap(),
+        audit
+    );
+    assert_eq!(why_paused(&registry, automation.id).as_deref(), interrupted);
+    assert!(
+        registry
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty(),
+        "the run's notice is the only one"
+    );
+}
+
+#[test]
+fn a_refused_start_with_a_run_already_accepted_tells_of_the_pause_once() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let automation = enable_fixture(&mut registry, &created);
+    let claim = run_by_hand(&mut registry, automation.id, 200);
+    assert!(claim.accepted.is_some());
+    registry
+        .fail_automation_start(
+            claim.firing.id,
+            "private folder diagnostic".into(),
+            300,
+            Some(StartProblem::Folder),
+        )
+        .unwrap();
+    let why = LifecycleCause::StartPaused
+        .why_paused(Some(StartProblem::Folder))
+        .unwrap();
+    assert_eq!(
+        run_notice(&registry),
+        format!("Its automation is paused. {why}")
+    );
+    assert!(
+        registry
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(why_paused(&registry, automation.id).as_deref(), Some(why));
+}
+
+#[test]
+fn an_automation_its_owner_had_off_is_not_said_to_be_paused_by_cagents() {
+    let (mut registry, _directory, mut definition) = fixture();
+    let repository = definition.agent.target.repository.clone();
+    let plain = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    definition.precheck = Some(crate::automations::Precheck {
+        command: "true".into(),
+        timeout_seconds: 1,
+    });
+    let never_on = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let enabled = enable_fixture(&mut registry, &created);
+    let turned_off = registry
+        .set_automation_enabled(enabled.id, enabled.revision, None, false, 160)
+        .unwrap();
+    for id in [never_on.id, turned_off.id] {
+        // Run by hand, it can't start.
+        let claim = run_by_hand(&mut registry, id, 200);
+        registry
+            .fail_automation_start(
+                claim.firing.id,
+                "private folder diagnostic".into(),
+                300,
+                Some(StartProblem::Folder),
+            )
+            .unwrap();
+        assert_eq!(why_paused(&registry, id), None);
+        let firing = registry.automation_firing(claim.firing.id).unwrap();
+        assert_eq!(firing.stopped_by, None);
+    }
+    // Nor does the notice of a run refused after it was accepted.
+    let accepted = run_by_hand(&mut registry, plain.id, 200);
+    assert!(accepted.accepted.is_some());
+    registry
+        .fail_automation_start(
+            accepted.firing.id,
+            "private folder diagnostic".into(),
+            300,
+            Some(StartProblem::Folder),
+        )
+        .unwrap();
+    assert_eq!(run_notice(&registry), "");
+    registry
+        .apply(&ModelEdit::CloseProject { repository })
+        .unwrap();
+    for id in [never_on.id, turned_off.id] {
+        let audit = registry.automation_audit(id, None, 1).unwrap();
+        assert_eq!(audit.events[0].cause, LifecycleCause::ProjectClosed);
+        assert_eq!(why_paused(&registry, id), None);
+    }
+    assert!(
+        registry
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unreadable_receipt_leaves_out_one_reason_and_no_automation() {
+    let (mut registry, _directory, definition) = fixture();
+    let repository = definition.agent.target.repository.clone();
+    let [unreadable, other] = [(); 2].map(|()| {
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        enable_fixture(&mut registry, &created)
+    });
+    registry
+        .apply(&ModelEdit::CloseProject { repository })
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE automation_lifecycle SET record='{' WHERE automation=?1",
+            [unreadable.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(registry.automations(None, 10).unwrap().len(), 2);
+    assert_eq!(why_paused(&registry, unreadable.id), None);
+    assert_eq!(
+        why_paused(&registry, other.id).as_deref(),
+        LifecycleCause::ProjectClosed.why_paused(None)
+    );
+}
+
+#[test]
+fn a_pause_is_no_longer_explained_once_a_later_run_got_to_work() {
+    let (mut registry, _directory, definition) = fixture();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let automation = enable_fixture(&mut registry, &created);
+    let refused = run_by_hand(&mut registry, automation.id, 200);
+    registry
+        .fail_automation_start(
+            refused.firing.id,
+            "private folder diagnostic".into(),
+            300,
+            Some(StartProblem::Folder),
+        )
+        .unwrap();
+    let run = run_by_hand(&mut registry, automation.id, 400)
+        .accepted
+        .unwrap()
+        .run;
+    assert!(why_paused(&registry, automation.id).is_some());
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            crate::agent_execution::Update::Started {
+                provider_key: "exact-turn".into(),
+            },
+            410,
+        )
+        .unwrap();
+    registry.reconcile_automation_run(run.id, 411).unwrap();
+    assert_eq!(why_paused(&registry, automation.id), None);
+}
+
 #[test]
 fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_receipts() {
     for pause in [false, true] {
@@ -4575,6 +5010,7 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
         let created = registry
             .create_automation(definition, 100, test_identity())
             .unwrap();
+        let created = enable_fixture(&mut registry, &created);
         let claim = registry
             .claim_automation(
                 created.id,
@@ -4595,7 +5031,7 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                 claim.firing.id,
                 "private authority diagnostic".into(),
                 300,
-                pause,
+                pause.then_some(StartProblem::Folder),
             )
             .unwrap();
         let pending = registry.pending_automation_notifications(100).unwrap();
@@ -4607,6 +5043,9 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
             let event = pending[0].event();
             assert_eq!(event.cause, LifecycleCause::StartPaused);
             assert_eq!(event.firing, Some(firing.id));
+            assert_eq!(firing.stopped_by, Some(StartProblem::Folder));
+            let folder = LifecycleCause::StartPaused.why_paused(Some(StartProblem::Folder));
+            assert_eq!(why_paused(&registry, created.id).as_deref(), folder);
             assert_eq!(
                 &registry
                     .automation_audit(created.id, None, 1)
@@ -4614,6 +5053,45 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                     .events[0],
                 event
             );
+            // One saved before what was wrong was recorded leads to its run.
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_firings SET record=json_remove(record,'$.stopped_by')
+                     WHERE id=?1",
+                    [firing.id.to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                why_paused(&registry, created.id).as_deref(),
+                LifecycleCause::StartPaused.why_paused(None)
+            );
+            // Unless it was over its folder, which its diagnostic still says.
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_firings SET record=json_set(record,'$.diagnostic',?2)
+                     WHERE id=?1",
+                    [
+                        firing.id.to_string(),
+                        "Automation target was replaced; review and save its target again before running".into(),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                why_paused(&registry, created.id).as_deref(),
+                Some(StartProblem::FolderUnconfirmed.why_paused())
+            );
+            // What it runs now isn't what couldn't start.
+            let current = registry.automation(created.id).unwrap();
+            let mut changed = current.definition.clone();
+            changed.prompt = "Review another fixture".into();
+            registry
+                .edit_automation(created.id, current.revision, changed, 400, test_identity())
+                .unwrap();
+            assert_eq!(why_paused(&registry, created.id), None);
+        } else {
+            assert_eq!(firing.stopped_by, None);
         }
     }
     let (mut registry, _directory, definition) = fixture();
@@ -4648,18 +5126,17 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
         .unwrap();
     assert!(claim.accepted.is_none() && claim.firing.run.is_none());
     assert_eq!(claim.firing.state, FiringState::Failed);
-    let pending = registry.pending_automation_notifications(100).unwrap();
-    assert_eq!(pending.len(), 1);
-    let event = pending[0].event();
-    assert_eq!(event.cause, LifecycleCause::ProjectUnavailable);
-    assert_eq!(event.firing, Some(claim.firing.id));
-    assert_eq!(
-        &registry
-            .automation_audit(created.id, None, 1)
+    assert!(
+        registry
+            .pending_automation_notifications(100)
             .unwrap()
-            .events[0],
-        event
+            .is_empty(),
+        "it was never on, so nothing paused it"
     );
+    let audit = registry.automation_audit(created.id, None, 1).unwrap();
+    assert_eq!(audit.events[0].cause, LifecycleCause::ProjectUnavailable);
+    assert_eq!(audit.events[0].firing, Some(claim.firing.id));
+    assert_eq!(why_paused(&registry, created.id), None);
     assert!(!registry.automation(created.id).unwrap().enabled);
 }
 #[test]
@@ -4745,6 +5222,142 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+include!("stopped_tests.rs");
+
+/// While subagents of a finished run are at work, it says so, and what its
+/// agent said once they were done then stands as its result.
+#[test]
+fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
+    use crate::agent_execution::MAX_RESULT_BYTES;
+    use crate::automations::STOPPED_WITH_IT;
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    registry
+        .automation_said_last(firing.id, "Too early".into(), 300)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 301)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .automation_awaits_subagents(firing.id, 302)
+            .unwrap(),
+        "it says so already"
+    );
+    assert!(
+        registry
+            .automation_firing(firing.id)
+            .unwrap()
+            .awaits_subagents()
+    );
+    let mut expected = run.clone();
+    expected.result.text = "é".repeat(MAX_RESULT_BYTES / 2);
+    expected.result.truncated = true;
+    registry
+        .automation_said_last(firing.id, "é".repeat(MAX_RESULT_BYTES), 303)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), expected);
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        None
+    );
+    registry
+        .automation_said_last(firing.id, "Once more".into(), 304)
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(run.id).unwrap(),
+        expected,
+        "a release tried again adds nothing"
+    );
+
+    registry
+        .automation_left_running(firing.id, &["npm test".into()], 305)
+        .unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 306)
+        .unwrap();
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        Some(format!("{STOPPED_WITH_IT}npm test"))
+    );
+}
+
+/// A person who took the chat over has what follows to themselves, and a run
+/// whose chat can't be closed no longer says that it waits.
+#[test]
+fn a_run_whose_chat_was_taken_over_keeps_what_it_said() {
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let own = |registry: &Registry| registry.automation_firing(firing.id).unwrap().diagnostic;
+    let mut waited = firing.clone();
+    waited.diagnostic = Some(SLOT_WAITED.into());
+    registry
+        .db
+        .execute(
+            "UPDATE automation_firings SET record=?2 WHERE id=?1",
+            params![firing.id.to_string(), encode(&waited).unwrap()],
+        )
+        .unwrap();
+    for now in [300, 310] {
+        assert!(
+            registry
+                .automation_awaits_subagents(firing.id, now)
+                .unwrap()
+        );
+        registry
+            .block_automation_release(firing.id, "Still there".into(), now + 1)
+            .unwrap();
+        assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+    }
+
+    registry
+        .automation_awaits_subagents(firing.id, 320)
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "INSERT INTO automation_detached_agents(agent) VALUES(?1)",
+            [agent.id.to_string()],
+        )
+        .unwrap();
+    registry
+        .automation_said_last(firing.id, "Theirs".into(), 321)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+    registry
+        .finish_automation_release(firing.id, &agent, 322)
+        .unwrap();
+    assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+}
+
+#[test]
+fn going_back_a_release_takes_back_that_subagents_are_at_work() {
+    let (mut registry, directory, definition) = fixture();
+    let (_, firing, _) = completed_run(&mut registry, definition);
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 300)
+            .unwrap()
+    );
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert!(Registry::downgrade_at(&path, 70).unwrap().is_some());
+    let left: Option<String> = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(record,'$.diagnostic') FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, None);
+}
 
 /// A page of runs carries a line of what each finished one said, which is
 /// read for the page and not saved with the run.

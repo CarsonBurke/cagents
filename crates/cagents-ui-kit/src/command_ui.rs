@@ -10,13 +10,14 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::{AccountChoice, PendingRequests, Section},
+    automation_ui::{AccountChoice, PendingRequests, Section, permission_allows, permission_label},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
-        Response, RoutingDecision, RunSummary, Session, Summary, Variant,
+        Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
     },
     design::space,
-    launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS},
+    launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS, permission_choices},
+    model::AgentId,
     ui_controls::Calendar,
 };
 use cosmic::{
@@ -27,6 +28,8 @@ use cosmic::{
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod unsent;
+
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
 const LIST_WIDTH: f32 = 260.0;
@@ -34,6 +37,9 @@ const LIST_WIDTH: f32 = 260.0;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
+/// The most of the pane that what is told above its body takes; the rest of
+/// it scrolls.
+const TOLD_SHARE: f32 = 0.4;
 const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Nothing),
     accepts_label(Accepts::PullRequest),
@@ -67,10 +73,14 @@ pub enum Action {
     SelectProposal(Uuid),
     New,
     Edit,
+    /// Opens a command's editor, reading the command first.
+    EditSaved(Uuid),
     CancelEdit,
     KeepDraft,
     DiscardDraft,
     Save,
+    /// Saves an edit in place of what was saved elsewhere since it was opened.
+    SaveOver,
     Field(Field, String),
     Accepts(usize),
     AsksForInput(bool),
@@ -83,12 +93,13 @@ pub enum Action {
     VariantModelId(usize, String),
     VariantEffort(usize, Option<String>),
     VariantPermission(usize, String),
-    ToggleAdvanced,
     Automatic(bool),
     PinAccount(AccountId, bool),
     Background(bool),
     ToggleInstructions,
     Run,
+    /// Opens the agent of a past run.
+    OpenRun(AgentId),
     Remove,
     ConfirmRemove,
     CancelRemove,
@@ -113,6 +124,7 @@ pub enum Effect {
     /// Runs the command, as read, through the palette, which asks for what
     /// it needs.
     Run(Box<Command>),
+    OpenAgent(AgentId),
     /// Shows another of the pane's views, which the application draws.
     Show(Section),
     /// Reads the command list again after a failed read.
@@ -127,7 +139,10 @@ pub enum Effect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Show,
+    Show {
+        /// Whether the command's editor opens on what was read.
+        edit: bool,
+    },
     History,
     Save,
     Remove,
@@ -195,6 +210,9 @@ struct Values {
 pub struct Draft {
     /// The command and revision an edit changes; none for a new one.
     base: Option<(Uuid, u64)>,
+    /// The newer revision found saved elsewhere. Until the reader chooses to
+    /// replace it, nothing is saved.
+    changed: Option<u64>,
     /// The request ID a save of exactly `attempted` reuses, so a save retried
     /// after an uncertain reply cannot create the command twice. A changed
     /// definition is a different request, with a new ID.
@@ -210,7 +228,6 @@ pub struct Draft {
     automatic: bool,
     pinned: Vec<AccountId>,
     background: bool,
-    advanced: bool,
     baseline: Values,
 }
 
@@ -222,6 +239,7 @@ impl Draft {
             .unwrap_or_default();
         let mut draft = Self {
             base: None,
+            changed: None,
             request: Uuid::new_v4(),
             attempted: None,
             name: String::new(),
@@ -234,7 +252,6 @@ impl Draft {
             automatic: true,
             pinned: Vec::new(),
             background: false,
-            advanced: false,
             baseline: Values {
                 name: String::new(),
                 description: String::new(),
@@ -275,10 +292,6 @@ impl Draft {
                     })
                 })
                 .collect();
-            draft.advanced = draft
-                .variants
-                .iter()
-                .any(|variant| !variant.permission.is_empty());
             (draft.automatic, draft.pinned) = match &definition.accounts {
                 Accounts::Auto => (true, Vec::new()),
                 Accounts::Pinned(accounts) => (false, accounts.clone()),
@@ -384,34 +397,59 @@ impl Draft {
         Ok(definition)
     }
 
-    /// The placeholders the instructions can use with what the command takes.
+    /// The permissions `variant` can start with. One saved for its agent that
+    /// isn't among them stays offered.
+    fn permission_choices(&self, variant: &VariantDraft) -> Vec<String> {
+        permission_choices(
+            variant.provider(),
+            self.baseline
+                .variants
+                .iter()
+                .filter(|saved| saved.provider == variant.provider)
+                .map(|saved| &saved.permission)
+                .chain([&variant.permission]),
+        )
+    }
+
+    /// What the agent is given besides the instructions, and the names that
+    /// put it elsewhere in them.
     fn placeholders(&self) -> String {
-        let mut names = Vec::new();
-        match self.accepts() {
-            Accepts::PullRequest => names.extend(["{{pr.url}}", "{{pr.number}}"]),
-            Accepts::Issue => names.extend(["{{issue.url}}", "{{issue.number}}"]),
-            Accepts::Nothing => {}
-        }
+        let (given, mut names) = match self.accepts() {
+            Accepts::PullRequest => (
+                Some("The pull request's link, title, description and branch"),
+                vec!["{{pr.url}}", "{{pr.number}}"],
+            ),
+            Accepts::Issue => (
+                Some("The issue's link, title and description"),
+                vec!["{{issue.url}}", "{{issue.number}}"],
+            ),
+            Accepts::Nothing => (None, Vec::new()),
+        };
         names.extend(["{{repo}}", "{{project}}"]);
+        let mut hint = match (given, self.asks) {
+            (Some(given), false) => format!("{given} are added for the agent."),
+            (Some(given), true) => {
+                format!("{given} are added for the agent, and so is what you type at run time.")
+            }
+            (None, true) => "What you type at run time is added at the end.".to_owned(),
+            (None, false) => return "To say where it runs, write {{repo}} or {{project}}.".into(),
+        };
         if self.asks {
             names.push("{{input}}");
         }
         let (last, rest) = names.split_last().expect("always two");
-        let mut hint = format!("You can use {} and {last}.", rest.join(", "));
-        if self.asks {
-            hint.push_str(" Put {{input}} where what you type at run time goes.");
-        }
-        if self.accepts() != Accepts::Nothing {
-            hint.push_str(
-                " The pull request or issue's title, description and branch are added for the agent.",
-            );
-        }
+        hint.push_str(&format!(
+            " You can also write {} and {last} where you want them.",
+            rest.join(", ")
+        ));
         hint
     }
 }
 
 #[derive(Default)]
 pub struct State {
+    /// What was written when the window last went, until its form opens.
+    unsent: Vec<crate::commands::UnsentCommand>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -454,6 +492,11 @@ impl State {
         if self.catalog != Catalog::Read {
             return None;
         }
+        self.unsent.retain(|unsent| {
+            unsent
+                .base
+                .is_none_or(|(id, _)| rows.iter().any(|row| row.id == id))
+        });
         let Open::Command(command) = &self.open else {
             return None;
         };
@@ -467,7 +510,7 @@ impl State {
             Some(row) if row.revision == command.revision => None,
             Some(row) => {
                 let id = row.id;
-                self.request(Pending::Show, Request::Show { id })
+                self.request(Pending::Show { edit: false }, Request::Show { id })
             }
             None => {
                 if self.draft.is_none() {
@@ -525,14 +568,7 @@ impl State {
         if open.id != command || self.pending.is_some() {
             return None;
         }
-        self.request(
-            Pending::History,
-            Request::History {
-                command,
-                before: None,
-                limit: HISTORY,
-            },
-        )
+        self.read_history(command)
     }
 
     /// Asks before `action` leaves a changed draft: the question, focused on
@@ -572,9 +608,30 @@ impl State {
         true
     }
 
-    /// Opens a command's page, as the palette's Edit does.
-    pub fn select(&mut self, id: Uuid) -> Option<Effect> {
-        self.update(Action::Select(id))
+    /// Opens a command's editor, as the palette's Edit does.
+    pub fn edit_saved(&mut self, id: Uuid) -> Option<Effect> {
+        self.update(Action::EditSaved(id))
+    }
+
+    /// Reads a command to show its page, or its editor.
+    fn read(&mut self, id: Uuid, edit: bool) -> Option<Effect> {
+        self.draft = None;
+        self.removing = false;
+        self.show_instructions = false;
+        self.history = History::Unread;
+        self.open = Open::Reading(id);
+        self.request(Pending::Show { edit }, Request::Show { id })
+    }
+
+    fn read_history(&mut self, command: Uuid) -> Option<Effect> {
+        self.request(
+            Pending::History,
+            Request::History {
+                command,
+                before: None,
+                limit: HISTORY,
+            },
+        )
     }
 
     /// Opens a new command's editor, as the palette's New command does.
@@ -608,12 +665,18 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
-                self.draft = None;
-                self.removing = false;
-                self.show_instructions = false;
-                self.history = History::Unread;
-                self.open = Open::Reading(id);
-                self.request(Pending::Show, Request::Show { id })
+                self.read(id, false)
+            }
+            Action::EditSaved(id) => {
+                let editing = self.draft.as_ref().and_then(|draft| draft.base);
+                if editing.is_some_and(|(open, _)| open == id) {
+                    self.discarding = None;
+                    return Some(Effect::Focus(name_id()));
+                }
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
+                }
+                self.read(id, true)
             }
             Action::SelectProposal(id) => {
                 let proposal = self.proposals.iter().find(|proposal| proposal.id == id)?;
@@ -626,7 +689,7 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
-                self.draft = Some(Draft::new(None, &self.turned_off));
+                self.open_draft(Draft::new(None, &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -634,7 +697,7 @@ impl State {
                 let Open::Command(command) = &self.open else {
                     return None;
                 };
-                self.draft = Some(Draft::new(Some(command), &self.turned_off));
+                self.open_draft(Draft::new(Some(command), &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -643,7 +706,19 @@ impl State {
                     return ask;
                 }
                 self.draft = None;
-                None
+                let Open::Command(command) = &self.open else {
+                    return None;
+                };
+                let (id, revision) = (command.id, command.revision);
+                let current = |row: &Summary| row.id == id && row.revision == revision;
+                if self.catalog == Catalog::Read && !self.rows.iter().any(current) {
+                    // It changed elsewhere while its editor was open.
+                    return self.read(id, false);
+                }
+                // Its editor can open before its page is ever shown.
+                (matches!(self.history, History::Unread) && self.pending.is_none())
+                    .then(|| self.read_history(id))
+                    .flatten()
             }
             Action::KeepDraft => {
                 self.discarding = None;
@@ -655,8 +730,19 @@ impl State {
                 let next = self.discarding.take()?;
                 self.update(*next)
             }
+            Action::SaveOver => {
+                let draft = self.draft.as_mut()?;
+                let revision = draft.changed.take()?;
+                draft.base = draft.base.map(|(id, _)| (id, revision));
+                // The same definition over another revision is another request.
+                draft.request = Uuid::new_v4();
+                self.update(Action::Save)
+            }
             Action::Save => {
                 let draft = self.draft.as_mut()?;
+                if draft.changed.is_some() {
+                    return None;
+                }
                 let definition = match draft.definition(&self.models) {
                     Ok(definition) => definition,
                     Err(error) => {
@@ -692,6 +778,7 @@ impl State {
                 };
                 Some(Effect::Run(command.clone()))
             }
+            Action::OpenRun(agent) => Some(Effect::OpenAgent(agent)),
             Action::Remove => {
                 self.removing = matches!(self.open, Open::Command(_));
                 self.removing.then(|| Effect::Focus(remove_confirm_id()))
@@ -789,7 +876,6 @@ impl State {
                     variant.permission = permission;
                 }
             }
-            Action::ToggleAdvanced => draft.advanced = !draft.advanced,
             Action::Automatic(automatic) => draft.automatic = automatic,
             Action::PinAccount(account, pinned) => {
                 draft.pinned.retain(|candidate| *candidate != account);
@@ -812,11 +898,16 @@ impl State {
             Ok(Response::Refused(error)) => {
                 let message = error.to_string();
                 match pending {
-                    Pending::Show if matches!(self.open, Open::Reading(_)) => {
+                    Pending::Show { .. } if matches!(self.open, Open::Reading(_)) => {
                         self.open = Open::Nothing;
                         self.error = Some(message);
                     }
                     Pending::History => self.history = History::Failed(message),
+                    // Read again, to ask whether to replace what is there.
+                    Pending::Save if matches!(error, RunError::CommandChanged { .. }) => {
+                        let (id, _) = self.draft.as_ref()?.base?;
+                        return self.request(Pending::Show { edit: false }, Request::Show { id });
+                    }
                     _ => self.error = Some(message),
                 }
                 return None;
@@ -825,7 +916,7 @@ impl State {
             Err(error) => {
                 match pending {
                     Pending::History => self.history = History::Failed(error.clone()),
-                    Pending::Show => {
+                    Pending::Show { .. } => {
                         if matches!(self.open, Open::Reading(_)) {
                             self.open = Open::Nothing;
                         }
@@ -837,21 +928,25 @@ impl State {
             }
         };
         match (pending, response) {
-            (Pending::Show, Response::Command(command)) => {
+            (Pending::Show { edit }, Response::Command(command)) => {
                 let id = command.id;
                 let reread = matches!(&self.open, Open::Command(open) if open.id == id);
                 self.open = Open::Command(command.clone());
+                if edit && self.draft.is_none() {
+                    let draft = Draft::new(Some(command), &self.turned_off);
+                    self.open_draft(draft);
+                    return Some(Effect::Focus(name_id()));
+                }
+                if let Some(draft) = &mut self.draft
+                    && let Some((base, revision)) = draft.base
+                    && base == id
+                {
+                    draft.changed = (revision != command.revision).then_some(command.revision);
+                }
                 if reread && matches!(self.history, History::Read(_)) {
                     return None;
                 }
-                self.request(
-                    Pending::History,
-                    Request::History {
-                        command: id,
-                        before: None,
-                        limit: HISTORY,
-                    },
-                )
+                self.read_history(id)
             }
             (Pending::History, Response::History(runs)) => {
                 self.history = History::Read(runs.clone());
@@ -874,14 +969,7 @@ impl State {
                 self.history = History::Unread;
                 let id = command.id;
                 self.open = Open::Command(command.clone());
-                self.request(
-                    Pending::History,
-                    Request::History {
-                        command: id,
-                        before: None,
-                        limit: HISTORY,
-                    },
-                )
+                self.read_history(id)
             }
             // A window an agent runs in proposes rather than saves.
             (Pending::Save, Response::Proposal(_)) => {
@@ -990,7 +1078,9 @@ pub fn account_label<'a>(
 fn run_state(state: crate::agent_execution::State) -> &'static str {
     use crate::agent_execution::State;
     match state {
-        State::Accepted => "Starting",
+        // An open page doesn't read its runs again as they go on, so this
+        // stays true of a run that has begun since.
+        State::Accepted => "Launch accepted",
         State::Running => "Running",
         State::Waiting => "Waiting for input",
         State::Succeeded => "Finished",
@@ -1013,6 +1103,22 @@ fn subject_label(subject: &crate::commands::Subject) -> String {
         ),
         None => format!("{kind} #{}", subject.number),
     }
+}
+
+/// What tells a run from the command's others: what it was given, or where it
+/// ran.
+fn run_label(run: &RunSummary) -> String {
+    if let Some(subject) = &run.subject {
+        return subject_label(subject);
+    }
+    let typed = run.input.as_deref().unwrap_or_default();
+    if let Some(line) = typed.lines().map(str::trim).find(|line| !line.is_empty()) {
+        return line.to_owned();
+    }
+    run.project.file_name().map_or_else(
+        || run.project.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn error_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Action> {
@@ -1112,7 +1218,7 @@ impl State {
         let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
         let body: Element<'_, Action> = if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
-            self.detail(size.width)
+            self.detail(size.width, false)
         } else if side_by_side {
             widget::row::with_children(vec![
                 widget::container(self.list())
@@ -1120,24 +1226,48 @@ impl State {
                     .height(Length::Fill)
                     .into(),
                 crate::design::vertical_rule(),
-                widget::container(self.detail(size.width - LIST_WIDTH))
+                widget::container(self.detail(size.width - LIST_WIDTH, true))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             ])
             .into()
         } else if self.is_open() {
-            self.detail(size.width)
+            self.detail(size.width, false)
         } else {
             self.list()
         };
-        let mut column = widget::column::with_capacity(5)
+        // An editor is saved from its foot, so why it wasn't is told where its
+        // scrolling can't hide it; a list alone has no page to tell it on.
+        let told = (self.draft.is_some() || !(side_by_side || self.is_open()))
+            .then(|| self.told())
+            .flatten()
+            .map(|told| {
+                widget::container(
+                    widget::scrollable(
+                        widget::container(told)
+                            .padding([space::S, space::L])
+                            .width(Length::Fill),
+                    )
+                    .width(Length::Fill),
+                )
+                .max_height(size.height * TOLD_SHARE)
+                .width(Length::Fill)
+            });
+        // One place, kept while it is empty: a field typed into beneath it
+        // stays the same field as these come and go.
+        let above = widget::column::with_capacity(3)
+            .push_maybe(self.discard_bar().or_else(|| self.changed_bar()))
+            .push_maybe(
+                self.discarding
+                    .is_some()
+                    .then(crate::design::horizontal_rule),
+            )
+            .push_maybe(told);
+        widget::column::with_capacity(4)
             .push(self.header(size.width))
-            .push(crate::design::horizontal_rule());
-        if let Some(bar) = self.discard_bar() {
-            column = column.push(bar).push(crate::design::horizontal_rule());
-        }
-        column
+            .push(crate::design::horizontal_rule())
+            .push(above)
             .push(body)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1236,8 +1366,12 @@ impl State {
             .into()
     }
 
-    fn detail(&self, width: f32) -> Element<'_, Action> {
-        let mut column = widget::column::with_capacity(4).spacing(space::L);
+    /// What came of the last request: that it worked, or why it didn't.
+    fn told(&self) -> Option<Element<'_, Action>> {
+        if self.notice.is_none() && self.error.is_none() {
+            return None;
+        }
+        let mut column = widget::column::with_capacity(2).spacing(space::L);
         if let Some(notice) = &self.notice {
             column = column.push(
                 crate::design::body(notice)
@@ -1247,11 +1381,24 @@ impl State {
         if let Some(error) = &self.error {
             column = column.push(crate::design::failure(error));
         }
+        Some(column.into())
+    }
+
+    /// The page of what is open, `beside` the list or in its place.
+    fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+        // An editor's is told above it instead.
+        let told = if self.draft.is_none() {
+            self.told()
+        } else {
+            None
+        };
+        let column = widget::column::with_capacity(2)
+            .spacing(space::L)
+            .push_maybe(told);
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width)
         } else {
             match &self.open {
-                Open::Nothing if width < SIDE_BY_SIDE_WIDTH => return self.list(),
                 Open::Nothing => crate::design::caption(if self.rows.is_empty() {
                     "Commands you create appear here."
                 } else {
@@ -1263,7 +1410,7 @@ impl State {
             }
         };
         let mut page = column.push(content);
-        if width < SIDE_BY_SIDE_WIDTH && self.draft.is_none() {
+        if !beside && self.draft.is_none() {
             page = widget::column::with_children(vec![
                 crate::ui_controls::button::quiet("Commands")
                     .icon(crate::ui_controls::Icon::ChevronLeft)
@@ -1298,11 +1445,13 @@ impl State {
                 line.push_str(effort);
                 line.push_str(" effort");
             }
-            if let Some(mode) = &variant.permission_mode {
-                line.push_str(" · ");
-                line.push_str(mode);
-            }
-            providers = providers.push(crate::design::body(line));
+            let permissions = format!(
+                "Permissions: {}",
+                permission_label(variant.provider, variant.permission_mode.as_deref())
+            );
+            providers = providers
+                .push(crate::design::body(line))
+                .push(crate::design::caption(permissions));
         }
         let accounts: Element<'_, Action> = match &definition.accounts {
             Accounts::Auto => widget::column::with_children(vec![
@@ -1459,22 +1608,21 @@ impl State {
                         let at = crate::ui_controls::recorded_ms(run.accepted_ms);
                         let when =
                             at.map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
-                        let mut line = format!("{when} · {}", run_state(run.state));
-                        if let Some(subject) = &run.subject {
-                            line = format!("{line} · {}", subject_label(subject));
-                        }
-                        let routed = run.routing.as_ref().map(|routing| {
-                            format!(
-                                "{} · {}",
+                        let ran_on = run_label(run);
+                        let mut facts = run_state(run.state).to_owned();
+                        if let Some(routing) = &run.routing {
+                            facts = format!(
+                                "{facts} · {} · {}",
                                 routing.provider.label(),
                                 account_label(&self.accounts, &routing.account)
-                            )
-                        });
-                        let mut entry = vec![crate::design::body(line).into()];
-                        if let Some(routed) = routed {
-                            entry.push(crate::design::caption(routed).into());
+                            );
                         }
-                        let entry = widget::column::with_children(entry).spacing(space::XXS);
+                        let entry = crate::ui_controls::list_row(None, ran_on.clone())
+                            .caption(facts.clone())
+                            .trailing(crate::design::caption(when.clone()))
+                            .name(format!("Open agent, {ran_on}"))
+                            .description(format!("{facts} · {when}"))
+                            .on_press(Action::OpenRun(run.agent));
                         // The exact time of a run is a hover away.
                         match at {
                             Some(at) => crate::interaction::tooltip(entry, calendar.full(at)),
@@ -1483,7 +1631,7 @@ impl State {
                     })
                     .collect::<Vec<_>>(),
             )
-            .spacing(space::S)
+            .spacing(space::XXS)
             .into(),
         };
         fact("Recent runs", rows)
@@ -1600,14 +1748,29 @@ impl State {
                     .effort_picker(models, move |effort| Action::VariantEffort(index, effort)),
             ])
             .spacing(space::S);
-            if draft.advanced {
+            let permissions = draft.permission_choices(variant);
+            // An agent without permissions to choose has only its default.
+            if permissions.len() > 1 {
+                let chosen = permissions
+                    .iter()
+                    .position(|mode| *mode == variant.permission);
+                let labels = permissions
+                    .iter()
+                    .map(|mode| permission_label(provider, optional(mode).as_deref()).to_owned())
+                    .collect::<Vec<_>>();
                 block = block.push(
                     widget::column::with_children(vec![
-                        crate::design::caption("Permissions (blank uses the agent's default)")
-                            .into(),
-                        crate::ui_controls::field::text("Permissions", &variant.permission)
-                            .on_input(move |value| Action::VariantPermission(index, value))
-                            .into(),
+                        crate::design::caption("Permissions").into(),
+                        crate::ui_controls::field::select(labels, chosen, move |choice| {
+                            Action::VariantPermission(index, permissions[choice].clone())
+                        })
+                        .name("Permissions")
+                        .into(),
+                        crate::design::caption(format!(
+                            "{}.",
+                            permission_allows(provider, optional(&variant.permission).as_deref())
+                        ))
+                        .into(),
                     ])
                     .spacing(space::XS),
                 );
@@ -1622,13 +1785,6 @@ impl State {
             crate::ui_controls::button::secondary("Add an agent")
                 .on_press_maybe((used.len() < PROVIDERS.len()).then_some(Action::AddVariant))
                 .into(),
-            crate::ui_controls::button::disclosure(
-                "Show permissions",
-                "Hide permissions",
-                draft.advanced,
-            )
-            .on_press(Action::ToggleAdvanced)
-            .into(),
         ];
         if count > 1 {
             more.insert(
@@ -1752,12 +1908,40 @@ impl State {
                     .on_press_maybe((!busy && !asking).then_some(Action::CancelEdit))
                     .into(),
                 crate::ui_controls::button::primary("Save command")
-                    .on_press_maybe((!busy && !asking).then_some(Action::Save))
+                    .on_press_maybe(
+                        (!busy && !asking && draft.changed.is_none()).then_some(Action::Save),
+                    )
                     .into(),
             ])
             .spacing(space::S),
         );
         column.into()
+    }
+
+    /// What an edit asks once its command was saved elsewhere, pinned as
+    /// [`Self::discard_bar`] is. Its button is not where Save command is, so a
+    /// second press there replaces nothing unasked.
+    fn changed_bar(&self) -> Option<Element<'_, Action>> {
+        self.draft.as_ref()?.changed?;
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    crate::design::body(
+                        "This command was changed elsewhere since you opened it. Cancel to see those changes, or replace them with yours.",
+                    )
+                    .width(Length::Fill)
+                    .into(),
+                    crate::ui_controls::button::destructive("Replace with mine")
+                        .on_press_maybe((!self.busy()).then_some(Action::SaveOver))
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 
     /// The question a changed draft asks before it is left, pinned above the

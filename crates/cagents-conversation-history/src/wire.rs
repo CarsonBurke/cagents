@@ -7,6 +7,7 @@ use crate::account::{
     probe::conversations::{Listed, Unlisted},
 };
 use crate::chat;
+use crate::conversation_search::Unsearched;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -84,6 +85,69 @@ pub enum Request {
     /// Search the histories of this computer's own accounts, for a client
     /// that lists none itself, such as a paired phone's.
     Search(crate::conversation_search::Search),
+    /// Look for `query` in everything said in the conversations kept here,
+    /// for the person at a window that lists them itself. The first starts
+    /// reading what was said, and one of no words does only that.
+    Messages { query: String },
+}
+
+/// The conversations in which somebody said some of a query's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Messages {
+    pub heard: Vec<Heard>,
+    /// Transcripts looked through to their end, of how many there are.
+    pub read: usize,
+    pub total: usize,
+    /// Whether more is being read, so asking again can find more.
+    pub reading: bool,
+    /// Whether reading stopped short, so what was said may be missing.
+    pub failed: bool,
+}
+
+impl Messages {
+    /// Why this isn't all that was said.
+    pub fn unsearched(&self) -> Option<Unsearched> {
+        if self.reading && much_left(self.read, self.total) {
+            Some(Unsearched::Reading)
+        } else if self.failed {
+            Some(Unsearched::Partly)
+        } else {
+            self.reading.then_some(Unsearched::Latest)
+        }
+    }
+}
+
+/// Whether so many of `total` transcripts are still to be read that it is
+/// worth telling of: the chats at work always have something new. Before they
+/// are counted, all of them are.
+pub fn much_left(read: usize, total: usize) -> bool {
+    const FEW: usize = 10;
+    total == 0 || total.saturating_sub(read) > FEW.max(total / 100)
+}
+
+/// What was said in a conversation of a query's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    pub provider: crate::agent::Provider,
+    /// The conversation's ID.
+    pub conversation: String,
+    /// Which of the query's words were said, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one message has the query as typed.
+    pub whole: bool,
+    /// Whether one message has all of its words.
+    pub together: bool,
+    /// What was said around the query as typed, or else around its words, the
+    /// first few that were said apart each on its own.
+    pub passages: Vec<Passage>,
+}
+
+/// A line of a message around what was looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passage {
+    /// Whether the person wrote the message, rather than the agent.
+    pub by_reader: bool,
+    pub text: String,
 }
 
 /// A remembered mode can enter the launch only if the device checked it.
@@ -127,7 +191,12 @@ pub enum Reply {
     DraftModel(Option<String>),
     TranscriptMissing(bool),
     Search(crate::conversation_search::Found),
+    Messages(Messages),
 }
+
+/// What a daemon says of a request it doesn't know, which one from before the
+/// request existed says as well.
+pub const UNKNOWN: &str = "This computer asked for conversations in a way the device doesn't understand. Update cagents on both, then open Resume again.";
 
 fn yes() -> bool {
     true
@@ -140,6 +209,27 @@ pub const EXPIRED: &str = "The list of conversations went out of date before it 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_say_why_they_are_not_all_that_was_said() {
+        let of = |read, total, reading, failed| {
+            Messages {
+                heard: Vec::new(),
+                read,
+                total,
+                reading,
+                failed,
+            }
+            .unsearched()
+        };
+        assert_eq!(of(900, 900, false, false), None);
+        // Nothing has been counted yet.
+        assert_eq!(of(0, 0, true, false), Some(Unsearched::Reading));
+        assert_eq!(of(40, 900, true, true), Some(Unsearched::Reading));
+        assert_eq!(of(890, 900, true, false), Some(Unsearched::Latest));
+        assert_eq!(of(890, 900, true, true), Some(Unsearched::Partly));
+        assert_eq!(of(900, 900, false, true), Some(Unsearched::Partly));
+    }
 
     #[test]
     fn draft_permission_requests_keep_the_legacy_preview_wire_shape() {

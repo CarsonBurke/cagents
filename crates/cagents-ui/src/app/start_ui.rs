@@ -15,6 +15,8 @@ use crate::account::{Account, AccountId, install};
 use crate::agent::Provider;
 use crate::ui_controls::{FadeText, button};
 
+pub(super) mod clone;
+
 /// The widest the page's one column grows, so its lines stay easy to read.
 const COLUMN_WIDTH: f32 = 600.0;
 /// How many saved conversations the page lists before "Show all".
@@ -48,6 +50,11 @@ pub(super) struct State {
     signing_in: Option<SigningIn>,
     /// The folder a conversation is to open in once an agent is ready.
     waiting_in: Option<PathBuf>,
+    clone: Option<clone::Form>,
+    /// The clone that this update learned has worked.
+    cloned: Option<CardId>,
+    /// The clone whose project is opening, and whose pane closes after it.
+    opened_clone: Option<CardId>,
 }
 
 /// A sign-in started from the page. Its terminal takes the page's place, and
@@ -91,11 +98,16 @@ pub enum Action {
     /// Every agent turned out to need installing or signing in to, after a
     /// conversation had opened by itself.
     NoAgentUsable,
+    Clone(clone::Action),
 }
 
 impl Action {
     pub(super) fn is_from_reader(&self) -> bool {
-        matches!(self, Self::SignIn(_) | Self::CheckAgain(_))
+        match self {
+            Self::SignIn(_) | Self::CheckAgain(_) => true,
+            Self::AgentsShown | Self::AgentReady | Self::NoAgentUsable => false,
+            Self::Clone(action) => action.is_from_reader(),
+        }
     }
 }
 
@@ -222,6 +234,7 @@ impl Cagents {
                 let removed = self.workspace.remove_cards(&HashSet::from([card]));
                 self.apply_viewport(removed, true, DurableChange::None)
             }
+            Action::Clone(action) => self.update_clone(action),
         }
     }
 
@@ -251,6 +264,12 @@ impl Cagents {
         if self.default_chat_without_agent().is_some() {
             tasks.push(cosmic::task::message(Message::Start(Action::NoAgentUsable)));
         }
+        if let Some(card) = self.start_ui.cloned.take() {
+            tasks.push(cosmic::task::message(Message::Start(Action::Clone(
+                clone::Action::Worked(card),
+            ))));
+        }
+        tasks.extend(self.tidy_opened_clone());
         let lists_agents = self.start_page_lists_agents();
         if lists_agents && !self.start_ui.lists_agents {
             tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
@@ -399,7 +418,7 @@ impl Cagents {
             section(
                 "1. Open a project folder",
                 Some("Agents read and edit the files in it. A Git repository works best."),
-                open_folder("Open folder…"),
+                self.with_clone(open_folder("Open folder…")),
             ),
             section(
                 "2. Check your agents",
@@ -437,8 +456,7 @@ impl Cagents {
             .iter()
             .take(PROJECTS)
             .map(|project| {
-                let folder = crate::workspace_model::primary_checkout(&project.repository);
-                let path = crate::ui_controls::display_path(folder).into_owned();
+                let path = crate::ui_controls::display_path(project.folder()).into_owned();
                 let text = widget::column::with_children(vec![
                     crate::ui_controls::fade_text(project.name.as_str())
                         .width(Length::Fill)
@@ -484,12 +502,15 @@ impl Cagents {
         if !rows.is_empty() {
             content.push(list(rows));
         }
-        content.push(
-            button::secondary("Open another folder…")
-                .icon(Icon::OpenFolder)
-                .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
-                .into(),
-        );
+        let open_folder = button::secondary("Open another folder…")
+            .icon(Icon::OpenFolder)
+            .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            .into();
+        content.push(if crate::device::is_remote() {
+            open_folder
+        } else {
+            self.with_clone(open_folder)
+        });
         content.extend(self.conversations_section());
         content
     }
@@ -705,26 +726,32 @@ impl Cagents {
                 button::secondary(label)
             }
         };
-        Some(match readiness {
-            Readiness::Ready
-            | Readiness::OutOfUsage
-            | Readiness::Checking
-            | Readiness::SelfManaged => return None,
-            Readiness::SignedOut { .. }
-            | Readiness::Unreported
-            | Readiness::Unconfirmed { signed_in_at: None } => {
-                let account = account()?;
-                let running = self.signing_in(&account);
+        let sign_in = || -> Option<Element<'_, Message>> {
+            let account = account()?;
+            let running = self.signing_in(&account);
+            Some(
                 button("Sign in")
                     .instead("Signing in…", running)
                     .name(format!("Sign in to {name}"))
                     .disabled_reason("Finish the sign-in that's open first")
                     .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
-                    .into()
+                    .into(),
+            )
+        };
+        Some(match readiness {
+            Readiness::Ready
+            | Readiness::OutOfUsage
+            | Readiness::Checking
+            | Readiness::SelfManaged
+            | Readiness::Unreported => return None,
+            Readiness::SignedOut { .. } => sign_in()?,
+            // One whose first check failed may be signed out. Codex may also
+            // be working on a stored API key, which its sign-in deletes as it
+            // starts.
+            Readiness::Unconfirmed { signed_in_at: None } if provider != Provider::Codex => {
+                sign_in()?
             }
-            Readiness::Unconfirmed {
-                signed_in_at: Some(_),
-            } => {
+            Readiness::Unconfirmed { .. } => {
                 let account = account();
                 let ready = account
                     .as_ref()

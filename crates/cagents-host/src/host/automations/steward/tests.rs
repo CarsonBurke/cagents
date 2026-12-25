@@ -146,6 +146,7 @@ fn an_item_waits_while_an_agent_is_in_the_middle_of_work_in_its_worktree() {
             title: None,
             state,
             background: None,
+            standing: None,
         });
         occupied(&board(vec![card]), &its)
     };
@@ -196,6 +197,21 @@ fn a_pull_request_that_may_have_merged_since_it_was_read_waits_but_a_branch_does
 }
 
 #[test]
+fn only_an_open_pull_request_is_taken_for_the_one_a_run_opened() {
+    let marked = waiting("fix", None).item;
+    let known = |state| opened(&board(vec![card("fix", state)]), &marked);
+    let noted = waiting("fix", Some("https://github.com/o/r/pull/6")).item;
+    let open = board(vec![card("fix", Some(PullRequestState::Open))]);
+    assert_eq!(opened(&open, &noted).as_deref(), Some(ADDRESS));
+    assert_eq!(
+        known(Some(PullRequestState::Open)).as_deref(),
+        Some(ADDRESS)
+    );
+    assert_eq!(known(Some(PullRequestState::Merged)), None);
+    assert_eq!(known(None), None);
+}
+
+#[test]
 fn a_part_of_a_checkout_is_that_checkout_and_a_worktree_in_it_is_not() {
     let directory = tempfile::tempdir().unwrap();
     let app = directory.path().join("app");
@@ -207,4 +223,22 @@ fn a_part_of_a_checkout_is_that_checkout_and_a_worktree_in_it_is_not() {
     assert_eq!(checkout_of(&app.join("web/src")), app);
     assert_eq!(checkout_of(&app), app);
     assert_eq!(checkout_of(&worktree), worktree);
+}
+
+#[test]
+fn a_folder_is_in_a_checkout_however_its_path_is_spelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = directory.path().join("app");
+    let worktree = app.join(".worktrees/fix");
+    let part = worktree.join("web");
+    std::fs::create_dir_all(app.join(".git")).unwrap();
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: elsewhere").unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&app, &link).unwrap();
+    assert!(any_in_checkout(&[part], &link.join(".worktrees/fix")));
+    assert!(!any_in_checkout(
+        &[app, directory.path().join("gone")],
+        &worktree
+    ));
 }

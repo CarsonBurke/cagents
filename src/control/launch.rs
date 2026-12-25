@@ -141,6 +141,7 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     // window opened from this computer reaches its device all the same.
     let timeout = ui_launch_timeout(opens_device_window(command))?;
     command
+        .env_remove(instance::UI_LAUNCH_FROM_APP_ENV)
         .env(UI_LAUNCH_HANDSHAKE_ENV, "1")
         .env(instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV, "1")
         .env(UI_LAUNCH_PANE_NOTES_ENV, "1")
@@ -296,7 +297,7 @@ fn missing_libraries_message(missing: &[String]) -> String {
 /// Shows why no window opened to someone who used the application menu, where
 /// nothing printed is seen. The window itself can't: it never ran.
 #[cfg(target_os = "linux")]
-fn tell_desktop(message: &str) {
+pub fn tell_desktop(message: &str) {
     use std::io::IsTerminal as _;
     if io::stderr().is_terminal()
         || ["WAYLAND_DISPLAY", "DISPLAY"]

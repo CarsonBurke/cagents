@@ -280,18 +280,17 @@ impl Cagents {
             }
         }
         self.register_channel_card(id);
-        let update = match self.workspace.add_card(
-            WorkspaceCard::new(id, title, CardWidth::Fraction(width))
-                .expect("utility card has a valid width"),
-            index,
-            true,
-        ) {
-            Ok(update) => update,
-            Err(error) => {
-                self.report_strip_error(StripAttempt::Open, Some(id), &error);
-                return Task::none();
-            }
-        };
+        let update =
+            match self
+                .workspace
+                .add_card(WorkspaceCard::from_saved(id, &title, width), index, true)
+            {
+                Ok(update) => update,
+                Err(error) => {
+                    self.report_strip_error(StripAttempt::Open, Some(id), &error);
+                    return Task::none();
+                }
+            };
         // Leaving a channel takes nothing out of its view, which never held
         // the pane: this moves only where the window shows it.
         self.apply_viewport(update, true, DurableChange::Navigation)
@@ -460,6 +459,7 @@ impl Cagents {
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
             reset_generation,
             kept_copy: self.settings_persistence.kept_copy.clone(),
+            keeps_trust: self.settings_ui.device_trust.is_some(),
         })
     }
 
@@ -750,10 +750,15 @@ impl Cagents {
     }
 
     /// Commits the pane's drafts when focus leaves it, so an edit is never
-    /// left pending behind a pane the user has moved on from.
+    /// left pending behind a pane the user has moved on from. A change
+    /// reported as saved is old news on leaving the pane or coming back.
     pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
         let focused = self.settings_card_focused();
-        let blurred = std::mem::replace(&mut self.settings_ui.pane_focused, focused) && !focused;
+        let was_focused = std::mem::replace(&mut self.settings_ui.pane_focused, focused);
+        if was_focused != focused {
+            self.settings_ui.dismiss_saved();
+        }
+        let blurred = was_focused && !focused;
         if blurred {
             self.flush_settings_drafts()
         } else {
@@ -868,6 +873,11 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
+        if field == SettingsField::TrustProjectsInChats
+            && let Some(change) = self.trust_projects_on_device(value == "true")
+        {
+            return change;
+        }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
         match settings_update(&self.settings, field, &value) {
@@ -1282,15 +1292,11 @@ impl Cagents {
         if let Some(restore) = self.settings_ui.reset_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        let target = if self.settings_card_focused() {
-            widget::Id::new("settings.reset")
-        } else {
-            self.workspace.focused().map_or_else(
-                || widget::Id::new(TOOLBAR_FOCUS_ID),
-                |card| self.card_keyboard_focus(card),
-            )
-        };
-        iced::widget::operation::focus(target).map(cosmic::Action::App)
+        if self.settings_card_focused() && !self.modal_is_open() {
+            return iced::widget::operation::focus(widget::Id::new("settings.reset"))
+                .map(cosmic::Action::App);
+        }
+        self.focus_after_dialog()
     }
 
     /// Resets every setting once the file they are in has a copy beside it.
@@ -1373,14 +1379,26 @@ impl Cagents {
         self.settings_persistence.kept_copy = None;
         let (_, write_blocked) = self.settings_persistence.before_reset.take()?;
         self.settings_write_blocked = write_blocked;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::replace(&mut self.settings, settings?);
         self.refresh_settings_draft();
-        Some(self.synchronize_settings(&previous))
+        let effects = self.synchronize_settings(&previous);
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Some(Task::batch([effects, chats]))
     }
 
     pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
         self.settings_persistence.kept_copy = kept;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
+        // This computer's trusted projects aren't shown in a device's window,
+        // so nothing there may change them.
+        if self.settings_ui.device_trust.is_some() {
+            self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
+            self.settings
+                .project_trust
+                .clone_from(&previous.project_trust);
+        }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
         self.settings_persistence
@@ -1393,7 +1411,8 @@ impl Cagents {
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();
         let effects = self.synchronize_settings(&previous);
-        Task::batch([save, effects])
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Task::batch([save, effects, chats])
     }
 }
 

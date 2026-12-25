@@ -19,7 +19,10 @@ use std::time::Duration;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// The version of the tables and of what a saved scan means, stored in SQLite
 /// `PRAGMA user_version`. A catalog of another version is read again.
-pub(super) const SQLITE_FORMAT: i32 = 5;
+pub(super) const SQLITE_FORMAT: i32 = 6;
+
+/// How long a catalog connection waits for another's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) enum LoadOutcome {
     /// Loaded from an up-to-date SQLite catalog.
@@ -119,17 +122,17 @@ fn map_sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
 
-fn open_read_only(path: &Path) -> io::Result<Connection> {
+fn open_read_only(path: &Path, busy_timeout: Duration) -> io::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(map_sql)?;
-    conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql)?;
+    conn.busy_timeout(busy_timeout).map_err(map_sql)?;
     Ok(conn)
 }
 
-fn open_writable(path: &Path) -> io::Result<Connection> {
+fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> {
     ensure_private_file(path)?;
     let conn = Connection::open_with_flags(
         path,
@@ -138,7 +141,7 @@ fn open_writable(path: &Path) -> io::Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(map_sql)?;
-    conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql)?;
+    conn.busy_timeout(busy_timeout).map_err(map_sql)?;
     // Must be set before journal_mode = WAL initializes page 1 on a brand-new
     // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
     let page_count: i64 = conn
@@ -148,9 +151,12 @@ fn open_writable(path: &Path) -> io::Result<Connection> {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(map_sql)?;
     }
+    // What is deleted is wiped, since people delete conversations to be rid
+    // of them.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA secure_delete = ON;
          PRAGMA temp_store = MEMORY;",
     )
     .map_err(map_sql)?;
@@ -171,7 +177,6 @@ fn init_schema(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
              path BLOB PRIMARY KEY,
-             device INTEGER NOT NULL,
              inode INTEGER NOT NULL,
              len INTEGER NOT NULL,
              mtime_sec INTEGER NOT NULL,
@@ -190,7 +195,7 @@ fn init_schema(conn: &Connection) -> io::Result<()> {
 }
 
 fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
-    let conn = open_read_only(path)?;
+    let conn = open_read_only(path, BUSY_TIMEOUT)?;
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sql)?;
@@ -202,7 +207,7 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
     }
     let mut statement = conn
         .prepare(
-            "SELECT path, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
+            "SELECT path, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
              FROM entries
              ORDER BY mtime_sec DESC, mtime_nsec DESC, path ASC
              LIMIT ?1",
@@ -211,33 +216,22 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
     let rows = statement
         .query_map(params![CACHE_LIMIT as i64], |row| {
             let path_bytes: Vec<u8> = row.get(0)?;
-            let device: i64 = row.get(1)?;
-            let inode: i64 = row.get(2)?;
-            let len: i64 = row.get(3)?;
-            let mtime_sec: i64 = row.get(4)?;
-            let mtime_nsec: i64 = row.get(5)?;
-            let ctime_sec: i64 = row.get(6)?;
-            let ctime_nsec: i64 = row.get(7)?;
-            let scan_bytes: Vec<u8> = row.get(8)?;
+            let inode: i64 = row.get(1)?;
+            let len: i64 = row.get(2)?;
+            let mtime_sec: i64 = row.get(3)?;
+            let mtime_nsec: i64 = row.get(4)?;
+            let ctime_sec: i64 = row.get(5)?;
+            let ctime_nsec: i64 = row.get(6)?;
+            let scan_bytes: Vec<u8> = row.get(7)?;
             Ok((
-                path_bytes, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec,
-                scan_bytes,
+                path_bytes, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan_bytes,
             ))
         })
         .map_err(map_sql)?;
     let mut entries = Vec::new();
     for row in rows {
-        let Ok((
-            path_bytes,
-            device,
-            inode,
-            len,
-            mtime_sec,
-            mtime_nsec,
-            ctime_sec,
-            ctime_nsec,
-            scan_bytes,
-        )) = row
+        let Ok((path_bytes, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan_bytes)) =
+            row
         else {
             continue;
         };
@@ -248,7 +242,6 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
             PathBuf::from(OsString::from_vec(path_bytes)),
             Entry {
                 version: FileVersion {
-                    device: device as u64,
                     inode: inode as u64,
                     len: len.max(0) as u64,
                     modified: (mtime_sec, mtime_nsec),
@@ -278,10 +271,9 @@ pub(super) fn load(path: &Path) -> LoadOutcome {
 }
 
 const UPSERT_SQL: &str = "INSERT INTO entries (
-    path, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    path, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 ON CONFLICT(path) DO UPDATE SET
-    device = excluded.device,
     inode = excluded.inode,
     len = excluded.len,
     mtime_sec = excluded.mtime_sec,
@@ -296,7 +288,7 @@ WHERE
         excluded.ctime_sec > entries.ctime_sec
         OR (excluded.ctime_sec = entries.ctime_sec AND excluded.ctime_nsec > entries.ctime_nsec)
         OR (excluded.ctime_sec = entries.ctime_sec AND excluded.ctime_nsec = entries.ctime_nsec
-            AND excluded.device = entries.device AND excluded.inode = entries.inode
+            AND excluded.inode = entries.inode
             AND excluded.len > entries.len)
     ))";
 
@@ -310,7 +302,6 @@ fn upsert_entry(
     statement
         .execute(params![
             path_bytes,
-            entry.version.device as i64,
             entry.version.inode as i64,
             entry.version.len.min(i64::MAX as u64) as i64,
             entry.version.modified.0,
@@ -515,6 +506,28 @@ pub(super) fn save_incremental(
     max_payload_bytes: u64,
     max_file_bytes: u64,
 ) -> io::Result<()> {
+    save_waiting(
+        path,
+        upserts,
+        deletes,
+        max_entries,
+        max_payload_bytes,
+        max_file_bytes,
+        BUSY_TIMEOUT,
+    )
+}
+
+/// [`save_incremental`], waiting up to `busy_timeout` for each lock another
+/// connection holds.
+pub(super) fn save_waiting(
+    path: &Path,
+    upserts: &[(PathBuf, Entry)],
+    deletes: &[PathBuf],
+    max_entries: usize,
+    max_payload_bytes: u64,
+    max_file_bytes: u64,
+    busy_timeout: Duration,
+) -> io::Result<()> {
     let mut legacy_entries = Vec::new();
     match classify_file(path, STORE_LIMIT) {
         FileKind::Missing => {}
@@ -538,7 +551,7 @@ pub(super) fn save_incremental(
         FileKind::Sqlite => {
             // Verify schema/integrity before mutating; if damaged or foreign
             // version, recreate cleanly.
-            let ok = open_read_only(path)
+            let ok = open_read_only(path, busy_timeout)
                 .and_then(|conn| {
                     let version: i32 = conn
                         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -557,12 +570,12 @@ pub(super) fn save_incremental(
         }
     }
 
-    let mut conn = open_writable(path)?;
+    let mut conn = open_writable(path, busy_timeout)?;
     if init_schema(&conn).is_err() {
         drop(conn);
         let _ = std::fs::remove_file(path);
         remove_sqlite_sidecars(path);
-        conn = open_writable(path)?;
+        conn = open_writable(path, busy_timeout)?;
         init_schema(&conn)?;
     }
 

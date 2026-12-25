@@ -574,6 +574,12 @@ impl Buffer {
         true
     }
 
+    /// cagents: an edit may have moved lines that were never laid out into
+    /// view, which no line's own state tells.
+    pub(crate) fn text_edited(&mut self) {
+        self.dirty |= DirtyFlags::SCROLL;
+    }
+
     /// Shape lines until cursor, also scrolling to include cursor in view
     #[allow(clippy::missing_panics_doc)]
     pub fn shape_until_cursor(
@@ -1130,8 +1136,9 @@ impl Buffer {
             start..end
         });
         let mut maybe_line = lines_iter.next();
-        //TODO: set this based on information from spans
-        let line_ending = LineEnding::default();
+        // cagents: the separator itself, so that lines and their endings add
+        // up to the text they came from.
+        let mut line_ending = LineEnding::default();
 
         let mut line_count = 0;
         let mut attrs_list = self
@@ -1188,7 +1195,10 @@ impl Buffer {
             if span_range.end < line_range.end {
                 maybe_span = spans_iter.next();
             } else {
+                let line_end = line_range.end;
                 maybe_line = lines_iter.next();
+                let next_start = maybe_line.as_ref().map_or(string.len(), |next| next.start);
+                line_ending = LineEnding::of_paragraph(&string[line_end..next_start]);
                 if maybe_line.is_some() {
                     // finalize this line and start a new line
                     let next_attrs_list = self

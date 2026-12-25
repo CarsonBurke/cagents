@@ -4,7 +4,7 @@ use super::super::{
     AppError, CommandOutput, ServiceRequestContext,
     budget::{self, Fit},
     fields::{Detail, Row},
-    format, human_output, protocol_error, sessions,
+    format, human_output, older_service, protocol_error, sessions,
 };
 use super::{
     Daemon,
@@ -53,7 +53,9 @@ pub(super) fn show(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents background service predates `cagents work show`. Restart cagents to update it.",
+                older_service(
+                    "The running cagents background service predates `cagents work show`.",
+                ),
             )
         })?;
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
@@ -128,7 +130,7 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
                         )
                         .put("provider", occupant.provider.map(|it| it.executable()))
                         .put("title", &occupant.title)
-                        .put("state", occupant.state.label())
+                        .put("state", super::holders::state_json(occupant.state))
                         .into_value()
                 })
                 .collect::<Vec<_>>(),
@@ -227,7 +229,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         && shown
             .present
             .iter()
-            .any(|occupant| occupant.state == Standing::Working))
+            .any(|occupant| occupant.state.at_work()))
     .then(|| "What an agent does shows here within a minute.".to_owned());
     let reading = shown.reading.then(|| {
         "The background service is still reading what earlier chats did, so someone may be missing."

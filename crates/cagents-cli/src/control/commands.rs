@@ -32,7 +32,29 @@ impl Connection<'_> {
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
-        self.client()?
+        let scoped = self.context.scoped();
+        let client = self.client()?;
+        // Reading a run is what a wait repeats, so it outlasts the daemon.
+        if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
+            return super::patience::patiently(client, deadline, |client| {
+                client.command_before(authority.clone(), request.clone(), deadline)
+            })
+            .map_err(request_error);
+        }
+        // A session's command starts no daemon, so what a key keeps from
+        // happening twice is asked again of the one that takes over.
+        if scoped && deadline.is_none() && has_key(&request) {
+            let mut lost = false;
+            let answer = super::patience::repeating(client, |client| {
+                let sent = client.command_before(authority.clone(), request.clone(), None);
+                lost |= sent
+                    .as_ref()
+                    .is_err_and(ControlError::may_have_been_carried_out);
+                sent
+            });
+            return keyed_answer(answer, lost);
+        }
+        client
             .command_before(authority, request, deadline)
             .map_err(request_error)
     }
@@ -44,6 +66,36 @@ impl Transport for Connection<'_> {
         let authority = self.context.authority.clone();
         super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
     }
+}
+
+fn has_key(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Create { .. } | Request::Edit { .. } | Request::Run(_)
+    )
+}
+
+/// The answer to a request with a key. Where one before it was `lost`,
+/// whatever refuses the request now, it may have been done then: it fails as a
+/// lost connection does, which is told with its key.
+fn keyed_answer(answer: Result<Response, ControlError>, lost: bool) -> Result<Response, AppError> {
+    let answer = answer.map_err(request_error);
+    if !lost {
+        return answer;
+    }
+    answer.and_then(checked).map_err(|error| {
+        if matches!(error.kind, "connection" | "timeout") {
+            return error;
+        }
+        AppError {
+            kind: "connection",
+            message: format!(
+                "The background service went away before it answered, so this may have been done. ({})",
+                error.message
+            ),
+            details: error.details,
+        }
+    })
 }
 
 fn request_error(error: ControlError) -> AppError {
@@ -275,57 +327,9 @@ fn definition_from(path: &Path) -> Result<Definition, AppError> {
     let invalid = |error: serde_json::Error| AppError::new("command_definition", error);
     let bytes = definition_bytes(path, "command_definition", "command")?;
     let definition: Definition = parse_definition(&bytes).map_err(invalid)?;
-    let given: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
     let known = serde_json::to_value(&definition).map_err(invalid)?;
-    if let Some((unknown, fields)) = unknown_field(&given, &known) {
-        let place = match &unknown[..] {
-            [_] => String::new(),
-            // A variant is named by its place, counted from one.
-            [list, index, _] if index.bytes().all(|byte| byte.is_ascii_digit()) => format!(
-                " in {list}, entry {}",
-                index.parse::<usize>().map_or(1, |index| index + 1)
-            ),
-            [parents @ .., _] => format!(" in {}", parents.join(".")),
-            [] => unreachable!("an unknown field has a name"),
-        };
-        return Err(AppError::new(
-            "command_definition",
-            format!(
-                "Unknown field {:?}{place}. It takes {}",
-                unknown[unknown.len() - 1],
-                fields.join(", ")
-            ),
-        ));
-    }
+    refuse_unknown_fields(&bytes, &known, "command_definition")?;
     Ok(definition)
-}
-
-/// The path of the first field of `given` that `known`, the same value as it
-/// was understood, lacks, and the fields allowed there. Every field of a
-/// definition serializes, whether or not it was given.
-fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
-    let within = |name: String, given: &Value, known: &Value| {
-        unknown_field(given, known).map(|(mut path, fields)| {
-            path.insert(0, name);
-            (path, fields)
-        })
-    };
-    match (given, known) {
-        (Value::Object(given), Value::Object(known)) => {
-            given
-                .iter()
-                .find_map(|(name, value)| match known.get(name) {
-                    Some(understood) => within(name.clone(), value, understood),
-                    None => Some((vec![name.clone()], known.keys().cloned().collect())),
-                })
-        }
-        (Value::Array(given), Value::Array(known)) => given
-            .iter()
-            .zip(known)
-            .enumerate()
-            .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
-        _ => None,
-    }
 }
 
 /// A page of a listing: how many rows it asked for, and the command that
@@ -650,7 +654,10 @@ fn wait_for_run(
         let io_deadline = Instant::now() + io_timeout();
         let response = match transport.send(Request::ShowRun { id }, Some(deadline)) {
             Ok(response) => checked(response)?,
-            Err(error) if error.kind == "timeout" && deadline <= io_deadline => {
+            Err(error)
+                if error.kind == "timeout"
+                    && (deadline <= io_deadline || Instant::now() >= deadline) =>
+            {
                 return Ok(Waited::default());
             }
             Err(error) => return Err(error),

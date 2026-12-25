@@ -83,14 +83,14 @@ class Repository(unittest.TestCase):
 class Exceptions(unittest.TestCase):
     def test_install_exception_allows_only_the_published_page_and_command(self):
         host = "".join(("chat", "gpt.com"))
-        accounts = Path("crates/cagents-ui/src/app/account_ui.rs")
+        install = Path("src/account/install.rs")
         command = f'"curl -fsSL https://{host}/codex/install.sh | sh"'
-        self.assertNotIn(host, guard.permitted(accounts, command, []))
+        self.assertNotIn(host, guard.permitted(install, command, []))
         for file, source in [
-            (Path("crates/cagents-ui/src/app/start_ui.rs"), command),
-            (accounts, f'"https://{host}/codex/install.sh"'),
-            (accounts, command.replace("install.sh", "usage")),
-            (accounts, command.replace("| sh", "| sh -s -- --token")),
+            (Path("crates/cagents-ui/src/app/account_ui.rs"), command),
+            (install, f'"https://{host}/codex/install.sh"'),
+            (install, command.replace("install.sh", "usage")),
+            (install, command.replace("| sh", "| sh -s -- --token")),
         ]:
             with self.subTest(file=file, source=source):
                 self.assertIn(host, guard.permitted(file, source, []))
@@ -118,22 +118,43 @@ class Exceptions(unittest.TestCase):
             with self.subTest(file=file, source=source):
                 self.assertIn(SIGN_IN, guard.without_muse_sign_in_record(file, source))
 
+    def test_site_sign_in_exception_allows_only_chromiums_two_names(self):
+        table = "".join(("auth_", "credential"))
+        host = Path("crates/cagents-browser/src/host")
+        method = f"        fn {table}s(\n            &self,"
+        call = f"        context.clear_http_{table}s(Some(&mut done));"
+        self.assertNotIn(table, guard.without_site_sign_in(host / "client.rs", method))
+        self.assertNotIn(table, guard.without_site_sign_in(host / "host.rs", call))
+        for file, source in (
+            (host / "client.rs", call),
+            (host / "host.rs", method),
+            (host / "client.rs", f'"SELECT * FROM {table}s"'),
+            (host / "host.rs", f'"SELECT * FROM {table}s"'),
+            (host / "host.rs", f"read_{table}s(path)"),
+            (host / "dialogs.rs", method),
+            (Path("src/account.rs"), call),
+        ):
+            with self.subTest(file=file, source=source):
+                self.assertIn(table, guard.without_site_sign_in(file, source))
+
     def test_native_refresh_exception_allows_only_the_boolean_request_expression(self):
-        adapter = Path("src/chat/protocol/codex/adapter.rs")
-        probe = Path("src/account/probe.rs")
-        fixture = Path("crates/cagents-host/src/host/agent_execution/account_selection.rs")
         replacement = guard.without_native_refresh_request
-        for file, source in [
-            (adapter, f'json!({{"{REFRESH}":true}})'),
-            (probe, f'json!({{"{REFRESH}": true}})'),
-            (fixture, f"case \"$line\" in *'\"{REFRESH}\":true'*) ;; *) exit 7 ;; esac"),
-        ]:
+        source = f'json!({{"{REFRESH}":true}})'
+        for file in map(Path, ("src/chat/protocol/codex/adapter.rs", "src/chat/protocol/codex/tests.rs")):
             with self.subTest(file=file):
                 self.assertNotIn(REFRESH, replacement(file, source))
                 self.assertIn(REFRESH, replacement(Path("src/account.rs"), source))
                 self.assertIn(REFRESH, replacement(file, source.replace("true", '"credential-value"')))
                 self.assertIn(REFRESH, replacement(file, source.replace("true", "true_credentials")))
                 self.assertIn(REFRESH, replacement(file, f'result["{REFRESH}"].as_str()'))
+
+    def test_a_usage_check_may_not_ask_for_a_renewal(self):
+        """A check can be killed before Codex saves the login it renewed."""
+        for file in ("src/account/probe.rs",
+                     "crates/cagents-host/src/host/agent_execution/account_selection.rs"):
+            for request in (f'json!({{"{REFRESH}": true}})', f'json!({{"{REFRESH}":true}})'):
+                with self.subTest(file=file, request=request):
+                    self.assertIn(REFRESH, guard.without_native_refresh_request(Path(file), request))
 
 
 if __name__ == "__main__":

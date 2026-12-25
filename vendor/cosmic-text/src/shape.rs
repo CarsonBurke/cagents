@@ -11,7 +11,11 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 use core::cmp::{max, min};
 use core::fmt;
 use core::iter::Peekable;
@@ -45,6 +49,12 @@ pub enum Shaping {
 }
 
 impl Shaping {
+    /// The shaping for text the advanced one cannot take.
+    #[cfg(feature = "swash")]
+    pub(crate) const PLAIN: Self = Self::Basic;
+    #[cfg(not(feature = "swash"))]
+    pub(crate) const PLAIN: Self = Self::Advanced;
+
     fn run(
         self,
         glyphs: &mut Vec<ShapeGlyph>,
@@ -245,6 +255,7 @@ fn shape_fallback(
             metadata: attrs.metadata,
             cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
             metrics_opt: attrs.metrics_opt.map(Into::into),
+            break_after: false,
         });
     }
 
@@ -277,6 +288,71 @@ fn shape_fallback(
     scratch.harfrust_buffer = Some(glyph_buffer.clear());
 
     missing
+}
+
+/// Replaces the glyphs of `missing` clusters that a fallback font does have.
+///
+/// cagents: both glyph lists run through the line in the same direction, so one
+/// pass over each does. Searching and splicing for every cluster took time
+/// quadratic in the length of a word, for each installed font.
+fn take_fallback_glyphs(
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    missing: &mut BTreeSet<usize>,
+    fb_glyphs: Vec<ShapeGlyph>,
+    fb_missing: &BTreeSet<usize>,
+    rtl: bool,
+) {
+    let found = |glyph: &ShapeGlyph, missing: &BTreeSet<usize>| {
+        missing.contains(&glyph.start) && !fb_missing.contains(&glyph.start)
+    };
+    if !fb_glyphs.iter().any(|glyph| found(glyph, missing)) {
+        return;
+    }
+
+    let mut prior = glyphs.split_off(glyph_start).into_iter().peekable();
+    // Clusters with no glyph of their own to replace go last.
+    let mut unplaced = Vec::new();
+    let mut fb_glyphs = fb_glyphs.into_iter().peekable();
+    while let Some(first) = fb_glyphs.next() {
+        if !found(&first, missing) {
+            continue;
+        }
+        let (start, end) = (first.start, first.end);
+        let within = |glyph: &ShapeGlyph| glyph.start >= start && glyph.end <= end;
+
+        missing.remove(&start);
+        let also: Vec<usize> = missing.range(start..end.max(start)).copied().collect();
+        for also in also {
+            missing.remove(&also);
+        }
+
+        // Keep the glyphs before the cluster
+        while let Some(glyph) = prior.next_if(|glyph| {
+            !within(glyph)
+                && if rtl {
+                    glyph.end > start
+                } else {
+                    glyph.start < end
+                }
+        }) {
+            glyphs.push(glyph);
+        }
+
+        let replaces = prior.peek().is_some_and(within);
+        while prior.next_if(within).is_some() {}
+        let target = if replaces {
+            &mut *glyphs
+        } else {
+            &mut unplaced
+        };
+        target.push(first);
+        while let Some(glyph) = fb_glyphs.next_if(within) {
+            target.push(glyph);
+        }
+    }
+    glyphs.extend(prior);
+    glyphs.append(&mut unplaced);
 }
 
 fn shape_run(
@@ -328,14 +404,15 @@ fn shape_run(
     let font = font_iter.next().expect("no default font found");
 
     let glyph_start = glyphs.len();
-    let mut missing = {
+    let mut missing: BTreeSet<usize> = {
         let scratch = font_iter.shape_caches();
         shape_fallback(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
         )
+        .into_iter()
+        .collect()
     };
 
-    //TODO: improve performance!
     while !missing.is_empty() {
         let Some(font) = font_iter.next() else {
             break;
@@ -357,59 +434,14 @@ fn shape_run(
             end_run,
             span_rtl,
         );
-
-        // Insert all matching glyphs
-        let mut fb_i = 0;
-        while fb_i < fb_glyphs.len() {
-            let start = fb_glyphs[fb_i].start;
-            let end = fb_glyphs[fb_i].end;
-
-            // Skip clusters that are not missing, or where the fallback font is missing
-            if !missing.contains(&start) || fb_missing.contains(&start) {
-                fb_i += 1;
-                continue;
-            }
-
-            let mut missing_i = 0;
-            while missing_i < missing.len() {
-                if missing[missing_i] >= start && missing[missing_i] < end {
-                    // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
-                } else {
-                    missing_i += 1;
-                }
-            }
-
-            // Find prior glyphs
-            let mut i = glyph_start;
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    break;
-                }
-                i += 1;
-            }
-
-            // Remove prior glyphs
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    let _glyph = glyphs.remove(i);
-                    // log::trace!("Removed {},{} from {}", _glyph.start, _glyph.end, i);
-                } else {
-                    break;
-                }
-            }
-
-            while fb_i < fb_glyphs.len() {
-                if fb_glyphs[fb_i].start >= start && fb_glyphs[fb_i].end <= end {
-                    let fb_glyph = fb_glyphs.remove(fb_i);
-                    // log::trace!("Insert {},{} from font {} at {}", fb_glyph.start, fb_glyph.end, font_i, i);
-                    glyphs.insert(i, fb_glyph);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        take_fallback_glyphs(
+            glyphs,
+            glyph_start,
+            &mut missing,
+            fb_glyphs,
+            &fb_missing.into_iter().collect(),
+            span_rtl,
+        );
     }
 
     // Debug missing font fallbacks
@@ -620,6 +652,7 @@ fn shape_skip_glyphs(
                     metadata: attrs.metadata,
                     cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, &attrs),
                     metrics_opt: attrs.metrics_opt.map(Into::into),
+                    break_after: false,
                 }
             }),
     );
@@ -656,6 +689,30 @@ pub struct ShapeGlyph {
     pub metadata: usize,
     pub cache_key_flags: CacheKeyFlags,
     pub metrics_opt: Option<Metrics>,
+    /// Whether a word too long for a line is better broken after this glyph
+    /// than in the middle of a name; see `ShapeLine::mark_code_breaks`.
+    pub break_after: bool,
+}
+
+/// Whether inline code, `line[range]`, reads well broken at `at`: after a
+/// separator, with something before it and no other separator after it.
+fn code_breaks_at(line: &str, range: &Range<usize>, at: usize) -> bool {
+    let (Some(before), Some(after)) = (
+        line.get(range.start..at),
+        line.get(at..range.end.min(line.len())),
+    ) else {
+        return false;
+    };
+    (before.ends_with(['_', '/', '.', '-']) || before.ends_with("::"))
+        && after
+            .chars()
+            .next()
+            .is_some_and(|next| !next.is_whitespace() && !"_/.-:".contains(next))
+        && before
+            .trim_end_matches(['_', '/', '.', '-', ':'])
+            .chars()
+            .next_back()
+            .is_some_and(|name| !name.is_whitespace())
 }
 
 impl ShapeGlyph {
@@ -1581,6 +1638,33 @@ impl ShapeLine {
         }
     }
 
+    /// Mark where inline code, which is what has inline padding, breaks when a
+    /// word of it is too long for a line: after the separators of its names.
+    fn mark_code_breaks(spans: &mut [ShapeSpan], line: &str, attrs_list: &AttrsList) {
+        let code = attrs_list
+            .spans_iter()
+            .filter(|(_, attrs)| attrs.inline_padding_opt.is_some())
+            .map(|(range, _)| range.clone())
+            .collect::<Vec<_>>();
+        if code.is_empty() {
+            return;
+        }
+        for word in spans.iter_mut().flat_map(|span| &mut span.words) {
+            for index in 1..word.glyphs.len() {
+                let at = word.glyphs[index].start;
+                let glyph = &mut word.glyphs[index - 1];
+                // Glyphs of one cluster stay together.
+                if glyph.end != at {
+                    continue;
+                }
+                let range = code.partition_point(|range| range.end <= at);
+                glyph.break_after = code
+                    .get(range)
+                    .is_some_and(|range| range.start < at && code_breaks_at(line, range, at));
+            }
+        }
+    }
+
     /// Lay each inline box out as one room `width` EM wide: the glyph at the box's
     /// logical start takes the whole width and every other glyph in it none, so the
     /// first glyph's box covers the room. Glyphs keep their source ranges, so hit
@@ -1630,11 +1714,7 @@ impl ShapeLine {
     }
 
     /// Shape a line into a set of spans, using a scratch buffer. If [`unicode_bidi::BidiInfo`]
-    /// detects multiple paragraphs, they will be joined.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
+    /// detects multiple paragraphs, they will be joined, in the direction of the first.
     pub fn new(
         font_system: &mut FontSystem,
         line: &str,
@@ -1650,10 +1730,6 @@ impl ShapeLine {
     /// See [`Self::new`].
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
     pub fn build(
         &mut self,
         font_system: &mut FontSystem,
@@ -1732,7 +1808,24 @@ impl ShapeLine {
             })
             .map(|reuse| reuse.unchanged);
 
-        let bidi = needs_bidi.then(|| unicode_bidi::BidiInfo::new(line, None));
+        // cagents: a line is laid out in one direction, its first paragraph's.
+        // Others among its paragraphs may run the other way, since U+2029 and
+        // U+0085 end a paragraph without ending the line.
+        let bidi = needs_bidi.then(|| {
+            let bidi = unicode_bidi::BidiInfo::new(line, None);
+            let level = bidi.paragraphs.first().map(|paragraph| paragraph.level);
+            match level {
+                Some(level)
+                    if bidi
+                        .paragraphs
+                        .iter()
+                        .any(|paragraph| paragraph.level.is_rtl() != level.is_rtl()) =>
+                {
+                    unicode_bidi::BidiInfo::new(line, Some(level))
+                }
+                _ => bidi,
+            }
+        });
         let rtl = bidi
             .as_ref()
             .and_then(|bidi| bidi.paragraphs.first())
@@ -1743,8 +1836,6 @@ impl ShapeLine {
         if let Some(bidi) = &bidi {
             for para_info in &bidi.paragraphs {
                 let line_rtl = para_info.level.is_rtl();
-                assert_eq!(line_rtl, rtl);
-
                 let line_range = para_info.range.clone();
                 let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(bidi, para_info));
 
@@ -1806,6 +1897,7 @@ impl ShapeLine {
 
         Self::fill_inline_boxes(&mut spans, attrs_list, line.len());
         Self::pad_span_edges(&mut spans, attrs_list);
+        Self::mark_code_breaks(&mut spans, line, attrs_list);
 
         // Adjust for tabs
         if !can_remember {
@@ -3079,19 +3171,29 @@ impl ShapeLine {
                                     }
                                 }
 
-                                for (glyph_i, glyph) in word.glyphs.iter().enumerate() {
+                                let mut glyph_i = 0;
+                                // The last marked break on this line, and the
+                                // line's width up to it.
+                                let mut marked: Option<(usize, f32)> = None;
+                                while let Some(glyph) = word.glyphs.get(glyph_i) {
                                     let glyph_width = glyph.width(font_size);
                                     if current_visual_line.w + (word_range_width + glyph_width)
                                         <= width_opt.unwrap_or(f32::INFINITY)
                                     {
                                         word_range_width += glyph_width;
+                                        glyph_i += 1;
+                                        if glyph.break_after && wrap == Wrap::WordOrGlyph {
+                                            marked = Some((glyph_i, word_range_width));
+                                        }
                                     } else {
+                                        let (end, width) =
+                                            marked.take().unwrap_or((glyph_i, word_range_width));
                                         self.add_to_visual_line(
                                             &mut current_visual_line,
                                             span_index,
                                             fitting_start,
-                                            WordGlyphPos::new(i, glyph_i),
-                                            word_range_width,
+                                            WordGlyphPos::new(i, end),
+                                            width,
                                             number_of_blanks,
                                         );
                                         visual_lines.push(current_visual_line);
@@ -3099,8 +3201,16 @@ impl ShapeLine {
                                             cached_visual_lines.pop().unwrap_or_default();
 
                                         number_of_blanks = 0;
-                                        word_range_width = glyph_width;
-                                        fitting_start = WordGlyphPos::new(i, glyph_i);
+                                        // What was read past the break is
+                                        // read again on the new line.
+                                        if end < glyph_i {
+                                            word_range_width = 0.;
+                                            glyph_i = end;
+                                        } else {
+                                            word_range_width = glyph_width;
+                                            glyph_i += 1;
+                                        }
+                                        fitting_start = WordGlyphPos::new(i, end);
                                         total_line_count += 1;
                                         total_line_height += line_height;
                                         if try_ellipsize_last_line(

@@ -125,6 +125,7 @@ impl SourceControlModel {
             head_oid: None,
             unborn: false,
             upstream: None,
+            upstream_oid: None,
             up_to_date: false,
             tracking: TrackingState::NoUpstream,
             remotes: Vec::new(),
@@ -137,6 +138,7 @@ impl SourceControlModel {
             operation: None,
             untracked_overflow: false,
             upstream_replaced: 0,
+            upstream_others: None,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -146,6 +148,7 @@ impl SourceControlModel {
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
+            reviewed_commit: None,
             history_loaded: false,
             history_requested: false,
             history_loading: false,
@@ -241,6 +244,7 @@ impl SourceControlModel {
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
+            upstream_oid: upstream_oid(snapshot),
             up_to_date: matches!(
                 snapshot.status.tracking,
                 TrackingState::Compared { ahead: 0, .. }
@@ -256,6 +260,7 @@ impl SourceControlModel {
             operation: snapshot.operation.clone(),
             untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
+            upstream_others: snapshot.upstream_others.clone(),
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
@@ -265,6 +270,7 @@ impl SourceControlModel {
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
+            reviewed_commit: None,
             history_loaded: false,
             history_requested: false,
             history_loading: false,
@@ -381,7 +387,7 @@ impl SourceControlModel {
     /// True once a page has been asked for and landed for this binding, and
     /// then for as long as the panel stays bound to this worktree.
     ///
-    /// Expanding `History` is the only thing that ever asks for a page, and the
+    /// Showing `History` is the only thing that ever asks for a page, and the
     /// count is a walk from `HEAD` that a commit invalidates. So a section the
     /// user opened and closed again would lose its count at the next commit and
     /// never get it back - and a closed section's count is the only thing
@@ -424,6 +430,15 @@ impl SourceControlModel {
         self.history_error = None;
         self.history_loading = true;
         self.history_requested = true;
+    }
+
+    /// Forgets a page of history whose answer will no longer be taken, so
+    /// that the view can ask for it again.
+    pub fn abandon_history_page(&mut self) {
+        if self.history_loading {
+            self.history_loading = false;
+            self.history_requested = self.history_loaded;
+        }
     }
 
     /// Marks the panel as re-reading Git. The rows already on screen stay:
@@ -570,6 +585,7 @@ impl SourceControlModel {
             problem.behind = false;
         }
         next.commit_changes = self.commit_changes.clone();
+        next.reviewed_commit = self.reviewed_commit.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
         // yet, and that gap must not look like a `HEAD` that moved.
         if next.head_oid.is_none() && !next.unborn {
@@ -655,6 +671,24 @@ impl SourceControlModel {
         self.groups.iter().find(|group| group.area == area)
     }
 
+    /// Goes back from the open commit to the history. Its files are kept
+    /// while a pane is `reading` one of them.
+    pub fn close_commit(&mut self, reading: bool) {
+        let closed = self.commit_changes.take();
+        if reading {
+            self.reviewed_commit = closed;
+        }
+    }
+
+    /// The files of commit `oid`, once read, whether or not the panel is
+    /// still showing them.
+    pub fn commit_files(&self, oid: &Oid) -> Option<&CommitChanges> {
+        [&self.commit_changes, &self.reviewed_commit]
+            .into_iter()
+            .flatten()
+            .find(|changes| changes.commit.oid == *oid && matches!(changes.result, Some(Ok(_))))
+    }
+
     /// Where `path` sits among the files `scope` lists, in the panel's own
     /// order; `None` when that list isn't loaded.
     pub fn review_position(
@@ -672,17 +706,10 @@ impl SourceControlModel {
                 let BranchChanges::Ready(branch) = &self.branch_changes else {
                     return None;
                 };
-                branch
-                    .listed()
-                    .map(|row| ReviewEntry::from(&row.entry))
-                    .collect()
+                return Some(branch.review_position(path));
             }
             ReviewScope::Commit(oid) => {
-                let changes = self
-                    .commit_changes
-                    .as_ref()
-                    .filter(|changes| changes.commit.oid == *oid)?;
-                let files = changes.result.as_ref()?.as_ref().ok()?;
+                let files = self.commit_files(oid)?.result.as_ref()?.as_ref().ok()?;
                 files.iter().map(ReviewEntry::from).collect()
             }
         };
@@ -969,7 +996,9 @@ pub enum MutationOperation {
     MarkResolved,
     Unstage,
     Discard,
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    ResolveConflict,
     Commit,
     Push,
     Fetch,
@@ -990,6 +1019,7 @@ impl MutationOperation {
             Self::Unstage => "Unstaging",
             Self::Discard => "Discard",
             Self::RestoreDiscarded => "Undo",
+            Self::ResolveConflict => "Resolving the conflict",
             Self::Commit => "Commit",
             Self::Push => "Push",
             Self::Fetch => "Fetch",
@@ -1364,7 +1394,10 @@ impl MutationReport {
                     MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
                     MutationOperation::RestoreDiscarded => {
-                        format!("Couldn't restore the discarded files{in_loc}.")
+                        format!("Couldn't put the files back{in_loc}.")
+                    }
+                    MutationOperation::ResolveConflict => {
+                        format!("Couldn't resolve the conflict{in_loc}.")
                     }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
@@ -1417,7 +1450,9 @@ impl MutationReport {
                 applied,
                 failed_paths,
             } => {
-                if *applied > 0 {
+                if self.operation == MutationOperation::ResolveConflict {
+                    format!("Resolving the conflict{in_loc} didn't finish cleanly.")
+                } else if *applied > 0 {
                     if let Some(failed) = failed_paths {
                         let total = applied.saturating_add(*failed);
                         match self.operation {
@@ -1513,7 +1548,8 @@ impl MutationReport {
                 | MutationOperation::Pull
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
-                | MutationOperation::DropStash => format!(
+                | MutationOperation::DropStash
+                | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),
@@ -1530,7 +1566,7 @@ impl MutationReport {
                     "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::RestoreDiscarded => format!(
-                    "Restoring the discarded files{in_loc} may or may not have finished. Checking what Git holds now."
+                    "Putting the files back{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::Abort(kind) => format!(
                     "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",

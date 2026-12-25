@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     account::AccountId,
-    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason},
+    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason, WAITED_FOR_ANSWER},
 };
 
 /// What opens the key of a refused start. No account's identity does.
@@ -131,6 +131,27 @@ fn end_notices(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// The notice of a signed-out account filed under `automation`, if there is
+/// one, is withdrawn by a change to that automation. It spoke for every run
+/// that waits for the account, so the reader is told again while any does.
+pub(super) fn withdrawn(tx: &Transaction<'_>, automation: Uuid) -> Result<(), String> {
+    let automation = automation.to_string();
+    tx.execute(
+        "UPDATE automation_sign_in_waits SET told = 0 WHERE account IN (
+             SELECT account FROM automation_sign_in_notices
+             WHERE automation = ?1 AND over = 0 AND substr(account, 1, length(?2)) <> ?2)",
+        params![automation, START],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM automation_sign_in_notices
+         WHERE automation = ?1 AND over = 0 AND substr(account, 1, length(?2)) <> ?2",
+        params![automation, START],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Whether the notice sent of `automation` at `sequence` asked for something
 /// that nothing waits for any more.
 pub(super) fn notice_is_over(
@@ -175,6 +196,8 @@ pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) enum Missed {
     Skipped(SkipReason),
+    /// It was skipped while the run before it waited for the reader's answer.
+    AwaitingAnswer,
     /// It failed before it had an agent.
     Failed,
 }
@@ -209,10 +232,19 @@ impl Untold {
         } else {
             "sign-in"
         };
-        format!(
+        let key = format!(
             "automation:{}:{what}:{}:{}",
             self.automation, self.firing, self.since_ms
-        )
+        );
+        if self.missed == Some(Missed::Failed) {
+            key + crate::notifications::FAILED_RUN
+        } else if self.missed.is_none() && !self.is_refused_start() {
+            // A change to the automation withdraws the notice, and the same
+            // wait is then told of again.
+            format!("{key}:{}", self.sequence)
+        } else {
+            key
+        }
     }
 }
 
@@ -225,7 +257,8 @@ impl Registry {
                      (SELECT MAX(sequence) FROM automation_lifecycle
                       WHERE automation = f.automation) AS sequence,
                      CASE WHEN substr(w.account, 1, length(?3)) = ?3
-                         THEN json_extract(f.record, '$.skip') END
+                         THEN json_extract(f.record, '$.skip') END,
+                     json_extract(f.record, '$.diagnostic')
                  FROM automation_sign_in_waits w
                  JOIN automation_firings f ON f.id = w.firing
                  JOIN automations a ON a.id = f.automation
@@ -247,6 +280,7 @@ impl Registry {
                                 row.get::<_, String>(3)?,
                                 row.get(4)?,
                                 row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
                             ))
                         },
                     )
@@ -254,9 +288,16 @@ impl Registry {
             })
             .map_err(|error| error.to_string())?
             .map(
-                |(account, firing, since_ms, automation, sequence, skipped)| {
+                |(account, firing, since_ms, automation, sequence, skipped, diagnostic)| {
                     let missed = if account.starts_with(MISSED) {
                         Some(match skipped {
+                            Some(_)
+                                if diagnostic
+                                    .as_deref()
+                                    .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER)) =>
+                            {
+                                Missed::AwaitingAnswer
+                            }
                             Some(reason) => Missed::Skipped(
                                 serde_json::from_value(reason.into())
                                     .map_err(|error| error.to_string())?,
@@ -282,12 +323,24 @@ impl Registry {
     }
 
     /// The notice of `told` is in the notification journal. It is over
-    /// already where the wait ended meanwhile.
+    /// already where the wait ended meanwhile, and nobody was told where the
+    /// automation changed meanwhile, which settles the notice.
     pub(in crate::host) fn told_of_wait(&mut self, told: &Untold) -> Result<(), String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let settled: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automation_attention_resolution
+                     WHERE automation = ?1 AND sequence > ?2)",
+                params![told.automation.to_string(), told.sequence],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if settled {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE automation_sign_in_waits SET told = 1 WHERE account = ?1",
             [&told.account],

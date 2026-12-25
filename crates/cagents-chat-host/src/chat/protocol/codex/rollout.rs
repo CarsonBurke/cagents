@@ -2,16 +2,22 @@
 //!
 //! The rollout's `response_item` messages are the conversation as the model
 //! saw it, including history a forked or resumed thread replays before its
-//! first turn. Codex's own harness context travels among the user messages
-//! and is left out. Tool calls come from the richer `item_completed` turn
-//! items, which carry exit codes and each edit's patch; a rollout written
-//! before Codex recorded those items gives an edit's patch in its
-//! `patch_apply_end` event instead. A raw call is kept unless
-//! an item in the same turn records that invocation's work, so calls no item
+//! first turn. Codex's own harness context travels among the user messages and
+//! is left out; a newer Codex also records what was said as turn items, which
+//! hold none of it, and those are read instead. Tool calls come from the
+//! richer `item_completed` turn items, which carry exit codes and each edit's
+//! patch; a rollout written before Codex recorded those items gives an edit's
+//! patch in its `patch_apply_end` event instead. A raw call is kept unless an
+//! item in the same turn records that invocation's work, so calls no item
 //! describes stay visible beside the richer items. Turns written before Codex
-//! recorded turn items keep all their raw calls. One rollout can hold both:
-//! a newer Codex appends to a conversation an older one began, and a forked
+//! recorded turn items keep all their raw calls. One rollout can hold both: a
+//! newer Codex appends to a conversation an older one began, and a forked
 //! thread replays its parent's turns with their raw calls alone.
+//!
+//! A newer Codex copies nothing into a fork, nor into the rollout it begins
+//! when the person goes back to an earlier message. Such a rollout names the
+//! one that has what came before, and how much of it; here they read as one,
+//! with the byte offsets and lines of all of them in a row.
 
 use std::{
     borrow::Cow,
@@ -20,20 +26,27 @@ use std::{
     io::{BufRead, BufReader, Read},
     ops::Range,
     os::unix::fs::FileExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::recorded_agents;
+use super::super::terminal_output;
+use super::{errors::error_report, recorded_agents};
+use crate::agent::{CodexHistoryBase, CodexRolloutHead, Provider};
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
+use crate::chat::failure::mark_provider_error;
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role,
     ToolStatus, Usage,
 };
+
+mod live_ids;
+
+use live_ids::LiveIds;
 
 /// About how much of a rollout is read at a time for a page of a saved
 /// conversation. Turns stay whole, so one read can cover more.
@@ -47,13 +60,15 @@ const PAGE_TEXT: usize = 2 * 1024 * 1024;
 /// tool output or lengthy instructions.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
 const OPENING_RECORD_BYTES: u64 = 256 * 1024;
+/// How many rollouts one can continue, each through the last.
+const EARLIER_ROLLOUTS: usize = 256;
 /// Tool output kept per call. A transcript clips it far shorter unless asked
 /// for whole output, and this bounds what a long session holds in memory.
 const TOOL_OUTPUT: usize = 64 * 1024;
 /// The patches kept for one edit's files, as much as a live item may hold.
 const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
-/// instructions, environment, skill bodies and app-page context.
+/// instructions, environment, skill bodies, goals, hooks and app-page context.
 const HARNESS_CONTEXT: &[&str] = &[
     "# AGENTS.md instructions",
     "<environment_context>",
@@ -62,6 +77,10 @@ const HARNESS_CONTEXT: &[&str] = &[
     "<turn_aborted>",
     "<subagent_notification>",
     "<external_codex_apps_open_page>",
+    "<codex_internal_context",
+    "<goal_context>",
+    "<hook_prompt",
+    "<recommended_plugins>",
 ];
 
 /// Every item in the rollout at `path`, oldest first.
@@ -76,6 +95,8 @@ pub struct Pages {
     batches: Vec<Batch>,
     /// How many of the batches, oldest first, were not handed over yet.
     remaining: usize,
+    /// The steps read so far that finished after their turn, by ID.
+    late: HashSet<String>,
 }
 
 impl Pages {
@@ -88,6 +109,7 @@ impl Pages {
             remaining: batches.len(),
             rollout,
             batches,
+            late: HashSet::new(),
         })
     }
 
@@ -99,14 +121,17 @@ impl Pages {
         self.remaining > 0
     }
 
-    /// The items before those already handed over, oldest first. A failed
-    /// read can be tried again.
+    /// The items before those already handed over, oldest first, under the IDs
+    /// the live chat gives them, so that a reader's place holds when it takes
+    /// over. A failed read can be tried again.
     pub fn earlier(&mut self) -> std::io::Result<Vec<Item>> {
         let mut remaining = self.remaining;
         let mut read = Vec::new();
         let (mut count, mut text) = (0, 0);
         while remaining > 0 && count < PAGE_ITEMS && text < PAGE_TEXT {
-            let items = self.rollout.replay(&self.batches[remaining - 1])?;
+            let items = self
+                .rollout
+                .replay_as_live(&self.batches[remaining - 1], &mut self.late)?;
             remaining -= 1;
             count += items.len();
             text += items
@@ -120,20 +145,151 @@ impl Pages {
     }
 }
 
-/// One securely opened rollout and the file version we observed on opening it.
+/// One securely opened rollout, after those it continues, and the file
+/// version we observed on opening it.
 pub struct Rollout {
+    /// What it continues, oldest first. Codex only appends to a rollout, so
+    /// these stay as they are.
+    earlier: Vec<Earlier>,
+    /// Whether some of what it continues could not be found.
+    incomplete: bool,
+    /// The thread it says it is of.
+    thread: Option<String>,
+    /// See [`CodexRolloutHead::paginated`]. What it continues is alike.
+    paginated: bool,
     file: File,
     metadata: Metadata,
     stopped_by_updates: HashSet<String>,
 }
 
+/// The beginning of a rollout, which another continues.
+struct Earlier {
+    path: PathBuf,
+    /// The thread it says it is of, which a fork continues from outside.
+    thread: Option<String>,
+    file: File,
+    bytes: u64,
+}
+
+impl Earlier {
+    /// All that `head`, read from the rollout at `path`, continues, oldest
+    /// first, and whether some of it is missing.
+    fn all(path: &Path, head: CodexRolloutHead) -> (Vec<Self>, bool) {
+        let mut earlier = Vec::new();
+        let mut visited = HashSet::new();
+        let mut base = head.base();
+        while let Some(CodexHistoryBase {
+            rollout,
+            end_byte_offset: bytes,
+            ..
+        }) = base
+        {
+            let opened = if visited.contains(&rollout) || visited.len() == EARLIER_ROLLOUTS {
+                Err("The Codex rollouts continue each other without end".into())
+            } else {
+                Self::open(path, &rollout, bytes)
+            };
+            match opened {
+                Ok((part, head)) => {
+                    earlier.push(part);
+                    base = head.base();
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "What a Codex rollout continues could not be read");
+                    earlier.reverse();
+                    return (earlier, true);
+                }
+            }
+            visited.insert(rollout);
+        }
+        earlier.reverse();
+        (earlier, false)
+    }
+
+    fn open(path: &Path, id: &str, bytes: u64) -> Result<(Self, CodexRolloutHead), String> {
+        let path = crate::agent::codex_base_rollout(path, id)?;
+        let (file, metadata) = open(&path)?;
+        let mut last = [0];
+        if metadata.len() < bytes
+            || file.read_exact_at(&mut last, bytes - 1).is_err()
+            || last != *b"\n"
+        {
+            return Err("The earlier Codex rollout does not hold what was continued".into());
+        }
+        let mut head = CodexRolloutHead::read(&file);
+        let part = Self {
+            path,
+            thread: head.id.take(),
+            file,
+            bytes,
+        };
+        Ok((part, head))
+    }
+}
+
+/// The other files that hold what the thread whose rollout is at `path` did,
+/// newest first and each with how many of its bytes do, and whether one is
+/// missing. What a fork continues is not the fork's own doing.
+pub fn earlier_of_thread(path: &Path) -> (Vec<(PathBuf, u64)>, bool) {
+    let Ok((file, _)) = open(path) else {
+        return (Vec::new(), false);
+    };
+    let mut head = CodexRolloutHead::read(&file);
+    let thread = head.id.take();
+    let (earlier, incomplete) = Earlier::all(path, head);
+    let all = earlier.len();
+    let own: Vec<_> = earlier
+        .into_iter()
+        .rev()
+        .take_while(|part| part.thread == thread)
+        .map(|part| (part.path, part.bytes))
+        .collect();
+    let missing = incomplete && own.len() == all;
+    (own, missing)
+}
+
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let mut rollout = Self::open_records(path)?;
+        rollout.stopped_by_updates = crate::chat::protocol::turns_stopped_by_updates();
+        Ok(rollout)
+    }
+
+    /// Opens it for its records, without what cagents knows of its turns.
+    fn open_records(path: &Path) -> Result<Self, String> {
         let (file, metadata) = open(path)?;
+        let mut head = CodexRolloutHead::read(&file);
+        let thread = head.id.take();
+        let paginated = head.paginated();
+        let (earlier, incomplete) = Earlier::all(path, head);
         Ok(Self {
+            earlier,
+            incomplete,
+            thread,
+            paginated,
             file,
             metadata,
-            stopped_by_updates: crate::chat::protocol::turns_stopped_by_updates(),
+            stopped_by_updates: HashSet::new(),
+        })
+    }
+
+    /// How long it is with all it continues.
+    pub fn bytes(&self) -> u64 {
+        let earlier: u64 = self.earlier.iter().map(|part| part.bytes).sum();
+        earlier + self.metadata.len()
+    }
+
+    /// The first item of a conversation that lacks its start.
+    fn missing_start(&self) -> Option<Item> {
+        self.incomplete.then(|| Item {
+            id: line_id(0),
+            role: Role::System,
+            content: notice(
+                "Earlier messages are not shown",
+                "Codex kept them in another file, which could not be read.",
+            ),
+            started_at: None,
+            at: None,
         })
     }
 
@@ -152,8 +308,9 @@ impl Rollout {
     /// Reads up to the opening length. Return closing metadata only when the
     /// whole span was read, so a partial read cannot seed a reusable snapshot.
     pub fn read(self) -> (Vec<Item>, Option<Metadata>) {
-        let mut reader = self.span(0, self.metadata.len());
-        let items = parse_from(&mut reader, 0, &self.stopped_by_updates);
+        let mut reader = self.span(0, self.bytes());
+        let mut items = self.parse(&mut reader, 0);
+        items.splice(0..0, self.missing_start());
         let finished = (reader.limit() == 0)
             .then(|| self.file.metadata().ok())
             .flatten();
@@ -163,8 +320,7 @@ impl Rollout {
     /// What the turn did after the message its sender gave the ID `message`
     /// (`clientUserMessageId`), or `None` if it isn't there.
     pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
-        let length = self.metadata.len();
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.bytes()));
         let mut record = Vec::new();
         let mut end = 0;
         for line in 1.. {
@@ -184,7 +340,7 @@ impl Rollout {
             {
                 let turn = rest_of_turn(&mut reader)?;
                 return Ok(Some(After {
-                    items: parse_from(self.span(end, turn.bytes), line, &self.stopped_by_updates),
+                    items: self.parse(self.span(end, turn.bytes), line),
                     usage: turn.usage,
                     answered: turn.answered,
                 }));
@@ -229,7 +385,8 @@ impl Rollout {
         } else {
             TURN_MARKER_BYTES
         };
-        let length = self.metadata.len().saturating_sub(first.byte);
+        let end = self.bytes();
+        let length = end.saturating_sub(first.byte);
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
         let mut start = Boundary {
@@ -240,7 +397,7 @@ impl Rollout {
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
         let mut head = Vec::new();
-        while next.position.byte < self.metadata.len() {
+        while next.position.byte < end {
             head.clear();
             let (bytes, complete) = read_record(&mut reader, record_bytes, &mut head)?;
             if complete && bytes <= TURN_MARKER_BYTES && starts_turn(&head) {
@@ -274,6 +431,10 @@ impl Rollout {
     /// Index only batches the cursor search actually visits. An oversized or
     /// unfamiliar record makes the batch a candidate for normal replay.
     pub fn id_hints(&self, batch: &Batch, max_hints: usize) -> std::io::Result<IdHints> {
+        if self.incomplete && batch.start.byte == 0 {
+            // It has an item no record gives.
+            return Ok(IdHints::default());
+        }
         let lines = batch.start.line..batch.end.line;
         match &batch.explicit {
             ExplicitIds::Known(ids) => {
@@ -315,10 +476,41 @@ impl Rollout {
 
     /// The descriptor and the batch table must have the same revision.
     pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
+        self.replay_with(batch, |reader| self.parse(reader, batch.start.line))
+    }
+
+    /// [`Self::replay`], under the IDs the live chat gives the items. `late`
+    /// goes from each batch to the one before it.
+    fn replay_as_live(
+        &self,
+        batch: &Batch,
+        late: &mut HashSet<String>,
+    ) -> std::io::Result<Vec<Item>> {
+        self.replay_with(batch, |reader| {
+            let mut ids = LiveIds::default();
+            let rows = parse_rows(
+                reader,
+                batch.start.line,
+                self.paginated,
+                &self.stopped_by_updates,
+                Some(&mut ids),
+            );
+            ids.apply(rows, late)
+        })
+    }
+
+    fn replay_with(
+        &self,
+        batch: &Batch,
+        parse: impl FnOnce(&mut std::io::Take<Positioned<'_>>) -> Vec<Item>,
+    ) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
-        let items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
+        let mut items = parse(&mut reader);
         if reader.limit() != 0 {
             return Err(short_read());
+        }
+        if batch.start.byte == 0 {
+            items.splice(0..0, self.missing_start());
         }
         tracing::trace!(
             bytes = batch.bytes(),
@@ -331,10 +523,10 @@ impl Rollout {
     /// What the rollout ended on when it was opened.
     pub fn ending(&self) -> std::io::Result<Ending> {
         const BYTES: u64 = 4096;
-        let end = self.metadata.len();
+        let end = self.bytes();
         let mut bytes = vec![0; end.min(BYTES) as usize];
         let start = end - bytes.len() as u64;
-        self.file.read_exact_at(&mut bytes, start)?;
+        self.span(start, end - start).read_exact(&mut bytes)?;
         Ok(Ending { end, bytes })
     }
 
@@ -343,26 +535,52 @@ impl Rollout {
     pub fn continues(&self, ending: &Ending) -> bool {
         let mut bytes = vec![0; ending.bytes.len()];
         let start = ending.end - ending.bytes.len() as u64;
-        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+        self.span(start, ending.end - start)
+            .read_exact(&mut bytes)
+            .is_ok()
+            && bytes == ending.bytes
+    }
+
+    fn parse(&self, records: impl Read, first_line: usize) -> Vec<Item> {
+        parse_from(
+            records,
+            first_line,
+            self.paginated,
+            &self.stopped_by_updates,
+        )
     }
 
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
-            file: &self.file,
+            rollout: self,
             offset,
         }
         .take(bytes)
     }
+
+    /// Reads at `offset` from the start of all it continues.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let mut start = 0;
+        for part in &self.earlier {
+            let end = start + part.bytes;
+            if offset < end {
+                let bytes = (buffer.len() as u64).min(end - offset) as usize;
+                return part.file.read_at(&mut buffer[..bytes], offset - start);
+            }
+            start = end;
+        }
+        self.file.read_at(buffer, offset - start)
+    }
 }
 
 struct Positioned<'a> {
-    file: &'a File,
+    rollout: &'a Rollout,
     offset: u64,
 }
 
 impl Read for Positioned<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let bytes = self.file.read_at(buffer, self.offset)?;
+        let bytes = self.rollout.read_at(buffer, self.offset)?;
         self.offset += bytes as u64;
         Ok(bytes)
     }
@@ -753,6 +971,7 @@ impl IdentityRecord<'_> {
             | RecordKind::Aborted
             | RecordKind::Error
             | RecordKind::Compacted => None,
+            RecordKind::TurnEnd if payload.error.is_some() => None,
             RecordKind::TurnStart
             | RecordKind::TurnEnd
             | RecordKind::RawOutput
@@ -771,6 +990,7 @@ struct IdentityPayload<'a> {
     kind: Cow<'a, str>,
     id: Option<String>,
     item: Option<IdentityItem>,
+    error: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -828,7 +1048,8 @@ fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
         match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
             RecordKind::TurnEnd => {
                 let answer = payload["last_agent_message"].as_str().unwrap_or_default();
-                turn.answered = !failed && !answer.trim().is_empty();
+                turn.answered =
+                    !failed && !payload["error"].is_object() && !answer.trim().is_empty();
                 return Ok(turn);
             }
             RecordKind::Aborted => return Ok(turn),
@@ -935,10 +1156,12 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
 
 /// [`opening_title`] from the rollout at `path`.
 pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
-    let (file, metadata) = open(path).ok()?;
-    let mut reader = BufReader::new(file.take(metadata.len().min(OPENING_BYTES)));
+    let rollout = Rollout::open_records(path).ok()?;
+    if rollout.thread.as_deref() != Some(id) {
+        return None;
+    }
+    let mut reader = BufReader::new(rollout.span(0, rollout.bytes().min(OPENING_BYTES)));
     let mut line = Vec::new();
-    let mut exact = false;
     let mut fallback = None;
     loop {
         line.clear();
@@ -955,8 +1178,7 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
             continue;
         }
         if ![
-            b"\"session_meta\"".as_slice(),
-            b"\"user\"",
+            b"\"user\"".as_slice(),
             b"\"UserMessage\"",
             b"\"user_message\"",
         ]
@@ -969,21 +1191,13 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
             continue;
         };
         let payload = &record["payload"];
-        if record["type"] == "session_meta" {
-            if payload["id"].as_str() != Some(id) {
-                return None;
-            }
-            exact = true;
-            continue;
-        }
-        if !exact {
-            continue;
-        }
         let text = match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("response_item"), Some("message")) => match message(payload) {
-                Some((Role::User, ItemContent::Text { text, .. })) => text,
-                _ => continue,
-            },
+            (Some("response_item"), Some("message")) if !rollout.paginated => {
+                match message(payload) {
+                    Some((Role::User, ItemContent::Text { text, .. })) => text,
+                    _ => continue,
+                }
+            }
             (Some("event_msg"), Some("user_message")) => {
                 payload["message"].as_str().unwrap_or_default().to_owned()
             }
@@ -1023,53 +1237,14 @@ pub(super) fn last_turn_plan_at(
     path: &Path,
     expected_id: Option<&str>,
 ) -> Option<Vec<crate::chat::PlanStep>> {
-    use std::io::Seek;
-
-    let (mut file, metadata) = open(path).ok()?;
-    let len = metadata.len();
-    // Verify `session_meta` at the start of the file before jumping into the tail.
-    let mut reader = BufReader::new(file.try_clone().ok()?.take(len.min(OPENING_BYTES)));
-    let mut line = Vec::new();
-    let mut exact = expected_id.is_none();
-    if let Some(expected) = expected_id {
-        loop {
-            line.clear();
-            let read = (&mut reader)
-                .take(OPENING_RECORD_BYTES)
-                .read_until(b'\n', &mut line)
-                .ok()?;
-            if read == 0 {
-                return None;
-            }
-            if !line.ends_with(b"\n") {
-                reader.skip_until(b'\n').ok()?;
-                continue;
-            }
-            if !line
-                .windows(b"\"session_meta\"".len())
-                .any(|w| w == b"\"session_meta\"")
-            {
-                continue;
-            }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            if record["type"] == "session_meta" {
-                if record["payload"]["id"].as_str() != Some(expected) {
-                    return None;
-                }
-                exact = true;
-                break;
-            }
-        }
-    }
-    if !exact {
+    let rollout = Rollout::open_records(path).ok()?;
+    if expected_id.is_some() && rollout.thread.as_deref() != expected_id {
         return None;
     }
-
+    let len = rollout.bytes();
     let start = len.saturating_sub(PLAN_TAIL_BYTES);
-    file.seek(std::io::SeekFrom::Start(start)).ok()?;
-    let mut scan = BufReader::new(file.take(len - start));
+    let mut scan = BufReader::new(rollout.span(start, len - start));
+    let mut line = Vec::new();
     if start > 0 {
         // Skip the partial first line when seeking into the middle of a large file.
         scan.skip_until(b'\n').ok()?;
@@ -1144,18 +1319,37 @@ fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
 
 #[cfg(test)]
 fn parse(reader: impl Read) -> Vec<Item> {
-    parse_from(reader, 0, &HashSet::new())
+    parse_from(reader, 0, false, &HashSet::new())
 }
 
-/// Parses rollout lines in one pass, the first of them line `first_line`. A
-/// line Codex is still writing, or one this version does not understand, is
-/// skipped rather than failing the conversation.
+/// The items of [`parse_rows`], under the IDs they have in the rollout.
 fn parse_from(
     reader: impl Read,
     first_line: usize,
+    paginated: bool,
     stopped_by_updates: &HashSet<String>,
 ) -> Vec<Item> {
+    parse_rows(reader, first_line, paginated, stopped_by_updates, None)
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// Parses rollout lines in one pass, the first of them line `first_line`, into
+/// items, each with the line it was read from. What was said is read from the
+/// items of a `paginated` rollout. A line Codex is still writing, or one this
+/// version does not understand, is skipped rather than failing the
+/// conversation. `live_ids` sees every record on the way.
+fn parse_rows(
+    reader: impl Read,
+    first_line: usize,
+    paginated: bool,
+    stopped_by_updates: &HashSet<String>,
+    mut live_ids: Option<&mut LiveIds>,
+) -> Vec<(usize, Item)> {
     let mut items = Vec::new();
+    // The line of each of `items`.
+    let mut lines = Vec::new();
     // Raw calls no item in their turn describes, each with its place in `items`.
     let mut raw_tools = Vec::new();
     let mut turn = RawTurn::default();
@@ -1192,9 +1386,23 @@ fn parse_from(
             started_at: None,
             at: at(),
         };
-        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+        let failure = |error: &Value| {
+            let content = ItemContent::Text {
+                text: error_report(error),
+                thinking: false,
+                phase: Phase::Commentary,
+            };
+            let mut failure = item(line_id(), (Role::System, content));
+            mark_provider_error(Provider::Codex, &mut failure);
+            failure
+        };
+        let kind = RecordKind::of(record["type"].as_str(), payload["type"].as_str());
+        if let Some(ids) = &mut live_ids {
+            ids.observe(line, &kind, payload);
+        }
+        match kind {
             RecordKind::Message => {
-                if let Some(entry) = message(payload) {
+                if !paginated && let Some(entry) = message(payload) {
                     let id = payload["id"]
                         .as_str()
                         .filter(|id| !id.is_empty())
@@ -1219,7 +1427,13 @@ fn parse_from(
                 turn.finish(&mut raw_tools);
                 placing.begin();
             }
-            RecordKind::TurnEnd => placing = TurnWork::default(),
+            // What failed a turn is saved in the record of its end alone.
+            RecordKind::TurnEnd => {
+                placing = TurnWork::default();
+                if payload["error"].is_object() {
+                    items.push(failure(&payload["error"]));
+                }
+            }
             RecordKind::RawCall => {
                 let call = (
                     Role::Assistant,
@@ -1236,6 +1450,7 @@ fn parse_from(
                 placing.work();
                 turn.calls.push(RawCall {
                     at: items.len(),
+                    line,
                     item: item(line_id(), call),
                     call_id: payload["call_id"]
                         .as_str()
@@ -1260,7 +1475,22 @@ fn parse_from(
                 if payload["item"]["type"] == "FileChange" && !turn.edited(explicit) {
                     continue;
                 }
-                if let Some(entry) = turn_item(&payload["item"]) {
+                let recorded = &payload["item"];
+                let entry = match recorded["type"].as_str() {
+                    Some("UserMessage") if paginated => {
+                        said(Role::User, &recorded["content"], &Value::Null)
+                    }
+                    Some("AgentMessage") if paginated => {
+                        said(Role::Assistant, &recorded["content"], &recorded["phase"])
+                    }
+                    Some("Plan") if paginated => {
+                        said(Role::Assistant, &recorded["text"], &Value::Null)
+                    }
+                    _ => turn_item(recorded),
+                };
+                if let Some(entry) = entry
+                    && turn.shows(recorded, &entry.1)
+                {
                     let id = explicit.map_or_else(line_id, str::to_owned);
                     let mut entry = item(id, entry);
                     placing.place_item(&mut entry, false);
@@ -1322,16 +1552,7 @@ fn parse_from(
                     ),
                 ))
             }
-            RecordKind::Error => items.push(item(
-                line_id(),
-                (
-                    Role::System,
-                    notice(
-                        "Codex error",
-                        payload["message"].as_str().unwrap_or_default(),
-                    ),
-                ),
-            )),
+            RecordKind::Error => items.push(failure(payload)),
             // Modern summaries are encrypted for the model; older ones are text.
             RecordKind::Compacted => items.push(item(
                 line_id(),
@@ -1345,21 +1566,20 @@ fn parse_from(
             )),
             RecordKind::Other => {}
         }
+        // A record adds at most one item.
+        lines.resize(items.len(), line);
     }
     turn.finish(&mut raw_tools);
-    if !raw_tools.is_empty() {
-        let mut merged = Vec::with_capacity(items.len() + raw_tools.len());
-        let mut raw_tools = raw_tools.into_iter().peekable();
-        for (index, item) in items.into_iter().enumerate() {
-            while let Some((_, tool)) = raw_tools.next_if(|(at, _)| *at == index) {
-                merged.push(tool);
-            }
-            merged.push(item);
+    let mut rows = Vec::with_capacity(items.len() + raw_tools.len());
+    let mut raw_tools = raw_tools.into_iter().peekable();
+    for (index, row) in lines.into_iter().zip(items).enumerate() {
+        while let Some((_, tool)) = raw_tools.next_if(|(at, _)| *at == index) {
+            rows.push(tool);
         }
-        merged.extend(raw_tools.map(|(_, tool)| tool));
-        items = merged;
+        rows.push(row);
     }
-    items
+    rows.extend(raw_tools.map(|(_, tool)| tool));
+    rows
 }
 
 /// One turn's raw tool calls. Codex writes a raw call for every tool the
@@ -1383,6 +1603,7 @@ struct RawTurn {
 
 struct RawCall {
     at: usize,
+    line: usize,
     item: Item,
     call_id: Option<String>,
     represented: bool,
@@ -1421,9 +1642,9 @@ impl RawCall {
 }
 
 impl RawCall {
-    /// The call as the chat shows it, with its place: one to another agent
-    /// says what it did, as it did live.
-    fn shown(mut self) -> (usize, Item) {
+    /// The call as the chat shows it, with its place and then its line: one to
+    /// another agent says what it did, as it did live.
+    fn shown(mut self) -> (usize, (usize, Item)) {
         if self.own
             && let ItemContent::Tool {
                 name,
@@ -1437,7 +1658,7 @@ impl RawCall {
             self.item.role = role;
             self.item.content = content;
         }
-        (self.at, self.item)
+        (self.at, (self.line, self.item))
     }
 }
 
@@ -1518,8 +1739,46 @@ impl RawTurn {
         }
     }
 
+    /// Whether to show `item` as `content`. Some items come of one call or
+    /// of none, and then have its ID: the call is left out for one that says
+    /// what it did, and stays instead of one that doesn't, as a tool's without
+    /// its output, which may follow as the call's.
+    fn shows(&mut self, item: &Value, content: &ItemContent) -> bool {
+        if !matches!(
+            item["type"].as_str(),
+            Some("DynamicToolCall" | "ImageGeneration" | "Extension")
+        ) {
+            return true;
+        }
+        let Some(index) = item["id"].as_str().and_then(|id| self.call_ids.get(id)) else {
+            return true;
+        };
+        let call = &mut self.calls[*index];
+        let says = match content {
+            ItemContent::Tool { output, .. } if item["type"] == "DynamicToolCall" => {
+                !output.is_empty()
+            }
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => name != kind_name(item) || !input.is_empty() || !output.is_empty(),
+            ItemContent::WebSearch { query, results } => !query.is_empty() || !results.is_empty(),
+            _ => true,
+        };
+        if says {
+            call.represented = true;
+        } else if let ItemContent::Tool { status: ended, .. } = content
+            && let ItemContent::Tool { status, .. } = &mut call.item.content
+        {
+            *status = *ended;
+        }
+        says
+    }
+
     /// Ends this turn, keeping each raw call no turn item describes.
-    fn finish(&mut self, kept: &mut Vec<(usize, Item)>) {
+    fn finish(&mut self, kept: &mut Vec<(usize, (usize, Item))>) {
         self.call_ids.clear();
         self.edits.clear();
         kept.extend(
@@ -1561,6 +1820,12 @@ fn message(payload: &Value) -> Option<(Role, ItemContent)> {
     {
         return None;
     }
+    said(role, &payload["content"], &payload["phase"])
+}
+
+/// The words of a message that a person or the agent is known to have said.
+fn said(role: Role, content: &Value, phase: &Value) -> Option<(Role, ItemContent)> {
+    let text = content_text(content);
     if text.trim().is_empty() {
         return None;
     }
@@ -1569,7 +1834,7 @@ fn message(payload: &Value) -> Option<(Role, ItemContent)> {
         ItemContent::Text {
             text,
             thinking: false,
-            phase: if payload["phase"] == "commentary" {
+            phase: if phase == "commentary" {
                 Phase::Commentary
             } else {
                 Phase::Final
@@ -1615,6 +1880,7 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 /// A SubAgentActivity item also supersedes the call it records: spawn_agent
 /// for one of kind "started", send_message or followup_task for "interacted"
 /// and interrupt_agent or stop_agent for "interrupted".
+/// A tool of a client's or an extension's supersedes the call it has the ID of.
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
 /// Every other name, including update_plan and sleep, has no superseding
@@ -1634,12 +1900,46 @@ fn superseded_by(raw_name: &str) -> Option<Recorded> {
     }
 }
 
+/// How a recorded step ended. A rollout holds items once they are complete.
 fn item_status(item: &Value) -> ToolStatus {
-    match item["status"].as_str() {
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        Some("in_progress" | "inProgress") => ToolStatus::Running,
-        _ => ToolStatus::Succeeded,
+    super::step_status(item["status"].as_str(), true)
+}
+
+/// A path as the file system knows it: Codex records some as `file://` URIs.
+fn recorded_path(path: &Value) -> String {
+    let path = path.as_str().unwrap_or_default();
+    path.starts_with("file://")
+        .then(|| url::Url::parse(path).ok()?.to_file_path().ok())
+        .flatten()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        // How Codex writes a path it can't put in a URI.
+        .filter(|path| !path.contains('\0'))
+        .unwrap_or_else(|| path.strip_prefix("file://").unwrap_or(path).to_owned())
+}
+
+/// An MCP call, named as the live chat names it: by the app it went through
+/// or its server, and then its tool.
+fn mcp_call(item: &Value) -> ItemContent {
+    let named = |key: &str| item[key].as_str().filter(|name| !name.trim().is_empty());
+    let tool = named("actionName")
+        .or_else(|| named("tool"))
+        .unwrap_or("tool");
+    let error = item["error"]["message"].as_str();
+    ItemContent::Tool {
+        name: match named("appName").or_else(|| named("server")) {
+            Some(server) => format!("{server} / {tool}"),
+            None => tool.to_owned(),
+        },
+        input: super::arguments(&item["arguments"]),
+        output: match error {
+            Some(error) => bounded(error),
+            None => bounded(&content_text(&item["result"]["content"])),
+        },
+        status: if error.is_some() || item["result"]["isError"] == true {
+            ToolStatus::Failed
+        } else {
+            item_status(item)
+        },
     }
 }
 
@@ -1727,67 +2027,125 @@ fn recorded_changes(changes: &Value) -> Vec<FileChange> {
 fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
     let status = || item_status(item);
     let content = match item["type"].as_str()? {
-        // Messages are read from the response items, which also hold the
-        // history a forked thread replays.
-        "UserMessage" | "AgentMessage" => return None,
+        // In a rollout that isn't paginated, messages are read from the
+        // response items, which also hold the history a fork replays. An
+        // agent's message there has its plan too.
+        "UserMessage" | "AgentMessage" | "Plan" => return None,
         "Reasoning" => return None,
         "CommandExecution" => ItemContent::Command {
             label: String::new(),
             command: command_line(&item["command"]),
-            working_directory: item["cwd"]
-                .as_str()
-                .map(|cwd| cwd.strip_prefix("file://").unwrap_or(cwd).to_owned())
-                .unwrap_or_default(),
+            working_directory: recorded_path(&item["cwd"]),
             action: CommandAction::Run,
             status: status(),
             exit_code: item["exit_code"]
                 .as_i64()
                 .and_then(|code| i32::try_from(code).ok()),
             duration_ms: None,
-            output: bounded(item["aggregated_output"].as_str().unwrap_or_default()),
+            output: bounded(&terminal_output::display(
+                item["aggregated_output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+            )),
         },
         "FileChange" => ItemContent::Changes {
             changes: recorded_changes(&item["changes"]),
             status: status(),
         },
-        "McpToolCall" => ItemContent::Tool {
-            name: item["tool"].as_str().unwrap_or("tool").into(),
-            input: value_text(&item["arguments"]),
-            output: bounded(&content_text(&item["result"]["content"])),
-            status: if item["result"]["isError"] == true {
-                ToolStatus::Failed
-            } else {
-                status()
-            },
-        },
+        "McpToolCall" => mcp_call(item),
         "CollabAgentToolCall" | "SubAgentActivity" => return recorded_agents::item(item),
         "WebSearch" => ItemContent::WebSearch {
             query: item["query"].as_str().unwrap_or_default().into(),
             results: Vec::new(),
         },
-        "ImageView" => ItemContent::Image {
-            path: item["path"].as_str().unwrap_or_default().into(),
-            description: String::new(),
-            reference: None,
-            steered: false,
-        },
+        "ImageView" => {
+            let path = recorded_path(&item["path"]);
+            ItemContent::Image {
+                description: super::image_file_name(&path).unwrap_or_default().into(),
+                path,
+                reference: None,
+                steered: false,
+            }
+        }
         // The `compacted` record that accompanies it carries any summary.
         "ContextCompaction" => return None,
-        "Extension" => ItemContent::Tool {
-            name: item["kind"].as_str().unwrap_or("extension").into(),
-            input: String::new(),
-            output: String::new(),
-            status: status(),
+        // The agent gives the review's result in the message after it.
+        "ExitedReviewMode" => return None,
+        "EnteredReviewMode" => {
+            let reviewed = item["user_facing_hint"]
+                .as_str()
+                .filter(|hint| !hint.trim().is_empty())
+                .unwrap_or("Code review");
+            return said(Role::System, &reviewed.into(), &Value::Null);
+        }
+        "HookPrompt" => return as_live(item, "hookPrompt"),
+        "FunctionCallOutput" => return as_live(item, "functionCallOutput"),
+        "ImageGeneration" => return as_live(item, "imageGeneration"),
+        "DynamicToolCall" => ItemContent::Tool {
+            name: item["tool"].as_str().unwrap_or("tool").into(),
+            input: super::arguments(&item["arguments"]),
+            output: match item["error"].as_str() {
+                Some(error) => bounded(error),
+                None => bounded(&content_text(&item["content_items"])),
+            },
+            status: if item["success"] == false {
+                ToolStatus::Failed
+            } else {
+                status()
+            },
         },
-        // An item this version does not know still shows that something ran.
-        other => ItemContent::Tool {
-            name: other.into(),
-            input: String::new(),
-            output: String::new(),
-            status: status(),
+        "Extension" => match item["kind"].as_str() {
+            Some("image_gen.generation") => return as_live(item, "imageGeneration"),
+            Some("clock.sleep") if item["durationMs"].is_u64() => return as_live(item, "sleep"),
+            Some("web.search") => return as_live(item, "webSearch"),
+            _ => named(item),
         },
+        _ => named(item),
     };
     Some((Role::Assistant, content))
+}
+
+/// An item this version can't read, which still shows that something ran.
+fn named(item: &Value) -> ItemContent {
+    ItemContent::Tool {
+        name: kind_name(item).into(),
+        input: String::new(),
+        output: String::new(),
+        status: item_status(item),
+    }
+}
+
+/// Codex's name for what kind of item it is.
+fn kind_name(item: &Value) -> &str {
+    match item["type"].as_str() {
+        Some("Extension") => item["kind"].as_str().unwrap_or("extension"),
+        kind => kind.unwrap_or_default(),
+    }
+}
+
+/// An item as the live chat shows one of type `kind`, which is the same item
+/// but for how Codex spells some of its fields.
+fn as_live(item: &Value, kind: &str) -> Option<(Role, ItemContent)> {
+    let mut live = item.clone();
+    let fields = live.as_object_mut()?;
+    for (recorded, live) in [
+        ("revised_prompt", "revisedPrompt"),
+        ("saved_path", "savedPath"),
+    ] {
+        if let Some(value) = fields.remove(recorded) {
+            fields.insert(live.into(), value);
+        }
+    }
+    fields.insert("type".into(), kind.into());
+    let Ok(mut shown) = super::parse_item(&live, true, "") else {
+        return Some((Role::Assistant, named(item)));
+    };
+    let mut shown = shown.pop()?;
+    if let ItemContent::Tool { output, .. } = &mut shown.content {
+        *output = bounded(output);
+    }
+    Some((shown.role, shown.content))
 }
 
 fn notice(summary: &str, body: &str) -> ItemContent {
@@ -1810,14 +2168,17 @@ fn content_text(content: &Value) -> String {
     let mut labelled = false;
     for part in parts {
         match part["type"].as_str() {
-            Some("Text" | "text" | "input_text" | "output_text") => {
+            Some("Text" | "text" | "input_text" | "inputText" | "output_text") => {
                 let Some(text) = part["text"].as_str() else {
                     continue;
                 };
                 labelled = is_image_label(text);
                 texts.push(text.to_owned());
             }
-            Some("Image" | "image" | "LocalImage" | "localImage" | "input_image") => {
+            Some(
+                "Image" | "image" | "LocalImage" | "localImage" | "local_image" | "input_image"
+                | "inputImage",
+            ) => {
                 if !std::mem::take(&mut labelled) {
                     texts.push("[image]".into());
                 }
@@ -1900,6 +2261,66 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_outlived_its_turn_never_shares_the_id_of_its_call() {
+        let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+        let started = |turn: &str| event(json!({"type":"task_started","turn_id":turn}));
+        let ended = |turn: &str| event(json!({"type":"task_complete","turn_id":turn}));
+        let ids = |turns: &[&str]| {
+            let mut records = vec![
+                started("first"),
+                json!({"type":"response_item","payload":{"type":"function_call",
+                    "call_id":"call","name":"exec_command","arguments":"{}"}}),
+                ended("first"),
+            ];
+            for turn in turns {
+                records.extend([
+                    started(turn),
+                    message("assistant", &"x".repeat(PAGE_BYTES as usize)),
+                    ended(turn),
+                ]);
+            }
+            records.extend([
+                started("last"),
+                event(json!({"type":"item_completed","turn_id":"first","item":{
+                    "type":"CommandExecution","id":"call","command":["/bin/sh","-lc","make"],
+                    "cwd":"/repo","status":"completed","exit_code":0,
+                    "aggregated_output":"ok"}})),
+                ended("last"),
+            ]);
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("rollout.jsonl");
+            let records: String = records.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(&path, records).unwrap();
+            let mut pages = Pages::open(&path).unwrap();
+            assert!(pages.are_several());
+            let mut read: Vec<Vec<String>> = Vec::new();
+            while pages.has_earlier() {
+                let page = pages.earlier().unwrap();
+                read.insert(0, page.into_iter().map(|item| item.id).collect());
+            }
+            read
+        };
+        // Read separately, but handed over together.
+        assert_eq!(
+            ids(&["a"]),
+            [["first/line-1", "a/line-4", "first/call"].map(str::to_owned)]
+        );
+        // On pages of their own.
+        let pages = ids(&["a", "b", "c"]);
+        assert!(pages.len() > 1);
+        assert_eq!(
+            pages.concat(),
+            [
+                "first/line-1",
+                "a/line-4",
+                "b/line-7",
+                "c/line-10",
+                "first/call"
+            ]
+        );
+    }
+
+    #[test]
     fn an_index_follows_a_growing_rollout_as_if_read_whole() {
         use std::io::Write as _;
         let root = tempfile::tempdir().unwrap();
@@ -1935,6 +2356,107 @@ mod tests {
             assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
         }
         assert!(known.len() > 10);
+    }
+
+    #[test]
+    fn a_fork_shows_what_came_before_it_and_nothing_its_parent_said_since() {
+        use std::io::Write as _;
+        let ids = [
+            "01a1b0ba-e200-7000-8000-000000000001",
+            "01a1b0ba-e200-7000-8000-000000000002",
+            "01a1b0ba-e200-7000-8000-000000000003",
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let day = home.join("sessions/2026/11/06");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = |id: &str| day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let plan = |step: String| {
+            json!({"type":"response_item","payload":{"type":"function_call",
+                "name":"update_plan","arguments":{"plan":[{"step":step,"status":"pending"}]}}})
+        };
+        // Each goes on from the one before, which then said something else.
+        let mut base = Value::Null;
+        for (index, id) in ids.iter().enumerate() {
+            let kept = lines(&[
+                json!({"type":"session_meta","payload":{"id":id,"history_base":base}}),
+                turn.clone(),
+                message("user", &format!("Fix the login test, part {index}")),
+                message("assistant", &format!("Reply {index}")),
+                plan(format!("Step {index}")),
+            ]) + "\n";
+            base = json!({"thread_id":id,"end_ordinal_exclusive":5,"end_byte_offset":kept.len()});
+            let since = lines(&[turn.clone(), message("user", &format!("Aside {index}"))]);
+            std::fs::write(path(id), format!("{kept}{since}\n")).unwrap();
+        }
+        let texts = |items: &[Item]| {
+            items
+                .iter()
+                .filter_map(|item| match &item.content {
+                    ItemContent::Text { text, .. } => Some(text.clone()),
+                    ItemContent::Delivery { summary, .. } => Some(summary.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = read(&path(ids[2])).unwrap();
+        assert_eq!(
+            texts(&all),
+            [
+                "Fix the login test, part 0",
+                "Reply 0",
+                "Fix the login test, part 1",
+                "Reply 1",
+                "Fix the login test, part 2",
+                "Reply 2",
+                "Aside 2",
+            ]
+        );
+        let mut seen = HashSet::new();
+        assert!(all.iter().all(|item| seen.insert(item.id.clone())));
+        assert_eq!(Pages::open(&path(ids[2])).unwrap().earlier().unwrap(), all);
+        let title = opening_title_at(&path(ids[2]), ids[2]).unwrap();
+        assert_eq!(
+            Some(title),
+            crate::chat::OpeningTitle::from_text("Fix the login test, part 0")
+        );
+        assert_eq!(opening_title_at(&path(ids[2]), ids[0]), None);
+
+        // Its index goes on as the rollout grows, from the same places.
+        let before = Rollout::open(&path(ids[2])).unwrap();
+        let (known, ending) = (before.batches(1, true).unwrap(), before.ending().unwrap());
+        assert_eq!(known.len(), 5);
+        assert_eq!(ending.end(), before.bytes());
+        let more = lines(&[turn, message("user", "More"), plan("Last".into())]) + "\n";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path(ids[2]))
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+        let grown = Rollout::open(&path(ids[2])).unwrap();
+        assert!(grown.continues(&ending));
+        let replayed: Vec<_> = grown
+            .grown_batches(&known, 1, true)
+            .unwrap()
+            .iter()
+            .flat_map(|batch| grown.replay(batch).unwrap())
+            .collect();
+        assert_eq!(replayed, read(&path(ids[2])).unwrap());
+        assert!(last_turn_plan_at(&path(ids[2]), Some(ids[2])).is_some());
+
+        // Without the first of them, the conversation says it lacks its start.
+        std::fs::remove_file(path(ids[0])).unwrap();
+        let rest = read(&path(ids[2])).unwrap();
+        assert_eq!(
+            texts(&rest)[..2],
+            [
+                "Earlier messages are not shown",
+                "Fix the login test, part 1"
+            ]
+        );
+        assert_eq!(Pages::open(&path(ids[2])).unwrap().earlier().unwrap(), rest);
     }
 
     #[test]
@@ -2301,6 +2823,228 @@ mod tests {
         }
     }
 
+    /// What Codex tells its model in the person's or the agent's name is not
+    /// part of what they said, whatever it opens with.
+    #[test]
+    fn what_codex_told_its_model_is_nobodys_message() {
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let goal = "<codex_internal_context source=\"goal\">\nContinue working toward the goal.";
+        let records = [
+            turn.clone(),
+            message("user", "<some_later_context>\nCodex's own words"),
+            message("user", "Fix this login test"),
+            completed(json!({"type":"UserMessage","id":"u1","content":[
+                {"type":"text","text":"Fix this login test"},
+                {"type":"local_image","path":"/work/login.png"}]})),
+            message(
+                "assistant",
+                "<proposed_plan>\nRead the test\n</proposed_plan>On it.",
+            ),
+            completed(json!({"type":"AgentMessage","id":"a1","phase":"commentary",
+                "content":[{"type":"Text","text":"On it."}]})),
+            turn,
+            message("user", goal),
+            message("assistant", "<agent_message_board_notification>\nA note"),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let write = |mode: &str| {
+            let meta = json!({"id":"thread","history_mode":mode});
+            let mut saved = vec![json!({"type":"session_meta","payload":meta})];
+            saved.extend_from_slice(&records);
+            std::fs::write(&path, lines(&saved) + "\n").unwrap();
+        };
+        write("paginated");
+        let items = read(&path).unwrap();
+        let said: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, phase, .. } => {
+                    (item.id.as_str(), item.role, text.as_str(), *phase)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "u1",
+                    Role::User,
+                    "Fix this login test\n[image]",
+                    Phase::Final
+                ),
+                ("a1", Role::Assistant, "On it.", Phase::Commentary),
+            ]
+        );
+        assert_eq!(
+            opening_title_at(&path, "thread"),
+            crate::chat::OpeningTitle::from_text("Fix this login test\n[image]")
+        );
+        // An older rollout has only those messages, and the known openings.
+        write("legacy");
+        let shown = serde_json::to_string(&read(&path).unwrap()).unwrap();
+        assert!(shown.contains("Fix this login test"));
+        assert!(!shown.contains("Continue working toward"), "{shown}");
+    }
+
+    #[test]
+    fn items_of_every_kind_say_what_they_did() {
+        let raw = |name: &str, id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call","name":name,
+                "call_id":id,"arguments":"{}"}})
+        };
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            completed(json!({"type":"EnteredReviewMode","id":"r1",
+                "target":{"type":"uncommittedChanges"},"user_facing_hint":"current changes"})),
+            completed(json!({"type":"HookPrompt","id":"h1","fragments":[
+                {"text":"Keep to the style guide","hookRunId":"run"}]})),
+            completed(json!({"type":"HookPrompt","id":"h2","fragments":[]})),
+            completed(
+                json!({"type":"FunctionCallOutput","id":"o1","name":"schedule",
+                "namespace":"agent","output":"Check the build"}),
+            ),
+            raw("lookup", "d1"),
+            completed(json!({"type":"DynamicToolCall","id":"d1","tool":"lookup",
+                "arguments":{"key":"A-1"},"status":"completed","success":true,
+                "content_items":[{"type":"inputText","text":"Found it"}]})),
+            completed(json!({"type":"DynamicToolCall","id":"d2","tool":"lookup",
+                "arguments":{},"status":"failed","success":false,"error":"No such key"})),
+            completed(
+                json!({"type":"ImageGeneration","id":"i1","status":"completed",
+                "revised_prompt":"A lighthouse","result":"cG5n","saved_path":"/work/light.png"}),
+            ),
+            completed(
+                json!({"type":"Extension","kind":"image_gen.generation","id":"i2",
+                "status":"completed","revisedPrompt":"A harbour","result":""}),
+            ),
+            raw("sleep", "s1"),
+            completed(json!({"type":"Extension","kind":"clock.sleep","id":"s1",
+                "durationMs":90_000})),
+            completed(
+                json!({"type":"Extension","kind":"web.search","id":"w1","query":"tides",
+                "results":[{"title":"Tide tables","url":"https://example.test/tides"}]}),
+            ),
+            completed(json!({"type":"Plan","id":"p1","text":"Read the test"})),
+            completed(json!({"type":"ExitedReviewMode","id":"r2","review_output":null})),
+            completed(json!({"type":"SomethingNew","id":"n1","status":"completed"})),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        let items = read(&path).unwrap();
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let says = match &item.content {
+                    ItemContent::Text { text, .. } => text.clone(),
+                    ItemContent::Tool {
+                        name,
+                        input,
+                        output,
+                        status,
+                    } => {
+                        assert_eq!(*status == ToolStatus::Failed, item.id == "d2");
+                        format!("{name}|{input}|{output}")
+                    }
+                    ItemContent::Image { path, .. } => path.clone(),
+                    ItemContent::WebSearch { query, results } => {
+                        format!("{query}|{}", results[0].title)
+                    }
+                    other => panic!("{other:?}"),
+                };
+                (item.id.as_str(), says)
+            })
+            .collect();
+        let expected = [
+            ("r1", "current changes"),
+            ("h1", "Hook context||Keep to the style guide"),
+            ("o1", "schedule||Check the build"),
+            ("d1", "lookup|{\"key\":\"A-1\"}|Found it"),
+            ("d2", "lookup||No such key"),
+            ("i1", "/work/light.png"),
+            (
+                "i2",
+                "Image generation|A harbour|No displayable image was returned.",
+            ),
+            ("s1", "Wait 1m 30s||"),
+            ("w1", "tides|Tide tables"),
+            ("p1", "Read the test"),
+            ("n1", "SomethingNew||"),
+        ];
+        assert_eq!(shown, expected.map(|(id, says)| (id, says.to_owned())));
+    }
+
+    #[test]
+    fn a_call_stays_where_its_item_does_not_say_what_it_did() {
+        let call = |id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call","name":"look",
+                "call_id":id,"arguments":format!("at {id}")}})
+        };
+        let answer = |id: &str| {
+            json!({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":id,"output":format!("saw {id}")}})
+        };
+        let extension =
+            |kind: &str, id: &str| completed(json!({"type":"Extension","kind":kind,"id":id}));
+        let items = parse(
+            lines(&[
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                call("new"),
+                extension("some.thing", "new"),
+                answer("new"),
+                // Without what this version reads of them.
+                call("search"),
+                answer("search"),
+                extension("web.search", "search"),
+                call("wait"),
+                answer("wait"),
+                extension("clock.sleep", "wait"),
+                call("tool"),
+                completed(json!({"type":"DynamicToolCall","id":"tool","tool":"look",
+                    "arguments":"at tool","status":"failed","success":false,
+                    "content_items":null})),
+                answer("tool"),
+                // Of no call.
+                extension("some.thing", "alone"),
+                extension("web.search", "lost"),
+                completed(json!({"type":"EnteredReviewMode","id":"review",
+                    "target":{"type":"uncommittedChanges"},"user_facing_hint":null})),
+            ])
+            .as_bytes(),
+        );
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Tool {
+                    name,
+                    input,
+                    output,
+                    status,
+                } => {
+                    assert_eq!(*status == ToolStatus::Failed, input == "at tool");
+                    format!("{name}|{input}|{output}")
+                }
+                ItemContent::Text { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "look|at new|saw new",
+                "look|at search|saw search",
+                "look|at wait|saw wait",
+                "look|at tool|saw tool",
+                "some.thing||",
+                "web.search||",
+                "Code review",
+            ]
+        );
+    }
+
     #[test]
     fn reopened_edits_carry_their_patches() {
         let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
@@ -2483,13 +3227,46 @@ mod tests {
         let stopped = |turn: &str| json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted","turn_id":turn}});
         let rollout = lines(&[stopped("theirs"), stopped("updated"), stopped("later")]);
         let updated = HashSet::from(["updated".to_owned()]);
-        let items = parse_from(rollout.as_bytes(), 0, &updated);
+        let items = parse_from(rollout.as_bytes(), 0, false, &updated);
         let mut expected = parse(rollout.as_bytes());
         assert!(crate::chat::explain_stop(
             &mut expected[1],
             crate::chat::STOPPED_BY_UPDATE_NOTICE
         ));
         assert_eq!(items, expected);
+    }
+
+    #[test]
+    fn a_failed_turn_says_what_it_failed_on_and_can_be_found_by_it() {
+        let saved = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            message("user", "Run the checks"),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,
+                "error":{"message":"Your workspace is out of credits.","codex_error_info":"usage_limit_exceeded"}}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            message("user", "Again"),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}),
+        ]);
+        let items = parse(saved.as_bytes());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].id, "line-2");
+        let live = error_report(&json!({"message":"Your workspace is out of credits.",
+            "codexErrorInfo":"usageLimitExceeded","additionalDetails":null}));
+        assert_eq!(
+            crate::chat::failure::provider_error_text(Provider::Codex, &items[1]),
+            Some(live.as_str())
+        );
+        let hints: Vec<_> = saved
+            .lines()
+            .enumerate()
+            .map(|(line, record)| {
+                serde_json::from_str::<IdentityRecord<'_>>(record)
+                    .unwrap()
+                    .hint(line)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(hints, [false, true, true, false, true, false]);
     }
 
     #[test]
@@ -2630,6 +3407,91 @@ mod tests {
             item["id"] = "unrelated".into();
             let items = parse(lines(&[raw("second"), completed(item)]).as_bytes());
             assert_eq!(items.len(), 2, "{name}: different IDs cannot supersede");
+        }
+    }
+
+    /// A saved step reads as it did live, whatever way Codex recorded it.
+    #[test]
+    fn a_saved_step_says_what_it_said_live() {
+        let saved = |item: Value| turn_item(&item).unwrap().1;
+        let ItemContent::Command {
+            output,
+            working_directory,
+            ..
+        } = saved(
+            json!({"type":"CommandExecution","command":["bash","-lc","make"],
+            "cwd":"file:///work/my%20project","status":"completed",
+            "aggregated_output":"\u{1b}[32mok\u{1b}[0m\n10%\r100%"}),
+        )
+        else {
+            panic!("not a command");
+        };
+        assert_eq!(output, "ok\n100%");
+        assert_eq!(working_directory, "/work/my project");
+
+        for (item, name, output, status) in [
+            (
+                json!({"type":"McpToolCall","server":"linear","tool":"get_issue","arguments":{},
+                    "status":"failed","error":{"message":"No such issue"}}),
+                "linear / get_issue",
+                "No such issue",
+                ToolStatus::Failed,
+            ),
+            (
+                json!({"type":"McpToolCall","server":"codex_apps","appName":"Linear","tool":"linear_get_issue",
+                    "actionName":"get_issue","arguments":{},"status":"completed",
+                    "result":{"content":[{"type":"text","text":"Open"}]}}),
+                "Linear / get_issue",
+                "Open",
+                ToolStatus::Succeeded,
+            ),
+            (
+                json!({"type":"McpToolCall","tool":"get_issue","arguments":{},"status":"inProgress"}),
+                "get_issue",
+                "",
+                ToolStatus::Stopped,
+            ),
+        ] {
+            let ItemContent::Tool {
+                name: shown,
+                output: said,
+                status: ended,
+                ..
+            } = saved(item)
+            else {
+                panic!("not a tool");
+            };
+            assert_eq!(
+                (shown.as_str(), said.as_str(), ended),
+                (name, output, status)
+            );
+        }
+
+        for (status, ended) in [
+            ("in_progress", ToolStatus::Stopped),
+            ("interrupted", ToolStatus::Stopped),
+            ("declined", ToolStatus::Denied),
+            ("completed", ToolStatus::Succeeded),
+        ] {
+            let ItemContent::Changes { status: shown, .. } =
+                saved(json!({"type":"FileChange","changes":{},"status":status}))
+            else {
+                panic!("not an edit");
+            };
+            assert_eq!(shown, ended, "{status}");
+        }
+
+        for path in ["file:///work/Screen%20shot.png", "/work/Screen shot.png"] {
+            let ItemContent::Image {
+                path, description, ..
+            } = saved(json!({"type":"ImageView","path":path}))
+            else {
+                panic!("not an image");
+            };
+            assert_eq!(
+                (path.as_str(), description.as_str()),
+                ("/work/Screen shot.png", "Screen shot.png")
+            );
         }
     }
 

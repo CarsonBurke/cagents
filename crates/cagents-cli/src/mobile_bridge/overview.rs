@@ -3,25 +3,33 @@
 //! [`board`](super::board).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use cagents_mobile_api as api;
 
 use super::{Failure, Outbox, WatchSocket, daemon_lost, translate};
 use cagents::{
-    agent_execution::directory,
+    agent::standing::Standing,
+    agent_execution::{Authority, directory},
     control::{ControlClient, ControlError},
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
     terminal::ipc::MobileWatch,
     workspace_model::WorkspaceModel,
 };
+
+/// How long the sessions rest between two reads. Each lists every session,
+/// holding up the daemon's other work while it does, and with many agents one
+/// changes nearly always. Short enough that a question still seems to arrive
+/// at once.
+const SESSIONS_REST: Duration = Duration::from_millis(500);
 
 /// What a [`Watch`] keeps the phone's copy of.
 pub(super) trait Topic: Send + 'static {
@@ -34,6 +42,11 @@ pub(super) trait Topic: Send + 'static {
 
     /// What to send now.
     fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError>;
+
+    /// How long to leave between reading one change and reading the next.
+    fn rest(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 pub(super) struct Watch {
@@ -175,13 +188,24 @@ impl Topic for Overview {
             }
         }
     }
+
+    fn rest(&self) -> Duration {
+        match self.topic {
+            MobileWatch::Sessions => SESSIONS_REST,
+            _ => Duration::ZERO,
+        }
+    }
 }
 
 fn sessions(
     control: &mut ControlClient,
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
-    let members = read_sessions(control)?;
+    let mut members = read_sessions(control)?;
+    let standings = read_standings(control)?;
+    for member in &mut members {
+        member.standing = standings.get(&member.session.id).copied();
+    }
     // The daemon announces a sessions change for every model edit, so
     // a renamed, reordered or new channel reaches the phone too. The
     // sidebar's arrangement refines the list: without it the phone
@@ -229,6 +253,20 @@ fn read_sessions(control: &mut ControlClient) -> Result<Vec<directory::Member>, 
     Ok(members)
 }
 
+/// What the daemon says each agent is doing. The list stands without it, in
+/// the words of a daemon that can't say.
+pub(super) fn read_standings(
+    control: &mut ControlClient,
+) -> Result<BTreeMap<TerminalId, Standing>, ControlError> {
+    match control.agent_standings(Authority::default()) {
+        Err(error @ ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "cannot read what each agent is doing");
+            Ok(BTreeMap::new())
+        }
+        read => read,
+    }
+}
+
 /// The shared model as it is now: `held` while the daemon names it current,
 /// else read again. A sequence read follows the sessions read that rearmed
 /// the watch, so an edit it misses announces another change. A daemon that
@@ -244,6 +282,10 @@ fn current_model<'a>(
     held.as_ref()
 }
 
+/// Sends the topic again as it changes: the first change at once, later ones
+/// no sooner than its rest after the last read. The daemon announces nothing
+/// more until a read begins, so the read after a rest covers all that changed
+/// during it.
 fn follow(
     control: &mut ControlClient,
     topic: &mut impl Topic,
@@ -251,12 +293,17 @@ fn follow(
     outbox: &Outbox,
     active: &AtomicBool,
 ) -> Result<(), ControlError> {
+    let mut read_at: Option<Instant> = None;
     loop {
         topic.changed(control)?;
+        if let Some(read_at) = read_at {
+            thread::sleep(topic.rest().saturating_sub(read_at.elapsed()));
+        }
         if !outbox.wait_for_room(active) {
             return Ok(());
         }
         let event = topic.read(control)?;
+        read_at = Some(Instant::now());
         if event != last {
             last = event.clone();
             outbox.send_while_watched(active, api::ServerLine::Event(event));
@@ -273,13 +320,12 @@ mod tests {
     use std::{
         os::unix::net::{UnixListener, UnixStream},
         sync::mpsc,
-        time::Duration,
     };
 
     use super::*;
     use crate::mobile_bridge::Outgoing;
     use cagents::{
-        model::{BootId, HostIncarnation, HostSessionId, TerminalId},
+        model::{BootId, HostIncarnation, HostSessionId},
         notifications,
         terminal::ipc::{
             ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
@@ -441,6 +487,7 @@ mod tests {
     /// alone: the bridge asks for its sequence and reuses the model it holds.
     /// An edit advances the sequence and the model is read again, and a
     /// failed read leaves the sidebar's arrangement out but keeps the watch.
+    /// Changes after the first are read only once the sessions have rested.
     #[test]
     fn sessions_watch_rereads_the_model_only_after_it_changes() {
         use cagents::{
@@ -562,11 +609,13 @@ mod tests {
             // A session went idle: the model is still at 1, so the next
             // request is the following change's session list, not a model read.
             reply(&mut wire, None, ServerMessage::MobileChanged { topic });
+            let reading_since = Instant::now();
             sessions_then_sequence(&mut wire, 1);
 
-            // The project was renamed.
+            // The project was renamed right after that read.
             reply(&mut wire, None, ServerMessage::MobileChanged { topic });
             sessions_then_sequence(&mut wire, 2);
+            assert!(reading_since.elapsed() >= SESSIONS_REST);
             let read = read_model(&mut wire);
             respond(
                 &mut wire,
@@ -675,6 +724,7 @@ mod tests {
             context: None,
             request,
             background: None,
+            standing: None,
         };
         let line = |summary: &str| RequestSummary {
             kind: RequestKind::Approval,

@@ -106,6 +106,16 @@ fn branch_comparison_icon() -> widget::icon::Handle {
     ICON.clone()
 }
 
+/// The note that whitespace is ignored, which goes once it no longer is.
+pub(super) fn whitespace_note_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.whitespace-note"))
+}
+
+/// The diff header's choice to ignore whitespace.
+pub(super) fn whitespace_toggle_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.ignore-whitespace"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExternalEditorCommand<'a>(CardId, &'a str);
 
@@ -295,7 +305,15 @@ pub fn selected_file_toolbar_with<'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
+    selected_file_toolbar_mapped_with(
+        card,
+        runtime,
+        trailing,
+        chords,
+        tab,
+        [false; 2],
+        std::convert::identity,
+    )
 }
 
 /// What a shell adds to the header of a pane's diff: the way through the
@@ -334,16 +352,18 @@ pub struct ReviewAction<M> {
 
 /// Compose shell actions into the file header while retaining the find strip
 /// as a separate row. The shell owns its message type and its extra controls,
-/// and says which chords it binds to the header's commands.
+/// and says which chords it binds to the header's commands, and whether a step
+/// past the file's first change and past its last goes on to another file.
 pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
-    selected_file_chrome_mapped_with(card, runtime, trailing, chords, tab, None, map)
+    file_chrome(card, runtime, trailing, chords, tab, None, files, map)
 }
 
 /// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
@@ -357,6 +377,24 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
     review: Option<DiffReview<M>>,
+    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
+) -> Option<Element<'a, M>> {
+    file_chrome(
+        card, runtime, trailing, chords, tab, review, [false; 2], map,
+    )
+}
+
+/// [`selected_file_chrome_mapped_with`], or without a `review` the toolbar
+/// alone, whose own steps past the first change and past the last go on to
+/// another file where `files` says so.
+fn file_chrome<'a, M: Clone + 'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
+    review: Option<DiffReview<M>>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -610,7 +648,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, files))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -766,12 +804,21 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
     } else if let Some(notes) = diff_notes_strip(card, runtime) {
         rows.push(notes.map(map.clone()));
     }
+    rows.extend(conflict_strip(card, runtime).map(|strip| strip.map(map.clone())));
     rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
-    Some(
-        widget::column::with_children(rows)
-            .width(Length::Fill)
-            .into(),
-    )
+    // Pressing the note takes it away, and the keyboard with it.
+    let noted = runtime.source_surface == SourceSurface::Diff
+        && whitespace_note_label(runtime, in_header).is_some();
+    let note = noted.then(|| whitespace_note_id(card));
+    let choice = if in_header {
+        whitespace_toggle_id(card)
+    } else {
+        toolbar_overflow_id(card)
+    };
+    Some(crate::interaction::focus_fallbacks(
+        widget::column::with_children(rows).width(Length::Fill),
+        vec![(note, choice)],
+    ))
 }
 
 /// Below this width the diff header puts its comparison controls on a line
@@ -779,12 +826,11 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
 const DIFF_HEADER_ONE_LINE: f32 = 910.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
-/// show, the pane says it in their place, except in a pull request, where
-/// they can be there for their discussions.
+/// show, the pane says it in their place.
 fn noted_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
     runtime
         .diff_model()
-        .filter(|model| !model.is_empty() || runtime.reviews_pull_request())
+        .filter(|model| !model.is_empty() || runtime.shows_unchanged_lines(model))
 }
 
 /// How many changes in whitespace a comparison leaves out of its counts.
@@ -796,11 +842,17 @@ pub(super) fn hidden_whitespace_note(runtime: &RepositoryRuntime) -> Option<Stri
     }
 }
 
-/// The change of mode of a file without changed lines.
+/// The change of a file's mode, which none of its lines show.
 pub(super) fn mode_note(runtime: &RepositoryRuntime) -> Option<&'static str> {
-    noted_diff(runtime)
-        .filter(|model| model.is_empty())
-        .and_then(mode_change)
+    noted_diff(runtime).and_then(mode_change)
+}
+
+/// What the [`whitespace_note`] of a diff says, if it has one. One without a
+/// header says that whitespace is ignored even where that hides nothing.
+fn whitespace_note_label(runtime: &RepositoryRuntime, in_header: bool) -> Option<String> {
+    hidden_whitespace_note(runtime).or_else(|| {
+        (runtime.diff_ignore_whitespace && !in_header).then(|| "Ignoring whitespace".to_owned())
+    })
 }
 
 /// The room beside a [`whitespace_note`]'s words.
@@ -814,6 +866,7 @@ fn whitespace_note<'a>(
 ) -> Element<'a, RepositoryAction> {
     crate::interaction::tooltip(
         widget::button::custom(crate::design::caption(label.clone()))
+            .id(whitespace_note_id(card))
             .name(label)
             .description("Press to show whitespace changes")
             .class(crate::ui_controls::control_style(true, None))
@@ -839,13 +892,10 @@ fn diff_notes_strip<'a>(
     if runtime.source_surface != SourceSurface::Diff {
         return None;
     }
-    let whitespace = hidden_whitespace_note(runtime).or_else(|| {
-        runtime
-            .diff_ignore_whitespace
-            .then(|| "Ignoring whitespace".to_owned())
-    });
     let mut notes: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    notes.extend(whitespace.map(|label| whitespace_note(card, runtime, label)));
+    notes.extend(
+        whitespace_note_label(runtime, false).map(|label| whitespace_note(card, runtime, label)),
+    );
     notes.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
     if notes.is_empty() {
         return None;
@@ -867,6 +917,137 @@ fn diff_notes_strip<'a>(
         .width(Length::Fill)
         .into(),
     )
+}
+
+/// The most of a marker's name a button shows.
+const SIDE_NAME: usize = 24;
+
+/// The conflicts of the text below: the choice of one the caret is in, the way
+/// to the others, and once none is left, the way to say so to Git.
+pub(super) fn conflict_strip<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Option<Element<'a, RepositoryAction>> {
+    use crate::ui_controls::button;
+    let (conflicts, revision, line) = runtime.shown_conflicts()?;
+    let count = conflicts.whole.len();
+    let within = conflicts.at(line);
+    let said = match (within, count, conflicts.broken.first()) {
+        (Some(index), ..) => format!(
+            "Conflict {} of {count}, from line {}",
+            index + 1,
+            conflicts.whole[index].lines.start + 1
+        ),
+        (None, 0, None) => {
+            "No conflict markers found. Check that the file has what you want from both sides."
+                .to_owned()
+        }
+        (None, 0, Some(broken)) => format!(
+            "Line {} has a conflict marker without its counterpart. Edit it by hand.",
+            broken + 1
+        ),
+        (None, 1, _) => "1 conflict left".to_owned(),
+        (None, count, _) => format!("{count} conflicts left"),
+    };
+    let mut row: Vec<Element<'a, RepositoryAction>> = vec![
+        crate::design::body(said)
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+    ];
+    if let Some(index) = within {
+        let [upper, lower] = &conflicts.whole[index].names;
+        // Two sides called the same are told apart by where they are.
+        let named = upper != lower;
+        let choice = |label: String, description: String, keep| -> Element<'a, RepositoryAction> {
+            button::secondary(label)
+                .compact()
+                .description(description)
+                .on_press(RepositoryAction::KeepLines {
+                    card,
+                    revision,
+                    conflict: index,
+                    keep,
+                })
+                .into()
+        };
+        let side = |name: &str, place: &str, keep| {
+            let label = if named && !name.is_empty() {
+                format!("Keep {}", short_name(name))
+            } else {
+                format!("Keep {place}")
+            };
+            let of = if name.is_empty() {
+                String::new()
+            } else {
+                format!(", from {name}")
+            };
+            choice(label, format!("Keep only the {place} lines{of}"), keep)
+        };
+        row.extend([
+            side(upper, "upper", KeptLines::Upper),
+            side(lower, "lower", KeptLines::Lower),
+            choice(
+                "Keep both".to_owned(),
+                "Keep the upper lines, then the lower ones".to_owned(),
+                KeptLines::Both,
+            ),
+        ]);
+    }
+    if conflicts.is_empty() {
+        row.push(if runtime.is_dirty() {
+            button::primary("Save")
+                .compact()
+                .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                    card,
+                    overwrite: false,
+                }))
+                .into()
+        } else {
+            button::primary("Mark resolved")
+                .compact()
+                .description("Stage the file as it is now")
+                .on_press_maybe(
+                    // Staging a file that is gone would delete it.
+                    (!runtime.deleted_on_disk()
+                        && runtime.selected_staging_selection(true).is_some())
+                    .then_some(RepositoryAction::StageSelected { card, stage: true }),
+                )
+                .into()
+        });
+    } else {
+        row.push(toolbar_group(vec![
+            icon_button(Icon::ChevronUp, "Previous conflict")
+                .on_press(RepositoryAction::PreviousChange { card })
+                .into(),
+            icon_button(Icon::ChevronDown, "Next conflict")
+                .on_press(RepositoryAction::NextChange { card })
+                .into(),
+        ]));
+    }
+    Some(
+        widget::container(
+            widget::row::with_children(row)
+                .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(space::S),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            right: crate::design::TOOLBAR_INSET,
+            bottom: space::S,
+            left: crate::design::TOOLBAR_INSET,
+        })
+        .width(Length::Fill)
+        .into(),
+    )
+}
+
+fn short_name(name: &str) -> String {
+    match name.char_indices().nth(SIDE_NAME) {
+        Some((end, _)) => format!("{}…", name[..end].trim_end()),
+        None => name.to_owned(),
+    }
 }
 
 /// The width from which the diff header is one line, with its notes.
@@ -943,9 +1124,13 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         if !runtime.directory_only && !runtime.reviews_pull_request() {
             comparison.push(diff_basis_controls(card, runtime));
         }
-        comparison.extend(diff_review_controls(card, runtime, &chords));
+        // Past the file's last change is the next file.
+        let files = (review.stepper.as_ref()).map_or([false; 2], |files| {
+            [files.previous.is_some(), files.next.is_some()]
+        });
+        comparison.extend(diff_review_controls(card, runtime, &chords, files));
         comparison.extend(
-            hidden_whitespace_note(runtime).map(|note| whitespace_note(card, runtime, note)),
+            whitespace_note_label(runtime, true).map(|note| whitespace_note(card, runtime, note)),
         );
         comparison.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
         let comparison = widget::row::with_children(comparison)
@@ -1460,11 +1645,46 @@ pub(super) fn editor_surface<'a>(
         DocumentState::Loading { predecessor: None } => loading(),
         DocumentState::Failed { path, message } => {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            information_state(
-                format!("Could not open {}", name.to_string_lossy()),
-                message,
-            )
+            let failed = crate::ui_controls::placeholder(format!(
+                "Could not open {}",
+                name.to_string_lossy()
+            ))
+            .icon(Icon::Info)
+            .detail(message.as_str());
+            // Its device may only have been out of reach.
+            if runtime.files_on_device() {
+                failed
+                    .action(
+                        crate::ui_controls::button::secondary("Retry")
+                            .description("Read the file again")
+                            .on_press(RepositoryAction::ReadAgain { card }),
+                    )
+                    .into()
+            } else {
+                failed.into()
+            }
         }
+        // Most often a folder, which a link names just as it does a file.
+        DocumentState::ReadOnly {
+            path,
+            reason: ReadOnlyReason::NotRegularFile,
+        } if runtime.files_on_device() => crate::ui_controls::placeholder(format!(
+            "{} isn't a file",
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        ))
+        .icon(Icon::Info)
+        .detail("If it is a folder, Device files shows what is in it.")
+        .action(
+            crate::ui_controls::button::secondary("Open in Device files").on_press(
+                RepositoryAction::OpenInDeviceFiles {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        )
+        .into(),
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
@@ -1505,11 +1725,7 @@ pub(super) fn editor_surface<'a>(
     };
     // The content first, so a notice under it never moves its text.
     let mut rows = vec![content];
-    if let Some(error) = runtime
-        .document_watch
-        .as_ref()
-        .and_then(DocumentWatch::error)
-    {
+    if let Some(error) = runtime.document_watch.as_ref().and_then(FileWatch::error) {
         rows.push(
             widget::row::with_children(vec![
                 crate::design::body(format!("Live updates unavailable: {error}"))
@@ -2259,10 +2475,101 @@ fn notice<'a>(
     .into()
 }
 
+/// What one child of a diff's column is, so that it keeps its shaped text,
+/// focus and hover when rows mounted or unfolded above it move it to another
+/// place among them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DiffChild {
+    /// The discussions above the first row.
+    Leading,
+    /// The room of the rows above the mounted ones.
+    Above,
+    /// A row of the model, which each layout numbers its own way.
+    Code(DiffMode, usize),
+    /// What is left folded of an unchanged run. It has at most one fold, which
+    /// stays the same control as lines are revealed from either end.
+    Fold(usize),
+    /// The room of the rows below the mounted ones.
+    Below,
+    /// The room of the horizontal scrollbar.
+    Rail,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many pages of diff rows this thread has built.
+    pub(super) static DIFF_PAGES_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Everything a page of diff rows is built from that can change before the
+/// application's next view. A page is kept from one layout to the next while
+/// this stays equal, so whatever else its rows come to read that isn't fixed
+/// for the view's life has to be added here.
+///
+/// The comparison, its rows, folds, wrapping, measured discussions, find
+/// matches and typography are plain borrows of the runtime, which only the
+/// application can change, and then it makes a new view. The selection isn't
+/// here because it is read as the rows are drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DiffMount {
+    /// The application's theme, for every colour and which highlighting.
+    pub(super) theme: cosmic::Theme,
+    /// The interface font, which a fold's label takes as it is built.
+    pub(super) font: Font,
+    pub(super) code_width: f32,
+    pub(super) horizontal: f32,
+    pub(super) viewport_height: f32,
+    pub(super) visible: VisibleRows,
+    pub(super) cards: Option<Unsettled>,
+}
+
+/// Review discussions on the page. Their cards read the clock for a comment's
+/// age and a shared cache for highlighted code, so a page showing them equals
+/// no other and is built at every layout.
+#[derive(Debug, Clone)]
+pub(super) struct Unsettled;
+
+impl PartialEq for Unsettled {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl DiffMount {
+    /// What to mount of `rows` in `size`, scrolled to `viewport` and
+    /// `horizontal`.
+    fn read(
+        size: iced::Size,
+        geometry: DiffScrollGeometry,
+        code_width: f32,
+        rows: &RowOffsets,
+        mut viewport: ListViewport,
+        horizontal: f32,
+    ) -> Self {
+        if size.height.is_finite() && size.height > 0.0 {
+            viewport.height = size.height;
+        }
+        if viewport.height.is_finite() && viewport.height > 0.0 {
+            let max_offset =
+                (rows.total_height() + crate::design::SCROLLBAR_GUTTER - viewport.height).max(0.0);
+            viewport.offset = viewport.offset.clamp(0.0, max_offset);
+        }
+        Self {
+            theme: cosmic::theme::active(),
+            font: cosmic::font::default(),
+            code_width,
+            horizontal: horizontal.clamp(0.0, geometry.overflow(code_width)),
+            viewport_height: viewport.height,
+            visible: visible_diff_rows(rows, viewport),
+            cards: None,
+        }
+    }
+}
+
 /// The buffer against the newer file on disk, read-only, in the comparison
 /// layout the reader chose for diffs: lines only on disk are removed, lines
 /// only in the buffer are added.
-fn disk_comparison_view<'a>(
+pub(super) fn disk_comparison_view<'a>(
     _card: CardId,
     runtime: &'a RepositoryRuntime,
     comparison: &'a DiskComparison,
@@ -2293,33 +2600,44 @@ fn disk_comparison_view<'a>(
     ])
     .spacing(space::M)
     .padding([space::XS, space::M]);
-    let rows = crate::ui_controls::responsive(move |size| {
-        let typography = runtime.diff_typography();
-        let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-        let code_width = typography.code_width(model);
+    let typography = runtime.diff_typography();
+    let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
+    let rows = layout.rows(mode);
+    let read = move |size: iced::Size| {
+        DiffMount::read(
+            size,
+            DiffScrollGeometry::new(size.width, gutter, mode),
+            typography.code_width(model),
+            rows,
+            comparison.live_viewport(),
+            comparison.live_horizontal(),
+        )
+    };
+    let rows = crate::ui_controls::responsive_reading(read, move |size, mount| {
+        #[cfg(test)]
+        DIFF_PAGES_BUILT.set(DIFF_PAGES_BUILT.get() + 1);
+        let &DiffMount {
+            code_width,
+            horizontal,
+            viewport_height,
+            visible,
+            ..
+        } = mount;
         let geometry = DiffScrollGeometry::new(size.width, gutter, mode);
         let viewport_width = geometry.viewport_width;
         let overflow = geometry.overflow(code_width);
-        let horizontal = comparison.live_horizontal().clamp(0.0, overflow);
         let drawn = DrawnCode::one_line(code_width, horizontal);
-        let rows = layout.rows(mode);
-        let mut viewport = comparison.live_viewport();
-        if size.height.is_finite() && size.height > 0.0 {
-            viewport.height = size.height;
-        }
-        if viewport.height.is_finite() && viewport.height > 0.0 {
-            let max_offset =
-                (rows.total_height() + crate::design::SCROLLBAR_GUTTER - viewport.height).max(0.0);
-            viewport.offset = viewport.offset.clamp(0.0, max_offset);
-        }
-        let visible = visible_diff_rows(rows, viewport);
-        let palette = DiffPalette::new(&cosmic::theme::active());
-        let mut children = Vec::with_capacity(visible.end - visible.start + 3);
+        let palette = DiffPalette::new(&mount.theme);
+        let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
+            Vec::with_capacity(visible.end - visible.start + 3);
         if visible.top_space > 0.0 {
-            children.push(iced::widget::Space::new().height(visible.top_space).into());
+            children.push((
+                DiffChild::Above,
+                iced::widget::Space::new().height(visible.top_space).into(),
+            ));
         }
         for row in visible.start..visible.end {
-            children.push(match mode {
+            let code = match mode {
                 DiffMode::Inline => inline_diff_row_with_review(
                     model,
                     &model.inline_rows[row],
@@ -2340,25 +2658,26 @@ fn disk_comparison_view<'a>(
                     None,
                     typography,
                 ),
-            });
+            };
+            children.push((DiffChild::Code(mode, row), code));
         }
         if visible.bottom_space > 0.0 {
-            children.push(
+            children.push((
+                DiffChild::Below,
                 iced::widget::Space::new()
                     .height(visible.bottom_space)
                     .into(),
-            );
+            ));
         }
         // The horizontal thumb's rail, as in `diff_model_view`.
-        children.push(
+        children.push((
+            DiffChild::Rail,
             iced::widget::Space::new()
                 .height(crate::design::SCROLLBAR_GUTTER)
                 .into(),
-        );
+        ));
         let canvas = Element::new(DiffHorizontalContent {
-            content: widget::column::with_children(children)
-                .width(viewport_width)
-                .into(),
+            content: crate::interaction::keyed_column(children, viewport_width),
             width: Length::Fixed(size.width + overflow),
             content_width: viewport_width,
             offset: -horizontal,
@@ -2380,7 +2699,7 @@ fn disk_comparison_view<'a>(
                 &comparison.scroll_seen,
                 rows,
                 &visible,
-                viewport,
+                viewport_height,
                 typography.line_height,
                 horizontal,
                 overflow,
@@ -2528,10 +2847,7 @@ pub(super) fn editable_document_view<'a>(
         .height(Length::Fill)
         .width(Length::Fill);
         crate::interaction::track_scroll_y_changes_with_user_scroll(
-            crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(
-                preview,
-                preview_focus_id(card),
-            ),
+            crate::ui_controls::keyboard_scroll::keyboard_scroll(preview, preview_focus_id(card)),
             &runtime.preview_scroll_seen,
             &runtime.preview_user_scrolled,
         )
@@ -2741,7 +3057,7 @@ pub(super) fn editable_document_view<'a>(
                     press.status,
                     iced::widget::text_editor::Status::Focused { .. }
                 ) {
-                    return text_editor::default_bindings(press);
+                    return None;
                 }
                 if let Some(edit) = LineEdit::from_press(&press) {
                     return Some(text_editor::Binding::Custom(RepositoryAction::EditLines {
@@ -2824,7 +3140,10 @@ pub(super) fn editable_document_view<'a>(
                                 })
                             })
                     })
-                    .or_else(|| text_editor::default_bindings(press))
+                    .or_else(|| {
+                        let selected = document.content.selected_cursor().selection.is_some();
+                        text_editor::default_bindings(press, selected)
+                    })
                     // The edit half of a Cut is refused during a Reload's
                     // read, so the chord only copies rather than taking text
                     // to the clipboard while leaving it in place.
@@ -2940,7 +3259,12 @@ fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
+    [previous_file, next_file]: [bool; 2],
 ) -> Vec<Element<'a, RepositoryAction>> {
+    let steps = |forward: bool, file: bool| {
+        (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
+            || (file && runtime.ends_changes(forward))
+    };
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -2950,6 +3274,7 @@ fn diff_review_controls<'a>(
         crate::interaction::tooltip(
             widget::container(
                 if runtime.mutation_refresh_pending
+                    || runtime.finds_change()
                     || (runtime.stale_diff.is_some()
                         && matches!(
                             runtime.diff_state(&runtime.diff_basis),
@@ -2996,6 +3321,7 @@ fn diff_review_controls<'a>(
                 )
                 .into(),
             icon_button(Icon::Whitespace, "Ignore whitespace")
+                .id(whitespace_toggle_id(card))
                 .pressed(runtime.diff_ignore_whitespace)
                 .on_press_maybe(runtime.can_change_diff_layout().then_some(
                     RepositoryAction::SetDiffIgnoreWhitespace {
@@ -3010,8 +3336,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronUp, "Previous change")
                 .chord(chords.previous_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
-                        .then(|| RepositoryAction::PreviousChange { card }),
+                    steps(false, previous_file).then(|| RepositoryAction::PreviousChange { card }),
                 )
                 .into(),
             crate::interaction::tooltip(
@@ -3034,8 +3359,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronDown, "Next change")
                 .chord(chords.next_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
-                        .then(|| RepositoryAction::NextChange { card }),
+                    steps(true, next_file).then(|| RepositoryAction::NextChange { card }),
                 )
                 .into(),
         ]),
@@ -3108,6 +3432,10 @@ pub(super) fn diff_surface<'a>(
             information_state("Comparison unavailable", message.clone())
         }
         None => match runtime.displayed_diff_state() {
+            None if runtime.lost_change() => information_state(
+                "No changes left",
+                "This file has no uncommitted changes any more.",
+            ),
             None if runtime.diff_basis == DiffBasis::IndexToWorktree
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
@@ -3142,36 +3470,60 @@ pub(super) fn diff_surface<'a>(
                     new_label,
                 },
                 _,
-            )) => diff_model_view(card, runtime, model, old_label, new_label, review),
-            Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
-                let leading = review.and_then(|review| {
-                    let path = runtime.selected.as_ref()?.path.to_str()?;
-                    review
-                        .has_leading_annotation(path, [0; 2])
-                        .then_some((review, path))
-                });
-                if let Some((review, path)) = leading {
-                    widget::scrollable(
-                        widget::column::with_children([
-                            review
-                                .leading_annotation(path, [0; 2])
-                                .map(move |action| RepositoryAction::Review { card, action }),
-                            no_text_view_height(content, Length::Shrink),
-                        ])
-                        .width(Length::Fill),
-                    )
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .into()
+            )) => {
+                if model.line_counts == [0; 2] {
+                    // An empty file has no line a review could keep on screen.
+                    let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
+                    under_discussion(card, runtime, review, |height| {
+                        information_state_height(title, detail, height)
+                    })
                 } else {
-                    no_text_view(content)
+                    diff_model_view(card, runtime, model, old_label, new_label, review)
                 }
+            }
+            Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
+                under_discussion(card, runtime, review, |height| {
+                    conflict_view(card, runtime, content, height)
+                        .unwrap_or_else(|| no_text_view_height(content, height))
+                })
             }
             Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
                 information_state("Could not compute diff", error.clone())
             }
         },
     }
+}
+
+/// What stands in for the lines of a file that has none, under the discussion
+/// or the open draft about the whole file if there is one. `page` is given the
+/// height it takes.
+fn under_discussion<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: Option<&'a crate::pull_request_review::State>,
+    page: impl FnOnce(Length) -> Element<'a, RepositoryAction>,
+) -> Element<'a, RepositoryAction> {
+    let discussed = review.and_then(|review| {
+        let path = runtime.selected.as_ref()?.path.to_str()?;
+        review
+            .has_leading_annotation(path, [0; 2])
+            .then_some((review, path))
+    });
+    let Some((review, path)) = discussed else {
+        return page(Length::Fill);
+    };
+    widget::scrollable(
+        widget::column::with_children([
+            review
+                .leading_annotation(path, [0; 2])
+                .map(move |action| RepositoryAction::Review { card, action }),
+            page(Length::Shrink),
+        ])
+        .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
 }
 
 /// A comparison with no text rows, reported as the fact it is.
@@ -3191,8 +3543,8 @@ fn no_text_view_height(
     information_state_height(title, detail, height)
 }
 
-/// What a comparison with no text rows is, as a heading and the account of
-/// each side that has none, one per line.
+/// What a comparison with no text rows is, as a heading and what each side
+/// is, one per line: a side that is text or missing says what became of it.
 pub fn no_text_summary(content: &DiffContent) -> (String, String) {
     match content {
         DiffContent::Comparison {
@@ -3204,7 +3556,6 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             format!("No text diff between {old_label} and {new_label}"),
             [(old_label, old), (new_label, new)]
                 .into_iter()
-                .filter(|(_, side)| !side.is_diffable())
                 .map(|(label, side)| format!("{label}: {}", side_detail(side)))
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -3214,6 +3565,7 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             ours,
             theirs,
             worktree,
+            conflict: _,
         } => (
             "This path is conflicted".into(),
             [
@@ -3228,6 +3580,134 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             .join("\n"),
         ),
     }
+}
+
+/// The two sides of a conflict and a way to keep either. `None` for one that
+/// can't be resolved from here, such as one an older device sent.
+fn conflict_view(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    content: &DiffContent,
+    height: Length,
+) -> Option<Element<'static, RepositoryAction>> {
+    let DiffContent::Unmerged {
+        ours,
+        theirs,
+        worktree,
+        conflict: Some(conflict),
+        ..
+    } = content
+    else {
+        return None;
+    };
+    let offered = runtime.can_resolve_conflict();
+    let gone = *ours == DiffSide::Absent && *theirs == DiffSide::Absent;
+    let choice = |keep, name: &str, side: &DiffSide| -> Element<'static, RepositoryAction> {
+        let (label, detail, spoken) = match side {
+            DiffSide::Absent if gone => (
+                "Delete the file",
+                "Neither side has a file here.".to_owned(),
+                "Delete the file, as both sides did".to_owned(),
+            ),
+            DiffSide::Absent if *worktree == DiffSide::Absent => (
+                "Keep it deleted",
+                "has no such file".to_owned(),
+                format!("Keep the file deleted, as in {name}"),
+            ),
+            DiffSide::Absent => (
+                "Delete the file",
+                "has no such file".to_owned(),
+                format!("Delete the file, as in {name}"),
+            ),
+            side => (
+                "Keep this version",
+                side_detail(side),
+                format!("Keep the version of {name}"),
+            ),
+        };
+        widget::row::with_children([
+            widget::column::with_children([
+                crate::design::body(name.to_owned())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+                crate::design::caption(detail)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .into(),
+            crate::ui_controls::button::secondary(label)
+                .name(spoken)
+                .on_press_maybe(offered.then(|| RepositoryAction::ResolveConflict {
+                    card,
+                    shown: Box::new(conflict.shown.clone()),
+                    keep,
+                }))
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(space::M)
+        .into()
+    };
+    let mut rows: Vec<Element<'static, RepositoryAction>> = vec![
+        crate::design::title("This file is in conflict").into(),
+        crate::design::body(match worktree {
+            _ if gone => "Both sides deleted or renamed it.",
+            DiffSide::Text { .. } => {
+                "Keep one version, or edit the file, which has both, and then mark it resolved."
+            }
+            _ => "Choose the version to keep.",
+        })
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .into(),
+    ];
+    if gone {
+        rows.push(choice(ConflictSide::Ours, "Deleted on both sides", ours));
+    } else {
+        rows.push(choice(ConflictSide::Ours, &conflict.ours, ours));
+        rows.push(choice(ConflictSide::Theirs, &conflict.theirs, theirs));
+    }
+    if [ours, theirs]
+        .iter()
+        .any(|side| matches!(side, DiffSide::Submodule { .. }))
+    {
+        rows.push(
+            crate::design::caption(
+                "Choosing a submodule's commit records it and leaves the submodule's folder as it is.",
+            )
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        );
+    }
+    if runtime.can_edit_conflicts() {
+        rows.push(
+            crate::ui_controls::button::secondary("Resolve in the file")
+                .description("Choose for each conflict in the text by itself")
+                .on_press(RepositoryAction::EditConflicts { card })
+                .into(),
+        );
+    }
+    if runtime.blocks_navigation() {
+        rows.push(
+            crate::design::caption("Save or discard your edits to choose a version.")
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
+        );
+    }
+    let card = widget::container(widget::column::with_children(rows).spacing(space::M))
+        .class(cosmic::theme::Container::Card)
+        .padding(space::XL)
+        .max_width(620);
+    // A short pane still reaches the buttons.
+    let card = widget::container(card)
+        .center_x(Length::Fill)
+        .padding(space::M);
+    Some(match height {
+        Length::Fill => widget::container(widget::scrollable(card).width(Length::Fill))
+            .center_y(Length::Fill)
+            .into(),
+        _ => card.into(),
+    })
 }
 
 /// The base-ref picker a branch comparison falls back to.
@@ -3287,19 +3767,64 @@ fn base_choice_view(
     .into()
 }
 
+/// What became of a file whose text is the same on both sides, as a heading
+/// and a sentence.
+fn same_text_summary(
+    runtime: &RepositoryRuntime,
+    model: &DiffModel,
+    old_label: &str,
+    new_label: &str,
+) -> (&'static str, String) {
+    match model.absent {
+        [true, false] => {
+            return (
+                "Empty file added",
+                format!("The file is empty in {new_label}."),
+            );
+        }
+        [false, true] => {
+            return (
+                "Empty file deleted",
+                format!("The file was empty in {old_label}."),
+            );
+        }
+        _ => {}
+    }
+    let mode = mode_change(model);
+    let Some(source) = runtime.comparison_old_path() else {
+        return (
+            mode.unwrap_or("No content changes"),
+            format!("{old_label} and {new_label} hold identical text."),
+        );
+    };
+    let same = format!("Same text as {}.", source.display());
+    // Committed changes are listed without looking for copies.
+    let renamed = runtime.diff_basis.is_immutable()
+        || runtime.subject_file().is_some_and(|file| {
+            matches!(
+                file.old_path(&runtime.diff_basis),
+                Some(OldPath::Renamed(_))
+            )
+        });
+    match (renamed, mode) {
+        (true, None) => ("Renamed", same),
+        (true, Some(mode)) => ("Renamed", format!("{same} {mode}.")),
+        (false, mode) => (mode.unwrap_or("No content changes"), same),
+    }
+}
+
 /// A comparison without a changed line, which still has something to say when
 /// the reader chose not to see what changed.
 fn no_changes_view<'a>(
     card: CardId,
+    runtime: &RepositoryRuntime,
     model: &DiffModel,
     old_label: &str,
     new_label: &str,
 ) -> Element<'a, RepositoryAction> {
     if model.hidden_whitespace() == 0 {
-        return information_state(
-            mode_change(model).unwrap_or("No content changes"),
-            format!("{old_label} and {new_label} hold identical text."),
-        );
+        let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
+        return information_state(title, detail);
     }
     let (title, detail) = match mode_change(model) {
         Some(mode) => (
@@ -3317,30 +3842,16 @@ fn no_changes_view<'a>(
         .icon(Icon::Info)
         .detail(detail)
         .action(
-            crate::ui_controls::button::secondary("Show whitespace").on_press(
-                RepositoryAction::SetDiffIgnoreWhitespace {
-                    card,
-                    ignore: false,
-                },
+            crate::ui_controls::button::secondary("Show whitespace").on_press_maybe(
+                runtime.can_change_diff_layout().then_some(
+                    RepositoryAction::SetDiffIgnoreWhitespace {
+                        card,
+                        ignore: false,
+                    },
+                ),
             ),
         )
         .into()
-}
-
-/// Whether the selected file has a discussion or an open draft, anywhere in it.
-fn is_discussed(
-    runtime: &RepositoryRuntime,
-    review: &crate::pull_request_review::State,
-    model: &DiffModel,
-) -> bool {
-    runtime
-        .selected
-        .as_ref()
-        .and_then(|file| file.path.to_str())
-        .is_some_and(|path| {
-            review.has_leading_annotation(path, model.line_counts)
-                || review.discussions_within(path, 0..=u32::MAX, 0..=u32::MAX) > 0
-        })
 }
 
 pub(super) fn diff_model_view<'a>(
@@ -3353,55 +3864,71 @@ pub(super) fn diff_model_view<'a>(
 ) -> Element<'a, RepositoryAction> {
     // A review's discussions are on the lines, which then stay on screen.
     let unchanged = model.is_empty()
-        && review.is_none_or(|review| {
-            model.hidden_whitespace() > 0 && !is_discussed(runtime, review, model)
-        });
-    runtime.diff_page_shown.set(unchanged);
+        && review
+            .is_none_or(|_| model.hidden_whitespace() > 0 && !runtime.shows_unchanged_lines(model));
     let rows: Element<'a, RepositoryAction> = if unchanged {
-        no_changes_view(card, model, old_label, new_label)
+        no_changes_view(card, runtime, model, old_label, new_label)
     } else {
-        crate::ui_controls::responsive(move |size| {
+        let mode = runtime.diff_mode;
+        let typography = runtime.diff_typography();
+        let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
+        let layout = runtime
+            .diff_layout()
+            .expect("rendered comparison owns its row layout");
+        // Until the lines are measured they are drawn whole.
+        let wrapped = layout.wrapped(mode);
+        let rows = layout.rows(mode);
+        let folded = layout.folded(mode);
+        let context = review.and_then(|review| {
+            let path = runtime.selected.as_ref()?.path.to_str()?;
+            Some(DiffReviewContext::new(card, runtime, review, path, model))
+        });
+        let read = move |size: iced::Size| {
+            let mut mount = DiffMount::read(
+                size,
+                DiffScrollGeometry::new(size.width, gutter, mode),
+                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width),
+                rows,
+                runtime.live_diff_viewport(),
+                runtime.live_diff_horizontal(),
+            );
+            if size.height.is_finite() && size.height > 0.0 {
+                runtime.diff_viewport_height.set(size.height);
+            }
+            let shows_cards = context.is_some_and(|ctx| {
+                ctx.has_leading_annotation()
+                    || (mount.visible.start..mount.visible.end).any(|index| {
+                        let DisplayRow::Code(row) = folded.row(index) else {
+                            return false;
+                        };
+                        let (old, new) = diff_row_lines(model, mode, row);
+                        ctx.has_annotation(old, new)
+                    })
+            });
+            mount.cards = shows_cards.then_some(Unsettled);
+            mount
+        };
+        crate::ui_controls::responsive_reading(read, move |size, mount| {
+            #[cfg(test)]
+            DIFF_PAGES_BUILT.set(DIFF_PAGES_BUILT.get() + 1);
             // One native two-axis scrollable owns both coordinates. The canvas
             // counter-translates the fixed gutters/center; only code moves in X.
-            let typography = runtime.diff_typography();
-            let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-            let geometry = DiffScrollGeometry::new(size.width, gutter, runtime.diff_mode);
+            let &DiffMount {
+                code_width,
+                horizontal,
+                viewport_height,
+                visible,
+                ..
+            } = mount;
+            let geometry = DiffScrollGeometry::new(size.width, gutter, mode);
             // A hunk's buttons lie over the end of its first row, and a
             // wrapped line can't be scrolled out from under them.
             let available = geometry.code_viewport
                 - 2.0 * DIFF_ROW_PADDING
                 - hunk_controls_width(runtime.hunk_offers());
-            // Until the lines are measured they are drawn whole.
-            let wrapped = runtime
-                .diff_layout()
-                .and_then(|layout| layout.wrapped(runtime.diff_mode));
-            let code_width =
-                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width);
             let viewport_width = geometry.viewport_width;
             let overflow = geometry.overflow(code_width);
-            let horizontal = runtime.live_diff_horizontal().clamp(0.0, overflow);
-            let layout = runtime
-                .diff_layout()
-                .expect("rendered comparison owns its row layout");
-            let rows = layout.rows(runtime.diff_mode);
-            let folded = layout.folded(runtime.diff_mode);
-            let mut viewport = runtime.live_diff_viewport();
-            if size.height.is_finite() && size.height > 0.0 {
-                runtime.diff_viewport_height.set(size.height);
-                viewport.height = size.height;
-            }
-            if viewport.height.is_finite() && viewport.height > 0.0 {
-                let max_offset = (rows.total_height() + crate::design::SCROLLBAR_GUTTER
-                    - viewport.height)
-                    .max(0.0);
-                viewport.offset = viewport.offset.clamp(0.0, max_offset);
-            }
-            let visible = visible_diff_rows(rows, viewport);
-            let palette = DiffPalette::new(&cosmic::theme::active());
-            let context = review.and_then(|review| {
-                let path = runtime.selected.as_ref()?.path.to_str()?;
-                Some(DiffReviewContext::new(card, runtime, review, path, model))
-            });
+            let palette = DiffPalette::new(&mount.theme);
             // Only mounted rows and the sparse set of previously measured
             // annotations are inspected; large unchanged files stay virtual.
             let retained: BTreeMap<usize, f32> = rows
@@ -3412,20 +3939,24 @@ pub(super) fn diff_model_view<'a>(
                         return false;
                     };
                     context.is_some_and(|ctx| {
-                        let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                        let (old, new) = diff_row_lines(model, mode, row);
                         ctx.has_annotation(old, new)
                     })
                 })
                 .map(|(row, height)| (*row, *height))
                 .collect();
-            let mut children = Vec::with_capacity(visible.end - visible.start + 3);
+            let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
+                Vec::with_capacity(visible.end - visible.start + 4);
             let mut slots = Vec::new();
             if let Some(ctx) = context.filter(|ctx| ctx.has_leading_annotation()) {
                 slots.push((children.len(), None));
-                children.push(ctx.annotation(None, None, true));
+                children.push((DiffChild::Leading, ctx.annotation(None, None, true)));
             }
             if visible.top_space > 0.0 {
-                children.push(iced::widget::Space::new().height(visible.top_space).into());
+                children.push((
+                    DiffChild::Above,
+                    iced::widget::Space::new().height(visible.top_space).into(),
+                ));
             }
             for index in visible.start..visible.end {
                 let row = match folded.row(index) {
@@ -3433,8 +3964,8 @@ pub(super) fn diff_model_view<'a>(
                     DisplayRow::Fold { fold, rows: hidden } => {
                         let discussions = context.map_or(0, |ctx| {
                             let (first, last) = (
-                                diff_row_lines(model, runtime.diff_mode, hidden.start),
-                                diff_row_lines(model, runtime.diff_mode, hidden.end - 1),
+                                diff_row_lines(model, mode, hidden.start),
+                                diff_row_lines(model, mode, hidden.end - 1),
                             );
                             let [first_old, first_new] = ctx.lines(first.0, first.1);
                             let [last_old, last_new] = ctx.lines(last.0, last.1);
@@ -3461,17 +3992,20 @@ pub(super) fn diff_model_view<'a>(
                             gutter,
                             viewport_width,
                         );
-                        children.push(iced::widget::stack([row, wash]).into());
+                        children.push((
+                            DiffChild::Fold(fold),
+                            iced::widget::stack([row, wash]).into(),
+                        ));
                         continue;
                     }
                 };
-                let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                let (old, new) = diff_row_lines(model, mode, row);
                 let drawn = DrawnCode {
                     width: code_width,
                     horizontal,
                     wrapped: wrapped.map(|_| rows.lines(index)),
                 };
-                let code = match runtime.diff_mode {
+                let code = match mode {
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
                         &model.inline_rows[row],
@@ -3494,7 +4028,7 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 };
                 let hunk = model
-                    .change_starts(runtime.diff_mode)
+                    .change_starts(mode)
                     .binary_search(&row)
                     .ok()
                     .and_then(|hunk| model.hunk_ref(hunk));
@@ -3502,23 +4036,24 @@ pub(super) fn diff_model_view<'a>(
                     Some(hunk) => hunk_controls(card, runtime, hunk, code, typography),
                     None => code,
                 };
-                if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
-                    slots.push((children.len(), Some((index, rows.code_height(index)))));
-                    children.push(
+                let code: Element<'a, RepositoryAction> =
+                    if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
+                        slots.push((children.len(), Some((index, rows.code_height(index)))));
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
                             .width(Length::Fill)
-                            .into(),
-                    );
-                } else {
-                    children.push(code);
-                }
+                            .into()
+                    } else {
+                        code
+                    };
+                children.push((DiffChild::Code(mode, row), code));
             }
             if visible.bottom_space > 0.0 {
-                children.push(
+                children.push((
+                    DiffChild::Below,
                     iced::widget::Space::new()
                         .height(visible.bottom_space)
                         .into(),
-                );
+                ));
             }
             // Both thumbs float over this content, so each axis reserves its
             // own rail: the bottom one here, the right one in
@@ -3526,20 +4061,19 @@ pub(super) fn diff_model_view<'a>(
             // reserve the same space, but the canvas's own coordinates are
             // derived from `viewport_width`, so the reservation has to be
             // visible to that arithmetic rather than applied above it.
-            children.push(
+            children.push((
+                DiffChild::Rail,
                 iced::widget::Space::new()
                     .height(crate::design::SCROLLBAR_GUTTER)
                     .into(),
-            );
-            let column = widget::column::with_children(children)
-                .width(viewport_width)
-                .into();
+            ));
+            let column = crate::interaction::keyed_column(children, viewport_width);
             let content = if let Some(ctx) = context {
                 Element::new(DiffAnnotationMeasure {
                     content: column,
                     identity: runtime.current_identity(card, PathBuf::from(ctx.path)),
                     basis: runtime.diff_basis.clone(),
-                    mode: runtime.diff_mode,
+                    mode,
                     layout_revision: runtime.diff_layout_revision,
                     review_revision: ctx.review.annotation_revision(),
                     expected_leading: rows.leading_height(),
@@ -3569,7 +4103,7 @@ pub(super) fn diff_model_view<'a>(
                 .width(Length::Fill)
                 .into();
             let change_offsets: Vec<f32> = model
-                .change_starts(runtime.diff_mode)
+                .change_starts(mode)
                 .iter()
                 .map(|row| rows.offset(folded.display(*row)))
                 .collect();
@@ -3580,7 +4114,7 @@ pub(super) fn diff_model_view<'a>(
                         &runtime.diff_scroll_seen,
                         rows,
                         &visible,
-                        viewport,
+                        viewport_height,
                         typography.line_height,
                         horizontal,
                         overflow,
@@ -3599,17 +4133,13 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 ),
             });
-            let body = crate::text_selection::document::document(
+            let body = crate::text_selection::document::document_with_keys(
                 observed,
                 std::rc::Rc::new(runtime),
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
-                diff_selection::columns(
-                    runtime.diff_mode,
-                    viewport_width,
-                    gutter,
-                    geometry.code_viewport,
-                ),
+                diff_selection::columns(mode, viewport_width, gutter, geometry.code_viewport),
+                move |key| runtime.diff_text_key(card, key),
             );
             crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
@@ -3639,19 +4169,25 @@ fn hunk_controls<'a>(
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let offers = runtime.hunk_offers();
-    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>| match runtime
-        .hunks_withheld()
-    {
-        Some(reason) => button.disabled_reason(reason),
-        None => button,
+    let withheld = runtime.hunks_withheld();
+    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>,
+                     reason: &'static str| {
+        if withheld {
+            button.disabled_reason(reason)
+        } else {
+            button
+        }
     };
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if offers.revert {
         actions.push(
-            explained(icon_button(
-                Icon::Undo,
-                "Revert this change in the file · Undo restores it",
-            ))
+            explained(
+                icon_button(
+                    Icon::Undo,
+                    "Revert this change in the file · Undo restores it",
+                ),
+                "Show whitespace to revert one change",
+            )
             .compact()
             .on_press_maybe(
                 runtime
@@ -3665,13 +4201,21 @@ fn hunk_controls<'a>(
         );
     }
     if let Some(stage) = offers.stage {
-        let (icon, label) = if stage {
-            (Icon::Plus, "Stage this change")
+        let (icon, label, reason) = if stage {
+            (
+                Icon::Plus,
+                "Stage this change",
+                "Show whitespace to stage one change",
+            )
         } else {
-            (Icon::Minus, "Unstage this change")
+            (
+                Icon::Minus,
+                "Unstage this change",
+                "Show whitespace to unstage one change",
+            )
         };
         actions.push(
-            explained(icon_button(icon, label))
+            explained(icon_button(icon, label), reason)
                 .compact()
                 .on_press_maybe(
                     runtime
@@ -3718,7 +4262,7 @@ pub(super) struct DiffReviewContext<'a> {
     path: &'a str,
     line_counts: [usize; 2],
     /// Not while a review read offline waits for GitHub to verify it, nor
-    /// where the lines are an earlier version's.
+    /// where the lines are an earlier version's or another comparison's.
     takes_comments: bool,
 }
 
@@ -3737,7 +4281,8 @@ impl<'a> DiffReviewContext<'a> {
             path,
             line_counts: Self::line_counts(runtime, review, model),
             takes_comments: review.has_discussion_authority()
-                && review.is_current(&runtime.diff_basis),
+                && review.is_current(&runtime.diff_basis)
+                && !runtime.shows_earlier_rows(),
         }
     }
 
@@ -3907,6 +4452,16 @@ pub(super) struct DiffFold {
     pub(super) matches: usize,
 }
 
+/// What a fold says of the `count` lines it stands in for, `hidden` of which
+/// have changes in whitespace that aren't shown.
+pub(super) fn folded_lines(count: usize, hidden: usize) -> String {
+    match hidden {
+        0 => format!("{count} unchanged lines"),
+        1 => format!("{count} lines, 1 with a whitespace change hidden"),
+        _ => format!("{count} lines, {hidden} with whitespace changes hidden"),
+    }
+}
+
 /// The row that stands in for folded unchanged lines.
 ///
 /// Its gutter holds the directional reveals, beside the line numbers they
@@ -3923,6 +4478,8 @@ pub(super) fn diff_fold_row<'a>(
     let mode = runtime.diff_mode;
     let run = &model.unchanged_runs(mode)[fold.fold];
     let count = fold.hidden.len();
+    let hidden = model.hidden_whitespace_in(mode, fold.fold, &fold.hidden);
+    let lines = folded_lines(count, hidden);
     let identity = runtime
         .selected
         .as_ref()
@@ -3967,7 +4524,7 @@ pub(super) fn diff_fold_row<'a>(
     } else {
         controls.push(reveal(
             Icon::ExpandAll,
-            format!("Show {count} unchanged lines"),
+            format!("Show {lines}"),
             FoldExpansion::All,
         ));
     }
@@ -3984,10 +4541,17 @@ pub(super) fn diff_fold_row<'a>(
             .line_height(typography.line_box())
             .wrapping(iced::widget::text::Wrapping::None)
     };
+    // A narrow pane cuts the row's end off, which must not be what brings a
+    // reader into the fold.
+    let split = hidden > 0 && (fold.discussions > 0 || fold.matches > 0);
+    let muted = |text| line(text).class(cosmic::theme::Text::Custom(crate::design::muted_text));
     let mut label = vec![
-        line(format!("{count} unchanged lines"))
-            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-            .into(),
+        muted(if split {
+            format!("{count} lines")
+        } else {
+            lines.clone()
+        })
+        .into(),
     ];
     let accent = |theme: &cosmic::Theme| iced::widget::text::Style {
         color: Some(crate::design::accent_color(theme)),
@@ -4015,13 +4579,16 @@ pub(super) fn diff_fold_row<'a>(
             .into(),
         );
     }
+    if split {
+        label.push(muted(format!("· {hidden} with whitespace changes hidden")).into());
+    }
     let expand_all = crate::interaction::tooltip(
         widget::button::custom(
             widget::row::with_children(label)
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .name(format!("Show all {count} unchanged lines"))
+        .name(format!("Show all {lines}"))
         .class(crate::ui_controls::control_style(false, None))
         .padding([0.0, space::S])
         .on_press_maybe(action(FoldExpansion::All)),
@@ -4533,7 +5100,7 @@ impl<'a> DiffScrollPolicy<'a> {
         seen: &'a Cell<Option<DiffScrollSeen>>,
         rows: &RowOffsets,
         visible: &VisibleRows,
-        viewport: ListViewport,
+        viewport_height: f32,
         line_height: f32,
         mounted_horizontal: f32,
         max_horizontal: f32,
@@ -4541,8 +5108,8 @@ impl<'a> DiffScrollPolicy<'a> {
     ) -> Self {
         let total_rows = rows.len();
         let all_mounted = visible.start == 0 && visible.end >= total_rows;
-        let mounted_height = if viewport.height.is_finite() && viewport.height > 0.0 {
-            viewport.height
+        let mounted_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
         } else {
             INITIAL_VIEWPORT_HEIGHT
         };
@@ -5449,6 +6016,6 @@ pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
     if runtime.standalone {
         "Choose a file from the sidebar."
     } else {
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     }
 }

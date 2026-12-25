@@ -10,7 +10,10 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above},
+    interaction::{
+        DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above, tooltip_above_described,
+        tooltip_described,
+    },
 };
 
 /// How large an icon target is.
@@ -171,7 +174,8 @@ impl<'a, Message> IconButton<'a, Message> {
 
     /// The accessible name, for a toggle whose tooltip says what a press
     /// does ("Show all projects") while its name stays the same in either
-    /// state. Defaults to the tooltip's title.
+    /// state, or one that also says what the control acts on ("Dismiss the
+    /// offer for studio" for "Dismiss"). Defaults to the tooltip's title.
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
         self.name = Some(name.into());
         self
@@ -289,6 +293,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .height(scale.target())
             .padding(0)
             .on_press_maybe(on_press);
+        let titled = says_in_full(&name, label.title());
         let disabled_reason = DisabledReason::new(disabled_reason, enabled);
         if let Some(description) = disabled_reason
             .description(&name)
@@ -311,6 +316,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         disabled_reason.wrap(button, |button| {
             if focus_stop && !enabled {
                 disabled_tooltip(button, label)
+            } else if titled && tip_above {
+                tooltip_above_described(button, label, "")
+            } else if titled {
+                tooltip_described(button, label, "")
             } else if tip_above {
                 tooltip_above(button, label)
             } else {
@@ -318,6 +327,16 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             }
         })
     }
+}
+
+/// Whether `name` is `title` said in full: every word of the title in its
+/// order, with others among them, as "Copy the command ls" is of "Copy
+/// command". The title then tells a screen reader nothing more.
+fn says_in_full(name: &str, title: &str) -> bool {
+    let mut words = name.split_whitespace();
+    title
+        .split_whitespace()
+        .all(|word| words.any(|said| said == word))
 }
 
 /// Independent toolbar commands, grouped by spacing without a selector surface.
@@ -334,13 +353,32 @@ pub fn toolbar_actions<'a, Message: 'a>(
 pub fn segmented_controls<'a, Message: 'a>(
     controls: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    segmented_track(controls, space::XXS)
+}
+
+/// [`segmented_controls`] of [`IconButton::dense`] children on a line of
+/// [`design::PRIMARY_CONTROL_SIZE`] controls: its track is as tall as they
+/// are, so it doesn't make the line any taller.
+pub fn inline_segmented_controls<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    segmented_track(
+        controls,
+        (design::PRIMARY_CONTROL_SIZE - design::DENSE_ROW_HEIGHT) / 2.0,
+    )
+}
+
+fn segmented_track<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+    inset: f32,
+) -> Element<'a, Message> {
     widget::container(
         widget::row::with_children(controls)
             .spacing(space::XXS)
             .align_y(iced::Alignment::Center),
     )
-    .padding(space::XXS)
-    .class(super::segmented_track_style(space::XXS))
+    .padding(inset)
+    .class(super::segmented_track_style(inset))
     .into()
 }
 
@@ -613,6 +651,24 @@ pub fn focus_ring(
     }
 }
 
+/// A [`focus_ring`] drawn just inside the control, for one that can sit flush
+/// with the edge of its scroll area, as a header pinned to the top does: that
+/// edge cuts what is drawn outside the control.
+pub fn focus_ring_within(
+    style: widget::button::Style,
+    focused: bool,
+    theme: &cosmic::Theme,
+) -> widget::button::Style {
+    if !focused {
+        return style;
+    }
+    widget::button::Style {
+        border_width: design::BORDER_WIDTH,
+        border_color: design::accent_color(theme),
+        ..style
+    }
+}
+
 /// The height of the count [`counted`] pins to a control.
 const COUNT_HEIGHT: f32 = 14.0;
 
@@ -812,6 +868,64 @@ mod tests {
         }
     }
 
+    /// A ring drawn inside a control, as a pinned header's is, stays while the
+    /// control is disabled, as one outside it does.
+    #[test]
+    fn a_ring_inside_a_control_stays_while_it_is_disabled() {
+        use cosmic::iced::advanced::{
+            Layout, Renderer as _, layout, mouse,
+            renderer::{Headless, Style},
+            widget::{Tree, operation::focusable},
+        };
+        use cosmic::iced::{Color, Rectangle, Size};
+
+        const WINDOW: Size<u32> = Size::new(60, 30);
+        let window = Size::new(WINDOW.width as f32, WINDOW.height as f32);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let id = widget::Id::new("header");
+        let mut edge = |enabled: bool, focused: bool| {
+            let mut header: Element<'_, ()> = widget::button::custom(widget::Space::new())
+                .class(crate::sidebar::pinning_row_style(false))
+                .id(id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_press_maybe(enabled.then_some(()))
+                .into();
+            let mut tree = Tree::new(header.as_widget());
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, window),
+            );
+            let layout = Layout::new(&node);
+            if focused {
+                header.as_widget_mut().operate(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &mut focusable::focus::<()>(id.clone()),
+                );
+            }
+            renderer.reset(Rectangle::with_size(window));
+            header.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &cosmic::Theme::dark(),
+                &Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(window),
+            );
+            let pixels = renderer.screenshot(WINDOW, 1.0, Color::BLACK);
+            let at = 4 * (WINDOW.height / 2 * WINDOW.width) as usize;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        let ring = edge(true, true);
+        assert_ne!(ring, [0, 0, 0]);
+        assert_eq!(edge(false, true), ring);
+        assert_eq!(edge(false, false), [0, 0, 0]);
+    }
+
     /// Disabled between a press and its release, a control forgets the
     /// press: a later release over it, of a press elsewhere, isn't its own.
     #[test]
@@ -946,6 +1060,31 @@ mod tests {
                 .into(),
         );
         assert_eq!(command.toggled(), None, "a command is not a toggle");
+    }
+
+    /// A tooltip shorter than the control's name is not read after it; one
+    /// that says something else is.
+    #[test]
+    fn a_name_that_says_the_tooltip_in_full_is_not_followed_by_it() {
+        for (tip, name, description) in [
+            ("Dismiss", "Dismiss the offer for studio", None),
+            ("Copy command", "Copy the command ls", None),
+            (
+                "Show all projects",
+                "Show projects needing attention",
+                Some("Show all projects"),
+            ),
+        ] {
+            for above in [false, true] {
+                let control = icon_button(crate::ui_controls::Icon::Close, tip)
+                    .name(name)
+                    .on_press(());
+                let control = if above { control.tip_above() } else { control };
+                let node = published(control.into());
+                assert_eq!(node.label(), Some(name));
+                assert_eq!(node.description(), description, "{name}");
+            }
+        }
     }
 
     /// A disabled control's reason is its description, and only while it

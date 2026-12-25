@@ -351,10 +351,12 @@ pub fn unreadable_list(processes: &[UnreadableProcess]) -> String {
 
 pub fn unfinished_check_refusal() -> String {
     format!(
-        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry again in a moment. If this keeps happening, leave the pane in place."
+        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry in a moment. If this keeps happening, leave the pane in place."
     )
 }
 
+/// Says what a finished check found. A pane goes on showing it, so it doesn't
+/// claim that the process still runs.
 pub fn survivor_refusal(
     survivor: &crate::upgrade::SurvivingProcess,
     outcome: &str,
@@ -364,13 +366,13 @@ pub fn survivor_refusal(
     let process = named_process(survivor.name.as_deref(), survivor.pid);
     match &survivor.link {
         SurvivorLink::Lineage => format!(
-            "{process}, started by this terminal, is still running, {outcome}. Stop it, then {next}."
+            "{process}, started by this terminal, was still running when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Conversation => format!(
-            "{process} is still running this terminal's conversation, {outcome}. Stop it, then {next}."
+            "{process} was still running this terminal's conversation when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Unit(unit) => format!(
-            "{process} is running in {unit}, the systemd unit this terminal was launched in, {outcome}. If it came from this terminal, stop it, then {next}. Otherwise the pane stays until that process exits."
+            "{process} was running in {unit}, the systemd unit this terminal was launched in, when Cagents checked, {outcome}. If it came from this terminal, stop it if it hasn't exited, then {next}. Otherwise the pane stays until that process exits."
         ),
     }
 }

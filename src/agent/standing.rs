@@ -130,6 +130,35 @@ impl Standing {
         words
     }
 
+    /// Its name in what the daemon sends, which never changes.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Stopping => "stopping",
+            Self::Approval => "approval",
+            Self::Plan => "plan",
+            Self::Question => "question",
+            Self::Waiting => "waiting",
+            Self::Failed(Failure::Failed) => "failed",
+            Self::Failed(Failure::Crashed) => "crashed",
+            Self::Failed(Failure::CutOff) => "cut_off",
+            Self::Limited => "limited",
+            Self::Background => "background",
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::NotConnected => "not_connected",
+            Self::NotRunning => "not_running",
+        }
+    }
+
+    /// The standing `name` names, or `None` for one a later daemon knows.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|standing| standing.name() == name)
+    }
+
     /// Whether the agent is held up until the user does something it asks.
     pub const fn waits_on_user(self) -> bool {
         matches!(
@@ -261,6 +290,14 @@ mod tests {
             .standing(),
             Standing::NotConnected
         );
+    }
+
+    #[test]
+    fn every_standing_is_known_by_its_name() {
+        for standing in Standing::ALL {
+            assert_eq!(Standing::named(standing.name()), Some(standing));
+        }
+        assert_eq!(Standing::named("of a later daemon"), None);
     }
 
     #[test]

@@ -33,6 +33,16 @@ impl Waits {
         self.read && self.view.is_none() && self.asked.is_none()
     }
 
+    /// The pane is another target now, which an answer to a question still
+    /// out doesn't reach. It is asked again, and pressed again.
+    pub(super) fn retarget(&mut self) {
+        if self.asked.take().is_some() {
+            self.read = false;
+        }
+        self.changing = false;
+        self.refused = None;
+    }
+
     #[cfg(test)]
     pub(super) fn read_for_test(&mut self) {
         *self = Self {
@@ -40,6 +50,25 @@ impl Waits {
             ..Self::default()
         };
     }
+}
+
+/// The person had the stopped turn finished, so the daemon's request goes ahead
+/// of what is queued in this window.
+#[derive(Debug)]
+pub(super) struct StartFirst {
+    /// The process and the last turn it had when they did.
+    chat: TerminalId,
+    turn: u64,
+    /// When the queue goes all the same.
+    until: Instant,
+    /// The pane that already looks again then.
+    looking: Option<Target>,
+}
+
+impl StartFirst {
+    /// How long the daemon is given to begin the turn. It may move the
+    /// conversation to another account first.
+    const PATIENCE: Duration = Duration::from_secs(60);
 }
 
 /// Which accounts the line above the composer says are out of usage.
@@ -529,6 +558,59 @@ impl Runtime {
 }
 
 impl Cagents {
+    /// The person had `card`'s stopped turn finished. What is queued here waits
+    /// for that turn to begin.
+    pub(in crate::app) fn start_goes_first(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        let start = StartFirst {
+            chat: runtime.session.id,
+            turn: runtime.latest_snapshot().turn_generation,
+            until: Instant::now() + StartFirst::PATIENCE,
+            looking: None,
+        };
+        self.chat_ui.start_first.insert(card, start);
+    }
+
+    /// The daemon won't finish `card`'s stopped turn, so what is queued here
+    /// waits for it no longer.
+    pub(in crate::app) fn start_was_refused(&mut self, card: CardId) -> Task<Message> {
+        if self.chat_ui.start_first.remove(&card).is_none() {
+            return Task::none();
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let target = runtime.target;
+        self.dispatch_queued(target)
+    }
+
+    /// The look again at `target`'s queue while it waits for the turn the
+    /// person had finished, which `chat` hasn't begun as of `latest`.
+    pub(super) fn queue_waits_for_start(
+        &mut self,
+        target: Target,
+        chat: TerminalId,
+        latest: &Snapshot,
+    ) -> Option<Task<Message>> {
+        let start = self.chat_ui.start_first.get_mut(&target.card)?;
+        // Another process counts its turns anew.
+        let begun = latest.busy || (start.chat == chat && start.turn != latest.turn_generation);
+        let left = start.until.saturating_duration_since(Instant::now());
+        if begun || left.is_zero() {
+            self.chat_ui.start_first.remove(&target.card);
+            return None;
+        }
+        if start.looking.replace(target) == Some(target) {
+            return Some(Task::none());
+        }
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            Message::ChatUi(Action::DispatchQueued(target))
+        }))
+    }
+
     /// Asks what `target`'s conversation waits for. One a daemon elsewhere
     /// holds is asked about by a window there.
     pub(super) fn ask_limit_wait(&mut self, target: Target) -> Task<Message> {
@@ -579,6 +661,13 @@ impl Cagents {
             chats: vec![runtime.session.id],
             change,
         };
+        match change {
+            Some(LimitWaitChange::Start) => self.start_goes_first(target.card),
+            Some(LimitWaitChange::Stop | LimitWaitChange::Again) => {
+                self.chat_ui.start_first.remove(&target.card);
+            }
+            None => {}
+        }
         cosmic::task::future(async move {
             let answer = tokio::task::spawn_blocking(move || ask(&mut connect()?, request))
                 .await
@@ -619,6 +708,10 @@ impl Cagents {
                 let shown = waits.view.is_some();
                 waits.view.clone_from(&view);
                 waits.read = true;
+                if view.is_none() {
+                    // What was refused was about a wait that is over.
+                    waits.refused = None;
+                }
                 if shown != view.is_some() {
                     // The transcript and this line take turns to say it.
                     runtime.refresh_failure_ui();
@@ -630,7 +723,8 @@ impl Cagents {
             Err(error) if changed => {
                 waits.refused = Some(error);
                 // What was refused may be why the answer it had is old.
-                self.ask_limit_wait(target)
+                let asked = self.ask_limit_wait(target);
+                Task::batch([asked, self.start_was_refused(target.card)])
             }
             Err(error) => {
                 tracing::warn!(%error, "couldn't read what a limited chat waits for");

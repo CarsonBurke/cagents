@@ -157,13 +157,18 @@ fn public_question_preview(request: &Request) -> Option<String> {
 ///
 /// It covers the leading request, the one the notice describes
 /// ([`crate::chat::leading_request`]): the notice is new exactly when what
-/// it says is.
-pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
+/// it says is. `asked_as` gives the provider's own id for the one a request is
+/// shown under, which changes with anything in the request, also with what a
+/// notice doesn't say.
+pub(crate) fn waiting_fingerprint<'a>(
+    requests: &'a [Request],
+    asked_as: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
     let request = crate::chat::leading_request(requests)?;
     let mut digest = Sha256::new();
     for text in [
-        request.id.as_str(),
+        asked_as(&request.id).unwrap_or(&request.id),
         request.title.as_str(),
         request.description.as_str(),
     ] {
@@ -305,6 +310,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_told_without_the_code_its_adapter_puts_above_it() {
+        use crate::chat::failure::{CodexErrorCode, codex_error_report};
+        let words = "Your workspace is out of credits.";
+        let report = codex_error_report(CodexErrorCode::UsageLimit, words.into());
+        assert_ne!(report, words);
+        let contexts = FrameContext::capture(&Snapshot::default()).project(
+            &[
+                Event::Error {
+                    message: report,
+                    fatal: false,
+                },
+                Event::TurnFinished {
+                    key: Some("turn".into()),
+                    outcome: Kind::Failed,
+                },
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(contexts[0].preview, words);
+    }
+
+    #[test]
     fn immutable_frame_context_stops_at_turn_boundaries_and_bounds_rich_copies() {
         let state = Snapshot::default();
         let text = |id: &str, text: &str| {
@@ -421,12 +448,12 @@ mod tests {
         let content = notification_content(&snapshot, Kind::Waiting);
         assert!(content.preview.contains("Which config_file.rs strategy?"));
         assert!(!content.preview.contains("PRIVATE"));
-        let original = waiting_fingerprint(&snapshot.requests);
+        let original = waiting_fingerprint(&snapshot.requests, |_| None);
         snapshot.requests[0].fields[0].initial = "EDITED_ANSWER".into();
         snapshot.requests[0].fields[1].initial = "EDITED_SECRET".into();
-        assert_eq!(waiting_fingerprint(&snapshot.requests), original);
+        assert_eq!(waiting_fingerprint(&snapshot.requests, |_| None), original);
         snapshot.requests[0].fields[1].label = "EDITED_SECRET_LABEL".into();
-        let changed_secret_prompt = waiting_fingerprint(&snapshot.requests);
+        let changed_secret_prompt = waiting_fingerprint(&snapshot.requests, |_| None);
         assert_ne!(changed_secret_prompt, original);
         assert!(
             !notification_content(&snapshot, Kind::Waiting)
@@ -435,7 +462,7 @@ mod tests {
         );
         snapshot.requests[0].fields[0].choices[0].label = "Keep revised option".into();
         assert_ne!(
-            waiting_fingerprint(&snapshot.requests),
+            waiting_fingerprint(&snapshot.requests, |_| None),
             changed_secret_prompt
         );
         snapshot.requests[0].fields[0].label = "λ".repeat(RETAINED_BYTES * 2);
@@ -463,11 +490,14 @@ mod tests {
             request(RequestKind::Approval, "deploy"),
         ];
         // A question arriving ahead of the approval changes nothing the notice says.
-        assert_eq!(waiting_fingerprint(&both), waiting_fingerprint(&approval));
+        assert_eq!(
+            waiting_fingerprint(&both, |_| None),
+            waiting_fingerprint(&approval, |_| None)
+        );
         // Another approval in its place is news, though the question still leads the list.
-        let before = waiting_fingerprint(&both);
+        let before = waiting_fingerprint(&both, |_| None);
         both[1] = request(RequestKind::Approval, "publish");
-        assert_ne!(waiting_fingerprint(&both), before);
+        assert_ne!(waiting_fingerprint(&both, |_| None), before);
         let content = notification_content(
             &Snapshot {
                 requests: both,

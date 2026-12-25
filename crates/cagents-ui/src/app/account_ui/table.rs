@@ -167,8 +167,8 @@ const LEADING_WIDTH: f32 = crate::ui_controls::CHOICE_RADIO_WIDTH;
 const ACCOUNT_MIN_WIDTH: f32 = 180.0;
 /// A row's one control, its menu.
 const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE;
-/// A provider heading's controls: its history, add and menu.
-const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 3.0 + design::GRID_UNIT * 2.0;
+/// A provider heading's controls: its history and menu.
+const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 2.0 + design::GRID_UNIT;
 const METER_WIDTH: f32 = 176.0;
 const NARROW_METER_WIDTH: f32 = 128.0;
 /// The widest the list grows: past this a row is a long way to read
@@ -368,10 +368,13 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
     let name = |account: &AccountState| state.display_name(account).to_lowercase();
     let by_name = || name(left).cmp(&name(right));
-    // Rows with no figures go last in either figure order.
-    let last = |left: Option<f64>, right: Option<f64>, descending: bool| match (left, right) {
+    // Rows with no figures go last in either figure order, and so does one
+    // whose figure isn't a number: calling it equal to every other would
+    // leave no order for the sort to find.
+    let figure = |value: Option<f64>| value.filter(|value| !value.is_nan());
+    let last = |left, right, descending: bool| match (figure(left), figure(right)) {
         (Some(left), Some(right)) => {
-            let ordering = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+            let ordering = left.total_cmp(&right);
             if descending {
                 ordering.reverse()
             } else {
@@ -859,38 +862,34 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
     }
-    if claude {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Claude),
-                "Existing Claude home",
-                existing_home(Provider::Claude),
-                action(Action::LinkStart(Provider::Claude)),
-            )
-            .into(),
-        );
-    }
-    if codex {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Codex),
-                "Existing Codex home",
-                existing_home(Provider::Codex),
-                action(Action::LinkStart(Provider::Codex)),
-            )
-            .into(),
-        );
-    }
-    if antigravity {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Antigravity),
-                "Existing Antigravity home",
-                existing_home(Provider::Antigravity),
-                action(Action::LinkStart(Provider::Antigravity)),
-            )
-            .into(),
-        );
+    // The form these open holds one home until it is added or refused.
+    let linking = state.table.linking;
+    for (used, provider, title) in [
+        (claude, Provider::Claude, "Existing Claude home"),
+        (codex, Provider::Codex, "Existing Codex home"),
+        (
+            antigravity,
+            Provider::Antigravity,
+            "Existing Antigravity home",
+        ),
+    ] {
+        if used {
+            let start = action(Action::LinkStart(provider));
+            items.push(
+                crate::ui_controls::popover_item(
+                    crate::ui_controls::provider_icon(provider),
+                    title,
+                    if linking {
+                        Cow::Borrowed("Another home is still being added")
+                    } else {
+                        existing_home(provider)
+                    },
+                    start.clone(),
+                )
+                .on_press_maybe((!linking).then_some(start))
+                .into(),
+            );
+        }
     }
     // What follows the rows isn't one of them: the pointer rings none of it.
     let mut items = vec![
@@ -1047,24 +1046,6 @@ fn heading<'a>(
             .into(),
         );
     }
-    if Account::PROVIDERS.contains(&provider) && !missing {
-        controls.push(
-            crate::ui_controls::icon_button(
-                Icon::Plus,
-                format!(
-                    "Add {} {} account",
-                    article(provider, false),
-                    provider.label()
-                ),
-            )
-            .compact()
-            .on_press(action(Action::Add {
-                provider,
-                device: false,
-            }))
-            .into(),
-        );
-    }
     controls.push(provider_menu(state, provider));
     let controls = widget::row::with_children(controls)
         .spacing(design::GRID_UNIT)
@@ -1167,7 +1148,12 @@ fn group<'a>(
         };
         return heading(app, provider, layout, false, Some(notice));
     }
-    let heading = heading(app, provider, layout, count > 0, None);
+    // Titles stand over figures: with every account signed out, unchecked or
+    // out of usage, there are none beneath to title.
+    let titled = rows
+        .iter()
+        .any(|account| problem(state, account, state.now_ms).is_none());
+    let heading = heading(app, provider, layout, titled, None);
     if state.table.collapsed.contains(&provider) {
         return heading;
     }

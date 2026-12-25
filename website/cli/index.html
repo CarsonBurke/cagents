@@ -55,7 +55,7 @@
         </header>
         <ul class="points">
           <li><h3>No more permission than its parent</h3><p>An agent can't start a child that may do more without asking than it may itself.</p></li>
-          <li><h3>Concurrency limits</h3><p>By default, 8 runs per caller and 32 in total. Only you can raise them, from the CLI.</p></li>
+          <li><h3>Concurrency limits</h3><p>At least 32 agents can work at once, more with more memory. What you start past that waits its turn.</p></li>
           <li><h3>Messages between sessions</h3><p><code>cagents send</code>, <code>ask</code> and <code>reply</code> pass notes between agents, delivered when the chat is idle.</p></li>
         </ul>
       </section>

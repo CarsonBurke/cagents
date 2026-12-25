@@ -4,6 +4,7 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.protocol.AccountState
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
@@ -52,6 +53,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
+import dev.cagents.mobile.protocol.Unsearched
 import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
@@ -161,6 +163,19 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun agentsSayWhatTheyAreReallyDoing() {
+        val limited = event<Event.Sessions>("event sessions with an agent out of usage").sessions.single()
+        assertEquals(Activity.Working, limited.activity)
+        assertEquals(AgentStanding.Limited, limited.standing)
+        val stopping = event<Event.Conversation>("event conversation stopping").update.state
+        assertTrue(stopping.busy)
+        assertEquals(AgentStanding.Stopping, stopping.standing)
+        // An older computer says nothing of it.
+        assertNull(event<Event.Sessions>("event sessions").sessions.single().standing)
+        assertNull(event<Event.Conversation>("event conversation").update.state.standing)
+    }
+
+    @Test
     fun sessionsSayWhereTheyAreInTheSidebarsOrder() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome sidebar")).welcome.supports(Feature.Sidebar))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.Sidebar))
@@ -231,6 +246,9 @@ class RecordedMessagesTest {
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
+        assertNull(saved.unsearched)
+        val missing = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations while what was said is read")).saved)
+        assertEquals(Unsearched.Reading, missing.unsearched)
         val (open, gone) = saved.conversations
         assertEquals("claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", open.id)
         assertEquals("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", open.session)

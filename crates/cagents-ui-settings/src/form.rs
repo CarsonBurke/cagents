@@ -513,8 +513,8 @@ impl SettingsField {
             Self::ShortcutReviewNextFile => "Next reviewed file",
             Self::ShortcutReviewPreviousFile => "Previous reviewed file",
             Self::ShortcutReviewNextUnviewed => "Next unviewed file",
-            Self::ShortcutReviewNextChange => "Next changed hunk",
-            Self::ShortcutReviewPreviousChange => "Previous changed hunk",
+            Self::ShortcutReviewNextChange => "Next change, then next file",
+            Self::ShortcutReviewPreviousChange => "Previous change, then previous file",
         }
     }
 
@@ -2069,6 +2069,14 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         }
         SettingsField::TerminalFontFamily => {
             format!("{label} must be the name of a font, or empty for the system monospace font.")
+        }
+        SettingsField::EditorFontSize => {
+            format!("{label} must be 8–40, or empty to follow the terminal.")
+        }
+        SettingsField::EditorFontFamily => format!("{label} must be at most 128 bytes."),
+        SettingsField::BrowserSearchUrl => {
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go."
+                .to_owned()
         }
         SettingsField::ManagedWorktreeDirectory
             if attempted.managed_worktree_directory.trim().is_empty() =>

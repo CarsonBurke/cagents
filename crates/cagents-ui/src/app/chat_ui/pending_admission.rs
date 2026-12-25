@@ -138,6 +138,16 @@ fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerp
     attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
 }
 
+/// Puts the caret at a byte of the text `composer` holds, on the line the
+/// editor has it on: a lone carriage return begins one too.
+pub(super) fn move_caret_to(composer: &mut text_editor::Content, offset: usize) {
+    let position = editor_text(composer).position(offset);
+    composer.move_to(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+}
+
 /// Keeps placement on the original draft as an automatic queue receipt adds text.
 pub(super) fn keep_selection_after_insert(
     old: &text_editor::Content,
@@ -396,6 +406,7 @@ impl Runtime {
         let attached = attachments
             .iter()
             .map(Attachment::label)
+            .chain(self.attachment_inserts.left_unsent_labels())
             .collect::<Vec<_>>();
         let mut children = Vec::new();
         // What was just tried here, answered where the composer will be read
@@ -1147,31 +1158,55 @@ impl Cagents {
             return;
         }
         let mut saved = self.chat_ui.waiting.remove(&card).unwrap_or_default();
-        if !runtime.complete_exit_queue {
-            if saved.stopped || saved.host == source.proof {
-                // The live reader can already have taken a queued message
-                // back while the window still held the predecessor's save.
-                saved
-                    .messages
-                    .retain(|message| !runtime.queue_taken_back(&message.id));
-                let snapshot = runtime.latest_snapshot();
-                let waiting = unaccounted(&snapshot, saved.messages);
-                if saved.stopped {
-                    runtime.restore_confirmed_queue(
-                        &snapshot,
-                        &waiting,
-                        RecoveredDelivery::Uncertain,
-                    );
-                } else {
-                    runtime.restore_waiting(waiting);
-                }
-            }
-            runtime.restore_exited_queue();
+        if runtime.complete_exit_queue {
+            // What its last queue named is in the draft by now.
+            saved.settle(|id| runtime.queue_taken_back(id));
         }
+        if saved.stopped || saved.host == source.proof {
+            // The live reader can already have taken a queued message
+            // back while the window still held the predecessor's save.
+            saved
+                .messages
+                .retain(|message| !runtime.queue_taken_back(&message.id));
+            let snapshot = runtime.latest_snapshot();
+            let waiting = unaccounted(&snapshot, saved.messages);
+            if saved.stopped {
+                runtime.restore_confirmed_queue(&snapshot, &waiting, RecoveredDelivery::Uncertain);
+            } else {
+                runtime.restore_waiting(waiting);
+            }
+        }
+        runtime.restore_exited_queue();
     }
 
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
+    }
+
+    /// Whether `card` waits to be admitted to a view that lists it with the
+    /// conversation it holds, as while projects load or the service has just
+    /// been replaced. That conversation may be at work, and closing the pane
+    /// takes it out of every window, unlike saved text no view lists.
+    pub(in crate::app) fn chat_awaits_its_view(&self, card: CardId) -> bool {
+        self.chat_awaiting_admission(card)
+            && !self.is_retained_chat_copy(card)
+            && !self.shared_views.quarantined.contains(&card)
+            && self.card_state(card).is_some_and(|state| {
+                let CardKind::Chat(held) = &state.kind else {
+                    return false;
+                };
+                !held.is_unstarted()
+                    && self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .flat_map(|view| &view.panes)
+                        .any(|pane| {
+                            pane.id == card
+                                && matches!(&pane.kind, CardKind::Chat(listed)
+                                    if listed.id == held.id)
+                        })
+            })
     }
 
     /// A local-only pane holding its exact saved source is an inert draft.
@@ -1233,6 +1268,18 @@ impl Cagents {
         )
     }
 
+    /// Has the answers stashed from the chat `card` follow its conversation to
+    /// `session`, which goes on with it.
+    pub(in crate::app) fn carry_unsent_answers(&mut self, card: CardId, session: &chat::Session) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            for answer in &mut self.chat_ui.unsent_answers {
+                if answer.chat == runtime.session.id {
+                    answer.chat = session.id;
+                }
+            }
+        }
+    }
+
     /// Stashes what the chat `card` shows and takes away its runtime, so the
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.
@@ -1249,7 +1296,8 @@ impl Cagents {
                     .extend(held);
             }
         }
-        self.stash_unsent_chat(card);
+        self.stash_for_successor(card);
+        self.carry_unsent_answers(card, session);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
             && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)
@@ -1572,8 +1620,12 @@ impl Cagents {
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // What waited for the old conversation's turn must not go to another.
         // What is already on its way is kept as unconfirmed instead.
-        if !same_source && !same_conversation && !runtime.followups_sending() {
-            runtime.return_followups();
+        if !same_source && !same_conversation {
+            if !runtime.followups_sending() {
+                runtime.return_followups();
+            }
+            // The other conversation doesn't ask this one's questions.
+            runtime.return_answers();
         }
         // The copy can only be read and copied, so only text and attachments
         // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is
@@ -1622,12 +1674,11 @@ impl Cagents {
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
-                let card = WorkspaceCard::new(
+                let card = WorkspaceCard::from_saved(
                     retained,
-                    local_card.title,
-                    CardWidth::Fraction(local_card.width_fraction),
-                )
-                .expect("saved pane is valid");
+                    &local_card.title,
+                    local_card.width_fraction,
+                );
                 let update = self
                     .workspace
                     .add_card(card, index + 1, false)
@@ -1785,6 +1836,35 @@ mod tests {
                 selection: Some(text_editor::Position { line: 1, column: 0 }),
             }
         );
+    }
+
+    /// The chat's last queue can come before its place is saved. It settles
+    /// what was saved, but for a message asked back that it doesn't name.
+    #[test]
+    fn a_saved_place_returns_what_was_asked_back_after_the_last_queue() {
+        use super::super::tests::{KNOWN_THREAD, chat_runtime, live_app_for};
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let messages = ["settled", "asked back", "named"]
+            .map(|text| chat::QueuedMessage::new(text.into(), text.into()));
+        let named = messages[2].clone();
+        app.chat_ui.waiting.insert(
+            card,
+            SavedQueue {
+                returning: vec!["asked back".into(), "named".into()],
+                messages: messages.to_vec(),
+                stopped: true,
+                ..SavedQueue::default()
+            },
+        );
+        let receipt = CompletedChatQueue::new(source.clone(), vec![named], true).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        app.restore_reopening_saved_queue(card, &source, &source);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "named\nasked back"
+        );
+        assert!(!app.chat_ui.waiting.contains_key(&card));
     }
 
     #[test]

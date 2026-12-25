@@ -11,6 +11,36 @@ pub(super) struct ExternalOpensState {
     /// Images the app stores itself being copied for another app, by
     /// digest, with the progress notice of one read from the device.
     pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,
+    /// Pages kept on this computer being checked before they open.
+    pub(super) page_opens: Vec<crate::artifact::Shown>,
+    /// The device's versions being read back over edited copies.
+    pub(super) copy_refreshes: FetchHold,
+}
+
+impl ExternalOpensState {
+    /// Ends every read of a device file, since the process waits for them:
+    /// one can last as long as the device needs to read a large file.
+    pub(super) fn end_fetches(&mut self) {
+        self.device_file_opens.clear();
+        self.copy_refreshes.0.cancel();
+    }
+}
+
+/// Holds a read of a device file open: dropped, it closes the read's
+/// connection.
+#[derive(Default)]
+pub(super) struct FetchHold(CancellationToken);
+
+impl FetchHold {
+    pub(super) fn token(&self) -> CancellationToken {
+        self.0.clone()
+    }
+}
+
+impl Drop for FetchHold {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Where a clicked file link opens.
@@ -48,6 +78,59 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
     document_link::resolve(&home.join(".link"), relative)
 }
 
+/// What the link `target` names. Chat paths use the conversation's working
+/// directory; document paths use the open file's directory. Explicit file URLs
+/// work in both. The line a path ends with, as in `src/lib.rs:42`, is its
+/// fragment.
+fn resolve_link(document: Option<&Path>, target: &str) -> Result<DocumentLink, String> {
+    let (target, position) = document_link::file_position(target);
+    let resolved = if let Some(relative) = target.strip_prefix("~/") {
+        home_file(relative)
+    } else if document.is_none()
+        && !Path::new(target).is_absolute()
+        && !Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+    {
+        Err(format!(
+            "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
+        ))
+    } else {
+        document_link::resolve(document.unwrap_or(Path::new("/")), target)
+    };
+    Ok(match resolved? {
+        DocumentLink::Local { path, fragment } => DocumentLink::Local {
+            path,
+            fragment: position.or(fragment),
+        },
+        link => link,
+    })
+}
+
+/// Whether the link `target` is to a file, wherever the file is.
+pub(super) fn names_file(target: &str) -> bool {
+    let (path, _) = document_link::file_position(target);
+    !path.starts_with('#')
+        && matches!(
+            document_link::resolve(Path::new("/"), path),
+            Ok(DocumentLink::Local { .. })
+        )
+}
+
+/// The path to copy of the file the link `target` is to, without the line or
+/// heading in it: the full one, or the one the link has where its folder isn't
+/// known. `None` where it is to something else.
+pub(super) fn link_path(document: Option<&Path>, target: &str) -> Option<String> {
+    names_file(target).then(|| match resolve_link(document, target) {
+        Ok(DocumentLink::Local { path, .. }) => path.to_string_lossy().into_owned(),
+        _ => {
+            let (path, _) = document_link::file_position(target);
+            let path = path.find(['#', '?']).map_or(path, |end| &path[..end]);
+            percent_encoding::percent_decode_str(path)
+                .decode_utf8_lossy()
+                .into_owned()
+        }
+    })
+}
+
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
     pub(super) source: DeviceFileSource,
@@ -57,6 +140,11 @@ pub(super) struct DeviceFileOpen {
     tenths: u64,
     /// Set when the device dialog's Files started the copy.
     pub(super) dialog: Option<DialogOpen>,
+    /// The pane it was opened from, which ends the copy when it closes;
+    /// none for a copy asked for elsewhere, or from more than one pane.
+    asker: Option<CardId>,
+    /// Ends the copy when this open is forgotten.
+    pub(super) fetch: FetchHold,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +164,7 @@ impl DeviceFileSource {
         &self,
         copy: PathBuf,
         device: &str,
-        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::editor::Loaded, String>,
+        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::copy_edits::Observed, ReadOnly>,
     ) -> Fetched {
         // Only ordinary files can be registered for saves back to the device.
         let save_back = match self {
@@ -113,13 +201,23 @@ pub struct Fetched {
     pub(crate) save_back: Option<Result<super::device_copy::Writable, ReadOnly>>,
 }
 
+impl Fetched {
+    /// Removes a copy nobody opens any more, with the folder made for it.
+    fn discard(self) {
+        let folder = super::device_copy::folder(&self.copy);
+        if let Err(error) = std::fs::remove_dir_all(folder) {
+            tracing::warn!(%error, "could not remove an unwanted copy of a device file");
+        }
+    }
+}
+
 pub(crate) use crate::device_service::copy_edits::ReadOnly;
 
 /// Why the copy is read-only, for the person who opened it.
 fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     match reason {
         ReadOnly::NotText => format!(
-            "only text files up to {} KiB save back to {device}",
+            "{device} runs an older cagents that takes back only text files up to {} KiB; update it from the device banner",
             crate::device_service::MAX_TEXT_BYTES / 1024
         ),
         ReadOnly::Outdated => format!(
@@ -262,26 +360,10 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        // Chat paths use the conversation's working directory; document
-        // paths use the open file's directory. Explicit file URLs work in both.
-        let (target, position) = document_link::file_position(target);
-        let resolved = if let Some(relative) = target.strip_prefix("~/") {
-            home_file(relative)
-        } else if document.is_none()
-            && !Path::new(target).is_absolute()
-            && !Url::parse(target)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
-        {
-            Err(format!(
-                "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
-            ))
-        } else {
-            document_link::resolve(document.unwrap_or(Path::new("/")), target)
-        };
         let remote = crate::device::is_remote();
-        match resolved {
+        match resolve_link(document, target) {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
-                self.open_in_system(path)
+                self.open_in_system(path, source)
             }
             Ok(DocumentLink::Local { path, fragment }) => {
                 // A device's folder opens in Device files; its file opens in
@@ -289,7 +371,7 @@ impl Cagents {
                 if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
                     self.update_device(super::device_ui::Action::OpenAt(path))
                 } else {
-                    self.open_file_in_pane(source, path, position.or(fragment))
+                    self.open_file_in_pane(source, path, fragment)
                 }
             }
             Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
@@ -304,9 +386,15 @@ impl Cagents {
     /// file the agent named, which it may since have changed. The page is
     /// the agent's, so it runs only in a browser with a process of its own:
     /// a browser pane where the engine is the separate CEF host and links
-    /// open in panes, the system browser otherwise. A device's copy is
-    /// brought here first, as its other files are.
-    pub(super) fn open_artifact(&mut self, shown: &crate::artifact::Shown) -> Task<Message> {
+    /// open in panes, the system browser otherwise. The card's details are
+    /// what a command printed, so a page kept here opens only when its record
+    /// has them too. A device's copy is brought here first, as its other
+    /// files are.
+    pub(super) fn open_artifact(
+        &mut self,
+        shown: &crate::artifact::Shown,
+        asker: CardId,
+    ) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
@@ -318,45 +406,104 @@ impl Cagents {
                 ));
                 return Task::none();
             }
-            return self
-                .copy_device_item_to_system(DeviceFileSource::ShownPage(shown.path.clone()), None);
+            return self.copy_device_item_to_system(
+                DeviceFileSource::ShownPage(shown.path.clone()),
+                None,
+                Some(asker),
+            );
         }
-        let Some(path) = crate::artifact::store_directory()
-            .map(|directory| directory.join(crate::artifact::page_name(shown.id)))
-        else {
+        let Some(directory) = crate::artifact::store_directory() else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
                 "Pages can't be opened: this account has no data directory.",
             ));
             return Task::none();
         };
-        if !path.is_file() {
-            self.status = Some(TransientNotice::error(
-                Raised::Asked,
-                format!(
-                    "The saved copy of “{}” is no longer on this computer.",
-                    shown.title
-                ),
-            ));
+        let destination = self.settings.link_destination(self.clicked_link_gesture());
+        self.open_kept_page(directory, shown.clone(), destination)
+    }
+
+    /// Checks the copy in the store at `directory` of the page a card shows,
+    /// off the UI thread, then opens it. Pressing the card again meanwhile
+    /// starts nothing new.
+    fn open_kept_page(
+        &mut self,
+        directory: PathBuf,
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+    ) -> Task<Message> {
+        use crate::artifact::{kept, page_name};
+
+        if self.external_opens.page_opens.contains(&shown) {
             return Task::none();
         }
-        #[cfg(target_os = "linux")]
-        if self.settings.link_destination(self.clicked_link_gesture())
-            == LinkOpenDestination::IntegratedBrowser
-            && let Ok(url) = Url::from_file_path(&path)
-        {
-            return self.add_browser(url);
-        }
-        self.hand_to_system_as(&path, shown.title.clone(), false)
+        self.external_opens.page_opens.push(shown.clone());
+        cosmic::task::future(async move {
+            let card = shown.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                kept::shown_page(&directory, &card).map(|_| directory.join(page_name(card.id)))
+            })
+            .await
+            .unwrap_or_else(|error| Err(kept::NotKept::Unreadable(error.to_string())));
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            }
+        })
+    }
+
+    /// The page a card shows was found to be the one kept, at a path to
+    /// open where the press asked for, or why it can't be opened.
+    pub(super) fn page_checked(
+        &mut self,
+        shown: &crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
+    ) -> Task<Message> {
+        use crate::artifact::kept::NotKept;
+
+        let opens = &mut self.external_opens.page_opens;
+        let Some(at) = opens.iter().position(|open| open == shown) else {
+            return Task::none();
+        };
+        opens.swap_remove(at);
+        let title = &shown.title;
+        self.status = Some(match result {
+            Ok(path) => {
+                if cfg!(target_os = "linux")
+                    && destination == LinkOpenDestination::IntegratedBrowser
+                    && let Ok(url) = Url::from_file_path(&path)
+                {
+                    return self.add_browser(url);
+                }
+                return self.hand_to_system_as(&path, title.clone(), false);
+            }
+            Err(NotKept::Gone) => TransientNotice::error(
+                Raised::Asked,
+                format!("The saved copy of “{title}” is no longer on this computer."),
+            ),
+            Err(NotKept::Another) => TransientNotice::error(
+                Raised::Asked,
+                format!("The saved page this card points to isn't “{title}”, so it wasn't opened."),
+            ),
+            Err(NotKept::Unreadable(cause)) => TransientNotice::failure(
+                Raised::Asked,
+                format!("The saved copy of “{title}” couldn't be opened."),
+                cause,
+            ),
+        });
+        Task::none()
     }
 
     /// Opens `path` with the application the system opens it with. In a
     /// device window it names the device's file: a file is copied here
-    /// first, and a folder opens in Device files.
-    pub(super) fn open_in_system(&mut self, path: PathBuf) -> Task<Message> {
+    /// first, unless `asker`, the pane it was opened from, closes meanwhile,
+    /// and a folder opens in Device files.
+    pub(super) fn open_in_system(&mut self, path: PathBuf, asker: Option<CardId>) -> Task<Message> {
         match system_open(crate::device::is_remote(), &path) {
             SystemOpen::Here => self.open_file_in_system(path),
-            SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
+            SystemOpen::DeviceCopy => self.open_device_file_in_system(path, asker),
             SystemOpen::DeviceFolder => self.update_device(super::device_ui::Action::OpenAt(path)),
         }
     }
@@ -364,7 +511,7 @@ impl Cagents {
     /// Opens a local file, or folder, with the application the system
     /// chooses for it, through the same opener as a web link.
     pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+        if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
         self.hand_to_system(&path, false)
@@ -414,12 +561,17 @@ impl Cagents {
     /// thread, saying how far it has come, then hands the copy to the
     /// system's opener as a local file is. A text copy the device's editor
     /// can save is writable, and its saves go back to the device; any other
-    /// is read-only.
-    pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+    /// is read-only. The copy ends when `asker`, the pane it was opened
+    /// from, closes.
+    pub(super) fn open_device_file_in_system(
+        &mut self,
+        path: PathBuf,
+        asker: Option<CardId>,
+    ) -> Task<Message> {
+        if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.copy_device_file_to_system(path, None)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), None, asker)
     }
 
     /// [`Self::open_device_file_in_system`] for a control in the dialog that
@@ -428,25 +580,30 @@ impl Cagents {
     pub(super) fn copy_device_file_to_system(
         &mut self,
         path: PathBuf,
-        dialog: Option<DialogOpen>,
+        dialog: DialogOpen,
     ) -> Task<Message> {
-        self.copy_device_item_to_system(DeviceFileSource::File(path), dialog)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), Some(dialog), None)
     }
 
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
         dialog: Option<DialogOpen>,
+        asker: Option<CardId>,
     ) -> Task<Message> {
         let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) = self
-            .external_opens
-            .device_file_opens
-            .iter()
-            .find(|(_, open)| {
-                open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-            })
+        if let Some((id, open)) =
+            self.external_opens
+                .device_file_opens
+                .iter_mut()
+                .find(|(_, open)| {
+                    open.source == source
+                        && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+                })
         {
+            if open.asker != asker {
+                open.asker = None;
+            }
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
@@ -461,8 +618,11 @@ impl Cagents {
             source: source.clone(),
             tenths: 0,
             dialog,
+            asker,
+            fetch: FetchHold::default(),
         };
         let device = open.device.clone();
+        let cancel = open.fetch.token();
         self.report_file_open(open.dialog.is_some(), open.notice(id, None));
         self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
@@ -475,16 +635,21 @@ impl Cagents {
                         let copy = crate::device_service::file_download::fetch(
                             Path::new("/"),
                             source.path(),
+                            &cancel,
                             |received, total| {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        Ok(source.fetched(copy, &device, |root, name| {
-                            crate::device_service::request_editor_read(
-                                root.to_owned(),
-                                name.to_owned(),
-                            )
-                        }))
+                        let fetched = source.fetched(copy, &device, |root, path| {
+                            crate::device_service::request_observed_unless(root, path, &cancel)
+                        });
+                        // Whoever asked has gone, and maybe the window too, so
+                        // nothing would take the copy.
+                        if cancel.is_cancelled() {
+                            fetched.discard();
+                            return Err("Nobody waits for the file any more".to_owned());
+                        }
+                        Ok(fetched)
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -500,9 +665,33 @@ impl Cagents {
                     }
                 };
                 let (fetched, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let fetched = fetched.map(Box::new);
                 let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
             },
         ))
+    }
+
+    /// Ends the copies whose pane has closed. A closed pane keeps its record,
+    /// so having one doesn't mean it is still there.
+    pub(super) fn cancel_stale_device_opens(&mut self) {
+        let stale: Vec<_> = self
+            .external_opens
+            .device_file_opens
+            .iter()
+            .filter(|(_, open)| {
+                open.asker.is_some_and(|card| {
+                    self.is_put_away(card)
+                        || !self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.external_opens.device_file_opens.remove(&id);
+            self.resolve_notice(NoticeKey::DeviceFileOpen(id));
+        }
     }
 
     /// Says how far a device file's copy has come, in tenths, for one large
@@ -526,14 +715,24 @@ impl Cagents {
     pub(super) fn device_file_fetched(
         &mut self,
         id: uuid::Uuid,
-        fetched: Result<Fetched, String>,
+        fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
-            return Task::none();
+            // Its pane closed as the copy arrived.
+            return fetched.map_or_else(
+                |_| Task::none(),
+                |unwanted| {
+                    iced::Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || unwanted.discard()).await;
+                    })
+                    .discard()
+                },
+            );
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(Fetched { copy, save_back }) => {
+            Ok(fetched) => {
+                let Fetched { copy, save_back } = *fetched;
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 let Some(writable) = save_back else {
@@ -548,11 +747,8 @@ impl Cagents {
                         dialog,
                         writable.as_ref().map(|_| ()),
                     ));
-                } else if let Err(
-                    reason @ (ReadOnly::Outdated | ReadOnly::Unreadable(_) | ReadOnly::Local(_)),
-                ) = &writable
-                {
-                    // A text file someone may expect to edit: say why its
+                } else if let Err(reason) = &writable {
+                    // A file someone may expect to edit: say why its
                     // copy is read-only.
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
@@ -929,8 +1125,8 @@ mod tests {
             DeviceFileSource::File(path).fetched(fetched.copy, "device", |root, name| {
                 assert_eq!(root, Path::new("/device/artifacts"));
                 assert_eq!(name, Path::new("page.html"));
-                Ok(crate::device_service::editor::Loaded {
-                    text: "<p>Shown page</p>".into(),
+                Ok(crate::device_service::copy_edits::Observed {
+                    content: "<p>Shown page</p>".into(),
                     revision: None,
                 })
             });
@@ -948,6 +1144,40 @@ mod tests {
             system_open(true, Path::new("/var/tmp/")),
             SystemOpen::DeviceFolder
         );
+    }
+
+    /// A file's path is copied whole and without the line a link gives, and
+    /// what isn't a file has none.
+    #[test]
+    fn a_link_to_a_file_gives_the_files_path() {
+        let chat = Some(Path::new("/work/app/.chat"));
+        for (link, path) in [
+            ("src/lib.rs", "/work/app/src/lib.rs"),
+            ("src/lib.rs:42:7", "/work/app/src/lib.rs"),
+            ("src/lib.rs#L42", "/work/app/src/lib.rs"),
+            ("/etc/hosts:3", "/etc/hosts"),
+            ("file:///work/my%20plan.md", "/work/my plan.md"),
+        ] {
+            assert_eq!(link_path(chat, link).as_deref(), Some(path), "{link}");
+        }
+        // A subagent's chat doesn't say which folder it is in.
+        for (link, path) in [
+            ("src/lib.rs:42", "src/lib.rs"),
+            ("src/lib.rs#L42", "src/lib.rs"),
+            ("../notes/my%20plan.md", "../notes/my plan.md"),
+            ("a%23b.md#a%20heading", "a#b.md"),
+        ] {
+            assert_eq!(link_path(None, link).as_deref(), Some(path), "{link}");
+        }
+        for link in [
+            "https://example.com/a.rs",
+            "mailto:person@example.com",
+            "javascript:alert(1)",
+            "#heading",
+        ] {
+            assert_eq!(link_path(chat, link), None, "{link}");
+        }
+        assert!(names_file("~/notes/plan.md"));
     }
 
     /// A run's result names files as an agent writes them. One under the
@@ -1099,7 +1329,8 @@ mod tests {
         }
     }
 
-    /// `src/lib.rs:12` in a chat opens the file with its caret on line 12.
+    /// `src/lib.rs:12` in a chat opens the file with its caret on line 12, as
+    /// a range that starts there does.
     #[tokio::test]
     async fn chat_file_position_links_open_at_their_line() {
         use super::super::chat_ui::{Action, Target};
@@ -1108,23 +1339,25 @@ mod tests {
         std::fs::create_dir_all(worktree.join("src")).unwrap();
         let text: String = (1..=40).map(|line| format!("line {line}\n")).collect();
         std::fs::write(worktree.join("src/lib.rs"), text).unwrap();
-        let mut app = app();
-        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
-        let source = app.workspace.focused().unwrap();
-        let target: Target = match app.cards.get(&source).unwrap() {
-            CardRuntime::Chat(runtime) => runtime.target,
-            _ => panic!("draft chat"),
-        };
-        let click =
-            Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "src/lib.rs:12".into());
-        let task = app.handle_chat_ui(click);
-        settle(&mut app, task).await;
-        let file = runtime(&app, app.workspace.focused().unwrap());
-        assert_eq!(
-            file.descriptor.worktree.join(file.selected_path().unwrap()),
-            worktree.join("src/lib.rs")
-        );
-        assert_eq!(file.cursor_position().map(|at| at.line), Some(11));
+        for link in ["src/lib.rs:12", "src/lib.rs:12-18", "src/lib.rs#L12-L18"] {
+            let mut app = app();
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
+            let source = app.workspace.focused().unwrap();
+            let target: Target = match app.cards.get(&source).unwrap() {
+                CardRuntime::Chat(runtime) => runtime.target,
+                _ => panic!("draft chat"),
+            };
+            let click = Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), link.into());
+            let task = app.handle_chat_ui(click);
+            settle(&mut app, task).await;
+            let file = runtime(&app, app.workspace.focused().unwrap());
+            assert_eq!(
+                file.descriptor.worktree.join(file.selected_path().unwrap()),
+                worktree.join("src/lib.rs"),
+                "{link}"
+            );
+            assert_eq!(file.cursor_position().map(|at| at.line), Some(11), "{link}");
+        }
     }
 
     /// The gesture that sends a web link to the system browser sends a file
@@ -1186,6 +1419,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The system gesture refuses a file in a worktree being deleted as
+    /// opening it in a pane does, and says so in the same words.
+    #[tokio::test]
+    async fn the_system_gesture_opens_nothing_in_a_worktree_being_deleted() {
+        use super::super::chat_ui::{Action, Target};
+        use cosmic::iced::keyboard::Modifiers;
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().to_path_buf();
+        std::fs::write(worktree.join("index.html"), "<p>report</p>").unwrap();
+        for modifiers in [Modifiers::CTRL, Modifiers::empty()] {
+            let mut app = app();
+            let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+            app.system_url_opener =
+                cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+            app.settings.link_open_gesture = LinkOpenGesture::ControlClick;
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
+            let source = app.workspace.focused().unwrap();
+            let target: Target = match app.cards.get(&source).unwrap() {
+                CardRuntime::Chat(runtime) => runtime.target,
+                _ => panic!("draft chat"),
+            };
+            app.project_ui.begin_deleting(worktree.clone());
+            app.keyboard_modifiers = modifiers;
+            let cards = app.workspace.cards().len();
+            let click =
+                Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "index.html".into());
+            let task = app.handle_chat_ui(click);
+            settle(&mut app, task).await;
+            assert!(opened.lock().unwrap().is_empty(), "{modifiers:?}");
+            assert_eq!(app.workspace.cards().len(), cards, "{modifiers:?}");
+            assert_eq!(
+                app.status.as_ref().map(|notice| notice.message.as_str()),
+                Some("That worktree is being deleted."),
+                "{modifiers:?}"
+            );
+        }
+    }
+
+    /// A card's ID, title and size are what a command printed. Only the page
+    /// they all name opens; any other says why in the card's words.
+    #[tokio::test]
+    async fn a_card_opens_only_the_page_it_names() {
+        use crate::artifact::{Kind, Record, Shown, page_name};
+        use std::os::unix::fs::PermissionsExt;
+
+        /// What pressing the card says, once its page is checked.
+        async fn press(app: &mut Cagents, store: &Path, shown: &Shown) -> Option<String> {
+            let press = |app: &mut Cagents| {
+                app.open_kept_page(
+                    store.to_path_buf(),
+                    shown.clone(),
+                    LinkOpenDestination::SystemDefault,
+                )
+            };
+            let mut checking = iced::runtime::task::into_stream(press(app)).unwrap();
+            // Pressed again before the answer, it opens once.
+            assert_eq!(press(app).units(), 0);
+            while let Some(action) = checking.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    let Message::PageChecked {
+                        shown,
+                        destination,
+                        result,
+                    } = message
+                    else {
+                        panic!("the page's check");
+                    };
+                    let again = app.page_checked(&shown, destination, result.clone());
+                    settle(app, again).await;
+                    assert_eq!(app.page_checked(&shown, destination, result).units(), 0);
+                }
+            }
+            app.status.take().map(|notice| notice.message)
+        }
+
+        let store = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let write = |name: String, bytes: &[u8]| {
+            let path = store.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let id = uuid::Uuid::from_u128(7);
+        let body = b"<p>report</p>";
+        let record = Record {
+            version: 1,
+            id,
+            kind: Kind::Html,
+            title: "Report".into(),
+            session: uuid::Uuid::from_u128(9),
+            source: "report.html".into(),
+            bytes: body.len() as u64,
+            sha256: cagents::digest::sha256_hex(body),
+            created_ms: 0,
+        };
+        write(page_name(id), body);
+        write(
+            format!("{}.json", id.as_hyphenated()),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+        let shown = Shown {
+            id,
+            title: "Report".into(),
+            path: store.path().join(page_name(id)),
+            bytes: body.len() as u64,
+        };
+        let mut app = app();
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+
+        assert_eq!(press(&mut app, store.path(), &shown).await, None);
+        let page = Url::from_file_path(store.path().join(page_name(id))).unwrap();
+        assert_eq!(*opened.lock().unwrap(), [page]);
+        opened.lock().unwrap().clear();
+
+        let other = Shown {
+            title: "Budget".into(),
+            ..shown.clone()
+        };
+        assert_eq!(
+            press(&mut app, store.path(), &other).await.as_deref(),
+            Some("The saved page this card points to isn't “Budget”, so it wasn't opened.")
+        );
+        let removed = Shown {
+            id: uuid::Uuid::from_u128(8),
+            ..shown.clone()
+        };
+        assert_eq!(
+            press(&mut app, store.path(), &removed).await.as_deref(),
+            Some("The saved copy of “Report” is no longer on this computer.")
+        );
+        write(page_name(id), b"<p>changed</p>");
+        assert_eq!(
+            press(&mut app, store.path(), &shown).await.as_deref(),
+            Some("The saved copy of “Report” couldn't be opened.")
+        );
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(app.external_opens.page_opens.is_empty());
     }
 
     /// In a device window `~/` names the device's home, never this computer's.

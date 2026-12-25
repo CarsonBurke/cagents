@@ -458,6 +458,7 @@ impl Cagents {
                             | resume_ui::Action::Reach(_)
                             | resume_ui::Action::Point(..)
                             | resume_ui::Action::Scrolled { .. }
+                            | resume_ui::Action::Heard(..)
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }

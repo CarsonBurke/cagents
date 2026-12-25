@@ -65,11 +65,25 @@ pub struct LoadedRepository {
     pub(super) project: ProjectState,
     pub(super) name_from_checkout: bool,
     pub(super) repository: Option<RepositoryInfo>,
+    /// The main checkout of a project whose key doesn't name it, or the key
+    /// when it couldn't be found. See [`SidebarProject::primary`].
+    ///
+    /// [`SidebarProject::primary`]: crate::sidebar::SidebarProject::primary
+    pub(super) primary: Option<PathBuf>,
     pub(super) worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     pub(super) canonical_paths: HashMap<PathBuf, Option<PathBuf>>,
     pub(super) github: GitHubAvailability,
     pub(super) review_binding: Option<review_request_ui::RepositoryBinding>,
     pub(super) head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
+}
+
+impl LoadedRepository {
+    /// The main checkout, where it was found away from the project's key.
+    pub(super) fn relocated_checkout(&self) -> Option<&Path> {
+        self.primary
+            .as_deref()
+            .filter(|primary| *primary != self.project.repository)
+    }
 }
 
 /// A branch's pull request, and when and as whom it was read.
@@ -111,6 +125,10 @@ pub(super) fn worktree_pr_pushes(head_repository: &GitHubRepoKey, branch: &str) 
 /// ([`worktree_pr_pushed`]), as does a change the listing shows to one at
 /// another commit.
 pub(super) const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long an open pull request stands while GitHub calls its checks
+/// failing. That can be over a check replaced since, or one whose own checks
+/// couldn't be read in time, and neither is a change the listing shows.
+pub(super) const WORKTREE_PR_FAILING_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// How long a closed pull request stands: someone may reopen it without a
 /// push, and the listing need not show it.
@@ -131,11 +149,24 @@ pub(super) fn worktree_pr_merged(lookup: &WorktreePrLookup) -> bool {
 pub(super) fn worktree_pr_current(lookup: &WorktreePrLookup) -> bool {
     use crate::work::PullRequestState;
     let age = lookup.answered.elapsed();
-    match lookup.found.as_ref().map(|(pr, _)| pr.work_state()) {
-        Some(PullRequestState::Merged) => true,
-        Some(PullRequestState::Closed) => age < WORKTREE_PR_CLOSED_TTL,
-        Some(PullRequestState::Open) | None => age < WORKTREE_PR_CACHE_TTL,
+    let Some((pr, _)) = &lookup.found else {
+        return age < WORKTREE_PR_CACHE_TTL;
+    };
+    match pr.work_state() {
+        PullRequestState::Merged => true,
+        PullRequestState::Closed => age < WORKTREE_PR_CLOSED_TTL,
+        PullRequestState::Open if github_calls_failing(pr) => age < WORKTREE_PR_FAILING_TTL,
+        PullRequestState::Open => age < WORKTREE_PR_CACHE_TTL,
     }
+}
+
+/// Whether GitHub's own verdict on its checks is a failure, whatever those
+/// listed come to.
+fn github_calls_failing(pr: &crate::github::PullRequest) -> bool {
+    pr.status_check_state
+        .as_ref()
+        .is_some_and(|state| state.0 == "FAILURE")
+        || pr.check_outcome() == Some(crate::work::CheckOutcome::Failing)
 }
 
 /// A branch was pushed, or its remote-tracking branch otherwise moved:
@@ -336,7 +367,16 @@ pub(super) fn attached_worktree_pull_requests(
         .map(|head| worktree_pr_pushes(&head.head_repository, &head.branch))
         .collect::<Vec<_>>();
     let reading = crate::github::Reading::start();
-    let answers = github.resolve_branch_heads(key, &heads, cancellation);
+    let mut answers = github.resolve_branch_heads(key, &heads, cancellation);
+    github.list_failing_checks(
+        key,
+        answers.iter_mut().filter_map(|answer| match answer {
+            crate::github::BranchPullRequest::Found(pr) => Some(pr.as_mut()),
+            _ => None,
+        }),
+        crate::github::REFRESH_CHECKS_WAIT,
+        cancellation,
+    );
     let read = reading.finish();
     for ((index, answer), pushes) in ask.into_iter().zip(answers).zip(pushes) {
         let (branch, oid, path, head_repository, ids) = &missing[index];
@@ -515,7 +555,7 @@ pub(super) fn apply_attached_worktree_prs(
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
             let pr = &association.pull_request;
             row.set_archived_pull_request(
-                SidebarPullRequest::from_github(project.id, pr, &[]).read_by(association.read),
+                SidebarPullRequest::from_github(project.id, pr).read_by(association.read),
             );
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)
@@ -529,6 +569,40 @@ pub(super) fn apply_attached_worktree_prs(
             row.set_pull_request(pr.clone());
         } else if project.github_ready || row.archived_pull_request().is_some() {
             row.clear_pull_request();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_whose_pull_request_github_calls_failing_is_asked_about_sooner() {
+        let rollup = |checks: serde_json::Value| Some(serde_json::from_value(checks).unwrap());
+        let summary = |state: &str| {
+            let mut pr = crate::github::fixture_pull_request(7);
+            pr.status_check_rollup = rollup(serde_json::json!([
+                {"__typename": "StatusContext", "context": "All checks", "state": state},
+            ]));
+            pr
+        };
+        // Its checks were listed: the one that failed GitHub's was replaced.
+        let mut replaced = summary("SUCCESS");
+        replaced.status_check_state = Some(crate::github::RemoteValue("FAILURE".into()));
+        for (pr, stands) in [
+            (summary("SUCCESS"), true),
+            (summary("FAILURE"), false),
+            (replaced, false),
+        ] {
+            let answered = Instant::now().checked_sub(WORKTREE_PR_FAILING_TTL).unwrap();
+            let lookup = WorktreePrLookup {
+                answered,
+                used: answered,
+                listed: None,
+                found: Some((pr, None)),
+            };
+            assert_eq!(worktree_pr_current(&lookup), stands);
         }
     }
 }

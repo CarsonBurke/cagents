@@ -3,26 +3,26 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
-    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide,
-    AttendedSideReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
-    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
+    AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
+    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
+    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
-    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -31,6 +31,7 @@ mod automations;
 mod candidates;
 mod chats;
 mod device;
+mod project_trust;
 mod terminals;
 mod usage;
 mod work;
@@ -86,9 +87,7 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
-    {
+    if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
             delivery,
             host,
@@ -122,7 +121,7 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            capability,
+            negotiated,
             pending_transcript,
         )
     }))
@@ -163,20 +162,41 @@ pub(super) fn serve(
     }
 }
 
+/// Whether a connection that relays a linked computer's mail may ask this: it
+/// may do nothing else but wait for that mail and for changes to the sessions
+/// here at once. The capability of that wait has a request for this computer's
+/// own sessions too, so it is told by its kind.
+fn relays(
+    frame: &NamedEnvelope,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+) -> bool {
+    use crate::device_trust::{Relay, Sessions};
+    match capability {
+        Some(Relay::CAPABILITY) => true,
+        Some(Sessions::CAPABILITY) => {
+            matches!(frame.decode_payload(), Ok(Sessions::Watch(_)))
+        }
+        _ => false,
+    }
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+    negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match capability {
+    match frame.capability().filter(|&name| negotiated.contains(name)) {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::Sessions::CAPABILITY) => {
+            device::sessions(host, client_id, frame, proof)
         }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             device::update_interruption(host, client_id, frame, proof)
@@ -195,6 +215,7 @@ fn dispatch(
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatSettle::CAPABILITY) => chats::settle(host, client_id, frame, proof),
+        Some(ChatReopens::CAPABILITY) => chats::reopens(host, client_id, frame, proof),
         Some(ChatLatest::CAPABILITY) => chats::latest(host, client_id, frame, proof),
         Some(ChatRunningCommands::CAPABILITY) => {
             chats::running_commands(host, client_id, frame, proof)
@@ -215,6 +236,8 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(SendOnce::CAPABILITY) => agents::send_once(host, client_id, stream, frame, proof),
+        Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
@@ -268,17 +291,30 @@ fn dispatch(
         Some(device_service::editor::Request::CAPABILITY) => {
             device::edit_file(host, client_id, frame, proof)
         }
+        Some(device_service::file_replace::Request::CAPABILITY) => {
+            device::replace_file(host, client_id, frame, proof)
+        }
         Some(device_service::worktree_removal::Request::CAPABILITY) => {
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof)
+            worktrees::delete(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {
             let WorktreeCreation(request) = payload::<WorktreeCreation>(frame)?;
             let answer = worktree_creation::answer(host, client_id, stream, &request)?;
             reply::<WorktreeCreation>(frame, proof, answer, Vec::new())
+        }
+        Some(WatchFiles::CAPABILITY) => {
+            let WatchFiles(request) = payload::<WatchFiles>(frame)?;
+            let answer = device_files::watch(host, client_id, stream, &request)?;
+            reply::<WatchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchFiles::CAPABILITY) => {
+            let SearchFiles(request) = payload::<SearchFiles>(frame)?;
+            let answer = device_files::search(host, client_id, stream, &request)?;
+            reply::<SearchFiles>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
@@ -305,6 +341,9 @@ fn dispatch(
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::project_trust::Request::CAPABILITY) => {
+            project_trust::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

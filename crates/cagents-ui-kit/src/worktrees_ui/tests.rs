@@ -407,6 +407,82 @@ fn the_pull_request_filter_keeps_the_main_checkout_and_the_matching_others() {
     );
 }
 
+/// What the pane's body draws as text, in order.
+fn body_texts(state: &State, projects: &[SidebarProject]) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state,
+        projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = view.body();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, 400.0)),
+    );
+    let mut texts = Texts(Vec::new());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
+/// With only the worktrees that have a pull request listed, a query naming
+/// one without doesn't say that nothing mentions it.
+#[test]
+fn nothing_found_names_the_pull_request_filter_that_may_hide_it() {
+    let projects = vec![project(
+        "tools",
+        vec![
+            worktree("/src/tools", "main", 0),
+            worktree("/src/tools-a", "fix-login", 1),
+        ],
+    )];
+    let mut state = State::default();
+    drop(state.update(Action::Filter(SearchEvent::Input("login".into()))));
+    for (filter, detail) in [
+        (PullRequestFilter::Any, None),
+        (
+            PullRequestFilter::With,
+            Some("No project or worktree with a pull request mentions “login”."),
+        ),
+    ] {
+        state.set_pull_request_filter(filter);
+        state.refresh(1, &projects);
+        let drawn = body_texts(&state, &projects);
+        assert_eq!(
+            drawn
+                .iter()
+                .find(|text| text.contains("mentions"))
+                .map(String::as_str),
+            detail,
+            "{drawn:?}"
+        );
+    }
+}
+
 #[test]
 fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
     let mut cagents = project(
@@ -888,7 +964,16 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
 }
 
 /// The accessible names an element publishes, in tree order.
-fn names(mut element: Element<'_, Action>) -> Vec<String> {
+fn names(element: Element<'_, Action>) -> Vec<String> {
+    controls(element)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The accessible names an element publishes, in tree order, and whether each
+/// is greyed.
+fn controls(mut element: Element<'_, Action>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
@@ -907,8 +992,69 @@ fn names(mut element: Element<'_, Action>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
+}
+
+/// A project on GitHub keeps its way to a pull request while GitHub's tool is
+/// missing or signed out: greyed, with the reason. One already known opens.
+#[test]
+fn a_refused_pull_request_says_why_unless_it_is_known() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "feature", 0)]);
+    let item = |project: &SidebarProject, device| {
+        let state = State::default();
+        let view = View {
+            state: &state,
+            projects: std::slice::from_ref(project),
+            editors: &[],
+            device,
+            current: None,
+            focused: true,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        view.pull_request_item(project, &project.worktrees[0])
+            .and_then(|item| controls(item).into_iter().next())
+    };
+    let create = "Create pull request…";
+    assert_eq!(item(&cagents, None), None, "not before GitHub answers");
+
+    cagents.github_refusal = Some("Sign in with gh auth login");
+    assert_eq!(
+        item(&cagents, None),
+        Some((format!("{create}. Sign in with gh auth login"), true))
+    );
+    assert_eq!(
+        item(&cagents, Some("amd")),
+        Some((
+            format!("{create}. On amd: Sign in with gh auth login"),
+            true
+        ))
+    );
+
+    let known = crate::sidebar::SidebarPullRequest::new(
+        cagents.id,
+        31,
+        "Change 31".into(),
+        "https://github.com/acme/cagents/pull/31".parse().unwrap(),
+        "feature".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Pending,
+    );
+    cagents.worktrees[0].set_pull_request(known);
+    assert_eq!(
+        item(&cagents, None),
+        Some(("Open pull request".to_owned(), false))
+    );
+
+    cagents.worktrees[0].clear_pull_request();
+    cagents.github_refusal = None;
+    cagents.github_ready = true;
+    assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
 }
 
 /// The pane is where a project's pull requests are listed from: a GitHub
@@ -1042,6 +1188,49 @@ fn dismissing_a_row_menu_returns_to_what_opened_it() {
     }
 }
 
+/// The pull request filter's menu is one of the pane's menus: Escape closes
+/// it, it stays while the projects under it change, and opening another menu
+/// or the text filter takes over from it.
+#[test]
+fn escape_closes_the_pull_request_filters_menu_which_outlives_a_new_listing() {
+    let mut projects = vec![project(
+        "cagents",
+        vec![
+            worktree("/src/cagents", "main", 0),
+            worktree("/src/cagents-fix", "fix", 1),
+        ],
+    )];
+    let row = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+
+    drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+    projects[0].worktrees.pop();
+    state.refresh(2, &projects);
+    assert_eq!(
+        state.menu,
+        Some(Menu::PullRequests),
+        "a new listing leaves it open"
+    );
+    let opener = widget::Id::new(PULL_REQUESTS_CONTROL_ID);
+    assert!(matches!(
+        state.update(Action::Dismiss(opener.clone())),
+        Some(Effect::ReturnFocus(to)) if to == opener
+    ));
+    assert_eq!(state.menu, None);
+
+    for (takes_over, menu) in [
+        (Action::Menu(Some(row)), Some(row)),
+        (Action::RowMenu(row), Some(row)),
+        (Action::Filter(SearchEvent::Open), None),
+        (Action::PullRequests(PullRequestFilter::With), None),
+    ] {
+        drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+        drop(state.update(takes_over));
+        assert_eq!(state.menu, menu);
+    }
+}
+
 /// A folder project's row has its own actions control, as a checkout's row
 /// does, so the keyboard reaches its menu from the row. Its menu and the
 /// heading's are apart: opening either opens only that one, and Escape
@@ -1166,4 +1355,158 @@ fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
         assert_eq!(frame(1), focused && !modal_open, "step {step}");
         cache = ui.into_cache();
     }
+}
+
+/// A creation that made nothing reports the same once its reason can be read,
+/// and one still under way reports nothing.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_was_not_created() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    for (phase, focused, reported) in [
+        (WorktreeOperationPhase::Failed, true, true),
+        (WorktreeOperationPhase::Failed, false, false),
+        (WorktreeOperationPhase::Working, true, false),
+    ] {
+        let id = crate::model::OperationId::new();
+        let mut repo = project("repo", vec![worktree("/src/repo", "main", 0)]);
+        repo.operations.push(WorktreeOperationRow {
+            id,
+            label: "feature/one".into(),
+            detail: "The disk is full.".into(),
+            phase,
+            cancellable: false,
+            reopenable: true,
+        });
+        let projects = vec![repo];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, false, focused, &shortcuts),
+            Size::new(800.0, 600.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let start = std::time::Instant::now();
+        let mut shown = false;
+        for seconds in 0..=1 {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            shown |= messages.iter().any(
+                |message| matches!(message, Action::CreationReasonShown(shown) if *shown == id),
+            );
+        }
+        assert_eq!(shown, reported, "{phase:?}, focused: {focused}");
+    }
+}
+
+/// The Menu key opens the menu of the checkout or folder that has the
+/// keyboard, and puts the keyboard in it.
+#[test]
+fn the_menu_key_opens_the_menu_of_the_focused_row() {
+    use crate::ui_controls::accessibility_probe;
+    let projects = vec![
+        project("cagents", vec![worktree("/src/cagents", "main", 0)]),
+        project("notes", vec![]).with_kind(ProjectKind::Folder),
+    ];
+    let checkout = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let folder = Menu::Folder(projects[1].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = |modal_open| View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open,
+        shortcuts: &shortcuts,
+    };
+    let rows = |modal_open| {
+        let view = view(modal_open);
+        [
+            (
+                view.worktree(&projects[0], &projects[0].worktrees[0]),
+                checkout,
+            ),
+            (view.folder(&projects[1]), folder),
+        ]
+    };
+    for (row, menu) in rows(false) {
+        let published = accessibility_probe::press_menu_key(row, menu.control_id("open"));
+        assert!(
+            matches!(published[..], [Action::RowMenu(opened)] if opened == menu),
+            "{published:?}"
+        );
+    }
+    for (row, menu) in rows(true) {
+        assert!(accessibility_probe::press_menu_key(row, menu.control_id("open")).is_empty());
+    }
+    let scope = crate::ui_controls::popover_scope(&checkout.control_id("open"));
+    assert!(matches!(
+        state.update(Action::RowMenu(checkout)),
+        Some(Effect::EnterMenu(entered)) if entered == scope
+    ));
+}
+
+/// A row that goes while its menu is open leaves the keyboard to the row
+/// beneath it, or to the one above where it was its project's last.
+#[test]
+fn a_row_that_goes_with_its_menu_open_leaves_the_keyboard_beside_it() {
+    let mut projects = vec![
+        project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/newer", "newer", 2),
+                worktree("/src/older", "older", 1),
+            ],
+        ),
+        project("other", vec![worktree("/src/other", "main", 0)]),
+    ];
+    let row = |projects: &[SidebarProject], project: usize, worktree: usize| {
+        Menu::Worktree(
+            projects[project].id,
+            projects[project].worktrees[worktree].id,
+        )
+    };
+    let [main, newer, older] = [0, 1, 2].map(|worktree| row(&projects, 0, worktree));
+    let other = Menu::Project(projects[1].id);
+    let mut state = State::default();
+    assert_eq!(state.refresh(1, &projects), None);
+
+    drop(state.update(Action::RowMenu(newer)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(2, &projects), Some(older.row_id()));
+    assert_eq!(state.menu, None);
+
+    drop(state.update(Action::RowMenu(older)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(3, &projects), Some(main.row_id()));
+
+    // Its whole project gone, the next one's heading has only its actions.
+    drop(state.update(Action::RowMenu(main)));
+    projects.remove(0);
+    assert_eq!(
+        state.refresh(4, &projects),
+        Some(other.control_id("actions"))
+    );
+
+    // With no menu open, the keyboard is nobody's here to move.
+    projects.clear();
+    assert_eq!(state.refresh(5, &projects), None);
 }

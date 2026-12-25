@@ -37,6 +37,8 @@ pub mod candidates;
 pub mod chat;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod chat_pictures;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod clone_recipe;
 pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;
@@ -47,6 +49,9 @@ pub mod daemon;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub mod daemon_health;
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod damaged_database;
 #[doc(hidden)]
 pub use cagents_os::descriptor;
 pub use cagents_os::descriptor_frame;
@@ -64,8 +69,12 @@ pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_read;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_search;
+#[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]
 pub mod file_url;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_watch;
 #[doc(hidden)]
 pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(
@@ -88,6 +97,7 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+pub mod hidden_text;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -98,6 +108,8 @@ pub mod layout_metrics;
 pub mod lineage_birth;
 pub mod linear;
 pub mod location;
+#[cfg(any(feature = "ui", feature = "host"))]
+mod login_script;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
@@ -122,6 +134,7 @@ pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
 pub mod project_trust;
+pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
@@ -169,6 +182,8 @@ pub use cagents_repository::worktree_content;
 pub mod worktree_creation;
 pub mod worktree_deletion;
 pub mod worktree_setup;
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
+pub mod worktree_snapshot;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the
 /// daemon owns it and the UI mirrors it, so all three lanes name these types.

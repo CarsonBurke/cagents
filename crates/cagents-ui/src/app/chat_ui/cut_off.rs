@@ -40,10 +40,11 @@ impl CutOff {
 
     /// What Check and continue asks.
     fn request(&self) -> String {
+        use chat::quotation::{self, CHECK, CHECK_ENDS};
         let stopped = if self.crashed {
-            "You stopped unexpectedly."
+            quotation::CRASHED
         } else {
-            "You were cut off."
+            quotation::CUT_OFF
         };
         let commands = self
             .commands
@@ -57,7 +58,7 @@ impl CutOff {
             None => "Commands and subagents you had running may have stopped, so look at which still run before you start any again.".into(),
         };
         format!(
-            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. {running} If you had asked a question or for permission and it has no answer above, ask again. If messages reach you through cagents, run `cagents inbox --all`: one that had just arrived may not be above."
+            "{stopped}{commands} {CHECK} A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. {running} If you had asked a question or for permission and it has no answer above, ask again. If messages reach you through cagents, run `cagents inbox --all`: {CHECK_ENDS}"
         )
     }
 }
@@ -89,7 +90,8 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
             && self.auth_error().is_none()
             && self.unanswered().is_none()
-            && self.commands.unconfirmed().is_empty()
+            // One lost with what cut this off waits for nothing.
+            && self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
             && self.finished_outcome() != view::TurnOutcome::Unknown
             && !self.failure_closes()
             && self.failed_reply().is_none())
@@ -103,6 +105,16 @@ impl Runtime {
             .then(|| self.cut_off())
             .flatten()
             .map(|cut_off| cut_off.request())
+    }
+
+    /// The same request for a composer that has a draft, which it goes in
+    /// front of, until it is there.
+    pub(super) fn cut_off_request_beside_draft(&self) -> Option<String> {
+        let request = (!self.composer_is_untouched())
+            .then(|| self.cut_off())
+            .flatten()?
+            .request();
+        (!self.unsent_text().contains(&request)).then_some(request)
     }
 
     pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
@@ -134,6 +146,14 @@ impl Runtime {
             controls.push(
                 crate::ui_controls::button::primary(view::CHECK_AND_CONTINUE_LABEL)
                     .description("Ask the agent to check its work, then carry on")
+                    .id(card_control_id(self.target.card, "check-and-continue"))
+                    .on_press(action(Action::CheckAndContinue(self.target)))
+                    .into(),
+            );
+        } else if self.cut_off_request_beside_draft().is_some() {
+            controls.push(
+                crate::ui_controls::button::quiet("Add a check first")
+                    .description("Put a request to check its work in front of what you've written")
                     .id(card_control_id(self.target.card, "check-and-continue"))
                     .on_press(action(Action::CheckAndContinue(self.target)))
                     .into(),

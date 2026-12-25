@@ -3002,6 +3002,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
                 worktree_root: Some(root.clone()),
                 is_bare: false,
             }),
+            primary: None,
             worktrees,
             canonical_paths,
             github: GitHubAvailability::NotAssociated,

@@ -536,7 +536,6 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -787,7 +786,6 @@ fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) 
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -903,7 +901,6 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
                 intent,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
@@ -1105,7 +1102,6 @@ fn switch_on(
             Intent::Start,
             None,
             false,
-            None,
             Some((source, Some((7, cancel)))),
             None,
             |_| {},
@@ -1489,28 +1485,9 @@ fn source_clock_never_rewinds_when_new_publications_arrive() {
     assert_eq!(clock.unwrap().at(received + Duration::from_secs(4)), 15_000);
 }
 
-fn handoff_terminal() -> crate::model::TerminalSession {
-    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    }
+/// A saved terminal without a live proof, as an ended one is.
+fn handoff_terminal() -> (TerminalId, Option<HostSessionProof>) {
+    (TerminalId::new(), None)
 }
 
 fn handoff_proof() -> HostSessionProof {
@@ -1577,12 +1554,11 @@ fn handoff_batch_continues_after_a_refusal_and_an_incomplete_saved_proof() {
         handoff_terminal(),
         handoff_terminal(),
     ];
-    terminals[1].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+    terminals[1].1 = Some(HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(""),
-        boot_id: handoff_proof().boot_id,
-        host_incarnation: handoff_proof().host_incarnation,
-    };
-    let expected = [terminals[0].id, terminals[2].id, terminals[3].id];
+        ..handoff_proof()
+    });
+    let expected = [terminals[0].0, terminals[2].0, terminals[3].0];
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1643,11 +1619,10 @@ fn handoff_batch_preserves_success_but_stops_using_a_failed_connection() {
             handoff_terminal(),
             handoff_terminal(),
         ];
-        terminals[3].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
-            host_session_id: handoff_proof().host_session_id,
-            boot_id: handoff_proof().boot_id,
+        terminals[3].1 = Some(HostSessionProof {
             host_incarnation: crate::model::HostIncarnation::new("previous"),
-        };
+            ..handoff_proof()
+        });
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1750,46 +1725,13 @@ const CONVERSATION: &str = "01a0ab66-21d6-7065-9fe5-95f302b669e1";
 
 #[test]
 fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
-        host_incarnation: HostIncarnation::new("incarnation"),
-    };
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    use crate::model::HostIncarnation;
+    let proof = handoff_proof();
     // A persisted descriptor with no live proof still commits on the
     // discovered host, as one naming that host does. An incarnation change
     // after discovery must fail.
     for (live, changed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut terminal = terminal.clone();
-        if live {
-            terminal.continuity = TerminalContinuity::DetachedSameBoot {
-                host_session_id: proof.host_session_id.clone(),
-                boot_id: proof.boot_id.clone(),
-                host_incarnation: proof.host_incarnation.clone(),
-            };
-        }
+        let terminal = (TerminalId::new(), live.then(|| proof.clone()));
         let (client, mut server) = UnixStream::pair().unwrap();
         let proof = proof.clone();
         let worker = thread::spawn(move || {
@@ -1855,40 +1797,18 @@ fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
 
 #[test]
 fn a_replacement_daemon_retires_the_previous_daemons_handoff() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
+    use crate::model::HostIncarnation;
     let previous = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("previous"),
+        ..handoff_proof()
     };
     let replacement = HostSessionProof {
         host_incarnation: HostIncarnation::new("replacement"),
-        ..previous.clone()
+        ..handoff_proof()
     };
     // A closed card saved before its daemon was replaced still carries the
     // previous daemon's identity; its receipt went away with that daemon.
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: LaunchRecipe {
-            unset_environment: Default::default(),
-            program: "unused".into(),
-            arguments: Vec::new(),
-            working_directory: "/".into(),
-            environment: BTreeMap::new(),
-        },
-        continuity: TerminalContinuity::DetachedSameBoot {
-            host_session_id: previous.host_session_id.clone(),
-            boot_id: previous.boot_id.clone(),
-            host_incarnation: previous.host_incarnation.clone(),
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    let terminal = (TerminalId::new(), Some(previous));
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         server
@@ -2111,7 +2031,6 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         Some(PaneConnection::FirstSend(pane)),
@@ -2388,7 +2307,6 @@ fn failed_saved_claude_restore_sends_no_start_request() {
         false,
         None,
         None,
-        None,
         |_| {},
     );
     assert!(result.is_err());
@@ -2577,7 +2495,6 @@ fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
         false,
         None,
         None,
-        None,
         Some(PaneConnection::Resume(origin)),
         |_| {},
     )
@@ -2689,7 +2606,6 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             false,
             None,
             None,
-            None,
             move |wake| {
                 if let Wake::ExitedQueue(source, messages) = wake {
                     let _ = send.send((source, messages));
@@ -2776,7 +2692,6 @@ fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
             Intent::Resume,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -2945,7 +2860,6 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
         false,
         None,
         None,
-        None,
         move |wake| {
             if let Wake::CompletedQueue {
                 source,
@@ -3092,7 +3006,6 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -3741,7 +3654,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         );
         let failure = result.err().expect("missing daemon must refuse attachment");
@@ -3775,7 +3687,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3791,7 +3702,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::Restore,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3903,7 +3813,6 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     false,
                     None,
                     None,
-                    None,
                     |_| {},
                 );
                 let failure = result.err().expect("missing exact lineage must refuse");
@@ -3995,7 +3904,6 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .err()
@@ -4075,7 +3983,6 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4185,7 +4092,6 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -4450,7 +4356,6 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             false,
             None,
             None,
-            None,
             origin.map(PaneConnection::Resume),
             |_| {},
         )
@@ -4516,7 +4421,6 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             intent,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4940,7 +4844,6 @@ fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() 
         None,
         false,
         None,
-        None,
         Some(AttachmentTarget::Exact),
         |_| {},
     );
@@ -5066,7 +4969,6 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
@@ -5459,7 +5361,6 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -5490,8 +5391,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]
@@ -5654,7 +5582,6 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -5890,7 +5817,6 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6096,7 +6022,6 @@ fn a_read_refused_after_a_hide_the_chat_has_undone_is_made_again() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6324,7 +6249,6 @@ fn read_fails_once(retryable: bool) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6651,7 +6575,6 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6841,7 +6764,6 @@ fn final_wire_body_respects_frozen_handoff_and_keeps_ordinary_cold_fallback() {
             Intent::Start,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -7088,7 +7010,6 @@ fn paused_wire_publication(visibility: Option<bool>) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -7378,7 +7299,6 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7644,7 +7564,6 @@ fn wire_updates_share_retained_items_and_request_full_resync_on_invalid_patch() 
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7850,7 +7769,6 @@ fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -7932,7 +7850,6 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -8025,6 +7942,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         retry: false,
         known: None,
         words: false,
+        message: None,
     }
 }
 
@@ -8104,11 +8022,44 @@ fn attached_for_find(
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
     (client, peer)
+}
+
+#[test]
+fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
+    use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};
+
+    let (client, peer) = attached_for_find(false, |server, codec| {
+        // Nothing of the large one came before it.
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(&next.request, ClientRequest::ChatCommand {
+            command: Command::Prompt { text, .. }, ..
+        } if text == "shorter"));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let send = |text: String| {
+        client.send(Command::Prompt {
+            text,
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+    };
+    let refused = send("x".repeat(ipc::MAX_CLIENT_FRAME_BYTES));
+    assert_eq!(refused.unwrap_err(), OVERSIZED_INPUT);
+    assert!(client.is_connected());
+    send("shorter".into()).unwrap();
+    peer.join().unwrap();
 }
 
 #[test]
@@ -8172,9 +8123,9 @@ fn find_is_answered_on_the_chats_own_connection() {
     let request = find_request(&client);
     let first = client.ask_find(&request).unwrap().unwrap();
     let second = client.ask_find(&request).unwrap().unwrap();
-    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(first.wait(FIND_TIMEOUT), Ok(Some(found)));
     assert_eq!(
-        second.wait(),
+        second.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.find_pending.lock().unwrap().is_empty());
@@ -8236,7 +8187,7 @@ fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that
     )
     .unwrap();
     assert_eq!(
-        asked.wait(),
+        asked.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());
@@ -8465,7 +8416,6 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .unwrap();
@@ -8568,7 +8518,6 @@ fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero()
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -8611,6 +8560,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     )
     .unwrap_err();
     assert!(error.contains("timed out"));
+}
+
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
 }
 
 #[test]
@@ -8742,7 +8730,6 @@ fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -8931,7 +8918,6 @@ fn file_changes_replies_are_request_specific_across_clients_and_coalesced_update
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -9196,7 +9182,6 @@ fn unavailable_presentation_disables_readiness_but_preserves_body_and_copy_autho
         false,
         None,
         None,
-        None,
         move |wake| {
             if matches!(wake, Wake::Changed) {
                 let _ = changed.send(());
@@ -9330,7 +9315,6 @@ fn retirement_wire(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         wake,
@@ -9568,7 +9552,6 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         false,
         None,
         None,
-        None,
         |_| {},
     );
     let Err(error) = result else {
@@ -9685,7 +9668,6 @@ fn an_idle_hide_reports_the_installed_policy_without_another_source_frame() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -9966,7 +9948,6 @@ fn a_chat_on_its_readiness_connection_handshakes_once() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -10013,7 +9994,6 @@ fn a_proven_connection_to_another_daemon_fails_as_its_refusal_would() {
             Intent::Start,
             Some(expected.clone()),
             false,
-            None,
             None,
             None,
             |_| {},
@@ -10089,7 +10069,6 @@ fn starting_a_chat_connects_to_the_daemon_once() {
             Intent::Start,
             None,
             false,
-            None,
             |_| {},
         )
         .err()

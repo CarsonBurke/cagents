@@ -28,21 +28,31 @@ const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What the window says when it can't follow `project`'s Git state as it
 /// changes, and falls back to reading it once a minute.
-fn git_watch_unavailable(project: &str, error: impl std::fmt::Display) -> TransientNotice {
+fn git_watch_unavailable(
+    project: ProjectId,
+    name: &str,
+    error: impl std::fmt::Display,
+) -> TransientNotice {
     TransientNotice::warning(
         Raised::Background,
-        format!("Changes to {project}'s files may take up to a minute to show here."),
+        format!("Changes to {name}'s files may take up to a minute to show here."),
     )
     .with_cause(error)
+    .with_key(NoticeKey::GitWatch(project))
 }
 
 /// What the window says when reading `project`'s Git status failed; it reads
 /// it again shortly on its own.
-fn git_read_failed(project: &str, error: impl std::fmt::Display) -> TransientNotice {
+fn git_read_failed(
+    project: ProjectId,
+    name: &str,
+    error: impl std::fmt::Display,
+) -> TransientNotice {
     TransientNotice::warning(Raised::Background, format!(
-        "Couldn't read {project}'s Git status, so its changes may be out of date. cagents keeps trying."
+        "Couldn't read {name}'s Git status, so its changes may be out of date. cagents keeps trying."
     ))
     .with_cause(error)
+    .with_key(NoticeKey::GitStatus(project))
 }
 
 impl Cagents {
@@ -57,6 +67,8 @@ impl Cagents {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     repository: RepositoryInfo,
+    /// As [`SidebarProject::primary`].
+    primary: Option<PathBuf>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
@@ -313,16 +325,16 @@ impl Entry {
         project: ProjectId,
         work: &BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
     ) -> HashMap<WorktreeId, git_watch::Interest> {
+        let main = self.snapshot.primary.as_deref().unwrap_or_else(|| {
+            crate::workspace_model::primary_checkout(&self.snapshot.repository.common_dir)
+        });
         self.snapshot
             .worktrees
             .iter()
             .map(|(record, _)| {
                 let interest = if let Some(interest) = work.get(&(project, record.id)) {
                     *interest
-                } else if sidebar::is_primary_worktree(
-                    &self.snapshot.repository.common_dir,
-                    &record.path,
-                ) {
+                } else if record.path == main {
                     git_watch::Interest::Shown
                 } else {
                     git_watch::Interest::Metadata
@@ -793,6 +805,13 @@ pub enum Action {
         generation: u64,
         result: Result<Box<LocalRead>, String>,
     },
+    /// A local read found the project's folder moved or deleted, and `reason`
+    /// says so.
+    Gone {
+        project: ProjectId,
+        generation: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -851,6 +870,7 @@ impl Cagents {
         let mut entry = Entry::new(
             Snapshot {
                 repository: repository.clone(),
+                primary: loaded.primary.clone(),
                 worktrees: loaded.worktrees.clone(),
                 unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
@@ -1085,7 +1105,7 @@ impl Cagents {
                     .is_some_and(|entry| entry.fallback.as_ref() != Some(error))
             {
                 let name = self.git_notice_project(project);
-                self.status = Some(git_watch_unavailable(&name, error));
+                self.status = Some(git_watch_unavailable(project, &name, error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
                 self.refresh_ui
@@ -1124,8 +1144,7 @@ impl Cagents {
                     archived: ArchivedPrRefresh::default(),
                     binding: None,
                 });
-                self.refresh_ui
-                    .finished(project, availability.refresh_succeeded());
+                self.refresh_ui.finished_github(project, &availability);
                 if let GitHubAvailability::Ready { read, .. } = &availability {
                     self.refresh_ui
                         .listed_at_time(project, read.map_or_else(unix_ms, |read| read.at_unix_ms));
@@ -1164,6 +1183,7 @@ impl Cagents {
                     return Task::none();
                 };
                 row.github_ready = availability.repository_key().is_some();
+                row.github_refusal = availability.refusal();
                 if let GitHubAvailability::Ready {
                     pull_requests,
                     read,
@@ -1173,8 +1193,8 @@ impl Cagents {
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
-                            .map(|(pr, checks)| {
-                                SidebarPullRequest::from_github(project, pr, checks).read_by(*read)
+                            .map(|(pr, _)| {
+                                SidebarPullRequest::from_github(project, pr).read_by(*read)
                             })
                             .collect(),
                     );
@@ -1209,6 +1229,29 @@ impl Cagents {
             }
             Action::Changed => {
                 self.git_watch_changed();
+            }
+            Action::Gone {
+                project,
+                generation,
+                reason,
+            } => {
+                let Some(entry) = self
+                    .refresh_ui
+                    .git
+                    .entries
+                    .get_mut(&project)
+                    .filter(|entry| entry.generation == generation)
+                else {
+                    return Task::none();
+                };
+                entry.cancellation = None;
+                let current = self.repository_load.generations.get(&project) == Some(&generation);
+                let panel = if current {
+                    self.project_root_gone(project, reason)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([panel, self.start_git_reads()]);
             }
             Action::Read {
                 project,
@@ -1333,7 +1376,7 @@ impl Cagents {
                     let name = self.git_notice_project(project);
                     let entry = self.refresh_ui.git.entries.get_mut(&project).unwrap();
                     if entry.read_failure.as_ref() != Some(&error) {
-                        self.status = Some(git_read_failed(&name, &error));
+                        self.status = Some(git_read_failed(project, &name, &error));
                     }
                     entry.read_failure = Some(error);
                     entry.read_retry_at = Some(Instant::now() + READ_RETRY_INTERVAL);
@@ -1357,6 +1400,32 @@ impl Cagents {
             }
         }
         self.start_git_reads()
+    }
+
+    /// Says on `project`'s row that its folder is gone, and stops reading and
+    /// watching it. Its next read waits for the folder, or for Try again.
+    fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
+        self.refresh_ui.git.forget(project);
+        if self.sidebar_model.project(project).is_none() {
+            return Task::none();
+        }
+        // An earlier read or the watcher may have run into the same thing
+        // first, and the row now says it better.
+        self.resolve_notice(NoticeKey::GitWatch(project));
+        self.resolve_notice(NoticeKey::GitStatus(project));
+        finish_repository_load_failure(&mut self.sidebar_model, project, reason);
+        self.refresh_ui.gone.insert(project, false);
+        // The Changes panel reads the folder once more, to say so itself
+        // rather than keep showing what was there.
+        let shown = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| {
+                self.workspace_shown() && source.key.project_id == project && !source.busy()
+            })
+            .map(|source| source.key.clone());
+        shown.map_or_else(Task::none, |key| self.reload_source_control(&key))
     }
 
     pub(super) fn start_git_reads(&mut self) -> Task<Message> {
@@ -1394,8 +1463,9 @@ impl Cagents {
             }
             running += 1;
             tasks.push(cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    read_local_snapshot(
+                let root = snapshot.repository.common_dir.clone();
+                let (result, gone) = tokio::task::spawn_blocking(move || {
+                    let result = read_local_snapshot(
                         project,
                         snapshot,
                         change,
@@ -1403,15 +1473,26 @@ impl Cagents {
                         plan.as_deref(),
                         &plan_retry,
                         &interest,
-                    )
+                    );
+                    // Asked whatever the read came to: one that found every
+                    // checkout gone is no failure to it.
+                    let gone = repository_load::missing_root(&root)
+                        .map(|error| project_path_error(&root, Some(ProjectKind::Git), error));
+                    (result, gone)
                 })
                 .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                Message::GitUi(Action::Read {
-                    project,
-                    generation,
-                    result: result.map(Box::new),
+                .unwrap_or_else(|error| (Err(error.to_string()), None));
+                Message::GitUi(match gone {
+                    Some(reason) => Action::Gone {
+                        project,
+                        generation,
+                        reason,
+                    },
+                    None => Action::Read {
+                        project,
+                        generation,
+                        result: result.map(Box::new),
+                    },
                 })
             }));
         }
@@ -1482,9 +1563,22 @@ fn read_local_snapshot(
             .map(|(record, status)| (record.id, (record, status)))
             .collect::<HashMap<_, _>>();
         let mut unavailable_checkouts = BTreeSet::new();
-        snapshot.worktrees = git
+        let mut records = git
             .list_worktrees(&snapshot.repository.common_dir, &cancellation)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        snapshot.primary = crate::project_location::resolve_primary_row(
+            &mut records,
+            &snapshot.repository.selected_path,
+            snapshot.primary.as_deref(),
+            &snapshot.repository.common_dir,
+            &cancellation,
+        );
+        // Such a checkout has a marker to lose, as a linked worktree does.
+        let relocated = snapshot
+            .primary
+            .as_ref()
+            .is_some_and(|primary| *primary != snapshot.repository.common_dir);
+        snapshot.worktrees = records
             .into_iter()
             .enumerate()
             .filter_map(|(index, record)| {
@@ -1492,7 +1586,8 @@ fn read_local_snapshot(
                 // repository above the directory and return its status.
                 let available = record.bare
                     || worktree_ui::worktree_directory_available(&record.path)
-                        && (index == 0 || !git_watch::checkout_removed(&record.path));
+                        && ((index == 0 && !relocated)
+                            || !git_watch::checkout_removed(&record.path));
                 if !available {
                     unavailable_checkouts.insert(record.path.clone());
                 }
@@ -1976,6 +2071,7 @@ fn apply_local(
     // files. A partial sidebar read cannot replace that measurement, or
     // combine newer tracked counts with files that may since have been staged.
     let panel = panel.filter(|source| source.key.project_id == project.id);
+    project.primary.clone_from(&snapshot.primary);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))
@@ -2033,6 +2129,86 @@ impl Cagents {
             .review_repositories
             .get(&project)
             .is_none_or(|repository| crate::github::polling::ready(&repository.authority(), false))
+    }
+
+    /// Shows a pull request this window created or found there already, as
+    /// that read it, and reads GitHub again only for what that can't say.
+    pub(super) fn show_created_pull_request(
+        &mut self,
+        project: ProjectId,
+        created: Option<&crate::github::PullRequest>,
+    ) -> Task<Message> {
+        let listed = created.is_some_and(|created| self.list_created(project, created));
+        if crate::device::is_remote() {
+            // Only the device knows where a branch pushed since its last read
+            // went.
+            return self.read_device_github(project, false);
+        }
+        // A read under way may have asked GitHub before it existed.
+        if !listed || self.refresh_ui.projects.contains_key(&project) {
+            self.refresh_ui.mark_stale(project);
+        }
+        Task::none()
+    }
+
+    /// Adds `created` to what `project` lists and to the checkouts on its
+    /// branch. Whether the project lists it.
+    fn list_created(&mut self, project: ProjectId, created: &crate::github::PullRequest) -> bool {
+        let Some(mut availability) = self
+            .repository_load
+            .github_availability
+            .get(&project)
+            .cloned()
+        else {
+            return false;
+        };
+        let GitHubAvailability::Ready {
+            repository_key,
+            pull_requests,
+            read,
+        } = &mut availability
+        else {
+            return false;
+        };
+        if crate::github::pull_request_number(&created.url, repository_key).ok()
+            != Some(created.number)
+        {
+            return false;
+        }
+        if pull_requests
+            .iter()
+            .any(|(listed, _)| listed.number == created.number)
+        {
+            return true;
+        }
+        let Some(row) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|row| row.id == project)
+        else {
+            return false;
+        };
+        // GitHub lists the newest first.
+        pull_requests.insert(0, (created.clone(), created.check_summaries()));
+        let mut rows = row.pull_requests.clone();
+        // As read by who read the rest, so that a merge or a close seen since
+        // shows on it too.
+        rows.insert(
+            0,
+            SidebarPullRequest::from_github(project, created).read_by(*read),
+        );
+        row.replace_pull_requests(rows);
+        if let Some(entry) = self.refresh_ui.git.entries.get(&project) {
+            let snapshot = &entry.snapshot;
+            apply_attached_worktree_prs(row, &snapshot.worktrees, &snapshot.archived.associations);
+            row.show_newest_pull_requests(&self.pull_request_observations);
+        }
+        self.repository_load
+            .github_availability
+            .insert(project, availability);
+        self.show_device_github(project);
+        true
     }
 
     pub(super) fn github_read_task(&mut self, project: ProjectId) -> Task<Message> {

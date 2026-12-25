@@ -1,8 +1,9 @@
 use super::fields::{self, Detail, Row as Fields};
 use super::format::listing_output;
 use super::*;
+use cagents::agent::standing::Standing;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
         PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Surface, TtlBasis,
@@ -12,6 +13,9 @@ use cagents::agent_execution::{
 use cagents::control::grammar::sessions::*;
 use cagents::model::ChannelId;
 use cagents::workspace_model::primary_checkout;
+
+mod elsewhere;
+use elsewhere::{Elsewhere, Remote};
 
 /// Who is calling, and which other sessions share its channel or checkout.
 pub(super) fn whoami(arguments: FieldsArgs) -> Result<CommandOutput, AppError> {
@@ -76,7 +80,8 @@ fn whoami_human(
         beside(directory),
         bounds.rows,
     );
-    let more = omitted_line(&omitted);
+    let nowhere = Elsewhere::default();
+    let more = omitted_line(&omitted, &nowhere);
     let left_out = more.is_some();
     let listed = list_human(
         shown.into_iter().map(Row::from),
@@ -98,7 +103,7 @@ fn whoami_human(
     if left_out {
         steps.push((format!("{program} ls --limit 0"), "lists all of them here"));
     }
-    steps.extend(conversing(program, peers.iter().copied()));
+    steps.extend(conversing(program, peers.iter().copied(), &nowhere));
     if channel.is_some() {
         steps.push((
             format!("{program} ls --channel"),
@@ -114,8 +119,9 @@ fn whoami_human(
 fn conversing<'a>(
     program: &str,
     mut sessions: impl Iterator<Item = &'a Member>,
+    elsewhere: &Elsewhere,
 ) -> Vec<(String, &'static str)> {
-    if sessions.any(|member| member.session.provider.is_some()) {
+    if sessions.any(|member| !elsewhere.is_shell(member)) {
         vec![
             (format!("{program} transcript SESSION"), "reads one"),
             (format!("{program} send SESSION MESSAGE"), "messages one"),
@@ -239,16 +245,8 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         attention: arguments.attention,
     };
     if let Some(channel) = arguments.channel {
-        let channel =
-            if channel.is_empty() {
-                None
-            } else {
-                Some(channel.parse().map_err(|_| {
-                    AppError::new("target", format!("{channel} is not a channel UUID"))
-                })?)
-            };
         return members(
-            channel,
+            super::channels::named_scope(&channel)?,
             arguments.all,
             limit,
             filter,
@@ -276,12 +274,23 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     let selected = &arguments.fields.fields;
     // The daemon leaves sessions only `--all` shows out of this read, and
     // says how many.
-    let (DaemonListing::Sessions(listing), answerers_left_out) =
-        read_listing(Selection::Scope(scope), arguments.all)?
+    let Found {
+        listing: DaemonListing::Sessions(listing),
+        answerers_left_out,
+        devices,
+    } = read_listing(
+        Selection::Scope(scope),
+        arguments.all,
+        // A tree and a rollup describe one computer's sessions, and a
+        // device's own links are not this computer's.
+        arguments.all && !arguments.tree && !arguments.rollup && !cagents::device::is_remote(),
+    )?
     else {
         return Err(unexpected_reply());
     };
-    let directory = filter.filter_sessions(listing.context.into_sessions());
+    let mut directory = listing.context.into_sessions();
+    let elsewhere = Elsewhere::join(devices, &mut directory);
+    let directory = filter.filter_sessions(directory);
     if arguments.tree {
         let topology = cagents::agent_execution::topology::build_topology(&directory);
         let scope_word = fields::word(&directory.scope);
@@ -337,6 +346,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     again: &format!("{program} {again}"),
                     widened,
                     answerers_left_out,
+                    elsewhere: &elsewhere,
                 },
                 Bounds::new(limit),
                 now,
@@ -349,12 +359,13 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                 Some(_) => ranked(everyone, beside(directory), super::budget::rows(limit)),
                 None => (everyone.collect(), Vec::new()),
             };
-            let mut data = listing_json(
+            let mut data = listing_json_with(
                 json!({ "scope": fields::word(&directory.scope) }),
                 rows,
                 None,
                 selected,
                 now,
+                &elsewhere,
             );
             annotate_placement(&mut data, &placement);
             if limit.is_some() {
@@ -362,6 +373,10 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             }
             if answerers_left_out > 0 {
                 data["answerers_left_out"] = json!(answerers_left_out);
+            }
+            // Selected fields print the rows alone.
+            if selected.is_empty() {
+                elsewhere.report(&mut data);
             }
             data
         },
@@ -404,21 +419,18 @@ fn format_member_line(member: &Member) -> String {
         .session
         .provider
         .map_or("shell", |provider| provider.executable());
-    let state = if member.exited {
-        "exited".to_owned()
-    } else {
-        fields::word(member.session.state)
-            .as_str()
-            .unwrap_or("unknown")
-            .to_owned()
-    };
+    // A plain shell has no state to name.
+    let state = member
+        .state_label()
+        .map(|state| format!("{}  ", state.replace(' ', "_")))
+        .unwrap_or_default();
     let title = member
         .session
         .title
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("(untitled)");
+        .map_or_else(|| "(untitled)".to_owned(), super::format::plain);
     let mut extras = Vec::new();
     if member.session.relation == Relation::Myself {
         extras.push("me".to_owned());
@@ -430,15 +442,15 @@ fn format_member_line(member: &Member) -> String {
         }
         extras.push(label);
     }
-    if let Some(request) = &member.request {
-        extras.push(format!("needs: {}", request.summary));
+    if let Some(needs) = needs(member) {
+        extras.push(format!("needs: {needs}"));
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
-        format!("{short}  {provider}  {state}  {title}")
+        format!("{short}  {provider}  {state}{title}")
     } else {
         format!(
-            "{short}  {provider}  {state}  {title}  [{}]",
+            "{short}  {provider}  {state}{title}  [{}]",
             extras.join(", ")
         )
     }
@@ -478,28 +490,24 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     if topology.pending_requests > 0 {
         flags.push(format!("{} pending", topology.pending_requests));
     }
-    if topology.rate_limited_sessions > 0 {
-        flags.push(format!("{} limited", topology.rate_limited_sessions));
-    }
+    let states = counted(&[
+        (topology.active_sessions, "working", true),
+        (topology.waiting_sessions, "waiting", true),
+        (topology.rate_limited_sessions, "limited", false),
+        (topology.failed_sessions, "failed", false),
+        (topology.starting_sessions, "starting", false),
+        (topology.stopping_sessions, "stopping", false),
+        (topology.background_sessions, "background", false),
+        (topology.left_running_sessions, "left running", false),
+        (topology.scheduled_sessions, "scheduled", false),
+        (topology.idle_sessions, "idle", true),
+        (topology.unknown_sessions, "unknown", false),
+        (topology.shell_sessions, "shell", false),
+        (topology.exited_sessions, "exited", true),
+    ]);
     let mut lines = vec![format!(
-        "Chats and terminals: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
+        "Chats and terminals: {} total ({states}; {})",
         topology.total_sessions,
-        topology.active_sessions,
-        topology.waiting_sessions,
-        match topology.background_sessions {
-            0 => String::new(),
-            count => format!("{count} background, "),
-        },
-        match topology.left_running_sessions {
-            0 => String::new(),
-            count => format!("{count} left running, "),
-        },
-        match topology.scheduled_sessions {
-            0 => String::new(),
-            count => format!("{count} scheduled, "),
-        },
-        topology.idle_sessions,
-        topology.exited_sessions,
         flags.join(", "),
     )];
     for root in &topology.roots {
@@ -512,7 +520,7 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
                 .title
                 .as_deref()
                 .filter(|title| !title.is_empty())
-                .unwrap_or("untitled");
+                .map_or_else(|| "untitled".to_owned(), super::format::plain);
             lines.push(format!(
                 "  {} ({label}): {}",
                 approval.session_id, approval.summary
@@ -522,43 +530,44 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     lines.join("\n")
 }
 
+/// Each count with its word, leaving out those of none unless they are
+/// `always` said.
+fn counted(states: &[(usize, &str, bool)]) -> String {
+    states
+        .iter()
+        .filter(|(count, _, always)| *always || *count > 0)
+        .map(|(count, word, _)| format!("{count} {word}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup) -> String {
     let mut parts = vec![cagents::control::chats_and_terminals(
         rollup.total_sessions as u64,
     )];
-    let mut states = Vec::new();
-    if rollup.active_sessions > 0 {
-        states.push(format!("{} working", rollup.active_sessions));
-    }
-    if rollup.waiting_sessions > 0 {
-        states.push(format!("{} waiting", rollup.waiting_sessions));
-    }
-    if rollup.background_sessions > 0 {
-        states.push(format!("{} background", rollup.background_sessions));
-    }
-    if rollup.left_running_sessions > 0 {
-        states.push(format!("{} left running", rollup.left_running_sessions));
-    }
-    if rollup.scheduled_sessions > 0 {
-        states.push(format!("{} scheduled", rollup.scheduled_sessions));
-    }
-    if rollup.idle_sessions > 0 {
-        states.push(format!("{} idle", rollup.idle_sessions));
-    }
-    if rollup.exited_sessions > 0 {
-        states.push(format!("{} exited", rollup.exited_sessions));
-    }
+    let states = counted(&[
+        (rollup.active_sessions, "working", false),
+        (rollup.waiting_sessions, "waiting", false),
+        (rollup.rate_limited_sessions, "limited", false),
+        (rollup.failed_sessions, "failed", false),
+        (rollup.starting_sessions, "starting", false),
+        (rollup.stopping_sessions, "stopping", false),
+        (rollup.background_sessions, "background", false),
+        (rollup.left_running_sessions, "left running", false),
+        (rollup.scheduled_sessions, "scheduled", false),
+        (rollup.idle_sessions, "idle", false),
+        (rollup.unknown_sessions, "unknown", false),
+        (rollup.shell_sessions, "shell", false),
+        (rollup.exited_sessions, "exited", false),
+    ]);
     if !states.is_empty() {
-        parts.push(format!("({})", states.join(", ")));
+        parts.push(format!("({states})"));
     }
     if rollup.delegated_agents > 0 {
         parts.push(format!("{} delegated", rollup.delegated_agents));
     }
     if rollup.pending_requests > 0 {
         parts.push(format!("{} pending", rollup.pending_requests));
-    }
-    if rollup.rate_limited_sessions > 0 {
-        parts.push(format!("{} limited", rollup.rate_limited_sessions));
     }
     if rollup.total_context_tokens > 0 {
         let mut ctx = format!("ctx {}", format_tokens(rollup.total_context_tokens));
@@ -582,7 +591,7 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     entries
         .into_iter()
-        .map(|(name, count)| format!("{name} {count}"))
+        .map(|(name, count)| format!("{} {count}", super::format::plain(name)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -607,7 +616,7 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
     for project in &report.projects {
         lines.push(format!(
             "{}  {}",
-            project.project_name,
+            super::format::plain(&project.project_name),
             format_scope_summary(&project.rollup)
         ));
         let count = project.worktrees.len();
@@ -623,7 +632,8 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| worktree.path.display().to_string());
             lines.push(format!(
-                "  {connector}{name}  {}",
+                "  {connector}{}  {}",
+                super::format::plain(&name),
                 format_scope_summary(&worktree.rollup)
             ));
         }
@@ -645,12 +655,14 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
 /// the command that lists the same sessions. `widened` says the caller is
 /// outside every open project, so the daemon listed all of them.
 /// `answerers_left_out` counts the sessions of automations that answer
-/// permission prompts that only `--all` lists.
+/// permission prompts that only `--all` lists. `elsewhere` says which of the
+/// sessions run on linked devices.
 struct Listing<'a> {
     program: &'a str,
     again: &'a str,
     widened: bool,
     answerers_left_out: u32,
+    elsewhere: &'a Elsewhere,
 }
 
 /// How a hint names the `count` sessions of automations that answer
@@ -677,16 +689,21 @@ fn sessions_human(
         beside(directory),
         bounds.rows,
     );
+    let more: Vec<String> = omitted_line(&omitted, listing.elsewhere)
+        .into_iter()
+        .chain(listing.elsewhere.notes(bounds.width))
+        .collect();
     let listed = list_human(
         shown.iter().map(|member| Row {
             placement: placement.get(&member.session.id).copied(),
+            remote: listing.elsewhere.get(member.session.id),
             ..Row::from(*member)
         }),
         channel,
         listing
             .widened
             .then_some("not run in an open project, so listing all of them"),
-        omitted_line(&omitted),
+        (!more.is_empty()).then(|| more.join("\n")),
         bounds,
         now,
     );
@@ -713,7 +730,22 @@ fn sessions_human(
             ));
         }
     }
-    steps.extend(conversing(program, directory.sessions.iter()));
+    steps.extend(conversing(
+        program,
+        directory.sessions.iter(),
+        listing.elsewhere,
+    ));
+    if shown.iter().any(|member| {
+        listing
+            .elsewhere
+            .get(member.session.id)
+            .is_some_and(|remote| remote.shell)
+    }) {
+        steps.push((
+            "cagents --device DEVICE terminal snapshot SESSION".to_owned(),
+            "reads a device's shell",
+        ));
+    }
     if shown
         .iter()
         .any(|member| placement.get(&member.session.id) == Some(&PanePlacement::Unshown))
@@ -805,12 +837,12 @@ fn projects(members: &[&Member]) -> BTreeMap<String, usize> {
 
 /// The line that says what a listing left out: how many sessions, in which
 /// states, and, where they span projects, in which projects.
-fn omitted_line(omitted: &[&Member]) -> Option<String> {
+fn omitted_line(omitted: &[&Member], elsewhere: &Elsewhere) -> Option<String> {
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
     for member in omitted {
-        let state = member
-            .state_label()
-            .unwrap_or(if member.session.provider.is_none() {
+        let state = elsewhere
+            .state(member)
+            .unwrap_or(if elsewhere.is_shell(member) {
                 "shell"
             } else {
                 "unknown"
@@ -881,17 +913,34 @@ pub(super) fn prompt_cache_json(cache: &PromptCache, warmth: Warmth, detail: Det
 /// one the listing names, which its rows then leave out. With `selected`
 /// fields, only the rows, with only those fields.
 pub(super) fn listing_json<'a>(
-    mut data: Value,
+    data: Value,
     members: impl IntoIterator<Item = &'a Member>,
     channel: Option<ChannelId>,
     selected: &[String],
     now: u64,
 ) -> Value {
+    listing_json_with(data, members, channel, selected, now, &Elsewhere::default())
+}
+
+/// [`listing_json`] of `members` of which some run on linked devices, as
+/// `elsewhere` says: only the row of one of those has a `device`.
+fn listing_json_with<'a>(
+    mut data: Value,
+    members: impl IntoIterator<Item = &'a Member>,
+    channel: Option<ChannelId>,
+    selected: &[String],
+    now: u64,
+    elsewhere: &Elsewhere,
+) -> Value {
     let members: Vec<&Member> = members.into_iter().collect();
     let detail = Detail::of(selected);
     let rows = members
         .iter()
-        .map(|member| session_row(member, channel, detail, now))
+        .map(|member| {
+            let mut row = session_row(member, channel, detail, now);
+            elsewhere.annotate(&mut row, member);
+            row
+        })
         .collect();
     if detail == Detail::Complete {
         return json!({ "sessions": fields::select(rows, selected) });
@@ -908,7 +957,8 @@ pub(super) fn listing_json<'a>(
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
 /// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `background` says, for a person,
+/// terminal with no observed agent has none. `needs` is what it waits for an
+/// answer to. `background` says, for a person,
 /// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
@@ -955,6 +1005,7 @@ pub(super) fn session_row(
             "state",
             member.state_label().map(|state| state.replace(' ', "_")),
         )
+        .put("needs", needs(member))
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
@@ -1049,7 +1100,10 @@ pub(super) fn accounts_json(members: Vec<&Member>) -> serde_json::Map<String, Va
             .map(|window| {
                 Fields::new(Detail::Sparse)
                     .put("window", &window.window.label)
-                    .put("left_percent", fields::percent(window.remaining_fraction))
+                    .put(
+                        "left_percent",
+                        cagents::account::percent_left(window.window.used),
+                    )
                     .put("resets_at", window.window.resets_at)
                     .put("binding", window.window.binding)
                     .put("reset", window.reset_elapsed)
@@ -1137,9 +1191,10 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
 
 /// What is left of an account: "17% of Weekly left, resets in 3 days".
 fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
+    let tightest = account.tightest();
     match (
-        account.tightest(),
-        allowance(&account.remaining, account.status, now),
+        tightest,
+        allowance(tightest, &account.remaining, account.standing(), now),
     ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
@@ -1155,25 +1210,26 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     }
 }
 
-/// What is left of the tightest of an account's `remaining` windows, as a
-/// whole percentage rounded down, such as "17% of Weekly", or why that is
-/// not known; and when the window resets, such as "in 3 days". A listing
-/// marks a stale reading after the percentage. `status` is how the account
-/// stands, where known.
+/// What is left of `tightest`, the window that limits an account most, as a
+/// whole percentage, such as "17% of Weekly", or why none of its `remaining`
+/// windows says; and when the window resets, such as "in 3 days". A listing
+/// marks a stale reading after the percentage. `standing` is how the account
+/// stands now, where known.
 pub(super) fn allowance(
+    tightest: Option<&cagents::account::info::RemainingWindow>,
     remaining: &[cagents::account::info::RemainingWindow],
-    status: Option<cagents::account::UsageStatus>,
+    standing: Option<cagents::account::UsageStatus>,
     now: u64,
 ) -> (String, Option<String>) {
-    use cagents::account::UsageStatus;
-    let Some(window) = cagents::account::info::RemainingWindow::tightest(remaining) else {
+    use cagents::account::{UsageStatus, info::RemainingWindow};
+    let Some(window) = tightest else {
         return (
-            match status {
+            match standing {
                 Some(UsageStatus::NeedsLogin) => "needs sign-in",
+                Some(UsageStatus::Limited) => "limited",
                 // Every window it read has reset since, so what is left now
                 // is not known until it is read again.
-                _ if !remaining.is_empty() => "reset since last read",
-                Some(UsageStatus::Limited) => "limited",
+                _ if RemainingWindow::refilled(remaining) => "reset since last read",
                 _ => "allowance unknown",
             }
             .into(),
@@ -1182,14 +1238,14 @@ pub(super) fn allowance(
     };
     let left = format!(
         "{}% of {}",
-        fields::percent(window.remaining_fraction),
+        cagents::account::percent_left(window.window.used),
         window.window.label
     );
     let resets = window
         .window
-        .resets_at
-        .filter(|at| *at >= 0)
-        .map(|at| super::format::relative_time((at as u64).saturating_mul(1000), now));
+        .reset_ms()
+        .filter(|at| *at > now)
+        .map(|at| super::format::relative_time(at, now));
     (left, resets)
 }
 
@@ -1201,8 +1257,11 @@ fn members(
     filter: cagents::agent_execution::topology::SessionFilter,
     selected: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let (DaemonListing::Members(members), answerers_left_out) =
-        read_listing(Selection::Channel(channel), answerers)?
+    let Found {
+        listing: DaemonListing::Members(members),
+        answerers_left_out,
+        ..
+    } = read_listing(Selection::Channel(channel), answerers, false)?
     else {
         return Err(unexpected_reply());
     };
@@ -1306,7 +1365,7 @@ fn members_human(
         shown.into_iter().map(Row::from),
         None,
         Some(&format!("{whose} {channel}")),
-        omitted_line(&omitted),
+        omitted_line(&omitted, &Elsewhere::default()),
         bounds,
         now,
     );
@@ -1345,6 +1404,32 @@ pub(super) struct Row<'a> {
     account: Option<&'a SessionAccount>,
     member: &'a Member,
     placement: Option<PanePlacement>,
+    /// Where it runs, when that is on a linked device.
+    remote: Option<&'a Remote>,
+}
+
+impl<'a> Row<'a> {
+    /// What the provider is called, or a plain shell, which has none.
+    fn provider(&self) -> &'a str {
+        let provider = match self.remote {
+            Some(remote) => remote.provider.as_deref(),
+            None => self.entry.provider.map(|provider| provider.executable()),
+        };
+        provider.unwrap_or(if self.is_shell() { "shell" } else { "unknown" })
+    }
+
+    fn is_shell(&self) -> bool {
+        self.remote
+            .map_or(self.entry.provider.is_none(), |remote| remote.shell)
+    }
+
+    /// `id`, of the session or its agent, as commands here take it.
+    fn handle(&self, id: &str) -> String {
+        match self.remote {
+            Some(remote) => remote.handle(id),
+            None => id.to_owned(),
+        }
+    }
 }
 
 impl<'a> From<&'a Member> for Row<'a> {
@@ -1358,13 +1443,20 @@ impl<'a> From<&'a Member> for Row<'a> {
             account: member.account.as_ref(),
             member,
             placement: None,
+            remote: None,
         }
     }
 }
 
+/// What a session waits for the person, or its owner, to answer.
+fn needs(member: &Member) -> Option<&str> {
+    let request = member.request.as_ref().filter(|_| !member.exited)?;
+    Some(&request.summary)
+}
+
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
-fn left_going(member: &Member, now: u64) -> Option<String> {
+pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()
@@ -1393,7 +1485,11 @@ pub(super) struct Listed {
 /// row shares is named once, with where it is, rather than on each row, and
 /// directories are shown relative to it. `channel` is the caller's, so a
 /// session sharing it is marked. `scope` names what else every row shares,
-/// beside the project. Callers choose and order the rows.
+/// beside the project. Where any row is of a session on a linked device,
+/// each names the computer it runs on, and that session's ID and its agent's
+/// carry the device's name, as commands take them, but for a plain shell's:
+/// `terminal` commands take the device apart. Callers choose and order the
+/// rows.
 pub(super) fn list_human<'a>(
     rows: impl IntoIterator<Item = Row<'a>>,
     channel: Option<cagents::model::ChannelId>,
@@ -1404,17 +1500,21 @@ pub(super) fn list_human<'a>(
 ) -> Listed {
     let rows: Vec<Row<'a>> = rows.into_iter().collect();
     let Some(first) = rows.first() else {
+        let mut text = "No live chats or terminals".to_owned();
+        if let Some(more) = more {
+            text.push('\n');
+            text.push_str(&more);
+        }
         return Listed {
-            text: "No live chats or terminals".into(),
+            text,
             accounts_left_out: false,
         };
     };
     let ids: Vec<String> = rows
         .iter()
         .flat_map(|row| {
-            row.entry
-                .provider
-                .map(|_| row.entry.id.to_string())
+            (!row.is_shell())
+                .then(|| row.entry.id.to_string())
                 .into_iter()
                 .chain(
                     row.entry
@@ -1436,20 +1536,28 @@ pub(super) fn list_human<'a>(
         }
     }
     let mut names = AccountNames::of(&accounts);
-    let mut cells: Vec<[String; 5]> = rows
+    // Named only where there is more than one to tell apart.
+    let here = if rows.iter().any(|row| row.remote.is_some()) {
+        "local"
+    } else {
+        ""
+    };
+    let mut cells: Vec<[String; 6]> = rows
         .iter()
         .map(|row| {
             let id = row.entry.id.to_string();
             [
-                match row.entry.provider {
-                    Some(_) => super::format::prefix(&id, length).to_owned(),
-                    None => id,
+                if row.is_shell() {
+                    id
+                } else {
+                    row.handle(super::format::prefix(&id, length))
                 },
-                row.entry
-                    .provider
-                    .map_or("shell", |p| p.executable())
+                row.remote.map_or_else(|| here.to_owned(), Remote::devices),
+                row.provider().into(),
+                row.remote
+                    .map_or(row.state, |remote| remote.state)
+                    .unwrap_or("-")
                     .into(),
-                row.state.unwrap_or("-").into(),
                 row.account
                     .map(|account| names.name(&account.id))
                     .unwrap_or_default(),
@@ -1459,17 +1567,19 @@ pub(super) fn list_human<'a>(
         .collect();
     // Each row keeps to one line: its context gets what the columns before
     // it leave.
-    const HEADERS: [&str; 5] = ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"];
+    const HEADERS: [&str; 6] = [
+        "SESSION", "DEVICE", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT",
+    ];
     let parts: Vec<Vec<Part>> = rows
         .iter()
         .map(|row| context_parts(row, length, shared.is_none(), channel, now))
         .collect();
     for (cells, parts) in cells.iter_mut().zip(&parts) {
-        cells[4] = joined(parts, TITLE_WIDTH);
+        cells[5] = joined(parts, TITLE_WIDTH);
     }
     let kept = super::format::columns_in_use(&cells);
-    let width_before = |cells: &[[String; 5]]| -> usize {
-        (0..4)
+    let width_before = |cells: &[[String; 6]]| -> usize {
+        (0..5)
             .filter(|&index| kept[index])
             .map(|index| {
                 cells
@@ -1487,21 +1597,21 @@ pub(super) fn list_human<'a>(
     // accounts are named in fewer columns to make it, the same in the
     // account table, still told apart.
     let short = (before + MIN_CONTEXT_WIDTH).saturating_sub(bounds.width);
-    if kept[3] && short > 0 {
+    if kept[4] && short > 0 {
         names = AccountNames::within(
             &accounts,
             LABEL_WIDTH.saturating_sub(short).max(MIN_ACCOUNT_WIDTH),
         );
         for (cells, row) in cells.iter_mut().zip(&rows) {
             if let Some(account) = row.account {
-                cells[3] = names.name(&account.id);
+                cells[4] = names.name(&account.id);
             }
         }
         before = width_before(&cells);
     }
     let room = bounds.width.saturating_sub(before).max(MIN_CONTEXT_WIDTH);
     for (cells, parts) in cells.iter_mut().zip(parts) {
-        cells[4] = fitted(parts, room);
+        cells[5] = fitted(parts, room);
     }
     let mut human = super::format::table_of(HEADERS, cells, kept, "No live chats or terminals");
     if let Some(more) = more {
@@ -1534,7 +1644,12 @@ pub(super) fn list_human<'a>(
             pressing
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) = allowance(&account.remaining, account.status, now);
+                    let (mut left, resets) = allowance(
+                        account.tightest(),
+                        &account.remaining,
+                        account.standing(),
+                        now,
+                    );
                     if account.stale {
                         left.push_str(" (stale)");
                     }
@@ -1703,6 +1818,12 @@ fn context_parts(
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
     }
+    if let Some(needs) = needs(row.member) {
+        context.push(Part::Kept(format!(
+            "needs: {}",
+            super::format::clip(&super::format::plain(needs), TITLE_WIDTH)
+        )));
+    }
     if row.limit.is_none()
         && let Some(going) = left_going(row.member, now)
     {
@@ -1751,7 +1872,8 @@ fn context_parts(
     // anyone else's run, only one needing attention is worth a word.
     let owned = |who: &str, delegation: &cagents::agent_execution::directory::Delegation| {
         let agent = delegation.agent.to_string();
-        let agent = format!("{who} {}", super::format::prefix(&agent, length));
+        let agent = row.handle(super::format::prefix(&agent, length));
+        let agent = format!("{who} {agent}");
         match run(delegation) {
             Some(run) => format!("{agent}, {run}"),
             None => agent,
@@ -1792,7 +1914,8 @@ fn context_parts(
     context
 }
 
-/// How many columns of a title a row shows; the whole title is in `--json`.
+/// How many columns of a title, or of what a session asks, a row shows; the
+/// whole of it is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
 /// How many columns of an account's label a listing or an account phrase
@@ -1952,14 +2075,18 @@ fn current_directory() -> Result<PathBuf, AppError> {
 }
 
 fn read(scope: Scope) -> Result<Sessions, AppError> {
-    read_with(&mut control_daemon_client()?, scope)
+    let mut client = control_daemon_client()?;
+    let mut directory = read_with(&mut client, scope)?;
+    let standings = standings(&mut client);
+    tell_standings(&mut directory.caller, &mut directory.sessions, &standings);
+    Ok(directory)
 }
 
 /// The sessions in `scope`, read over a connection the caller already has.
 pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sessions, AppError> {
     let reply = client
         .agent(
-            Authority::from_environment(),
+            effective_authority(),
             Operation::Context {
                 scope,
                 standing: true,
@@ -1975,28 +2102,95 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
     }
 }
 
+/// What [`read_listing`] read.
+struct Found {
+    listing: DaemonListing,
+    answerers_left_out: u32,
+    devices: Devices,
+}
+
+/// The sessions on linked devices, or why they could not be read.
+type Devices = Result<Vec<cagents::device_trust::DeviceSessions>, String>;
+
 /// The sessions `listed` names, listing those of automations that answer
 /// permission prompts only with `answerers`, and how many it left out. A
 /// daemon from before that count leaves them out of a channel's members, and
-/// out of every scope but all projects, without saying how many.
-fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
+/// out of every scope but all projects, without saying how many. With
+/// `elsewhere`, also the sessions on linked devices, as far as the daemon
+/// can say.
+fn read_listing(listed: Selection, answerers: bool, elsewhere: bool) -> Result<Found, AppError> {
     let mut client = control_daemon_client()?;
-    if let Some(reply) = client
-        .session_listing(Authority::from_environment(), listed.clone(), answerers)
+    if let Some(mut reply) = client
+        .session_listing(effective_authority(), listed.clone(), answerers)
         .map_err(protocol_error)?
     {
-        return Ok((reply.listing, reply.answerers_left_out));
+        let (caller, sessions) = match &mut reply.listing {
+            DaemonListing::Sessions(listing) => {
+                let read = &mut listing.context.sessions;
+                (&mut read.caller, &mut read.sessions)
+            }
+            DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
+        };
+        tell_standings(caller, sessions, &standings(&mut client));
+        let devices = if elsewhere {
+            devices(&mut client)
+        } else {
+            Ok(Vec::new())
+        };
+        return Ok(Found {
+            listing: reply.listing,
+            answerers_left_out: reply.answerers_left_out,
+            devices,
+        });
     }
     let operation = baseline_operation(listed, answerers)?;
     let listing = match client
-        .agent(Authority::from_environment(), operation)
+        .agent(effective_authority(), operation)
         .map_err(protocol_error)?
     {
         Reply::SessionsWithPlacement(listing) => DaemonListing::Sessions(listing),
         Reply::Members(members) => DaemonListing::Members(members),
         _ => return Err(unexpected_reply()),
     };
-    Ok((listing, 0))
+    // A daemon from before those reads knows of no other's sessions either.
+    Ok(Found {
+        listing,
+        answerers_left_out: 0,
+        devices: Ok(Vec::new()),
+    })
+}
+
+/// The sessions on the devices agents here may use. As with [`standings`], a
+/// listing stands without them, saying why, and `client` has no use after
+/// this.
+fn devices(client: &mut ControlClient) -> Devices {
+    client
+        .elsewhere(Authority::from_environment())
+        .map(Option::unwrap_or_default)
+        .map_err(|error| error.to_string())
+}
+
+/// What the daemon says each agent is doing. A listing stands without it, in
+/// the words of a daemon that can't say. `client` has no use after this but
+/// for a read as easily done without: a failed read may leave its reply
+/// behind.
+pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
+    client
+        .agent_standings(effective_authority())
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what each agent is doing");
+            BTreeMap::new()
+        })
+}
+
+pub(super) fn tell_standings(
+    caller: &mut Option<Member>,
+    sessions: &mut [Member],
+    standings: &BTreeMap<TerminalId, Standing>,
+) {
+    for member in caller.iter_mut().chain(sessions) {
+        member.standing = standings.get(&member.session.id).copied();
+    }
 }
 
 /// The read a daemon without [`Selection`] reads gives instead: it lists
@@ -2007,7 +2201,9 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents background service predates listing a channel's permission-answering agents. Restart cagents to update it.",
+            older_service(
+                "The running cagents background service predates listing a channel's permission-answering agents.",
+            ),
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }

@@ -46,6 +46,8 @@ pub struct MenuTree<Message> {
     pub(crate) name: Option<Cow<'static, str>>,
     /// Whether a checkbox item is checked.
     pub(crate) checked: Option<bool>,
+    /// The key binding [`menu_items`] prints beside the item.
+    pub(crate) shortcut: Option<KeyBind>,
 }
 
 impl<Message: Clone + 'static> MenuTree<Message> {
@@ -60,6 +62,7 @@ impl<Message: Clone + 'static> MenuTree<Message> {
             keyboard_action: None,
             name: None,
             checked: None,
+            shortcut: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl<Message: Clone + 'static> MenuTree<Message> {
             keyboard_action: None,
             name: None,
             checked: None,
+            shortcut: None,
         }
     }
 
@@ -90,6 +94,15 @@ impl<Message: Clone + 'static> MenuTree<Message> {
     /// Preferred width used by context-menu placement.
     pub fn preferred_width(&self) -> u16 {
         self.width.unwrap_or(240)
+    }
+
+    /// Adds how many items this menu holds to `counts`, then the same for each
+    /// menu inside it, depth first.
+    pub fn child_counts(&self, counts: &mut Vec<usize>) {
+        counts.push(self.children.len());
+        for child in &self.children {
+            child.child_counts(counts);
+        }
     }
 
     pub(crate) fn keyboard_selectable(&self) -> bool {
@@ -250,13 +263,11 @@ pub fn menu_items<
     key_binds: &HashMap<KeyBind, A>,
     children: Vec<MenuItem<A, L>>,
 ) -> Vec<MenuTree<Message>> {
-    fn find_key<A: MenuAction>(action: &A, key_binds: &HashMap<KeyBind, A>) -> String {
-        for (key_bind, key_action) in key_binds {
-            if action == key_action {
-                return key_bind.to_string();
-            }
-        }
-        String::new()
+    fn find_key<A: MenuAction>(action: &A, key_binds: &HashMap<KeyBind, A>) -> Option<KeyBind> {
+        key_binds
+            .iter()
+            .find(|(_, key_action)| action == *key_action)
+            .map(|(key_bind, _)| key_bind.clone())
     }
 
     fn key_style(theme: &crate::Theme) -> TextStyle {
@@ -281,7 +292,8 @@ pub fn menu_items<
             match item {
                 MenuItem::Button(label, icon, action) => {
                     let l: Cow<'static, str> = label.into();
-                    let key = find_key(&action, key_binds);
+                    let shortcut = find_key(&action, key_binds);
+                    let key = shortcut.as_ref().map(KeyBind::to_string).unwrap_or_default();
                     let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
                         .clamp(240.0, 480.0) as u16;
                     let name = l.clone();
@@ -319,13 +331,15 @@ pub fn menu_items<
                     let mut tree = MenuTree::<Message>::from(Element::from(menu_button))
                         .width(width)
                         .named(name);
+                    tree.shortcut = shortcut;
                     tree.keyboard_action = Some(RcWrapper::new(message));
                     trees.push(tree);
                 }
                 MenuItem::ButtonDisabled(label, icon, action) => {
                     let l: Cow<'static, str> = label.into();
 
-                    let key = find_key(&action, key_binds);
+                    let shortcut = find_key(&action, key_binds);
+                    let key = shortcut.as_ref().map(KeyBind::to_string).unwrap_or_default();
                     let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
                         .clamp(240.0, 480.0) as u16;
 
@@ -361,16 +375,17 @@ pub fn menu_items<
 
                     let menu_button = menu_button(items);
 
-                    trees.push(
-                        MenuTree::<Message>::from(Element::from(menu_button))
-                            .width(width)
-                            .named(name),
-                    );
+                    let mut tree = MenuTree::<Message>::from(Element::from(menu_button))
+                        .width(width)
+                        .named(name);
+                    tree.shortcut = shortcut;
+                    trees.push(tree);
                 }
                 MenuItem::CheckBox(label, icon, value, action) => {
                     let label: Cow<'static, str> = label.into();
                     let name = label.clone();
-                    let key = find_key(&action, key_binds);
+                    let shortcut = find_key(&action, key_binds);
+                    let key = shortcut.as_ref().map(KeyBind::to_string).unwrap_or_default();
                     let mut items = vec![
                         if value {
                             widget::icon::from_name("object-select-symbolic")
@@ -417,6 +432,7 @@ pub fn menu_items<
                         MenuTree::from(Element::from(menu_button(items).on_press(message.clone())))
                             .named(name);
                     tree.checked = Some(value);
+                    tree.shortcut = shortcut;
                     tree.keyboard_action = Some(RcWrapper::new(message));
                     trees.push(tree);
                 }

@@ -148,6 +148,27 @@ impl Runtime {
         Some(self.snapshot.items[row].id.as_str())
     }
 
+    /// The message the agent has said last, once it is drawn and while
+    /// nothing follows it: neither more work nor a message to the agent. One
+    /// said in several parts is named by its first.
+    pub(in crate::app::chat_ui) fn newest_answer(&self) -> Option<&str> {
+        let turn = self.turns.last()?;
+        let worked = turn.steps.iter().map(|placed| placed.index).max();
+        let said = turn.prose.last().filter(|placed| {
+            placed.slot == turn::Slot::Prose && worked.is_none_or(|worked| placed.index > worked)
+        })?;
+        let mut first = said.index;
+        while first > 0 && self.prose_layout.continuations.contains_key(&first) {
+            first -= 1;
+        }
+        let item = self.snapshot.items.get(first)?;
+        let drawn = self
+            .cache
+            .get(row_cache_key(&self.parent_cache_keys, item))
+            .is_some_and(|cached| !cached.placeholder);
+        (drawn && matches!(item.content, ItemContent::Text { .. })).then_some(item.id.as_str())
+    }
+
     /// The row of `snapshot` that [`Self::landing_item`] is once it is shown.
     fn landing_row(&self, snapshot: &Snapshot) -> Option<usize> {
         let index = self.scroll_memory.landing()?;
@@ -167,6 +188,13 @@ impl Runtime {
         let rows = row.saturating_sub(ABOVE)..(row + BELOW).min(snapshot.items.len());
         let items = &snapshot.items[rows];
         Some(items.iter().map(|item| item.id.clone()).collect())
+    }
+
+    /// The row the conversation's item at `index` starts at, if the window of
+    /// `snapshot` holds it.
+    pub(in crate::app::chat_ui) fn window_row(snapshot: &Snapshot, index: u64) -> Option<usize> {
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
     }
 
     /// The row each of the window's items starts at; see [`item_rows`].
@@ -415,6 +443,23 @@ impl Runtime {
                 Action::ShowInInspector(self.target, crate::app::context_sections::Section::Agents),
             ),
         };
+        // The tip lists every failure whole; a screen reader, which the name
+        // tells how many there are, hears the start of the first.
+        let detail = Self::short_description(
+            &reasoning::one_line(&failed[0].detail),
+            FAILURE_SPOKEN_CHARS,
+        );
+        let spoken = if failed.len() == 1 {
+            detail
+        } else {
+            let task = Self::agent_failure_task(failed[0]);
+            let task = Self::short_description(&task, FAILURE_SPOKEN_CHARS);
+            if detail.is_empty() {
+                format!("First: {task}")
+            } else {
+                format!("First: {task}: {detail}")
+            }
+        };
         let tooltip = failed
             .iter()
             .map(|agent| {
@@ -436,6 +481,12 @@ impl Runtime {
         .padding(0)
         .class(crate::ui_controls::control_style(false, None))
         .on_press(action(on_press));
+        // With no error to tell, the tip is only the task the name gives.
+        let button = if spoken.is_empty() {
+            button
+        } else {
+            button.description(spoken)
+        };
         Some(crate::interaction::tooltip_above(button, tooltip))
     }
 
@@ -552,7 +603,8 @@ impl Runtime {
     /// of its own, the work under way: a thought still streaming, or a step
     /// still running. The transcript shows one activity indicator, and it
     /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it.
+    /// card states its own runs in words, so the closing line spins for it, as
+    /// it does for a command being written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -564,6 +616,7 @@ impl Runtime {
                 snapshot.busy
                     && !snapshot.has_later
                     && !self.says_sending()
+                    && !self.turns.last().is_some_and(|turn| turn.writing)
                     && snapshot
                         .items
                         .last()
@@ -660,7 +713,10 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
+                .on_press_maybe(
+                    self.reaches_history()
+                        .then(|| action(Action::Latest(target))),
+                ),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -880,12 +936,30 @@ impl Runtime {
         let (shown, words) =
             self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
-        let row = activity_row(shown, words, failure);
+        let elapsed = selected
+            .is_none()
+            .then(|| self.closing_elapsed(shown))
+            .flatten();
+        let row = activity_row(shown, words, elapsed, failure);
         Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
         })
+    }
+
+    /// How long the turn under way has taken, for a closing line that alone
+    /// says it is: where a step or a thought does, its own row counts.
+    pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
+        if shown != TurnStateGlyph::Spinner
+            || !self.snapshot.busy
+            || self.snapshot.has_later
+            || self.stopping_turn()
+        {
+            return None;
+        }
+        self.turn_began
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
     }
 
     /// The settled turn-state row closing an idle transcript (e.g.
@@ -906,6 +980,7 @@ impl Runtime {
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
+            None,
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();
@@ -1273,7 +1348,7 @@ impl Runtime {
             // Where Stop also ends background work, say so: that is the
             // difference that makes Send now worth choosing.
             let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                " Stop cancels the turn and its background work."
+                " Stop ends the turn and its background work."
             } else {
                 ""
             };
@@ -1480,7 +1555,6 @@ impl Runtime {
                 severity,
                 body.into(),
                 notice_actions,
-                false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
             .into(),
@@ -1724,6 +1798,7 @@ impl Runtime {
             job,
             key,
             copy: None,
+            primary: None,
         });
         let previous = document.built.as_ref().map(|(_, catalog)| catalog.clone());
         let source = self.selection_source();
@@ -1739,17 +1814,42 @@ impl Runtime {
         })
     }
 
+    /// Reads what is selected in the transcript shown, for `purpose`.
+    pub(in crate::app::chat_ui) fn take_selection(
+        &self,
+        purpose: selection::Purpose,
+    ) -> Task<Message> {
+        // Notes that the document changed, where it has since it was shown.
+        self.observe_selection_document();
+        let bookmark = *self.selection_bookmark().borrow();
+        selection::CopyRequest::of(
+            bookmark,
+            self.selected_subagent.clone(),
+            self.find_navigation.document_epoch(),
+            purpose,
+        )
+        .map_or_else(Task::none, |request| self.request_selection_copy(request))
+    }
+
+    /// Copies what `request` was made for. A chunk of a streaming answer may
+    /// have arrived since, so the text is checked against the document of now
+    /// rather than refused because that moved on.
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
     ) -> Task<Message> {
         let catalog = self.ready_selection_catalog();
-        if request.document != self.find_navigation.document_epoch() || !request.intent.is_current()
-        {
+        let Some(request) = request
+            .still_for(
+                self.selected_subagent.as_deref(),
+                self.find_navigation.document_epoch(),
+            )
+            .filter(|request| request.intent.is_current())
+        else {
             return Task::none();
-        }
+        };
         if let Some(catalog) = catalog {
-            return request.copy(move || catalog);
+            return request.copy(self.target, move || catalog);
         }
 
         let key = self.selection_key();
@@ -1757,7 +1857,11 @@ impl Runtime {
         let mut document = self.selection_document.borrow_mut();
         let build = document.building.as_mut().expect("cold catalog worker");
         if build.key == key {
-            build.copy = Some(request);
+            let slot = match request.purpose {
+                selection::Purpose::Copy | selection::Purpose::Quote => &mut build.copy,
+                selection::Purpose::Primary => &mut build.primary,
+            };
+            *slot = Some(request);
             return task;
         }
 
@@ -1765,7 +1869,7 @@ impl Runtime {
         // the current immutable source, even if the view changes again while
         // it waits for the clipboard.
         let source = self.selection_source();
-        request.copy(move || source.build(None))
+        request.copy(self.target, move || source.build(None))
     }
 
     pub(in crate::app::chat_ui) fn accept_selection_catalog(
@@ -1785,11 +1889,11 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(
-            build
-                .copy
-                .map_or_else(Task::none, |request| request.copy(move || catalog)),
-        )
+        let waiting = [build.copy, build.primary].into_iter().flatten();
+        Some(Task::batch(waiting.map(|request| {
+            let catalog = catalog.clone();
+            request.copy(self.target, move || catalog)
+        })))
     }
 
     #[cfg(test)]
@@ -1974,6 +2078,7 @@ impl Runtime {
             {
                 return;
             }
+            self.select_delivery_heading(builder, item);
             literal.catalog(builder, item, self.row_expanded(item));
             return;
         }
@@ -1998,6 +2103,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
+                self.select_delivery_heading(builder, item);
                 builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
@@ -2018,8 +2124,8 @@ impl Runtime {
                     Some(open) => open[place],
                     None => self.row_expanded(item),
                 };
-                for content in step.contents() {
-                    if shown {
+                for (content, drawn) in step.drawn_contents(item, card.is_some()) {
+                    if shown && drawn {
                         builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
                     }
                     index += 1;
@@ -2054,7 +2160,10 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            if let Some(input) = &cached.tool_input {
+            let drawn = step::drawn_call(&item.content, cached);
+            if drawn.input
+                && let Some(input) = &cached.tool_input
+            {
                 builder.indexed(
                     &item.id,
                     &[4],
@@ -2062,7 +2171,8 @@ impl Runtime {
                     input.reader_source.prefixes(),
                 );
             }
-            if let Some(output) = &cached.tool_output
+            if drawn.output == step::DrawnOutput::Text
+                && let Some(output) = &cached.tool_output
                 && !output.text.is_empty()
             {
                 builder.indexed(
@@ -2122,7 +2232,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
-                cached.image_unreadable,
+                (cached.image_unreadable, cached.image_passing),
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
@@ -2617,7 +2727,7 @@ impl Runtime {
         // The bar's field names the row the list is at, so the list says
         // first how many it has room for.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar());
+        content.extend(self.find_bar(content_width));
         let covered = find_list.map_or(0.0, |(list, height)| {
             content.push(list);
             height + space::S
@@ -2704,7 +2814,7 @@ impl Runtime {
             match main_transcript {
                 Some(built) => {
                     let preparing_owned: HashSet<Cow<'static, str>> =
-                        if self.scroll_memory.preserve_arrived(None) {
+                        if self.scroll_memory.awaits_rows(None) {
                             snapshot
                                 .items
                                 .iter()
@@ -2739,6 +2849,7 @@ impl Runtime {
                         items: snapshot.items.len(),
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
+                    let history_answer = self.newest_answer().map(str::to_owned);
                     let history_earlier_failure =
                         self.earlier_page_failed.then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
@@ -2767,6 +2878,7 @@ impl Runtime {
                         history_pivot,
                         history_unloaded: (unloaded.before.to_bits(), unloaded.after.to_bits()),
                         history_landing: history_landing.clone(),
+                        history_answer: history_answer.clone(),
                         history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
@@ -2797,6 +2909,7 @@ impl Runtime {
                             pivot: history_pivot,
                             unloaded,
                             landing: history_landing.map(Cow::Owned),
+                            answer: history_answer.map(Cow::Owned),
                             earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
@@ -2805,6 +2918,7 @@ impl Runtime {
                         catalog,
                         request_context,
                         bookmark,
+                        menu_link: self.selection_menu_link.clone(),
                     });
                     let shell_for_layout = std::rc::Rc::clone(&shell);
                     let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
@@ -2858,7 +2972,7 @@ impl Runtime {
                     .center_x(Length::Fill);
                     let preparing: HashSet<Cow<'_, str>> = if self
                         .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
+                        .awaits_rows(self.selected_subagent.as_deref())
                     {
                         selected
                             .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
@@ -2876,29 +2990,35 @@ impl Runtime {
                     cagents_ui_kit::retained_subtree::live::<TranscriptSubtreeKey, Message>(
                         crate::ui_memory::gate(crate::context_tree::keep(
                             (target, self.selected_subagent.clone()),
-                            selection::transcript_virtualized(
-                                scroll::transcript_observed_with_aliases(
-                                    transcript,
+                            selection::with_menu(
+                                selection::transcript_virtualized(
+                                    scroll::transcript_observed_with_aliases(
+                                        transcript,
+                                        target,
+                                        self.selected_subagent.as_deref().map(Cow::Borrowed),
+                                        Vec::new(),
+                                        follow_end,
+                                        aliases,
+                                        self.observed_scroll.clone(),
+                                        self.scroll_memory.clone(),
+                                        restoration_pending,
+                                        preparing,
+                                        Some(self.find_navigation.guard()),
+                                        scroll::History {
+                                            covered,
+                                            ..scroll::History::default()
+                                        },
+                                    ),
                                     target,
                                     self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                    Vec::new(),
-                                    follow_end,
-                                    aliases,
-                                    self.observed_scroll.clone(),
-                                    self.scroll_memory.clone(),
-                                    restoration_pending,
-                                    preparing,
-                                    Some(self.find_navigation.guard()),
-                                    scroll::History {
-                                        covered,
-                                        ..scroll::History::default()
-                                    },
+                                    catalog,
+                                    request_context,
+                                    bookmark.clone(),
+                                    self.selection_menu_link.clone(),
                                 ),
                                 target,
-                                self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                catalog,
-                                request_context,
                                 bookmark,
+                                self.selection_menu_link.clone(),
                             ),
                         )),
                     )
@@ -2959,9 +3079,9 @@ impl Runtime {
         // composer below doesn't move as it opens or closes.
         let transcript_layer = crate::interaction::exclusive_layer(
             transcript_layer,
-            self.image_viewer
-                .as_ref()
-                .map(|gallery| gallery.pane_view(target, transcript_clearance)),
+            self.image_viewer.as_ref().map(|gallery| {
+                gallery.pane_view(target, transcript_clearance, self.has_keyboard.get())
+            }),
         );
         // Keep the retained transcript subtree pinned at fixed sibling slot 1
         // so opening or closing optional chrome above it (Find, Changes, Plan,
@@ -3041,7 +3161,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(instructions.as_str()),
+                    body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
@@ -3070,12 +3190,12 @@ impl Runtime {
         // one, so taking the composer away from a reader who could still be
         // typing would cost more than the question being missable.
         if !snapshot.requests.is_empty() {
-            content.push(self.requests_view(
+            content.push(self.with_keys_resting(self.requests_view(
                 available,
                 content_width,
                 pane_height,
                 prompt_answering.as_ref(),
-            ));
+            )));
         }
         // The agent's requests of the application wait in the same place as
         // its provider's: between the conversation and the composer, and
@@ -3091,27 +3211,29 @@ impl Runtime {
             }
             request_rows.extend(app_requests);
             content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(request_rows)
-                            .spacing(step::GAP_M)
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
+                self.with_keys_resting(
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::column::with_children(request_rows)
+                                .spacing(step::GAP_M)
+                                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .height(Length::Shrink),
+                        design::base,
                     ))
-                    .height(Length::Shrink),
-                    design::base,
-                ))
-                .max_height(REQUEST_CEILING)
-                .into(),
+                    .max_height(REQUEST_CEILING),
+                ),
             );
         }
         // The draft is copied out only where its text is shown or searched:
         // `text()` allocates the whole draft, and this runs on every frame.
-        if let Some(provided) = &snapshot.composer
+        if let Some(provided) = self.provider_draft()
             && !provided.trim().is_empty()
-            && !self.composer.text().contains(provided.as_str())
+            && self.placed_offer.as_deref() != Some(provided)
+            && !self.composer.text().contains(provided)
         {
             content.push(
                 widget::button::custom(design::body("Append provider's suggested draft"))
@@ -3408,6 +3530,7 @@ impl Runtime {
             design::raised
         };
         let read_only = self.composer_read_only(transitioning);
+        let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
@@ -3424,6 +3547,21 @@ impl Runtime {
         let editor = match suggestions.filter(|_| !read_only) {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
             None => editor,
+        };
+        // An Enter or Escape pressed twice on a card or in a dialog is no
+        // message to send, line to break, turn to stop or send to cancel.
+        let second_press = move |press: &text_editor::KeyPress| {
+            (matches!(
+                completion_key(press),
+                Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+            ) || submit_chord(
+                press,
+                Some(PromptMode::Send),
+                Some(PromptMode::Send),
+                enter_sends,
+            )
+            .is_some())
+                && self.composer_keys_rest()
         };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
@@ -3452,12 +3590,22 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
+                    if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
                     if cancels_send
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
                         return Some(text_editor::Binding::Custom(action(
                             Action::CancelAutomaticSend(target.card),
                         )));
+                    }
+                    // A list or menu over the box has these keys: see
+                    // `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
@@ -3467,6 +3615,17 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(Action::Submit(
                             target, mode,
                         ))));
+                    }
+                    // These go between the messages of the conversation.
+                    if own_message_modifiers(press.modifiers)
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::PageUp | keyboard::key::Named::PageDown
+                            )
+                        )
+                    {
+                        return None;
                     }
                     text_editor::Binding::from_key_press(press)
                         .map(|binding| noting_copy(target, binding))
@@ -3482,7 +3641,7 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
@@ -3542,20 +3701,7 @@ impl Runtime {
                             target,
                         ))));
                     }
-                    // An Enter or Escape pressed twice on a card is no
-                    // message to send, line to break or turn to stop.
-                    if (matches!(
-                        completion_key(&press),
-                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
-                    ) || submit_chord(
-                        &press,
-                        Some(PromptMode::Send),
-                        Some(PromptMode::Send),
-                        enter_sends,
-                    )
-                    .is_some())
-                        && self.composer_keys_rest()
-                    {
+                    if second_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3574,10 +3720,13 @@ impl Runtime {
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
                     }
-                    if !press.modifiers.shift()
-                        && !press.modifiers.control()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.logo()
+                    // A list or menu open over the box has these keys, however
+                    // it was opened, and none of them sends the draft from
+                    // under it: see `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
+                    }
+                    if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(
@@ -3715,8 +3864,9 @@ impl Runtime {
                             Action::HistoryNewer(target)
                         })));
                     }
-                    let binding =
-                        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press));
+                    let selected = self.composer.selection_span().selection.is_some();
+                    let binding = crate::repository_widget::text_editor::deletion(&press, selected)
+                        .or_else(|| text_editor::Binding::from_key_press(press));
                     match binding {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
@@ -3726,6 +3876,7 @@ impl Runtime {
                 })
                 .into()
         };
+        let editor = self.with_field_menu(editor, target, read_only);
         // Commands are reached by typing `/`, which is how every agent surface
         // a user arrives from works and what the composer already answers to.
         // A dropdown listing them duplicated that path in a control that was
@@ -3802,7 +3953,11 @@ impl Runtime {
         let mut row: Vec<Element<'_, Message>> = Vec::new();
         row.extend(plus.map(control));
         row.push(editor);
-        row.extend(trailing_controls.into_iter().map(control));
+        row.extend(
+            trailing_controls
+                .into_iter()
+                .map(|shown| control(self.with_keys_resting(shown))),
+        );
         // The editor and its controls are one object: a single raised
         // surface, so the composer reads as one place to type rather than a
         // field with a toolbar bolted under it. The `+` menu opens above it,
@@ -3814,7 +3969,7 @@ impl Runtime {
         // subagent and back never moves the draft's tree.
         let subagent_bar: Element<'_, Message> = match self.subagent_bar(available) {
             Some(bar) => widget::column![
-                widget::container(bar)
+                widget::container(self.with_keys_resting(bar))
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill),
                 queue_hairline(),
@@ -3829,6 +3984,7 @@ impl Runtime {
                     subagent_bar,
                     widget::column::with_children(
                         self.queue_view(transitioning, content_width)
+                            .map(|queue| self.with_keys_resting(queue))
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
@@ -3876,13 +4032,23 @@ impl Runtime {
         // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
+            // The tightest footer has room for the place alone, which the
+            // folder's icon and the tooltip introduce.
+            let shown = match works_in.strip_prefix("Works in ") {
+                Some(place) if fit == FooterFit::Tight => place,
+                _ => works_in.as_str(),
+            };
+            let label = crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
+            let label: Element<'_, Message> = if fit == FooterFit::Tight {
+                crate::ui_controls::labelled(label, works_in.clone())
+            } else {
+                label.into()
+            };
             status.push(crate::interaction::tooltip_above(
                 footer_cell(
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
-                        crate::ui_controls::FadeText::caption(works_in.clone())
-                            .limit(FOOTER_LABEL)
-                            .into(),
+                        label,
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -3896,7 +4062,7 @@ impl Runtime {
             let label =
                 crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
             let label = if fit == FooterFit::Narrow {
-                label.least(ACCOUNT_NAME_LEAST)
+                label.least(FOOTER_NAME_LEAST)
             } else {
                 label
             };
@@ -3918,9 +4084,9 @@ impl Runtime {
             Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
             footer => (None, footer),
         };
-        let mut engine = Vec::new();
+        let mut controls = SessionControls::default();
         if !self.closed_elsewhere {
-            let (context, controls) = self.session_controls(
+            controls = self.session_controls(
                 transitioning,
                 accounts,
                 offers,
@@ -3929,8 +4095,12 @@ impl Runtime {
                 fit,
                 status_bar,
             );
-            status.extend(context);
-            engine = controls;
+            // The tightest footer sets the account with what the reader acts
+            // on, whose glyphs keep their width while a project's name gives
+            // way beside them.
+            if fit != FooterFit::Tight {
+                status.extend(controls.account.take());
+            }
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
@@ -4030,15 +4200,26 @@ impl Runtime {
             } else if usage.input_tokens + usage.output_tokens > 0 {
                 // Without a context window there is no proportion to draw, so the
                 // figures the provider does report stay legible as text.
-                spend.push(
-                    design::caption(format!(
-                        "{} tokens in · {} out",
-                        token_count(usage.input_tokens),
-                        token_count(usage.output_tokens)
-                    ))
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
+                let counts = format!(
+                    "{} tokens in · {} out",
+                    token_count(usage.input_tokens),
+                    token_count(usage.output_tokens)
                 );
+                spend.push(if fit == FooterFit::Tight {
+                    // Their sum, which leaves the model's name its room.
+                    let sum = token_count(usage.input_tokens + usage.output_tokens);
+                    crate::interaction::tooltip_above(
+                        crate::ui_controls::labelled(
+                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
+                            counts.clone(),
+                        ),
+                        counts,
+                    )
+                } else {
+                    design::caption(counts)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
+                });
             }
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
@@ -4052,22 +4233,50 @@ impl Runtime {
         }
         // A footer with nothing spent yet, as a fresh draft's is, ends on its
         // last picker rather than on an empty cell's inset.
-        if !spend.is_empty() {
-            engine.push(footer_cell(
+        let spend = (!spend.is_empty()).then(|| {
+            footer_cell(
                 widget::row::with_children(spend)
                     .spacing(step::GAP_S)
                     .align_y(Alignment::Center),
-            ));
-        }
+            )
+        });
         // What the reader acts on: a blocked permission and the schedule.
-        let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
+        let mut actions: Vec<Element<'_, Message>> =
+            controls.account.into_iter().chain(notice).collect();
         actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
-        let trailing: Element<'_, Message> = widget::row::with_children(engine)
+        let trailing: Element<'_, Message> = if fit == FooterFit::Tight {
+            // Here the model's name gives way first, then the permission
+            // mode's; the icons, chevrons and context ring stay.
+            let beside = |lead: Option<Element<'a, Message>>,
+                          trail: Option<Element<'a, Message>>,
+                          keep: f32|
+             -> Option<Element<'a, Message>> {
+                match (lead, trail) {
+                    (Some(lead), Some(trail)) => Some(crate::ui_controls::trailing_keeping(
+                        lead,
+                        trail,
+                        step::GAP_XS,
+                        keep,
+                    )),
+                    (lead, trail) => lead.or(trail),
+                }
+            };
+            let mode = beside(controls.permissions, spend, TIGHT_PERMISSIONS_LEAST);
+            beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
+                widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
+            })
+        } else {
+            widget::row::with_children(
+                [controls.model, controls.permissions, spend]
+                    .into_iter()
+                    .flatten(),
+            )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
-            .into();
+            .into()
+        };
         let footer_row: Element<'_, Message> = if fit == FooterFit::Wide {
             // The leading group wraps when the place is long; the trailing
             // one holds the footer's far edge. The flex row stays shrink-wide
@@ -4110,16 +4319,28 @@ impl Runtime {
                     step::GAP_XS,
                 )
             };
-            widget::row::with_children(vec![
-                widget::container(crate::ui_controls::shrinkable(leading))
-                    .width(Length::Fill)
-                    .into(),
-                trailing,
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
+            if fit == FooterFit::Tight {
+                // The leading group is little more than glyphs here, so it
+                // is sure of their room while the trailing one, its model's
+                // name first, is cut to the rest.
+                crate::ui_controls::trailing_apart(
+                    leading,
+                    trailing,
+                    step::GAP_S,
+                    TIGHT_LEADING_LEAST,
+                )
+            } else {
+                widget::row::with_children(vec![
+                    widget::container(crate::ui_controls::shrinkable(leading))
+                        .width(Length::Fill)
+                        .into(),
+                    trailing,
+                ])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+            }
         };
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,
@@ -4188,6 +4409,19 @@ impl Runtime {
             crate::interaction::Watch::Leaving,
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
+            // The key that took the control away, pressed twice, sends no
+            // draft, nor does one meant for a control that left by itself.
+            // Here rather than in what each control does, so that none that
+            // goes is left out.
+            move |by_itself| self.rest_composer_after(by_itself),
+            // By now another key may have been pressed, such as the Escape
+            // after an Enter: that one isn't to rest, and counts.
+            move || {
+                self.composer_rests
+                    .get()
+                    .is_some()
+                    .then(|| action(Action::ComposerRests))
+            },
         );
         let pane = widget::container(arrange(
             body,

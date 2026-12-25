@@ -1,9 +1,33 @@
 mod authority;
 mod control_connection;
+mod read_elsewhere;
 mod unfinished;
 
 use super::*;
 use crate::agent::Provider;
+
+/// A tab's name says its chat's title, which most of its notices lead with.
+#[test]
+fn a_preview_leaves_out_a_title_already_known() {
+    let preview = |text: &str| Preview {
+        notice: uuid::Uuid::nil(),
+        rank: 0,
+        text: text.into(),
+        seen: 0,
+    };
+    let titled = preview("Fix login\nResponse ready\nThe redirect works");
+    assert_eq!(
+        titled.beyond("Fix login"),
+        "Response ready\nThe redirect works"
+    );
+    assert_eq!(titled.beyond("Fix"), titled.text);
+    let long = "Fix login ".repeat(100);
+    let cut = crate::notifications::presentation::title(&long);
+    assert_eq!(
+        preview(&format!("{cut}\nRun failed")).beyond(&long),
+        "Run failed"
+    );
+}
 
 #[test]
 fn a_terminal_mid_close_refusing_presence_raises_no_notice() {
@@ -1721,7 +1745,9 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
         proof: agent.console.as_ref().unwrap().continuity.live_proof(),
         terminal: None,
         owned_codex_listener: None,
-        native_continuity: crate::chat::NativeContinuity::retained_actor_for(Provider::Claude),
+        native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        },
     };
     agent.session = Some(HostedSession::Chat(ran.clone()));
     let original = ran.clone();
@@ -1739,10 +1765,20 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
         crate::model::HostIncarnation::new("later-daemon");
     assert_eq!(
         activation(&agent, &ran).owner(),
+        &HostedSession::Chat(original.clone())
+    );
+    // The daemon calls the agent of a run somebody opened theirs.
+    agent.origin = crate::agent_execution::Origin::User;
+    assert_eq!(
+        activation(&agent, &ran).owner(),
         &HostedSession::Chat(original)
     );
-    agent.origin = crate::agent_execution::Origin::User;
-    assert_eq!(activation(&agent, &ran).owner(), &HostedSession::Chat(ran));
+    let mut other = ran;
+    other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        activation(&agent, &other).owner(),
+        &HostedSession::Chat(other)
+    );
 }
 
 #[test]
@@ -2655,7 +2691,7 @@ fn exact_notice_page(id: uuid::Uuid, sequence: u64) -> crate::automations::Lifec
 }
 
 #[test]
-fn no_run_notice_opens_only_exact_read_only_receipt_and_keeps_unavailable_attention() {
+fn a_pause_notice_opens_its_automation_and_ends_once_that_is_shown() {
     for available in [true, false] {
         let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
         let original = app.durable.cards.clone();
@@ -2707,6 +2743,8 @@ fn no_run_notice_opens_only_exact_read_only_receipt_and_keeps_unavailable_attent
                 .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
                 .count()
         );
+        super::activation_tests::show_automation(&mut app, id);
+        assert!(app.notification_ui.acknowledged_for_test(notice));
     }
 }
 

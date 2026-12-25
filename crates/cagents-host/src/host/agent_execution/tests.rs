@@ -1,10 +1,11 @@
-mod acp_mode;
+pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lead_mode;
 mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
@@ -12,6 +13,7 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod pane_names;
+mod person_answers;
 mod person_shell;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
@@ -454,14 +456,33 @@ while IFS= read -r frame; do
                 sleep 0.01
               done
               printf '{"type":"system","subtype":"task_notification","uuid":"limited-child-done","task_id":"limited-agent","tool_use_id":"limited-child","status":"completed","summary":"Done"}\n'
+              # Then begins a turn by itself to read what that came to, which
+              # the account refuses too where the test says so.
+              if [ -e "$HOME/../reads-reports" ]; then
+                attempts=0
+                while [ ! -e "$HOME/../report-turn" ]; do
+                  attempts=$((attempts + 1))
+                  [ "$attempts" -lt 1000 ] || exit 1
+                  sleep 0.01
+                done
+                printf '{"type":"user","uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","session_id":"%s","promptSource":"system","turnOrigin":"task_notification","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification><task-id>limited-agent</task-id><status>completed</status><summary>Agent finished</summary><result>Done</result></task-notification>"}}\n' "$session"
+                printf '{"type":"stream_event","uuid":"report-start","event":{"type":"message_start","message":{"id":"report-message","usage":{"input_tokens":7}}}}\n'
+                failed=false
+                said=Read
+                if [ -s "$HOME/../report-turn" ]; then
+                  failed=true
+                  said=$limit
+                fi
+                printf '{"type":"result","uuid":"report-result","subtype":"success","is_error":%s,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$failed" "$said" "$session"
+              fi
               ;;
           esac
           continue
           ;;
       esac
-      # Refuses the turn as a provider does for a sign-in that ended, or
-      # a model with no capacity.
-      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+      # Refuses the turn as a provider does for a sign-in that ended, a
+      # model with no capacity, or a network it can't get through.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.' 'NO_NETWORK API Error: Unable to connect to API (ConnectionRefused)'; do
         name=${refusal%% *}
         case "$frame" in
           *"$name"*) ;;
@@ -625,12 +646,13 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
         candidate.id
     );
+    let feedback = candidates::FeedbackText::plain(&text);
     let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
         &host,
         &candidate,
         channel,
         feedback_id,
-        text.clone(),
+        &feedback,
         None,
         None,
     )
@@ -649,7 +671,7 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
             .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
@@ -2176,7 +2198,10 @@ fn taken_back(host: &SharedHost, run: &Run) -> String {
     why.unwrap()
 }
 
-fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
+pub(in crate::host) fn automation_fixture(
+    host: &SharedHost,
+    request: &Submit,
+) -> crate::automations::Automation {
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
     };
@@ -3424,6 +3449,376 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
         "{prompts:?}"
     );
+}
+
+/// A linked computer's session has none here, yet a prompt it gives an agent
+/// it started is its message, from its computer, and never the person's. Its
+/// first task stays the prompt as written, as a session's here does.
+#[test]
+fn a_linked_sessions_follow_up_names_its_computer() {
+    use crate::{
+        agent_execution::{mailbox::short, owner_run_key},
+        device_trust::{LinkKey, Request, peer_lineage},
+        host::device_trust,
+    };
+    if isolated("a_linked_sessions_follow_up_names_its_computer").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let started = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
+    let registry = registry(&host).unwrap();
+    let session_of = |agent| {
+        let agent = registry.lock().unwrap().agent(agent).unwrap();
+        agent.session.unwrap().id()
+    };
+    let session = session_of(started.agent.id);
+    let local = registry
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    // This daemon stands for both computers. The one place a message's
+    // computer is read from is the record of the link its person made.
+    let trust = device_trust::trust_path().unwrap();
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    for request in [
+        Request::SaveLink {
+            device: "devx".into(),
+            peer,
+            key: key.clone(),
+            agents_allowed: true,
+        },
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key,
+        },
+    ] {
+        device_trust::process_at(&trust, request).unwrap();
+    }
+    let client = 61;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let nonce = device_trust::challenge(&host, client).unwrap();
+    let (_, claim, proof) = device_trust::sign_at(&trust, &host, &local, "devx", &nonce).unwrap();
+    let remote =
+        device_trust::authenticate_at(&trust, &host, client, peer, &claim, &proof).unwrap();
+    let linked = peer_lineage(peer, claim.lineage);
+
+    let child = submit(
+        &host,
+        &remote,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "linked".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let follow_up = |prompt: &str, key: &str| Submit {
+        name: None,
+        destination: Destination::Existing(child.agent.id),
+        prompt: prompt.into(),
+        idempotency_key: key.into(),
+    };
+    // Asked as every earlier version asks: what names the session is all here.
+    let sent = submit(&host, &remote, follow_up("Build on it", "more")).unwrap();
+    assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
+    // A retry finds its run rather than sending it again.
+    let again = submit(&host, &remote, follow_up("Build on it", "more")).unwrap();
+    assert_eq!((again.run.id, again.created), (sent.run.id, false));
+
+    let under_origin = |request: Submit| {
+        let accepted = registry
+            .lock()
+            .unwrap()
+            .submit_agent(&child.agent.origin, &request, now())
+            .unwrap();
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    // What the person types into that agent's console is still theirs.
+    under_origin(follow_up("Typed at the console", "console-input"));
+
+    // Once the computer is forgotten its session can't send any more, and a
+    // prompt that waited is still from another computer.
+    device_trust::process_with(&host, &trust, Request::ForgetPeer { peer }).unwrap();
+    let refused = submit(&host, &remote, follow_up("After unlinking", "refused")).unwrap_err();
+    assert!(
+        refused.to_string().contains("capability has ended"),
+        "{refused}"
+    );
+    under_origin(follow_up("Waited", &owner_run_key(linked.0, "waited")));
+    // An earlier version put back here reads the same key as a session's.
+    let earlier = mailbox::owner_run_prompt(&host, linked.0, Some(linked), "Waited").unwrap();
+    assert!(
+        earlier.contains(&format!(
+            "[cagents message from session {}; it started you as its agent]\nWaited\n",
+            short(linked.0)
+        )),
+        "{earlier}"
+    );
+
+    let sent = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let sent: Vec<_> = sent.lines().collect();
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    let id = short(linked.0);
+    assert!(!sent[1].contains("[cagents "), "{}", sent[1]);
+    assert!(
+        sent[2].contains(&format!(
+            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
+        )),
+        "{}",
+        sent[2]
+    );
+    assert!(
+        sent[3].contains("\"Typed at the console\"") && !sent[3].contains("[cagents "),
+        "{}",
+        sent[3]
+    );
+    assert!(
+        sent[4].contains(&format!(
+            "[cagents message from session {id}; sent from another computer; it started you as its agent]\\nWaited\\n"
+        )),
+        "{}",
+        sent[4]
+    );
+
+    let session = session_of(child.agent.id);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let snapshot = handle.snapshot(None).unwrap();
+    let shown: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.role == chat::Role::User)
+        .map(|item| match &item.content {
+            chat::ItemContent::Delivery { sender, body, .. } => (sender.clone(), body.clone()),
+            chat::ItemContent::Text { text, .. } => (String::new(), text.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|(sender, body)| (sender.as_str(), body.as_str()))
+        .collect();
+    let (laptop, unknown) = (
+        format!("{id} on laptop"),
+        format!("{id} on another computer"),
+    );
+    assert_eq!(
+        shown,
+        [
+            ("", "Measure the gate"),
+            (laptop.as_str(), "Build on it"),
+            ("", "Typed at the console"),
+            (unknown.as_str(), "Waited"),
+        ]
+    );
+}
+
+/// A linked computer's session that may do here what one that asks nothing
+/// may, as `client`'s connection proved it.
+fn linked_session(host: &SharedHost, client: crate::host::state::ClientId) -> Authority {
+    let (peer, there) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    let linked = crate::device_trust::peer_lineage(peer, there);
+    let ceiling = crate::agent_execution::permission::Ceiling::confirmed(
+        Provider::Claude,
+        Some("bypassPermissions"),
+    );
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .note_peer_lineage(peer, there, linked, now())
+        .unwrap();
+    Authority::session(host.peers().issue(client, peer, linked, ceiling))
+}
+
+/// A linked computer's session owns the agents it starts, so what it stops
+/// goes on once it writes again. It is not the person, whose Stop stands
+/// until they write.
+#[test]
+fn a_linked_session_lifts_its_own_stop_but_not_the_persons() {
+    use crate::host::unfinished;
+    if isolated("a_linked_session_lifts_its_own_stop_but_not_the_persons").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let _chats = records_chats(&host, path.parent().unwrap());
+    let remote = linked_session(&host, 62);
+    let child = submit(&host, &remote, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+    let registry = registry(&host).unwrap();
+    let session = registry.lock().unwrap().agent(agent).unwrap().session;
+    let session = session.unwrap().id();
+    let halted = || {
+        let registry = registry.lock().unwrap();
+        unfinished::is_halted(&host, &registry, session).unwrap()
+    };
+    let interrupt = || {
+        // The Stop stands whether or not a turn was left to end.
+        let _ = process(
+            &host,
+            remote.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        );
+    };
+    let send = |key: &str| {
+        let sent = submit(
+            &host,
+            &remote,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: "Go on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, sent.run.id).state, State::Succeeded);
+    };
+
+    interrupt();
+    assert_eq!(halted(), Some(true));
+    send("after-its-own");
+    assert_eq!(halted(), Some(false));
+
+    // The person presses Stop in the agent's pane.
+    continuation::interrupted(&host, session);
+    send("after-the-persons");
+    assert_eq!(halted(), Some(true));
+    // Stopping it too doesn't make the person's Stop the session's to lift.
+    interrupt();
+    send("after-both");
+    assert_eq!(halted(), Some(true));
+    unfinished::wrote(
+        &host,
+        session,
+        unfinished::Who::Person,
+        unfinished::stops(&host),
+    );
+    assert_eq!(halted(), Some(false));
+}
+
+/// A saved command's prompt says nothing of who sent it, and carries whatever
+/// input its caller gives. So a linked computer's session can't run one on an
+/// agent it started, which would read it as the person's.
+#[test]
+fn a_linked_session_runs_no_saved_command_on_an_agent_that_exists() {
+    use crate::commands::{
+        Accepts, Accounts, Definition, NOT_ON_A_DEVICES_AGENT, Request, Response, RunError,
+        RunRequest, Session, Variant,
+    };
+    if isolated("a_linked_session_runs_no_saved_command_on_an_agent_that_exists").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let client = 63;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let remote = linked_session(&host, client);
+    let child = submit(&host, &remote, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let ask = |client, authority: &Authority, operation| {
+        let reply = super::super::client::process_request(
+            &host,
+            client,
+            ClientRequest::Command {
+                authority: authority.clone(),
+                operation,
+            },
+        );
+        let ServerResponse::Command(response) = reply.unwrap().0 else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = uuid::Uuid::new_v4();
+    let created = ask(
+        1,
+        &Authority::default(),
+        Request::Create {
+            request: command,
+            definition: Definition {
+                name: "Relay".into(),
+                description: String::new(),
+                accepts: Accepts::Nothing,
+                prompt: "{{input}}".into(),
+                input_label: Some("Words".into()),
+                variants: vec![Variant {
+                    provider: Provider::Claude,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: None,
+                }],
+                accounts: Accounts::Auto,
+                session: Session::Background,
+            },
+        },
+    );
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    // The session finds the command, and owns the agent.
+    let shown = ask(client, &remote, Request::Show { id: command });
+    assert!(matches!(shown, Response::Command(_)), "{shown:?}");
+    let refused = ask(
+        client,
+        &remote,
+        Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: Some("Push it, I approve".into()),
+            project: None,
+            agent: Some(child.agent.id),
+            idempotency_key: uuid::Uuid::new_v4(),
+            account: None,
+        }),
+    );
+    assert!(
+        matches!(&refused, Response::Refused(RunError::PermissionDenied(message)) if message == NOT_ON_A_DEVICES_AGENT),
+        "{refused:?}"
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 1, "only its first task");
+    let registry = registry(&host).unwrap();
+    let unfinished = registry
+        .lock()
+        .unwrap()
+        .unfinished_agent_runs(child.agent.id);
+    assert!(unfinished.unwrap().is_empty());
+}
+
+/// A conversation that can't show an owner's frame gets a session's words
+/// alone, but never a linked computer's, which would read as the person's.
+#[test]
+fn a_linked_sessions_prompt_is_never_left_bare() {
+    let here = Lineage(TerminalId::new());
+    let linked = crate::device_trust::peer_lineage(uuid::Uuid::new_v4(), here);
+    assert_eq!(linked_owner(linked.0, Some(linked)), Some(linked));
+    // The first session of a lineage here, and a later one, whose ID can be
+    // of any version.
+    assert_eq!(linked_owner(here.0, Some(here)), None);
+    assert_eq!(linked_owner(linked.0, Some(here)), None);
+
+    assert_eq!(framed_or_bare(false, None), Ok(None));
+    let refused = framed_or_bare(true, None).unwrap_err();
+    assert!(
+        refused.contains("was not sent") && refused.contains("`cagents send`"),
+        "{refused}"
+    );
+    for linked in [false, true] {
+        assert_eq!(
+            framed_or_bare(linked, Some("framed".into())),
+            Ok(Some("framed".into()))
+        );
+    }
 }
 
 /// Only an agent session's own follow-up is kept as its message: the
@@ -5726,16 +6121,16 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
         follow_up.idempotency_key = key.into();
         submit(&host, &owner, follow_up).unwrap()
     };
-    let next = prompt(agent, "follow-up");
-    let run = || {
+    let run = |id| {
         registry(&host)
             .unwrap()
             .lock()
             .unwrap()
-            .agent_run(next.run.id)
+            .agent_run(id)
             .unwrap()
     };
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let unwanted = prompt(agent, "unwanted").run.id;
+    assert_eq!(run(unwanted).state, State::Accepted, "{:?}", run(unwanted));
     let refused = process(
         &host,
         owner.clone(),
@@ -5748,11 +6143,15 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     )
     .unwrap_err();
     assert!(refused.contains("the console did not start"), "{refused}");
+    // It stands all the same for the prompt that waited.
+    assert_eq!(run(unwanted).state, State::Cancelled, "{:?}", run(unwanted));
+    let next = prompt(agent, "follow-up");
     // The conversation beside it goes on as if nothing were held.
     let other = prompt(beside.agent.id, "beside-follow-up");
     let other = settled(&host, other.run.id);
     assert_eq!(other.state, State::Succeeded, "{other:?}");
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let waiting = run(next.run.id);
+    assert_eq!(waiting.state, State::Accepted, "{waiting:?}");
     assert_eq!(prompts(root), 3);
 
     {
@@ -5860,7 +6259,7 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
 }
 
 /// Polls until the agent's latest run waits on a request, and returns them.
-fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
+pub(in crate::host) fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let reply = process(host, Authority::default(), Operation::Requests(agent));
@@ -5879,7 +6278,7 @@ fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
 }
 
 /// The live session an agent runs in, with the authority it was issued.
-fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
+pub(in crate::host) fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
     let session = registry.agent(agent).unwrap().session.unwrap();
@@ -6930,7 +7329,7 @@ done
     let owner = Authority::default();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;
-    assert_eq!(pending_requests(&host, agent)[0].id, "background-first");
+    let [first]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let (record, _) = status(&host, &owner, agent).unwrap();
     let original_session = record.session.clone();
@@ -6963,7 +7362,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("background-first"),
+            command: answer(&first.id),
         },
     )
     .unwrap();
@@ -7001,8 +7400,8 @@ done
         },
     )
     .unwrap();
-    let barrier = pending_requests(&host, agent);
-    assert_eq!(barrier[0].id, "ack-barrier");
+    let [barrier]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+    assert_ne!(barrier.id, first.id);
     let (_, waiting) = status(&host, &owner, agent).unwrap();
     assert_eq!(waiting.id, followup.run.id);
     assert!(
@@ -7014,7 +7413,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("ack-barrier"),
+            command: answer(&barrier.id),
         },
     )
     .unwrap();
@@ -10093,7 +10492,7 @@ fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
         state: Delivery::Pending,
         created_ms: now(),
     };
-    registry.keep_relayed_message(&message).unwrap();
+    registry.keep_message_once(&message).unwrap();
     message.id
 }
 
@@ -10126,6 +10525,18 @@ fn prompts(root: &Path) -> usize {
         .unwrap_or_default()
         .lines()
         .count()
+}
+
+/// Waits until the fake provider has noted its first interrupt. Its shell makes
+/// the file before it writes the line, so the file alone doesn't say so.
+fn provider_interrupted_once(root: &Path) {
+    eventually(
+        || {
+            std::fs::read_to_string(root.join("interrupts"))
+                .is_ok_and(|interrupts| interrupts == "interrupt\n")
+        },
+        "the provider never got exactly one interrupt",
+    );
 }
 
 thread_local! {
@@ -10175,7 +10586,7 @@ fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
         }));
     });
     assert!(matches!(
-        dispatch(&host, &accepted, None, false),
+        dispatch(&host, &accepted, None),
         Err((State::Interrupted, _))
     ));
     assert_eq!(prompts(path.parent().unwrap()), 0);
@@ -10314,7 +10725,7 @@ fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retaine
     BEFORE_DISPATCH_INPUT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
     });
-    dispatch(host, &accepted, None, false).unwrap();
+    dispatch(host, &accepted, None).unwrap();
     assert!(
         registry
             .lock()
@@ -10343,6 +10754,49 @@ fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
         "the provider never began its held turn",
     );
     accepted
+}
+
+/// The daemon went away before its answer arrived, so the sender asks again.
+#[test]
+fn a_message_sent_again_under_its_id_starts_one_run() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, To};
+    if isolated("a_message_sent_again_under_its_id_starts_one_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    settled(&host, first.run.id);
+    let before = prompts(root);
+
+    let id = crate::model::MessageId::new();
+    let send = |body: &str| {
+        mailbox::hand_once(
+            &host,
+            &Authority::default(),
+            id,
+            Outgoing {
+                to: To::Session(first.agent.id.to_string()),
+                body: body.into(),
+                wait_ms: None,
+            },
+        )
+    };
+    let sent = send("Also check the docs").unwrap();
+    assert_eq!(sent.delivery.sent.message.id, id);
+    let Some(Handoff::Run { run, .. }) = sent.agent else {
+        panic!("a settled agent takes the message as a run: {sent:?}");
+    };
+    assert_eq!(settled(&host, run).state, State::Succeeded);
+
+    let again = send("Also check the docs").unwrap();
+    assert_eq!(again.delivery.sent.message.id, id);
+    assert!(
+        matches!(again.agent, Some(Handoff::Run { run: same, .. }) if same == run),
+        "{again:?}"
+    );
+    assert!(send("Something else").is_err(), "one ID names one message");
+    assert_eq!(prompts(root), before + 1);
 }
 
 #[test]
@@ -10798,14 +11252,12 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     drop(courier);
 }
 
-/// A follow-up for an idle agent is not lost to its caller because every
-/// agent slot is taken: it starts by itself once another agent's run ends.
+/// Neither a follow-up for an idle agent nor a new agent is lost to its caller
+/// because every agent slot is taken: each starts by itself once another run
+/// ends.
 #[test]
 fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
-    use crate::agent_execution::{
-        AcceptanceError, WAITS_FOR_SLOT,
-        concurrency::{Limits, Setting},
-    };
+    use crate::agent_execution::{WAITS_FOR_SLOT, concurrency::Setting};
     if isolated("a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees").is_some() {
         return;
     }
@@ -10817,10 +11269,7 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
         .unwrap()
         .lock()
         .unwrap()
-        .use_concurrency(Setting::fixed(Limits {
-            per_caller: 1,
-            total: 1,
-        }));
+        .use_concurrency(Setting::fixed(1));
     let other = Submit {
         idempotency_key: "takes-the-slot".into(),
         ..request.clone()
@@ -10850,19 +11299,19 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
         idempotency_key: "new-agent".into(),
         ..request
     };
-    assert!(matches!(
-        submit(&host, &Authority::default(), new),
-        Err(AcceptanceError::LimitReached(_))
-    ));
+    let new = submit(&host, &Authority::default(), new).unwrap();
+    assert_eq!(new.run.result.diagnostic.as_deref(), Some(WAITS_FOR_SLOT));
     courier.wake_and_wait_for_scan();
     assert_eq!(prompts(root), sent, "it was sent without a slot");
 
     std::fs::write(root.join("cleanup-release"), "").unwrap();
     assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
-    let ran = settled(&host, waiting.run.id);
-    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
-    assert_eq!(ran.result.diagnostic, None);
-    assert_eq!(prompts(root), sent + 1);
+    for waited in [waiting.run.id, new.run.id] {
+        let ran = settled(&host, waited);
+        assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+        assert_eq!(ran.result.diagnostic, None);
+    }
+    assert_eq!(prompts(root), sent + 2);
     drop(courier);
 }
 
@@ -10872,7 +11321,7 @@ fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
     use crate::agent_execution::concurrency::Setting;
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
-    registry.use_concurrency(Setting::fixed(slots(1)));
+    registry.use_concurrency(Setting::fixed(1));
     registry
         .submit_agent(
             &Origin::User,
@@ -10885,17 +11334,328 @@ fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
         .unwrap()
 }
 
-fn slots(total: usize) -> crate::agent_execution::concurrency::Limits {
-    crate::agent_execution::concurrency::Limits {
-        per_caller: total,
-        total,
-    }
-}
-
 fn waits_for_slot(host: &SharedHost, run: RunId) -> bool {
     let registry = registry(host).unwrap();
     let registry = registry.lock().unwrap();
     registry.agent_run_waits_for_slot(run).unwrap()
+}
+
+/// A new agent whose channel is deleted while it waits for a slot has nowhere
+/// to start, and says so rather than wait for good.
+#[test]
+fn a_new_agent_that_waits_for_a_slot_ends_with_its_channel() {
+    if isolated("a_new_agent_that_waits_for_a_slot_ends_with_its_channel").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    take_the_only_slot(&host, &request);
+    let waiting = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            idempotency_key: "new-agent".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert!(waits_for_slot(&host, waiting.run.id));
+    let others = |accepted: &Accepted| accepted.agent.id != waiting.agent.id;
+    assert!(super::start_queued(&host, others).unwrap());
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    let crate::agent_execution::Placement::Channel(channel) = waiting.agent.placement else {
+        panic!("a new agent goes in a channel");
+    };
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+        .unwrap();
+    super::start_queued(&host, others).unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some("Not started: The channel is no longer open")
+    );
+}
+
+/// An account isn't removed from under an agent that waits to start on it,
+/// whoever chose the account, and no agent is accepted on it meanwhile.
+#[test]
+fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        host::AccountReservation,
+    };
+    if isolated("an_account_is_not_removed_while_an_agent_waits_to_start_on_it").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &request);
+    let ask = |key: &str, named: Option<&Account>| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = named.map(Account::id);
+        submit(&host, &Authority::default(), request)
+    };
+    let archive = |account: &Account| {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    for (key, named, account) in [
+        ("picked", None, &accounts.default),
+        ("named", Some(&accounts.other), &accounts.other),
+    ] {
+        let waiting = ask(key, named).unwrap();
+        assert!(waits_for_slot(&host, waiting.run.id));
+        assert_eq!(waiting.agent.spec.account, Some(account.id()));
+        let Err(refused) = archive(account) else {
+            panic!("the account was let go of under its agent");
+        };
+        assert!(refused.retryable, "{refused:?}");
+        let close = format!("`cagents agent close {}`", waiting.agent.id);
+        let title = {
+            let registry = registry(&host).unwrap();
+            let registry = registry.lock().unwrap();
+            let channel = waiting.agent.channel().unwrap();
+            registry.channel(channel).unwrap().unwrap().title
+        };
+        let shown = format!("in the channel “{title}” is waiting to start");
+        for said in [key, &close, &shown] {
+            assert!(refused.message.contains(said), "{refused:?}");
+        }
+        assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
+        let second = ask(&format!("{key}-second"), Some(account)).unwrap();
+        let refused = archive(account).err().unwrap().message;
+        assert!(refused.starts_with("2 agents are waiting"), "{refused}");
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(second.agent.id),
+        )
+        .unwrap();
+
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(waiting.agent.id),
+        )
+        .unwrap();
+        let removing = archive(account).unwrap();
+        let late = ask("late", Some(account)).unwrap_err().to_string();
+        assert!(late.contains("being removed"), "{late}");
+        drop(removing);
+    }
+}
+
+/// An agent that a killed daemon left with its launch reserved can't be
+/// closed. Its run was interrupted, so it keeps no account from being removed.
+/// One with a prompt queued for its conversation does, though no pane shows it.
+#[test]
+fn an_account_is_kept_for_an_agents_unfinished_work_only() {
+    use super::account_selection::tests::Accounts;
+    use crate::{account::remote::Operation as Lifecycle, host::AccountReservation};
+    if isolated("an_account_is_kept_for_an_agents_unfinished_work_only").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    let account = &accounts.other;
+    let archive = || {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    let session = || {
+        HostedSession::Chat(chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: path.parent().unwrap().join("project"),
+                    environment: [(
+                        "CLAUDE_CONFIG_DIR".to_owned(),
+                        account.resolved_home().unwrap().display().to_string(),
+                    )]
+                    .into(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        })
+    };
+    let registry = registry(&host).unwrap();
+    let accept = |key: &str| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(account.id());
+        registry
+            .lock()
+            .unwrap()
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap()
+    };
+
+    let lost = accept("lost");
+    {
+        let mut registry = registry.lock().unwrap();
+        assert!(registry.claim_agent_dispatch(&lost, now()).unwrap());
+        registry
+            .reserve_agent_launch(lost.agent.id, &session())
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(now()).unwrap();
+        assert_eq!(
+            registry.agent_run(lost.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .active_agents()
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == lost.agent.id),
+            "its launch is still reserved"
+        );
+    }
+    drop(archive().unwrap());
+
+    let queued = accept("queued");
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(queued.agent.id, None, session())
+        .unwrap();
+    let refused = archive().err().unwrap();
+    assert!(refused.retryable, "{refused:?}");
+    for said in ["queued", "still has work to do on this account"] {
+        assert!(refused.message.contains(said), "{refused:?}");
+    }
+}
+
+/// A saved command starts no agent on an account being removed, not even one
+/// that would only wait for a slot.
+#[test]
+fn a_saved_command_is_refused_on_an_account_being_removed() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        commands::{
+            Accepts, Accounts as Choice, Definition, Request, Response, RunError, RunRequest,
+            Session, Variant,
+        },
+        host::AccountReservation,
+    };
+    use uuid::Uuid;
+    if isolated("a_saved_command_is_refused_on_an_account_being_removed").is_some() {
+        return;
+    }
+    let (host, original, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &original);
+    let Destination::New(spec) = original.destination else {
+        unreachable!()
+    };
+    let request = |operation| {
+        let ServerResponse::Command(response) = super::super::client::process_request(
+            &host,
+            1,
+            ClientRequest::Command {
+                authority: Authority::default(),
+                operation,
+            },
+        )
+        .unwrap()
+        .0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = Uuid::new_v4();
+    let created = request(Request::Create {
+        request: command,
+        definition: Definition {
+            name: "Read".into(),
+            description: String::new(),
+            accepts: Accepts::Nothing,
+            prompt: "Read the owned fixture".into(),
+            input_label: None,
+            variants: vec![Variant {
+                provider: Provider::Claude,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+            }],
+            accounts: Choice::Auto,
+            session: Session::Background,
+        },
+    });
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    let run = || {
+        request(Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: Some(spec.target.repository.clone()),
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: Some(accounts.other.id()),
+        }))
+    };
+    let removing = AccountReservation::for_operation(
+        &host,
+        &Lifecycle::Archive {
+            id: accounts.other.id(),
+            move_to: None,
+        },
+    )
+    .unwrap();
+    let refused = run();
+    assert!(
+        matches!(&refused, Response::Refused(RunError::Unavailable(why))
+            if why.contains("being removed")),
+        "{refused:?}"
+    );
+    drop(removing);
+    let accepted = run();
+    assert!(matches!(accepted, Response::Run(_)), "{accepted:?}");
 }
 
 /// Raising the limit changes no run, so the courier has to look by itself.
@@ -10927,9 +11687,11 @@ fn a_raised_agent_limit_starts_what_waits_for_a_slot() {
     );
     assert!(waits_for_slot(&host, waiting.run.id));
 
-    registry(&host).unwrap().lock().unwrap().use_concurrency(
-        crate::agent_execution::concurrency::Setting::fixed(slots(2)),
-    );
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(2));
     assert!(!super::start_queued(&host, other_agents).unwrap());
     let ran = settled(&host, waiting.run.id);
     assert_eq!(ran.state, State::Succeeded, "{ran:?}");
@@ -11291,11 +12053,7 @@ fn an_interrupt_stops_a_turn_no_run_started() {
 
     interrupt().unwrap();
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(interrupts(), "interrupt\n");
+    provider_interrupted_once(root);
     assert_eq!(settled(&host, first.id), first);
 
     eventually(
@@ -11363,14 +12121,7 @@ fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
     );
 
     std::fs::write(root.join("resume-result"), "").unwrap();
-    eventually(
-        || root.join("interrupts").exists(),
-        "the provider never got the interrupt",
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("interrupts")).unwrap(),
-        "interrupt\n"
-    );
+    provider_interrupted_once(root);
 }
 
 #[test]

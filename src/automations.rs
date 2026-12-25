@@ -26,6 +26,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -205,6 +209,134 @@ pub enum LifecycleCause {
     Moved,
 }
 
+/// What kept a run from starting, when that paused its automation. Saved with
+/// the run, whose [`Firing::diagnostic`] has the particulars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartProblem {
+    /// Its folder can't be used, as when it was moved or deleted. Versions
+    /// before [`Self::FolderUnconfirmed`] and [`Self::FolderDifferent`] record
+    /// those as this too.
+    Folder,
+    /// Nothing says that another folder is at its path, but what was saved
+    /// can't show that it is the same one: a restart may number disks anew.
+    FolderUnconfirmed,
+    /// Another folder is at its path.
+    FolderDifferent,
+    Account,
+    Permission,
+    Schedule,
+    Request,
+    /// One a newer version records.
+    #[serde(other)]
+    Other,
+}
+
+/// What versions before [`StartProblem::FolderUnconfirmed`] said of a folder
+/// they couldn't take for the one saved, without telling the two doubts apart.
+const TARGET_REPLACED: &str =
+    "Automation target was replaced; review and save its target again before running";
+
+/// The refusal to turn an automation on without the person's confirmation. It
+/// comes after its folder was looked at, so it also says that the folder is
+/// the one the automation was saved with.
+pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
+impl StartProblem {
+    /// The doubts about a folder that the person settles by confirming it.
+    const FOLDER_DOUBTS: [Self; 2] = [Self::FolderUnconfirmed, Self::FolderDifferent];
+
+    /// The doubt about its folder that a daemon's `refusal` tells, which
+    /// clients put words of their own around.
+    pub fn folder_doubt(refusal: &str) -> Option<Self> {
+        Self::FOLDER_DOUBTS
+            .into_iter()
+            .find(|doubt| refusal.contains(doubt.why_paused()))
+            .or_else(|| Self::was_folder_doubt(refusal).then_some(Self::FolderUnconfirmed))
+    }
+
+    /// Whether `refusal` is an earlier version's, which names its own remedy.
+    pub fn was_folder_doubt(refusal: &str) -> bool {
+        refusal.contains(TARGET_REPLACED)
+    }
+
+    /// Whether `why`, as [`LifecycleCause::why_paused`] gives it, is about the
+    /// automation's folder.
+    pub fn blames_folder(why: &str) -> bool {
+        why == Self::Folder.why_paused() || Self::folder_doubt(why).is_some()
+    }
+
+    /// Why it paused the automation, or refuses to start it, and what to do.
+    pub fn why_paused(self) -> &'static str {
+        match self {
+            Self::Folder => {
+                "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation."
+            }
+            Self::FolderUnconfirmed => {
+                "cagents can't tell whether its folder is still the same one, which can happen after a restart. If it's the right folder, confirm it to let the automation run."
+            }
+            Self::FolderDifferent => {
+                "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run."
+            }
+            Self::Account => {
+                "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
+            }
+            Self::Permission => {
+                "Its agent doesn't have the chosen permission mode. Choose another under Edit, then enable the automation again."
+            }
+            Self::Schedule => {
+                "cagents couldn't work out when it runs next. Check its schedule under Edit, then enable the automation again."
+            }
+            Self::Request => {
+                "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+            }
+            Self::Other => {
+                "Its last run couldn't start. Open that run to see why, then enable the automation again."
+            }
+        }
+    }
+}
+
+/// Said in place of [`LifecycleCause::why_paused`] once what blocked the
+/// automation is over.
+pub const NOTHING_HOLDS_IT: &str =
+    "Nothing holds this automation up any more. Enable it to carry on.";
+
+/// Said of a run skipped because the one before it was asking the person
+/// something.
+pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answer.";
+
+/// The receipt with which the system paused the automation last, of `events`
+/// newest first; `None` when its owner paused it, or enabled it again since.
+/// One its owner had already turned off, or never enabled, is the system's only
+/// while it is blocked, which keeps it from being enabled.
+pub fn system_pause(events: impl IntoIterator<Item = LifecycleEvent>) -> Option<LifecycleEvent> {
+    let mut off = events
+        .into_iter()
+        .take_while(|event| !event.enabled)
+        .peekable();
+    let blocked = off.peek().is_some_and(|newest| newest.blocked);
+    let pause = off
+        .find(|event| {
+            event.cause.why_paused(None).is_some()
+                || matches!(
+                    event.cause,
+                    LifecycleCause::Created | LifecycleCause::Disabled
+                )
+        })
+        .filter(|event| event.cause.why_paused(None).is_some())?;
+    if blocked {
+        return Some(pause);
+    }
+    // The oldest receipt since it last ran is what turned it off.
+    let turned_off = off.last().map_or(pause.cause, |event| event.cause);
+    let by_owner = matches!(
+        turned_off,
+        LifecycleCause::Created | LifecycleCause::Disabled | LifecycleCause::Edited
+    );
+    (!by_owner).then_some(pause)
+}
+
 impl LifecycleCause {
     pub fn actor(self) -> LifecycleActor {
         match self {
@@ -224,20 +356,28 @@ impl LifecycleCause {
         }
     }
 
-    /// Why an automation is paused when the system paused it with this
-    /// receipt, worded to follow "Paused · " as the receipt's [`label`]
-    /// reads; `None` for a receipt that doesn't pause it.
-    ///
-    /// [`label`]: Self::label
-    pub fn pause_reason(self) -> Option<&'static str> {
-        match self {
-            Self::ProjectClosed => Some("project closed"),
-            Self::ProjectUnavailable => Some("project unavailable"),
-            Self::StartPaused => Some("before launch"),
-            Self::PrecheckPaused => Some("after precheck"),
-            Self::PrecheckInterrupted => Some("precheck interrupted"),
-            Self::RunInterrupted => Some("run interrupted"),
-            Self::ReleaseBlocked => Some("session cleanup blocked"),
+    /// Why this receipt paused the automation without its owner, and what to do
+    /// about it; `None` for a receipt that doesn't pause it. `stopped_by` is
+    /// what kept the run of a [`Self::StartPaused`] from starting. Fixed text,
+    /// so the page, the list, a notification and the CLI can all show it.
+    pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
+        Some(match self {
+            Self::ProjectClosed | Self::ProjectUnavailable => {
+                "It was paused because its project was closed. Enable it again once the project is open."
+            }
+            Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
+            Self::PrecheckInterrupted => {
+                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+            }
+            Self::PrecheckPaused => {
+                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+            }
+            Self::RunInterrupted => {
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
+            }
+            Self::ReleaseBlocked => {
+                "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
+            }
             Self::Created
             | Self::Edited
             | Self::Enabled
@@ -245,8 +385,17 @@ impl LifecycleCause {
             | Self::Removed
             | Self::PrecheckRecovered
             | Self::ReleaseRecovered
-            | Self::Moved => None,
-        }
+            | Self::Moved => return None,
+        })
+    }
+
+    /// Whether what it pauses over also blocks the automation, until the run
+    /// it names is let go of.
+    pub fn blocks(self) -> bool {
+        matches!(
+            self,
+            Self::PrecheckInterrupted | Self::RunInterrupted | Self::ReleaseBlocked
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -628,6 +777,65 @@ pub struct Precheck {
     pub timeout_seconds: u32,
 }
 
+/// What a person wrote in the form of an automation and has not saved, as
+/// their window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAutomation {
+    /// The automation it changes and the revision that was read; none for a
+    /// new one.
+    pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
+    /// The built-in it began as.
+    pub builtin: Option<builtin::Reference>,
+    pub name: String,
+    pub prompt: String,
+    pub agent: crate::commands::UnsentAgent,
+    /// The account chosen or saved; none under Auto.
+    pub account: Option<crate::account::AccountId>,
+    pub account_chosen: bool,
+    /// Where it runs, unless its path can't be saved.
+    pub target: Option<crate::agent_execution::Target>,
+    /// What starts it, and how often, as the form names them, so that a
+    /// version with other choices takes none for another.
+    pub trigger: String,
+    pub schedule: String,
+    pub scope: PromptScope,
+    pub at_once: u32,
+    pub timezone: String,
+    pub time: String,
+    pub minute: String,
+    pub cron: String,
+    pub weekday: usize,
+    pub visibility: Visibility,
+    pub reuse: bool,
+    pub reuse_minutes: Option<u32>,
+    /// Whether a command decides if it runs, which, and for how long at most.
+    pub precheck: bool,
+    pub shell: String,
+    pub timeout: String,
+}
+
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
 /// Whether the automation's agent should appear automatically at its destination.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -870,6 +1078,11 @@ pub struct Automation {
     /// Carried as [`Self::requested_by`] is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_active: Vec<Uuid>,
+    /// Why the system paused it, and what to do about it. Read from its
+    /// receipts for each reply rather than saved, and carried as
+    /// [`Self::requested_by`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_because: Option<String>,
     /// The conversation whose proposal the person approved to create this
     /// automation; `None` for one the person made, or saved before it was
     /// recorded. Saved records carry it; the positional IPC layout does not,
@@ -1126,7 +1339,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }
@@ -1214,6 +1427,10 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// What kept it from starting, when that paused the automation. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StartProblem>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -1303,21 +1520,58 @@ impl RunAccount {
 /// What a firing reads as while it waits for an agent slot.
 pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
 /// What a firing reads as while its account has no usage left, is signed out,
-/// or its provider has no capacity for its model. Its diagnostic opens with
-/// the same words, and goes on with which account and until when.
+/// its provider has no capacity for its model, or it can't reach its provider.
+/// Its diagnostic opens with the same words, and goes on with which account
+/// and until when.
 pub const AWAITING_USAGE: &str = "Waiting for usage";
 pub const AWAITING_SIGN_IN: &str = "Waiting for a sign-in";
 pub const AWAITING_CAPACITY: &str = "Waiting for the model";
+pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 /// What a firing reads as while its run could not start, with nothing sent
 /// yet, and is tried again. Its diagnostic goes on with why.
 pub const AWAITING_RETRY: &str = "Trying again";
 
 impl Firing {
+    /// Whether it was skipped because the run before it was asking the person
+    /// something.
+    pub fn awaited_answer(&self) -> bool {
+        self.skip == Some(SkipReason::Overlap)
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER))
+    }
+
     /// Whether this firing waits to start: refused a run for the agent
     /// concurrency limit, or for want of a usable account, it keeps its
     /// automation, accepted with no run, until it can have one.
     pub fn awaits_start(&self) -> bool {
         self.state == FiringState::Accepted && self.run.is_none()
+    }
+
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
+    }
+
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
     }
 
     /// Why this firing waits, where it does for something other than its turn:
@@ -1335,11 +1589,16 @@ impl Firing {
     }
 
     /// As [`waits_for`](Self::waits_for), for a wait that ends with its
-    /// account or model rather than with a free slot.
+    /// account, model or network rather than with a free slot.
     pub fn waits_for_account(&self) -> Option<&'static str> {
-        [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
-            .into_iter()
-            .find(|label| self.state == FiringState::Accepted && self.says(label))
+        [
+            AWAITING_USAGE,
+            AWAITING_SIGN_IN,
+            AWAITING_CAPACITY,
+            AWAITING_CONNECTION,
+        ]
+        .into_iter()
+        .find(|label| self.state == FiringState::Accepted && self.says(label))
     }
 
     /// Which account its run went to, named as `name` has it, and why.
@@ -1372,6 +1631,21 @@ impl Firing {
     /// for, rather than reading as queued to start.
     pub fn state_label(&self) -> &'static str {
         self.waits_for().unwrap_or_else(|| self.state.label())
+    }
+
+    /// The doubt about its automation's folder that kept it from starting. It
+    /// must be the whole diagnostic, which may also quote what a precheck
+    /// printed.
+    pub fn folder_doubt(&self) -> Option<StartProblem> {
+        let diagnostic = self.diagnostic.as_deref()?;
+        StartProblem::folder_doubt(diagnostic)
+            .filter(|doubt| diagnostic == doubt.why_paused() || diagnostic == TARGET_REPLACED)
+    }
+
+    /// What kept it from starting, when that paused the automation, told from
+    /// its diagnostic where the version that saved it recorded less.
+    pub fn start_problem(&self) -> Option<StartProblem> {
+        self.folder_doubt().or(self.stopped_by)
     }
 }
 
@@ -1634,6 +1908,7 @@ mod tests {
             blocked: None,
             requested_by: None,
             also_active: Vec::new(),
+            paused_because: None,
         };
         let requested = Automation {
             requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
@@ -1724,6 +1999,9 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
     pub blocked: Option<String>,
+    /// As [`Automation::paused_because`] has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_because: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
     /// What starts it, when an event does rather than a schedule.
@@ -1748,6 +2026,7 @@ impl Automation {
             last_state,
             waiting: None,
             blocked: self.blocked.clone(),
+            paused_because: self.paused_because.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self
                 .definition

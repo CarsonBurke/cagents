@@ -87,6 +87,10 @@ fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
         1
     );
     assert!(
+        buttons.contains(&"Clone a repository…".to_owned()),
+        "{buttons:?}"
+    );
+    assert!(
         buttons.contains(&"Sign in to Claude Code".to_owned()),
         "{buttons:?}"
     );
@@ -113,6 +117,46 @@ fn an_agent_is_never_called_ready_before_it_answered() {
     );
     assert!(app.start_page_checking());
     assert!(!app.agent_ready());
+}
+
+/// Codex deletes a stored API key as its sign-in starts, so the page never
+/// offers that to someone whose agent may be working on one. After a check
+/// that failed, every other agent keeps its sign-in.
+#[test]
+fn a_codex_that_may_have_a_key_is_not_offered_a_sign_in() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Unavailable)]);
+    for provider in [Provider::Codex, Provider::Claude] {
+        for (readiness, offered) in [
+            (Readiness::SignedOut { again: false }, true),
+            (
+                Readiness::Unconfirmed { signed_in_at: None },
+                provider != Provider::Codex,
+            ),
+        ] {
+            let mut button = app
+                .agent_remedy(provider, readiness, false)
+                .expect("a way on");
+            let size = iced::Size::new(400.0, 100.0);
+            let labels: Vec<_> = accessible_nodes(&mut button, &headless_renderer(), size)
+                .iter()
+                .filter_map(|node| node.node().label().map(str::to_owned))
+                .collect();
+            assert_eq!(
+                labels.iter().any(|label| label.starts_with("Sign in to")),
+                offered,
+                "{provider:?} {readiness:?}: {labels:?}"
+            );
+        }
+    }
+    let (buttons, texts) = page(&app);
+    assert!(
+        !buttons.contains(&"Sign in to Codex".to_owned()),
+        "{buttons:?}"
+    );
+    assert!(
+        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        "{texts:?}"
+    );
 }
 
 /// Presses Install for `provider` and answers the pane it opened.
@@ -240,6 +284,285 @@ fn an_install_is_not_duplicated() {
     let source = app.card_state(card).cloned().expect("the install's card");
     let _ = app.duplicate_pane(source);
     assert_eq!(app.workspace.order().count(), panes);
+}
+
+fn clone_action(app: &mut Cagents, action: clone::Action) {
+    let _ = app.update(Message::Start(Action::Clone(action)));
+}
+
+/// Fills in the clone form and presses Clone.
+fn submit_clone(app: &mut Cagents, address: &str) {
+    clone_action(app, clone::Action::Open);
+    clone_action(app, clone::Action::Address(clone::Typed(address.into())));
+    clone_action(
+        app,
+        clone::Action::FolderChosen(Ok(Some("/srv/code".into()))),
+    );
+    clone_action(app, clone::Action::Submit);
+}
+
+/// Clones a repository and answers the pane it runs in, once it started.
+fn press_clone(app: &mut Cagents) -> CardId {
+    submit_clone(app, "owner/repository");
+    let card = app.workspace.focused().expect("the clone's terminal");
+    drop(app.finish_terminal_start(card));
+    card
+}
+
+/// Ends the clone in `card`, and answers whether that opens its project.
+fn end_clone(app: &mut Cagents, card: CardId, code: u32, signal: Option<&str>) -> bool {
+    app.status = None;
+    app.retire_ended_terminal(card, code, signal, false);
+    let worked = messages(app.sync_start_page())
+        .into_iter()
+        .filter(|message| matches!(message, Message::Start(Action::Clone(_))))
+        .collect::<Vec<_>>();
+    for message in worked {
+        let _ = app.update(message);
+    }
+    app.start_ui.opened_clone == Some(card)
+}
+
+#[test]
+fn a_repository_can_be_cloned_beside_the_projects_there_are() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let mut view = app.start_page_view(Page::Choose);
+    let size = iced::Size::new(900.0, 1_600.0);
+    let nodes = accessible_nodes(&mut view, &headless_renderer(), size);
+    for button in ["Open another folder…", "Clone a repository…"] {
+        assert!(
+            nodes.iter().any(|node| node.node().label() == Some(button)),
+            "{button}"
+        );
+    }
+}
+
+/// A password in an address stops the clone, and is never said again.
+#[test]
+fn a_refused_address_opens_nothing_and_is_not_repeated() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    submit_clone(&mut app, "https://me:hunter2@example.com/o/r");
+    assert_eq!(app.start_page(), Some(Page::First));
+    assert!(app.status.is_none());
+    let (buttons, texts) = page(&app);
+    assert!(buttons.contains(&"Clone".to_owned()), "{buttons:?}");
+    assert!(
+        texts.contains(&"Remove what comes before the @ in the address.".to_owned()),
+        "{texts:?}"
+    );
+    assert!(!format!("{:?}", app.start_ui).contains("hunter2"));
+    let typed = clone::Action::Address(clone::Typed("hunter2".into()));
+    assert!(!format!("{typed:?}").contains("hunter2"));
+
+    clone_action(&mut app, clone::Action::Cancel);
+    let (buttons, _) = page(&app);
+    assert!(!buttons.contains(&"Clone".to_owned()), "{buttons:?}");
+}
+
+#[test]
+fn a_clone_runs_in_its_own_terminal() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let card = press_clone(&mut app);
+    let source = app.card_state(card).cloned().expect("the clone's card");
+    assert_eq!(source.title, "Clone repository");
+    let CardKind::Terminal(session) = &source.kind else {
+        panic!("a terminal");
+    };
+    assert_eq!(
+        crate::clone_recipe::folder(&session.launch),
+        Some(Path::new("/srv/code/repository"))
+    );
+    // What was typed at Git's own question stays out of any file.
+    assert_eq!(session.transcript_path, None);
+    // A copy of its tab would clone over the first.
+    let panes = app.workspace.order().count();
+    let _ = app.duplicate_pane(source);
+    assert_eq!(app.workspace.order().count(), panes);
+}
+
+/// The login shell names itself and its folder, before and after the end,
+/// which isn't what either tab is for.
+#[test]
+fn an_install_and_a_clone_keep_their_names() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let clone = press_clone(&mut app);
+    let _ = app.update(Message::AccountUi(account_ui::Action::Install(
+        Provider::Claude,
+    )));
+    let install = app.workspace.focused().expect("the install's terminal");
+    drop(app.finish_terminal_start(install));
+    for (card, title) in [
+        (clone, "Clone repository".to_owned()),
+        (
+            install,
+            format!("Install {}", install::name(Provider::Claude)),
+        ),
+    ] {
+        assert!(!app.apply_reported_title(card, "fish · home".into()));
+        app.retire_ended_terminal(card, 1, None, false);
+        assert!(!app.apply_reported_title(card, "bash · home".into()));
+        let state = app.card_state(card).expect("its card");
+        assert_eq!(app.card_automatic_title(state), title);
+    }
+
+    // An ordinary terminal still goes by what it reports.
+    let mut app = context_inspector_test_app(true);
+    let terminal = app.workspace.focused().expect("a terminal");
+    assert!(app.apply_reported_title(terminal, "fish · src".into()));
+}
+
+/// Only one that worked opens by itself. One to look at first offers it, and
+/// one that failed offers another try. None is announced beside its own tab.
+#[test]
+fn a_clone_ends_as_its_terminal_did() {
+    use terminal_end_ui::TerminalRelaunch::{CloneAgain, OpenProject};
+    for (code, signal, end, relaunch) in [
+        (0, None, clone::CloneEnd::Cloned, OpenProject),
+        (3, None, clone::CloneEnd::LookFirst, OpenProject),
+        (1, None, clone::CloneEnd::Failed, CloneAgain),
+        (0, Some("Killed"), clone::CloneEnd::Failed, CloneAgain),
+    ] {
+        let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+        let card = press_clone(&mut app);
+        let _ = app.workspace.resize_viewport(900.0);
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
+        let opened = end_clone(&mut app, card, code, signal);
+        assert_eq!(opened, end == clone::CloneEnd::Cloned, "{end:?}");
+        assert!(app.status.is_none(), "{end:?}");
+        let session = app.ended_terminal(card).expect("the ended clone");
+        assert_eq!(
+            clone::clone_end(session),
+            Some((Path::new("/srv/code/repository"), end))
+        );
+        assert_eq!(app.terminal_relaunch(card, session), relaunch);
+
+        // Pressed, it opens unless there is nothing to open.
+        app.start_ui.clone = None;
+        clone_action(&mut app, clone::Action::Open);
+        clone_action(&mut app, clone::Action::OpenProject(card));
+        assert_eq!(
+            app.start_ui.clone.is_none(),
+            end != clone::CloneEnd::Failed,
+            "{end:?}"
+        );
+    }
+}
+
+/// The background service forgets a final screen when it restarts, and a
+/// clone's is saved nowhere, so there is nothing above the footer to look at.
+#[test]
+fn a_clone_to_look_at_first_is_checked_again_once_its_screen_is_gone() {
+    use terminal_end_ui::{RetainedOutput, TerminalRelaunch};
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let card = press_clone(&mut app);
+    end_clone(&mut app, card, 3, None);
+    let session = app.ended_terminal(card).expect("the ended clone").clone();
+    let footer = app.ended_terminal_footer_props(card, &session, false);
+    assert_eq!(footer.report.status, "Look above");
+
+    app.terminal_recovery
+        .retained_outputs
+        .insert(session.id, RetainedOutput::Discarded);
+    let footer = app.ended_terminal_footer_props(card, &session, false);
+    assert_eq!(footer.report.status, "May be incomplete");
+    assert_eq!(
+        footer.report.headline,
+        "repository is in its folder. Try again to check it"
+    );
+    assert_eq!(
+        app.terminal_relaunch(card, &session),
+        TerminalRelaunch::CloneAgain
+    );
+}
+
+/// A second report of the same end is no news.
+#[test]
+fn a_clone_opens_once() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let card = press_clone(&mut app);
+    assert!(end_clone(&mut app, card, 0, None));
+    app.start_ui.opened_clone = None;
+    assert!(!end_clone(&mut app, card, 0, None));
+}
+
+/// Someone who has gone elsewhere stays there, and hears how it went.
+#[test]
+fn a_clone_does_not_take_a_reader_who_left_it() {
+    for (code, notice) in [
+        (0, "Cloned repository. Open it from its tab."),
+        (1, "repository wasn't cloned. Try again from its tab."),
+        (
+            3,
+            "repository is in its folder. Look at its tab before you open it.",
+        ),
+    ] {
+        let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+        let card = press_clone(&mut app);
+        let _ = app.workspace.remove_cards(&HashSet::from([card]));
+        assert!(!end_clone(&mut app, card, code, None));
+        app.report_status_notice();
+        let key = NoticeKey::Terminal(card, TerminalTopic::Runtime);
+        assert_eq!(
+            app.notices
+                .entries
+                .iter()
+                .filter(|entry| entry.notice.key.as_ref() == Some(&key))
+                .map(|entry| entry.notice.message.as_str())
+                .collect::<Vec<_>>(),
+            [notice]
+        );
+        // Opened from its tab, it no longer asks for that.
+        let _ = app.open_clone(card);
+        assert_eq!(app.notices.has(key), code == 1);
+    }
+}
+
+/// Enter on the final screen does what the footer's button does, rather than
+/// running a finished clone again.
+#[test]
+fn enter_on_a_finished_clone_opens_it() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let card = press_clone(&mut app);
+    assert!(end_clone(&mut app, card, 0, None));
+    app.start_ui.opened_clone = None;
+    let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|state| &mut state.kind)
+    else {
+        panic!("the clone's terminal");
+    };
+    if let TerminalContinuity::RelaunchAvailable {
+        last_exit: Some(exit),
+        ..
+    } = &mut session.continuity
+    {
+        // Long enough ago that Enter wasn't meant for Git.
+        exit.occurred_at_unix_ms = 1;
+    }
+    let _ = app.relaunch_from_ended_screen(card);
+    assert_eq!(app.start_ui.opened_clone, Some(card));
+    assert!(app.ended_terminal(card).is_some());
+}
+
+/// The pane is the only thing on screen until the project is there, and the
+/// only account of a project that didn't open.
+#[test]
+fn a_clones_pane_closes_once_its_project_shows() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    // No other window shows a pane, which closing one waits to know.
+    app.shared_views.registry_unavailable = true;
+    let card = press_clone(&mut app);
+    assert!(end_clone(&mut app, card, 0, None));
+    assert!(app.tidy_opened_clone().is_none());
+    assert_eq!(app.start_ui.opened_clone, Some(card));
+
+    let _ = app.workspace.remove_cards(&HashSet::from([card]));
+    assert!(app.tidy_opened_clone().is_none(), "no project shows yet");
+    app.active_workspace = Some("/srv/code/repository".into());
+    assert!(app.tidy_opened_clone().is_some());
+    assert_eq!(app.start_ui.opened_clone, None);
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
 }
 
 /// Every agent the page can list has a command to run and a page to read.
@@ -498,6 +821,11 @@ fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
 
         app.retire_ended_terminal(sign_in, 0, None, false);
         let _ = app.sync_sign_ins();
+        // An update that is taking the window isn't stopped by it.
+        app.window_exit.update_prepared = true;
+        let _ = app.tidy_ended_terminal(sign_in);
+        assert_eq!(app.terminal_close_state.completed_release, None);
+        app.window_exit.update_prepared = false;
         let _ = app.update(Message::AccountUi(account_ui::Action::SignInWorked(
             sign_in,
         )));

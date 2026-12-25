@@ -211,9 +211,14 @@ widget with the same name used to replace the first one's state silently. The
 widget left without state then panicked later, far from the cause, such as
 cosmic's `Button::draw` reporting "Downcast on stateless state". Debug builds
 now assert when extraction meets a name it has already taken, naming the ID,
-wherever the two widgets sit in the tree. Release builds keep the upstream
-behavior. `extracting_named_state_reports_duplicates_across_branches` in
-`tests/support/iced_tree.rs` covers it.
+wherever the two widgets sit in the tree. In a release build `Tree::diff` gives
+the widget left without state its initial state and children again, so repeated
+IDs lose what that widget remembered instead of ending the application. That
+covers widgets of one type which are diffed: one of another type, or in a
+subtree that skips `diff`, still needs its ID to be unique.
+`extracting_named_state_reports_duplicates_across_branches` and
+`a_widget_whose_state_another_took_starts_afresh` in
+`tests/support/iced_tree.rs` cover both.
 
 ## Reduced motion and smooth wheel animation hooks (#3501)
 
@@ -254,3 +259,13 @@ whole window, which said nothing about which. `iced_runtime` carries it in
 `user_interface::State`, the shell names it in its warning about repeated
 invalidation, and the application's UI trace counts relayouts by it. Remove this
 when the pinned dependency reports the same.
+
+## Selecting text over several lines
+
+`Paragraph::hit_test` answers with a byte of the whole text; the pinned
+renderer answered with a byte of the line hit, so pressing a later line of a
+selectable `Text` selected on the first, and panicked where that byte fell
+inside a character. `Text` also asks `Paragraph::highlight` for each selected
+line instead of the first alone. Covered by
+`plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
+Remove both when upstream selects across lines.
