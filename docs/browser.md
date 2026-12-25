@@ -254,7 +254,7 @@ Chromium's subprocesses.
     forwarding the navigation request's `User-Agent` header. That carries
     the agent profile's cookies and redirects, enforces the preview size
     limit, and checks that the bytes are a PDF before opening it in the
-    app's own viewer. A PDF inside a frame of an agent's page stays blank,
+    app's own viewer. A reload puts that away and fetches again. A PDF inside a frame of an agent's page stays blank,
     and the agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - CEF can't be given a browser's session history, so a reopened pane's

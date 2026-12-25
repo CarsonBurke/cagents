@@ -42,6 +42,9 @@ pub(super) struct BrowserDocument {
     saving: bool,
     /// Private cache directory reserved for a host-side CEF agent PDF fetch.
     reserved: Option<Reserved>,
+    /// The pane hibernated under it, so the next document is this page opened
+    /// again, not one that replaces it.
+    slept: bool,
 }
 
 enum Fetch {
@@ -82,7 +85,7 @@ impl BrowserDocument {
     }
 
     /// Whether this still answers for a page the browser reported again, as
-    /// after a reload: a document that failed is worth another try.
+    /// after hibernating: a document that failed is worth another try.
     pub(super) fn holds(&self, document: &UnrenderableDocument) -> bool {
         self.document.url == document.url
             && !matches!(self.fetch, Fetch::Failed(_) | Fetch::Stopped)
@@ -189,6 +192,7 @@ impl Cagents {
             saved: None,
             saving: false,
             reserved: None,
+            slept: false,
         }));
         if let Some(job) = prior_job {
             self.cancel_host_pdf_fetch(card, job);
@@ -208,20 +212,44 @@ impl Cagents {
             url.set_fragment(None);
             url
         };
-        let cancel_job = if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
-            && browser
-                .document
-                .as_ref()
-                .is_some_and(|document| without_fragment(document.url()) != without_fragment(url))
+        if self
+            .browser_document_mut(card, None)
+            .is_some_and(|document| without_fragment(document.url()) != without_fragment(url))
         {
-            browser.document.take().and_then(|document| {
-                matches!(document.fetch, Fetch::Running { .. }).then_some(document.generation)
-            })
-        } else {
-            None
+            self.put_browser_document_away(card);
+        }
+    }
+
+    /// The browser of `card` closed until the pane is shown again.
+    pub(super) fn browser_document_slept(&mut self, card: CardId) {
+        if let Some(document) = self.browser_document_mut(card, None) {
+            document.slept = true;
+        }
+    }
+
+    /// The browser began a new document, even at the same address, as a reload
+    /// does: what the last one showed is put away, and the browser reports the
+    /// new one if it can't show it either. A page opened again after its pane
+    /// hibernated keeps its document, and the reader their place in it.
+    pub(super) fn browser_document_replaced(&mut self, card: CardId) {
+        if self
+            .browser_document_mut(card, None)
+            .is_some_and(|document| !std::mem::take(&mut document.slept))
+        {
+            self.put_browser_document_away(card);
+        }
+    }
+
+    /// Puts `card`'s document away and shows its page, stopping a fetch under
+    /// way.
+    fn put_browser_document_away(&mut self, card: CardId) {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) else {
+            return;
         };
-        if let Some(job) = cancel_job {
-            self.cancel_host_pdf_fetch(card, job);
+        if let Some(document) = browser.document.take()
+            && matches!(document.fetch, Fetch::Running { .. })
+        {
+            self.cancel_host_pdf_fetch(card, document.generation);
         }
     }
 
@@ -1118,5 +1146,50 @@ mod tests {
             _ => panic!("a browser"),
         };
         assert_eq!(sent, [(next_gen, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_reload_puts_a_pdf_away_and_waking_the_pane_keeps_it() {
+        use super::super::tests::app_showing_a_page;
+        use crate::browser::{BrowserEvent, DocumentArrival};
+        let (mut app, card) = app_showing_a_page();
+        let page = Url::parse("https://example.test/report.pdf").unwrap();
+        let found = || {
+            BrowserEvent::Unrenderable(UnrenderableDocument::agent_pdf(
+                page.clone(),
+                "application/pdf".into(),
+                String::new(),
+            ))
+        };
+        let shown = |app: &mut Cagents| {
+            app.browser_document_mut(card, None)
+                .map(|document| document.generation)
+        };
+        drop(app.handle_browser_event(card, found()));
+        let first = shown(&mut app).unwrap();
+
+        // Its pane hibernates and is shown again, at the same page.
+        for lifecycle in [
+            BrowserLifecycle::Hibernated,
+            BrowserLifecycle::Restoring,
+            BrowserLifecycle::Visible,
+        ] {
+            drop(app.handle_browser_event(card, BrowserEvent::LifecycleChanged(lifecycle)));
+        }
+        drop(app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Other)));
+        drop(app.handle_browser_event(card, found()));
+        assert_eq!(shown(&mut app), Some(first));
+
+        // Reloaded, the page may be anything until the browser says.
+        drop(
+            app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Reload)),
+        );
+        assert_eq!(shown(&mut app), None);
+        let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+            panic!("a browser");
+        };
+        assert_eq!(browser.handle.sent_pdf_fetches(), [(first, None)]);
+        drop(app.handle_browser_event(card, found()));
+        assert!(shown(&mut app).is_some_and(|again| again != first));
     }
 }

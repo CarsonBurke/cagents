@@ -467,7 +467,6 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::CookiesWithoutKeyring
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::ClosedByContent
-            | BrowserEvent::ActiveDocumentChanged
             // The page waits until it is answered.
             | BrowserEvent::Dialog(_)
             | BrowserEvent::LifecycleChanged(_)
