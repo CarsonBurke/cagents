@@ -2884,6 +2884,7 @@ fn moves_across_firings(saved_reader: bool) {
             .iter()
             .any(|item| item.id == agent.id && item.origin == Origin::User)
     );
+    assert!(registry.agent_process_ended(agent.id).unwrap());
     let next = registry
         .claim_automation(
             automation.id,
@@ -2914,6 +2915,54 @@ fn moves_across_firings(saved_reader: bool) {
     assert_eq!(
         registry.automation(automation.id).unwrap().channel,
         agent.channel()
+    );
+}
+
+#[test]
+fn a_reader_of_a_run_whose_end_is_not_recorded_does_not_move() {
+    use crate::{
+        model::{CardId, ChannelId},
+        workspace_model::views::{Change, Scope},
+    };
+    let (mut registry, directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    save_reader(&mut registry, card);
+    let destination = ChannelId::new();
+    registry
+        .apply(&ModelEdit::CreateChannel {
+            id: destination,
+            repository: directory.path().into(),
+            title: "Elsewhere".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let source = registry.pane_view(card).unwrap().unwrap();
+    let refused = registry
+        .apply(&ModelEdit::ChangeView {
+            scope: source.scope.clone(),
+            expected_revision: source.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Transfer {
+                id: card,
+                destination: Scope::Channel(destination),
+                before: None,
+            },
+        })
+        .unwrap_err();
+    assert!(
+        refused.contains("The agent pane changed process"),
+        "{refused}"
+    );
+    assert_eq!(
+        registry.pane_view(card).unwrap().unwrap().scope,
+        source.scope
     );
 }
 
