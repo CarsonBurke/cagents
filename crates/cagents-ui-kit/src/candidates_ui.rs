@@ -838,6 +838,15 @@ impl State {
         self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
     }
 
+    /// The rows folded under `fold` that selecting it selects: those whose
+    /// worktree is being deleted are dealt with.
+    fn pickable(&self, fold: Fold) -> impl Iterator<Item = &CardRef> {
+        (self.listing.folded(fold).iter())
+            .map(move |row| &self.rows[*row])
+            .filter(move |row| !self.deletes_worktree(row))
+            .map(|row| &row.card)
+    }
+
     fn deletes_worktree(&self, row: &Row) -> bool {
         self.deletion(row) == Some(&RowDeletion::Deleting)
     }
@@ -1595,9 +1604,8 @@ impl State {
                 // Only what is listed is ever acted on.
                 self.unfolded.insert(fold, true);
                 self.set_lines();
-                let folded = self.listing.folded(fold).iter();
-                self.selection
-                    .toggle_all(folded.map(|row| &self.rows[*row].card));
+                let picked: Vec<_> = self.pickable(fold).cloned().collect();
+                self.selection.toggle_all(picked.iter());
                 self.cursor = Some(Cursor::Fold(fold));
                 self.left_on().into_iter().collect()
             }

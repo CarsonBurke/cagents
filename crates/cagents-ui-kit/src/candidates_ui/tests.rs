@@ -2480,7 +2480,7 @@ fn finished_worktrees_are_selected_and_asked_about_together() {
     state.set_deletions(deleting(RowDeletion::Deleting));
     assert!(picked(&state).is_empty());
     state.update(Action::CheckFold(Fold::Finished));
-    assert!(state.update(Action::DeleteSelected).is_empty());
+    assert!(picked(&state).is_empty());
     let says = |state: &State, words: &str| {
         accessible_nodes(state)
             .iter()

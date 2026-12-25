@@ -860,23 +860,27 @@ impl Cagents {
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
     ) -> Task<Message> {
+        let worktrees: Vec<_> = worktrees.into_iter().collect();
+        let alone = worktrees.len() == 1;
         let tasks = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
-                self.check_worktree_deletion(&target)
+                self.check_worktree_deletion(&target, alone)
             })
             .collect::<Vec<_>>();
         Task::batch(tasks)
     }
 
-    fn check_worktree_deletion(&mut self, target: &Target) -> Option<Task<Message>> {
+    /// Reviews what deleting `target` would lose, `alone` or in turn with the
+    /// others of a selection.
+    fn check_worktree_deletion(&mut self, target: &Target, alone: bool) -> Option<Task<Message>> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
         Some(cosmic::task::future(async move {
-            let answer = worktree_deletion::reviewed(subject, creations).await;
+            let answer = worktree_deletion::reviewed(subject, creations, alone).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
@@ -1611,6 +1615,7 @@ impl Cagents {
                         let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
                         let failure = Failure::retry(reason);
                         self.status = Some(deletion_notice(&target, &failure));
+                        self.project_ui.batch.finish(&target, Err(&failure));
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
                         {
@@ -2110,7 +2115,7 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let check = self.check_worktree_deletion(&target);
+                    let check = self.check_worktree_deletion(&target, true);
                     return Task::batch([focus, check.unwrap_or_else(Task::none)]);
                 }
             }
@@ -2209,6 +2214,7 @@ impl Cagents {
                             _ => failure,
                         };
                         let reconfirm = failure.reconfirm;
+                        self.project_ui.batch.finish(&target, Err(&failure));
                         // Where its work went is told whatever else is.
                         if !batched || failure.reason.contains(SNAPSHOT_REFS) {
                             self.status = Some(worktree_deletion::with_retrieval(
@@ -2277,6 +2283,7 @@ impl Cagents {
                         if let Some(id) = target.worktree {
                             self.project_ui.deletions.remove(&id);
                         }
+                        self.project_ui.batch.finish(&target, Ok(()));
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
@@ -2454,7 +2461,7 @@ impl Cagents {
                 Consent::Device(_) => None,
             });
         let check = if blocker.is_none() {
-            self.check_worktree_deletion(&target)
+            self.check_worktree_deletion(&target, true)
         } else {
             None
         };
@@ -2496,6 +2503,7 @@ impl Cagents {
             return None;
         }
         self.resolve_notice(NoticeKey::WorktreeDelete(id));
+        self.project_ui.batch.retried(id);
         let capture = self.capture_worktree_removal(target);
         if !self.project_ui.deletion_running() {
             self.project_ui.saved_work.clear();
@@ -2656,6 +2664,7 @@ impl Cagents {
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
                 self.status = Some(deletion_notice(&held.target, &failure));
+                (self.project_ui.batch).finish(&held.target, Err(&failure));
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 tasks.push(self.settle_worktree_batch());

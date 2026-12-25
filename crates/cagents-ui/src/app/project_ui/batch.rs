@@ -8,9 +8,8 @@ use super::*;
 pub(super) struct Batch {
     waiting: HashSet<WorktreeId>,
     gone: usize,
-    kept: usize,
-    /// Why the first one kept was.
-    because: Option<String>,
+    /// Those that are still there, and why.
+    kept: Vec<(WorktreeId, String)>,
     /// The repositories to read again once all are done.
     repositories: HashMap<PathBuf, ProjectId>,
 }
@@ -21,20 +20,33 @@ impl Batch {
         worktree.is_some_and(|worktree| self.waiting.contains(&worktree))
     }
 
-    fn keep(&mut self, because: impl FnOnce() -> String) {
-        self.kept += 1;
-        self.because.get_or_insert_with(because);
+    /// Takes what became of a worktree of this batch.
+    pub(super) fn finish(&mut self, target: &Target, outcome: Result<(), &Failure>) {
+        let Some(id) = target.worktree.filter(|id| self.waiting.remove(id)) else {
+            return;
+        };
+        match outcome {
+            Ok(()) => self.gone += 1,
+            Err(failure) => self
+                .kept
+                .push((id, format!("{}: {}", target.label, failure.reason))),
+        }
+    }
+
+    /// Leaves out a kept worktree whose deletion the person asks for again.
+    pub(super) fn retried(&mut self, worktree: WorktreeId) {
+        self.kept.retain(|(kept, _)| *kept != worktree);
     }
 
     fn report(&self) -> TransientNotice {
         let count = candidates_selection_ui::worktrees;
-        let Some(because) = &self.because else {
+        let Some((_, because)) = self.kept.first() else {
             return TransientNotice::success(
                 Raised::Asked,
                 format!("Deleted {}", count(self.gone)),
             );
         };
-        let kept = format!("Kept {}. {because}", count(self.kept));
+        let kept = format!("Kept {}. {because}", count(self.kept.len()));
         TransientNotice::warning(
             Raised::Asked,
             if self.gone == 0 {
@@ -129,7 +141,7 @@ impl Cagents {
         let (mut going, mut kept) = (Vec::with_capacity(confirmed.len()), Vec::new());
         for ((project, worktree, path), consent) in confirmed {
             match self.surveyed_blocker(&survey, worktree, &path) {
-                Some(blocker) => kept.push((path, blocker)),
+                Some(blocker) => kept.push((worktree, path, blocker)),
                 None => going.push((project, worktree, consent)),
             }
         }
@@ -144,9 +156,11 @@ impl Cagents {
                 started.push((target, capture));
             }
         }
-        for (path, blocker) in &kept {
+        for (worktree, path, blocker) in kept {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            (self.project_ui.batch).keep(|| format!("{}: {blocker}", name.display()));
+            let why = format!("{}: {blocker}", name.display());
+            self.project_ui.batch.retried(worktree);
+            self.project_ui.batch.kept.push((worktree, why));
         }
         if started.is_empty() {
             return self.settle_worktree_batch();
@@ -166,29 +180,16 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Counts those of a batch that are done, and once all are, says what
-    /// became of them and reads their repositories again.
+    /// Once every worktree of a batch is done, says what became of them and
+    /// reads their repositories again.
     pub(super) fn settle_worktree_batch(&mut self) -> Task<Message> {
-        let ui = &mut self.project_ui;
-        let waiting = std::mem::take(&mut ui.batch.waiting);
-        for id in waiting {
-            match ui.deletions.get(&id) {
-                None => ui.batch.gone += 1,
-                Some(Deletion {
-                    failure: Some(failure),
-                    target,
-                    ..
-                }) => (ui.batch).keep(|| format!("{}: {}", target.label, failure.reason)),
-                Some(_) => {
-                    ui.batch.waiting.insert(id);
-                }
-            }
-        }
-        if !ui.batch.waiting.is_empty() || ui.batch.gone + ui.batch.kept == 0 {
+        if !self.project_ui.batch.waiting.is_empty() {
             return Task::none();
         }
-        let batch = std::mem::take(&mut ui.batch);
-        self.status = Some(batch.report());
+        let batch = std::mem::take(&mut self.project_ui.batch);
+        if batch.gone > 0 || !batch.kept.is_empty() {
+            self.status = Some(batch.report());
+        }
         let reads: Vec<_> = batch
             .repositories
             .into_iter()
