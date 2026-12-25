@@ -60,6 +60,38 @@ impl RowFill {
     }
 }
 
+/// How [`RowEnd`] paints the opaque cover behind revealed actions.
+#[derive(Clone, Copy)]
+enum CoverFill {
+    Row(RowFill),
+    /// Matches a pane tab's surface (`tab_strip::tab_style`): selected tabs
+    /// hold their selected tint under hover, unfocused tabs lift on hover,
+    /// and both rest on the header's [`design::base`](crate::design::base).
+    Tab {
+        selected: bool,
+    },
+}
+
+impl CoverFill {
+    fn color(self, theme: &Theme, hovered: bool, pressed: bool) -> Color {
+        match self {
+            Self::Row(fill) => fill.color(theme, hovered, pressed),
+            Self::Tab { selected } => {
+                let ground = crate::design::base(theme);
+                let ink: Color = theme.current_container().on.into();
+                let tint = if selected {
+                    crate::design::SELECTED_TINT
+                } else if hovered {
+                    crate::design::HOVERED_TINT
+                } else {
+                    0.0
+                };
+                crate::design::mix(ground, ink, tint)
+            }
+        }
+    }
+}
+
 /// `title` across the row, ended by `marks` when there are any.
 pub fn row_end<'a, Message: 'a>(
     title: impl Into<Element<'a, Message>>,
@@ -84,7 +116,7 @@ pub struct RowEnd<'a, Message> {
     end_inset: f32,
     height: Length,
     band: Option<f32>,
-    actions: Option<(Element<'a, Message>, Region, RowFill)>,
+    actions: Option<(Element<'a, Message>, Region, CoverFill)>,
 }
 
 impl<'a, Message: 'a> RowEnd<'a, Message> {
@@ -129,7 +161,20 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
         region: &Region,
         fill: RowFill,
     ) -> Self {
-        self.actions = Some((actions.into(), region.clone(), fill));
+        self.actions = Some((actions.into(), region.clone(), CoverFill::Row(fill)));
+        self
+    }
+
+    /// [`Self::actions`] on a pane tab's surface: selected tabs keep their
+    /// selected tint when hovered, unfocused tabs lift on hover, and both rest
+    /// on the header's background.
+    pub fn tab_actions(
+        mut self,
+        actions: impl Into<Element<'a, Message>>,
+        region: &Region,
+        selected: bool,
+    ) -> Self {
+        self.actions = Some((actions.into(), region.clone(), CoverFill::Tab { selected }));
         self
     }
 }
@@ -161,7 +206,7 @@ struct RowEndWidget<'a, Message> {
     end_inset: f32,
     height: Length,
     band: Option<f32>,
-    reveal: Option<(Region, RowFill)>,
+    reveal: Option<(Region, CoverFill)>,
 }
 
 #[derive(Default)]

@@ -150,8 +150,6 @@ pub(super) enum CardEdgeProps {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CardChromeProps {
-    pub(super) attention: bool,
-    pub(super) show_resize_splitter: bool,
     pub(super) edge: CardEdgeProps,
 }
 
@@ -405,15 +403,6 @@ pub(super) fn wrap_card_chrome_view<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
-    // The attention frame goes around the whole pane, its inspector
-    // included, and over both, so the inspector's surface cannot hide
-    // it. It stops short of the trailing rule layered over it, which
-    // would otherwise hide its right side. It is always mounted, so
-    // attention coming and going never remounts the pane.
-    let surface = crate::interaction::layer(
-        surface,
-        design::attention_frame(props.attention, props.show_resize_splitter),
-    );
     let edge: Element<'a, Message> = match &props.edge {
         CardEdgeProps::Splitter {
             id: resize_id,
@@ -529,7 +518,6 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
-        attention: bool,
         show_resize_splitter: bool,
         default_splitter_width: FloatBits,
     ) -> CardChromeProps {
@@ -568,11 +556,7 @@ impl Cagents {
         } else {
             CardEdgeProps::None
         };
-        CardChromeProps {
-            attention,
-            show_resize_splitter,
-            edge,
-        }
+        CardChromeProps { edge }
     }
 
     pub(super) fn terminal_content_props(
@@ -685,7 +669,6 @@ impl Cagents {
     ) -> TerminalPaneProps {
         let card = self.card_state(id);
         let chrome = self.card_chrome.get(&id);
-        let attention = self.pane_needs_you(id, focused);
         let card_focused = self.pane_takes_keys(id, focused);
         let closing_terminal =
             self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
@@ -701,7 +684,6 @@ impl Cagents {
             id,
             card,
             chrome,
-            attention,
             env.has_multiple_panes,
             default_splitter_width,
         );
