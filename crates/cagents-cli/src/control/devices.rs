@@ -377,12 +377,15 @@ fn cancel_when_asked(
 /// Writes progress, which an update outlives: whoever read it may have gone,
 /// and the device must still be left in order.
 fn say(progress: std::fmt::Arguments) {
-    let _ = io::stderr().lock().write_fmt(progress);
+    write_or_drop(io::stderr().lock(), progress);
 }
 
 fn print_event(event: &Value) {
-    let mut stdout = io::stdout().lock();
-    let _ = writeln!(stdout, "{event}").and_then(|()| stdout.flush());
+    write_or_drop(io::stdout().lock(), format_args!("{event}\n"));
+}
+
+fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
+    let _ = to.write_fmt(text).and_then(|()| to.flush());
 }
 
 /// An update whose end isn't known is a kind of its own, with what a later
@@ -611,6 +614,30 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn progress_nobody_reads_is_dropped() {
+        let (reader, writer) = io::pipe().unwrap();
+        write_or_drop(&writer, format_args!("Sending: 20%\n"));
+        drop(reader);
+        for percent in [30, 100] {
+            write_or_drop(&writer, format_args!("Sending: {percent}%\n"));
+        }
+    }
+
+    /// Its progress is lost with the window, and the update is cancelled.
+    #[test]
+    fn a_window_that_closes_midway_cancels_and_nothing_fails() {
+        use cagents::device::provision::{Cancelling, Control};
+        let (window, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_or_drop(&cli, format_args!("Sending: 20%\n"));
+        drop(window);
+        write_or_drop(&cli, format_args!("Sending: 30%\n"));
+        let control = Control::default();
+        let asked = cancel_when_asked(io::BufReader::new(&cli), &control);
+        assert_eq!(asked, Cancelling::Stopping);
+        write_or_drop(&cli, format_args!("Update cancelled.\n"));
     }
 
     #[test]
