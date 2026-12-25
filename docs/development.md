@@ -252,7 +252,9 @@ keep-window`) is the `cagents-window-keeper` package in `crates/cagents-window-k
 Wayland's messages and nothing of cagents, only the CLI depends on it, and `mise run test:lib --
 window-keeper` tests it alone. The terminal worker (`terminal::worker`, its reactor and service
 setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
-and the only package that resolves libghostty-vt. The UI's widgets and views (sessions, sidebar, editor,
+and the only package that resolves libghostty-vt. Preparing the next version in the
+background (finding, fetching, building and verifying it) is the `cagents-stage` package in
+`crates/cagents-stage`. The UI's widgets and views (sessions, sidebar, editor,
 settings controls, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
 library's `ui` feature. The chat pane's rendering leaves, the modules of
@@ -2671,7 +2673,8 @@ command; `--clippy` also lints the lane once they pass
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
 without features, under `host` and under `ui`. `repository` and `repository-host` run the
 GitHub and repository package's (`-p cagents-repository`) without features and
-under `host`, and `install` the installation's on disk (`-p cagents-install`).
+under `host`, `install` the installation's on disk (`-p cagents-install`) and
+`stage` the preparation of new versions (`-p cagents-stage`).
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
