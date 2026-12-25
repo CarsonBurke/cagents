@@ -208,6 +208,12 @@ pub(super) fn turn(focused: bool, then: impl FnOnce(Turn) + Send + 'static) -> s
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::net::UnixListener,
+        sync::{Arc, Mutex},
+    };
+
     use super::*;
 
     struct Versions(tempfile::TempDir);
@@ -337,6 +343,67 @@ mod tests {
         let program = versions.tree("2").join("bin/cagents-ui");
         std::fs::set_permissions(&program, PermissionsExt::from_mode(0o644)).unwrap();
         assert!(!following.meets(&versions.service("2", 10)));
+    }
+
+    /// A process that serves for as long as it lives.
+    struct Run(std::process::Child);
+
+    impl Run {
+        fn new() -> Self {
+            Self(
+                std::process::Command::new("sleep")
+                    .arg("600")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn each_run_of_the_service_is_met_once() {
+        let versions = Versions::of(&["1", "2"]);
+        let socket = versions.0.path().join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (first, second) = (Run::new(), Run::new());
+        let serves = Arc::new(Mutex::new(versions.service("1", first.0.id())));
+        let answers = Arc::clone(&serves);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                let mut length = [0; 4];
+                // Whoever only looked whether somebody listens.
+                if client.read_exact(&mut length).is_err() {
+                    continue;
+                }
+                let mut ask = vec![0; u32::from_le_bytes(length) as usize];
+                client.read_exact(&mut ask).unwrap();
+                let hello = serde_json::json!({ "hello": &*answers.lock().unwrap() });
+                let hello = serde_json::to_vec(&hello).unwrap();
+                let length = u32::try_from(hello.len()).unwrap().to_le_bytes();
+                client.write_all(&[&length[..], &hello].concat()).unwrap();
+            }
+        });
+        let (says, met) = std::sync::mpsc::channel();
+        watch(socket, move |service| says.send(service.pid).is_ok()).unwrap();
+        let next = || met.recv_timeout(cagents::test_timing::EVENTUALLY).unwrap();
+        assert_eq!(next(), first.0.id());
+
+        // The next one starts beside it, and serves once it has ended.
+        let mut starting = versions.service("2", second.0.id());
+        starting.serving = false;
+        *serves.lock().unwrap() = starting;
+        drop(first);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(met.try_recv().is_err());
+        serves.lock().unwrap().serving = true;
+        assert_eq!(next(), second.0.id());
     }
 
     #[test]

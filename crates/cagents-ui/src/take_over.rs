@@ -109,33 +109,41 @@ pub fn lease(slot: &str) -> std::io::Result<WindowLease> {
 
 /// What only one program of a window can hold, besides its database.
 pub struct Hold {
-    slot: String,
     held: Mutex<Option<Held>>,
-    /// Kept so that the window goes on hearing who asks for it when it takes
-    /// everything back.
-    activations: async_channel::Sender<UiActivation>,
+    take: Box<dyn Fn() -> std::io::Result<Held> + Send + Sync>,
 }
 
-struct Held {
-    // Whoever asks for the window meanwhile waits for the lease, rather than
-    // being told that this program raises it.
-    _listener: UiActivationListener,
-    _lease: WindowLease,
-}
+/// Held until it is dropped.
+type Held = Box<dyn Send>;
 
 impl Hold {
+    /// `activations` goes on hearing who asks for this window when everything
+    /// is taken back.
     pub fn of(
         lease: WindowLease,
         listener: UiActivationListener,
         activations: async_channel::Sender<UiActivation>,
     ) -> Self {
+        // Whoever asks for the window meanwhile waits for the lease, rather
+        // than being told that this program raises it.
+        let held = |listener, lease| -> Held { Box::new((listener, lease)) };
         Self {
-            slot: instance::window_slot().to_owned(),
-            held: Mutex::new(Some(Held {
-                _listener: listener,
-                _lease: lease,
-            })),
-            activations,
+            held: Mutex::new(Some(held(listener, lease))),
+            take: Box::new(move || {
+                let lease = self::lease(instance::window_slot())?;
+                let listener = UiActivationListener::bind(activations.clone())?;
+                Ok(held(listener, lease))
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn taken_with(
+        take: impl Fn() -> std::io::Result<Held> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            held: Mutex::new(Some(take().unwrap())),
+            take: Box::new(take),
         }
     }
 
@@ -144,12 +152,8 @@ impl Hold {
     }
 
     pub(crate) fn take_back(&self) -> std::io::Result<()> {
-        let lease = lease(&self.slot)?;
-        let listener = UiActivationListener::bind(self.activations.clone())?;
-        *self.held() = Some(Held {
-            _listener: listener,
-            _lease: lease,
-        });
+        let held = (self.take)()?;
+        *self.held() = Some(held);
         Ok(())
     }
 
@@ -186,7 +190,7 @@ impl Succession {
         if let Some(device) = cagents::device::selected() {
             arguments.extend(["--device", &device.name, "--device-window-scoped"]);
         }
-        arguments.extend(["--window", &hold.slot]);
+        arguments.extend(["--window", instance::window_slot()]);
         let me = Program {
             program: cagents::process::current_executable()?,
             arguments: arguments.into_iter().map(str::to_owned).collect(),
