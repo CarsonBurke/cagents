@@ -93,6 +93,9 @@ pub enum Word {
     End,
     /// To the old program: the new one failed, take everything back.
     Stay,
+    /// To either: close as the person would, the session or somebody ends the
+    /// window.
+    Leave,
     /// To either: the host itself can't go on.
     Failed(String),
 }
@@ -125,6 +128,8 @@ struct Line {
     end: bool,
     #[serde(skip_serializing_if = "is_false")]
     stay: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    leave: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<String>,
     /// How many descriptors come with this line. Where in the stream they
@@ -159,6 +164,7 @@ impl From<Word> for Line {
             Word::Yours(facts) => line.yours = Some(facts),
             Word::End => line.end = true,
             Word::Stay => line.stay = true,
+            Word::Leave => line.leave = true,
             Word::Failed(why) => line.failed = Some(why),
         }
         line
@@ -192,6 +198,7 @@ impl Line {
             } => Word::Yours(facts),
             Self { end: true, .. } => Word::End,
             Self { stay: true, .. } => Word::Stay,
+            Self { leave: true, .. } => Word::Leave,
             Self {
                 failed: Some(why), ..
             } => Word::Failed(why),
@@ -475,6 +482,7 @@ mod tests {
             Word::Yours(Facts::new()),
             Word::End,
             Word::Stay,
+            Word::Leave,
             Word::Failed("No more memory".into()),
         ];
         let (here, there) = pair().unwrap();
@@ -520,6 +528,7 @@ mod tests {
             (r#"{"yours":{}}"#, Word::Yours(Facts::new())),
             (r#"{"end":true}"#, Word::End),
             (r#"{"stay":true}"#, Word::Stay),
+            (r#"{"leave":true}"#, Word::Leave),
             (r#"{"failed":"No"}"#, Word::Failed("No".into())),
         ] {
             writeln!(here, "{line}").unwrap();
