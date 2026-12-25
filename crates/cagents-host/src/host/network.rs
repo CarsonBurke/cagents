@@ -25,12 +25,15 @@ use super::{
 use crate::{
     device::{self, Call, Heard, Linked},
     install::{
-        Install, State, Tree, Wanted,
+        Install, State, Target, Tree, Wanted,
         network::{self, Own, later},
     },
     process::clock::SleepWatch,
     supervisor::{self, Unfit},
-    terminal_ipc::{StartupState, any_version::Preparing},
+    terminal_ipc::{
+        StartupState,
+        any_version::{Preparing, Refused},
+    },
     update::{
         direct::Answer,
         face::{Offer, Status, WentBack},
@@ -39,10 +42,12 @@ use crate::{
 
 /// How often it looks although nothing said that anything changed.
 const TICK: Duration = Duration::from_secs(30);
-/// The same while one version takes over from another.
+/// The same while it is about to be done with starting, which nobody says.
 const SHORT_TICK: Duration = Duration::from_millis(250);
 /// A nap shorter than this leaves connections as they were.
 const NAP: Duration = Duration::from_secs(60);
+/// A connection that comes and goes has nobody called more often than this.
+const JOINS: Duration = Duration::from_secs(10 * 60);
 /// How long the button waits for linked computers that still get ready.
 const TOGETHER: Duration = Duration::from_secs(10 * 60);
 /// How long somebody who presses waits to hear what the newest version is.
@@ -61,21 +66,12 @@ pub(super) fn start(host: &SharedHost) -> io::Result<()> {
     let next_version = handle.clone();
     let dial = dial(Arc::clone(&heard), handle.clone());
     let by = crate::mobile::host_name().unwrap_or_else(|| "another computer".into());
-    let network = Arc::new(Mutex::new(Network {
-        install,
-        running,
-        handle,
-        links: Links::new(by, dial),
-        heard,
-        linked: Vec::new(),
-        sleeps: SleepWatch::new(NAP),
-        network: cagents_stage::network(),
-        arrived: false,
-        unfit: None,
-        asked: None,
-        ready: None,
-        trouble: None,
-    }));
+    let links = Links::new(by, dial);
+    let network = Network::new(install, running, handle, links, heard, asked_of_each);
+    let network = Arc::new(Mutex::new(network));
+    let changed = next_version.clone();
+    let line = host.services().supervisor();
+    line.tell(move || changed.changed().notify());
     // The thread alone keeps it, so that every conversation ends with it.
     host.services().set_network(Arc::downgrade(&network));
     let host = Arc::downgrade(host);
@@ -121,12 +117,14 @@ pub(in crate::host) struct Network {
     links: Links,
     /// What was said in which conversation and is still to be taken in.
     heard: Arc<Mutex<Vec<(u64, Heard)>>>,
-    /// The linked computers as last read.
-    linked: Vec<Linked>,
     sleeps: SleepWatch,
     network: u64,
+    /// When joining another network last had everybody called.
+    joined: Option<Instant>,
     /// It was told that this version has taken over from another one.
     arrived: bool,
+    /// Everything works in this version.
+    proven: bool,
     /// The last version that didn't take this one's place, once that is
     /// written down.
     unfit: Option<Unfit>,
@@ -134,9 +132,15 @@ pub(in crate::host) struct Network {
     asked: Option<Wanted>,
     /// The version that is ready here, since when, and whether it is offered.
     ready: Option<(String, Instant, bool)>,
-    /// Why this version can't be replaced.
-    trouble: Option<String>,
+    /// Why this version couldn't be replaced when that was last tried.
+    refused: Option<Refused>,
+    ask_of: AskOf,
+    /// Why that can't be told.
+    unread: Option<String>,
 }
+
+/// Which computers are linked, and which of the aims count for each.
+type AskOf = fn(&[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String>;
 
 /// What a look at everything comes to.
 struct Seeing {
@@ -147,10 +151,36 @@ struct Seeing {
 }
 
 impl Network {
-    fn step(&mut self, host: &SharedHost, now: Instant) -> Seeing {
-        if self.moved() {
-            self.links.wake(now);
+    fn new(
+        install: Install,
+        running: Tree,
+        handle: Handle,
+        links: Links,
+        heard: Arc<Mutex<Vec<(u64, Heard)>>>,
+        ask_of: AskOf,
+    ) -> Self {
+        Self {
+            install,
+            running,
+            handle,
+            links,
+            heard,
+            sleeps: SleepWatch::new(NAP),
+            network: cagents_stage::network(),
+            joined: None,
+            arrived: false,
+            proven: false,
+            unfit: None,
+            asked: None,
+            ready: None,
+            refused: None,
+            ask_of,
+            unread: None,
         }
+    }
+
+    fn step(&mut self, host: &SharedHost, now: Instant) -> Seeing {
+        self.look_around(now);
         let heard = {
             let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *heard)
@@ -165,48 +195,53 @@ impl Network {
         let coming = line.wanted();
         let trial = line.trial();
         // One that is still restoring may yet turn out not to work.
-        let ready = host.startup_state() == StartupState::Ready;
+        let startup = host.startup_state();
+        let ready = startup == StartupState::Ready;
         let selected = self.is_selected();
         let healthy = trial.as_ref().is_some_and(|trial| trial.healthy);
-        let proven = ready && (selected || healthy);
+        // After its trial it takes a moment to be the selected one.
+        self.proven = ready && (selected || healthy || (self.proven && trial.is_none()));
         let proving = trial.is_some() && !healthy;
-        let before = trial
-            .and_then(|trial| self.tree(&trial.before))
-            .map(|before| before.version().to_owned());
+        let before = trial.and_then(|trial| self.tree(&trial.before));
         // One that somebody goes back to has proven itself before.
         let returned = before
-            .as_deref()
-            .is_some_and(|before| later(before, self.running.version()));
+            .as_ref()
+            .is_some_and(|before| later(before.version(), self.running.version()));
         let mut news = News::default();
-        if (healthy || returned) && !std::mem::replace(&mut self.arrived, true) {
-            news.updated = before.filter(|before| before != self.running.version());
-        }
-        let settled = match self.write_down_unfit(&line) {
+        let left = before.as_ref().filter(|_| returned && !self.arrived);
+        let settled = left
+            .map_or(Ok(()), |left| self.write_down_left(left))
+            .and_then(|()| self.write_down_unfit(&line));
+        let settled = match settled {
             Ok(went_back) => {
                 news.went_back = went_back;
                 true
             }
             Err(error) => {
-                tracing::warn!(%error, "can't write down that a version doesn't work here");
+                tracing::warn!(%error, "can't write down that a version isn't used here");
                 false
             }
         };
+        if (healthy || returned) && settled && !std::mem::replace(&mut self.arrived, true) {
+            news.updated = before
+                .map(|before| before.version().to_owned())
+                .filter(|before| before != self.running.version());
+        }
 
-        let next = self.handle.next().map(|next| next.version);
+        let next = self.next();
         if ready && selected && settled && coming.is_none() {
-            self.follow(next.as_deref());
+            self.follow(next.as_deref(), now);
             self.go_on(host);
         }
         // It may have just begun.
         let coming = line.wanted();
-        let again = if coming.is_some() || proving {
-            SHORT_TICK
-        } else {
-            TICK
+        let again = match startup {
+            StartupState::Restoring { .. } => SHORT_TICK,
+            StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
         let wants = state.wanted.is_some();
-        self.tell_others(&state, proven, next.as_deref(), now);
+        self.tell_others(&state, next.as_deref(), now);
 
         let seen = Seen {
             running: self.running.version().to_owned(),
@@ -223,7 +258,7 @@ impl Network {
                 .ok()
                 .flatten()
                 .map(|before| before.version().to_owned()),
-            trouble: self.trouble.clone(),
+            trouble: self.trouble(),
         };
         let computers = self.links.computers();
         let mut stuck = None;
@@ -239,11 +274,19 @@ impl Network {
         Seeing { again, stuck }
     }
 
-    /// Writes down that somebody wants `version` here and on the linked
-    /// computers.
-    fn press(&mut self, version: &str, agent: bool) -> Result<(), String> {
+    /// Why this service doesn't go on to another version by itself.
+    fn trouble(&self) -> Option<String> {
+        let refused = self.refused.as_ref()?;
+        (!refused.retry).then(|| refused.why.clone())
+    }
+
+    /// Writes down that somebody wants `version` here, unless it runs already,
+    /// and on the linked computers. It is `named` if they asked for that very
+    /// one. Returns the one that is wanted here now.
+    fn press(&mut self, version: &str, named: bool, agent: bool) -> Result<Option<String>, String> {
         let state = self.install.state();
-        if state.withdrawn.iter().any(|it| it.version == version) {
+        let is_newer = later(version, self.running.version());
+        if is_newer && state.withdrawn.iter().any(|it| it.version == version) {
             return Err(format!("cagents {version} was taken back"));
         }
         let press = uuid::Uuid::new_v4().to_string();
@@ -254,17 +297,15 @@ impl Network {
                 network::press(&self.install, &lock, &self.running, version, &press, agent)
             })
             .map_err(|error| error.to_string())?;
-        let is_ready = self
-            .handle
-            .next()
-            .is_some_and(|next| next.version == version);
+        let is_ready = self.next().as_deref() == Some(version);
         let offered = state.checked.and_then(|checked| checked.version);
-        if !is_ready && offered.as_deref() != Some(version) {
-            // Somebody named it, so it needn't be offered to everybody.
+        if named && is_newer && !is_ready && offered.as_deref() != Some(version) {
+            // It needn't be offered to everybody.
             self.handle.ask(Some(version))?;
-            self.asked = state.wanted;
+            self.asked.clone_from(&state.wanted);
         }
-        Ok(())
+        let wanted = state.wanted.map(|wanted| wanted.version);
+        Ok(wanted.filter(|wanted| later(wanted, self.running.version())))
     }
 
     /// Has the version from before take over again. Returns which one that is.
@@ -279,7 +320,7 @@ impl Network {
         // This one serves until that one is ready, so there is time to say
         // that it isn't to be offered again, here or on the linked computers.
         let refused = self.install.lock().and_then(|lock| {
-            let why = format!("Somebody went back to {version}");
+            let why = went_back_to(&version);
             self.install.refuse(&lock, &self.running, &why, None)?;
             if let Some(target) = self.install.state().target {
                 network::forget(&self.install, &lock, &target)?;
@@ -292,12 +333,27 @@ impl Network {
         Ok(version)
     }
 
-    /// Whether this computer slept or joined another network since the last
-    /// step.
-    fn moved(&mut self) -> bool {
+    /// Has the linked computers called at once if this one slept or joined
+    /// another network since the last step.
+    fn look_around(&mut self, now: Instant) {
         let before = std::mem::replace(&mut self.network, cagents_stage::network());
-        let joined = self.network != before && self.network != 0;
-        self.sleeps.slept().is_some() || joined
+        if self.sleeps.slept().is_some() {
+            self.links.wake(now);
+        } else if self.network != before
+            && self.network != 0
+            && self
+                .joined
+                .is_none_or(|joined| now.duration_since(joined) >= JOINS)
+        {
+            self.joined = Some(now);
+            self.links.try_again(now);
+        }
+    }
+
+    /// The version that can take over from this one at once.
+    fn next(&self) -> Option<String> {
+        let next = self.install.next().ok().flatten()?;
+        (next.name() != self.running.name()).then(|| next.version().to_owned())
     }
 
     /// Whether this version is the one that everything starts.
@@ -312,6 +368,16 @@ impl Network {
         let root = any_version::tree_of(program.to_owned())?;
         let tree = self.install.tree(root.file_name()?.to_str()?).ok()?;
         (tree.root() == root).then_some(tree)
+    }
+
+    /// Remembers that somebody went back from `left` to this version. That one
+    /// did so too, but forgot it if its first minute ended just then.
+    fn write_down_left(&self, left: &Tree) -> crate::install::Result<()> {
+        if self.install.state().refuses(left.name(), left.version()) {
+            return Ok(());
+        }
+        let why = went_back_to(self.running.version());
+        self.install.refuse(&self.install.lock()?, left, &why, None)
     }
 
     /// Remembers that a version didn't work in this one's place, so that it
@@ -332,11 +398,15 @@ impl Network {
             let reason = sentence(&unfit.reason);
             let lock = self.install.lock()?;
             self.install.refuse(&lock, &tree, &reason, None)?;
-            // Somebody may have been on the way back from this one, which is
-            // what works now.
             let running = self.running.name();
             self.install.update_state(&lock, |state| {
+                // Somebody may have been on the way back from this one, which
+                // is what works now.
                 state.failed.retain(|failed| failed.tree != running);
+                // It may have been a later one than somebody asked for.
+                state
+                    .wanted
+                    .take_if(|wanted| !later(&wanted.version, tree.version()));
             })?;
             went_back = Some(WentBack {
                 version: tree.version().to_owned(),
@@ -348,13 +418,13 @@ impl Network {
     }
 
     /// Goes on to `next` if a linked computer runs it well.
-    fn follow(&self, next: Option<&str>) {
+    fn follow(&self, next: Option<&str>, now: Instant) {
         let state = self.install.state();
         let (Some(next), None) = (next, &state.wanted) else {
             return;
         };
         let proven = |(_, there): &(&str, &network::Status)| network::follows(&state, next, there);
-        let Some((name, _)) = self.links.theirs().find(proven) else {
+        let Some((name, _)) = self.links.theirs(now).find(proven) else {
             return;
         };
         let wanted = self.install.lock().and_then(|lock| {
@@ -377,7 +447,7 @@ impl Network {
 
     /// Goes on to the version that somebody wants here, or gets it ready.
     fn go_on(&mut self, host: &SharedHost) {
-        let trouble = match network::own(&self.install, &self.running) {
+        let refused = match network::own(&self.install, &self.running) {
             Ok(Own::Nothing) => None,
             Ok(Own::Prepare(_)) => {
                 let wanted = self.install.state().wanted;
@@ -397,8 +467,10 @@ impl Network {
                     None
                 }
                 Err(refused) => {
-                    tracing::info!(why = refused.why, "another version can't take over yet");
-                    (!refused.retry).then_some(refused.why)
+                    if self.refused.as_ref() != Some(&refused) {
+                        tracing::info!(why = refused.why, "another version can't take over yet");
+                    }
+                    Some(refused)
                 }
             },
             Err(error) => {
@@ -406,43 +478,31 @@ impl Network {
                 None
             }
         };
-        self.trouble = trouble;
+        self.refused = refused;
     }
 
     /// Has the linked computers get ready, and go on once this version has
     /// proven itself here.
-    fn tell_others(&mut self, state: &State, proven: bool, next: Option<&str>, now: Instant) {
-        match device::linked() {
-            Ok(linked) => self.linked = linked,
-            Err(error) => tracing::warn!(%error, "the linked computers can't be read"),
-        }
+    fn tell_others(&mut self, state: &State, next: Option<&str>, now: Instant) {
         let running = self.running.version();
-        let aims = network::aims(state, running, proven, next);
-        // An agent may use only those computers a person allowed it.
-        let allowed = if aims.iter().any(|aim| aim.agent && aim.press.is_some()) {
-            super::device_trust::allowed_links().unwrap_or_else(|error| {
-                tracing::warn!(%error, "can't tell which computers agents may use");
-                Default::default()
-            })
-        } else {
-            Default::default()
-        };
-        let asked = self.linked.iter().map(|linked| {
-            let mut aims = aims.clone();
-            for aim in &mut aims {
-                if aim.agent && !allowed.contains_key(&linked.device.name) {
-                    aim.press = None;
-                }
-            }
-            (linked.clone(), aims)
-        });
-        self.links.aim(asked.collect(), now);
+        let asked = (self.ask_of)(&network::aims(state, running, self.proven, next));
+        // Without a list nobody is let off, and no press is over.
+        let unread = asked.as_ref().err().cloned();
+        if let Ok(asked) = asked {
+            self.links.aim(asked, now);
+        }
         self.links.tick(now, device::last_reached);
+        if unread != self.unread {
+            if let Some(error) = &unread {
+                tracing::warn!(%error, "the linked computers are left as they are");
+            }
+            self.unread.clone_from(&unread);
+        }
 
-        let Some(target) = &state.target else {
+        let Some(target) = state.target.as_ref().filter(|_| unread.is_none()) else {
             return;
         };
-        let told = proven && !later(&target.version, running) && self.links.finished();
+        let told = self.proven && !later(&target.version, running) && self.links.finished();
         if told || network::is_stale(target, state, running) {
             let forgotten = self
                 .install
@@ -466,6 +526,32 @@ impl Network {
         self.ready = Some((version.clone(), since, offered));
         offered.then_some(version)
     }
+}
+
+/// The linked computers, and which of `aims` counts for each.
+fn asked_of_each(aims: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {
+    let linked = device::linked().map_err(|error| error.to_string())?;
+    // An agent may use only those computers a person allowed it.
+    let agents = |aim: &Target| aim.agent && aim.press.is_some();
+    let allowed = if aims.iter().any(agents) {
+        super::device_trust::allowed_links().map_err(|error| error.to_string())?
+    } else {
+        Default::default()
+    };
+    let asked = |linked: Linked| {
+        let mut aims = aims.to_vec();
+        if !allowed.contains_key(&linked.device.name) {
+            for aim in aims.iter_mut().filter(|aim| agents(aim)) {
+                aim.press = None;
+            }
+        }
+        (linked, aims)
+    };
+    Ok(linked.into_iter().map(asked).collect())
+}
+
+fn went_back_to(version: &str) -> String {
+    format!("Somebody went back to {version}")
 }
 
 /// What is said once.
@@ -577,33 +663,31 @@ fn go_to(
         let network = lock(network);
         (network.handle.clone(), network.running.version().to_owned())
     };
+    let named = version.is_some();
     let version = match version {
+        Some(version) if !cagents_stage::is_version(version) => {
+            return Err(format!("{version:?} is not a version of cagents"));
+        }
         Some(version) => version.to_owned(),
-        // It may have to look first, for which nobody else waits.
-        None => match newest(&handle)? {
-            Some(version) => version,
-            None => return Ok(None),
-        },
+        // It may have to look first, for which nobody else waits. If there is
+        // nothing newer, the linked computers may still be behind.
+        None => newest(&handle)?.unwrap_or_else(|| running.clone()),
     };
     if later(&running, &version) {
         return Err(format!(
             "cagents {version} is older than {running}, which runs here"
         ));
     }
-    if !later(&version, &running) {
-        return if cagents_stage::is_version(&version) {
-            Ok(None)
-        } else {
-            Err(format!("{version:?} is not a version of cagents"))
-        };
-    }
     let mut network = lock(network);
-    network.press(&version, agent)?;
+    let wanted = network.press(&version, named, agent)?;
     let stuck = network.step(host, Instant::now()).stuck;
     drop(network);
-    // It has to look more often from now on.
+    // Whatever that began goes on from here.
     handle.changed().notify();
-    stuck.map_or(Ok(Some(version)), Err)
+    match wanted.filter(|_| later(&version, &running)) {
+        Some(wanted) => stuck.map_or(Ok(Some(wanted)), Err),
+        None => Ok(None),
+    }
 }
 
 /// The newest version there is, unless it runs already.
@@ -633,6 +717,13 @@ fn newest(handle: &Handle) -> Result<Option<String>, String> {
         }
         handle.changed().wait(observed, Some(left));
     }
+}
+
+/// Why this service doesn't go on to the version that is wanted here.
+pub(in crate::host) fn trouble(host: &SharedHost) -> Option<String> {
+    let network = host.services().network()?;
+    let trouble = lock(&network).trouble();
+    trouble
 }
 
 /// Somebody wants the version from before back on this computer.

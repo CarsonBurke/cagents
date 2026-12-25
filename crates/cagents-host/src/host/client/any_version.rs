@@ -20,7 +20,7 @@ use crate::{
     host::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
-        next_version,
+        network, next_version,
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
@@ -224,7 +224,9 @@ fn status(host: &SharedHost) -> Status {
         ShutdownState::CleanupFailed { .. } => {
             Some("It could not end everything it runs, so it could not stop".to_owned())
         }
-        ShutdownState::Running | ShutdownState::Draining => startup_trouble,
+        ShutdownState::Running | ShutdownState::Draining => {
+            startup_trouble.or_else(|| network::trouble(host))
+        }
     };
     let mut status = Status {
         serving: serving(host),

@@ -36,8 +36,9 @@ fn word(turn: Turn) -> String {
     match turn {
         Turn::Ask(ask) => ask.ask,
         Turn::Listen => "listen".into(),
-        Turn::Over { again: true } => "again later".into(),
-        Turn::Over { again: false } => "done".into(),
+        Turn::Retry => "again soon".into(),
+        Turn::Later => "again later".into(),
+        Turn::Done => "done".into(),
     }
 }
 
@@ -110,7 +111,7 @@ fn nothing_is_said_twice_in_one_conversation() {
         }),
         ..old()
     };
-    assert_eq!(word(talk.hear(says(full))), "again later");
+    assert_eq!(word(talk.hear(says(full))), "again soon");
     let standing = talk.standing().unwrap();
     assert!(standing.says.is_some());
     assert!(!standing.may_be_ready_soon());
@@ -126,6 +127,7 @@ fn one_that_was_off_catches_up_and_then_gets_ready() {
     let done = Status {
         running: Some("0.2.21".into()),
         selected: Some("0.2.21".into()),
+        presses: vec!["one".into()],
         ..old()
     };
     assert_eq!(word(talk.hear(says(done))), PREPARE);
@@ -146,13 +148,13 @@ fn a_refusal_is_told_and_only_some_are_worth_another_try() {
             ..Answer::default()
         });
         let standing = talk.standing().unwrap();
-        assert_eq!(standing.says.as_deref(), Some("why"));
+        assert!(standing.says.as_ref().unwrap().ends_with("why"));
         assert!(!standing.may_be_ready_soon());
         (word(turn), standing.state)
     };
     assert_eq!(
         refusal(Some(Refused::CANT), false),
-        ("done".into(), computer::CANT)
+        ("again later".into(), computer::CANT)
     );
     assert_eq!(
         refusal(Some(Refused::FAILED), false),
@@ -160,8 +162,45 @@ fn a_refusal_is_told_and_only_some_are_worth_another_try() {
     );
     assert_eq!(
         refusal(None, true),
-        ("again later".into(), computer::PREPARING)
+        ("again soon".into(), computer::PREPARING)
     );
+}
+
+/// It had its outcome there, which it says of itself.
+#[test]
+fn a_press_that_is_over_there_is_looked_up() {
+    let mut talk = Talk::new("laptop", vec![target("0.2.21", Some("one"))]);
+    assert_eq!(word(talk.hear(says(old()))), GO);
+    let over = Answer {
+        refused: Some(Refused::because(Refused::OVER, "why")),
+        ..Answer::default()
+    };
+    assert_eq!(word(talk.hear(over)), WATCH);
+    let over = Status {
+        presses: vec!["one".into()],
+        ..old()
+    };
+    assert_eq!(word(talk.hear(says(over))), "done");
+    assert_eq!(talk.standing().unwrap().state, computer::CANT);
+}
+
+/// Only somebody there can help it, but the later aims may still be reached.
+#[test]
+fn one_that_cannot_is_asked_again_much_later() {
+    let aims = vec![target("0.2.21", Some("one")), target("0.2.22", None)];
+    let mut talk = Talk::new("laptop", aims);
+    let taken_back = Status {
+        withdrawn: vec!["0.2.21".into()],
+        ..old()
+    };
+    let ready = Status {
+        ready: Some("0.2.22".into()),
+        ..taken_back.clone()
+    };
+    assert_eq!(word(talk.hear(says(taken_back))), PREPARE);
+    assert_eq!(word(talk.hear(accepts())), WATCH);
+    assert_eq!(word(talk.hear(says(ready))), "again later");
+    assert_eq!(talk.standing().unwrap().state, computer::CANT);
 }
 
 #[test]
@@ -169,7 +208,6 @@ fn one_with_nothing_to_do_is_only_asked_how_it_is() {
     let mut talk = Talk::new("laptop", Vec::new());
     assert_eq!(word(talk.hear(says(old()))), "done");
     assert_eq!(talk.standing(), None);
-    assert!(talk.there().is_some());
 }
 
 /// Others follow a press only once the version works here, and never one that
@@ -187,6 +225,7 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
     let aims = |running: &Tree, proven, coming| {
         super::aims(&install.state(), running.version(), proven, coming)
     };
+    offered(install, &lock, "0.2.22");
     assert_eq!(aims(old, true, None), []);
     let ready = target("0.2.21", None);
     assert_eq!(aims(old, true, Some("0.2.21")), [ready.clone()]);
@@ -203,7 +242,7 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
         [go.clone(), target("0.2.22", None)]
     );
 
-    // An agent takes nothing back from the person, who can add to an agent's.
+    // An agent narrows nothing that the person wants, who can add to an agent's.
     assert_eq!(pressed("two", true).target, Some(go));
     let agents = press(install, &lock, new, newer.version(), "three", true).unwrap();
     assert!(agents.target.unwrap().agent);
@@ -228,6 +267,62 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
     assert_eq!(forgotten.target, None);
 }
 
+fn offered(install: &crate::Install, lock: &crate::Lock, version: &str) -> State {
+    let change = |state: &mut State| {
+        state.checked = Some(Checked {
+            at: 1,
+            version: Some(version.into()),
+            error: None,
+        });
+    };
+    install.update_state(lock, change).unwrap()
+}
+
+/// The older one it names may be all it knows.
+#[test]
+fn an_agent_lowers_nothing_and_a_person_does() {
+    let asked = Asked::new();
+    let install = asked.install();
+    let lock = asked.fixture.lock();
+    let [old, new, newer] = &asked.trees[..] else {
+        unreachable!()
+    };
+    let wants = |by: &Tree, version: &Tree, name: &str, agent| {
+        let state = press(install, &lock, by, version.version(), name, agent).unwrap();
+        (
+            state.wanted.map(|wanted| wanted.version),
+            state.target.unwrap().press.unwrap(),
+        )
+    };
+    let version = |tree: &Tree| Some(tree.version().to_owned());
+    assert_eq!(
+        wants(old, newer, "one", false),
+        (version(newer), "one".into())
+    );
+    assert_eq!(wants(old, new, "two", true), (version(newer), "one".into()));
+    assert_eq!(
+        wants(old, newer, "three", true),
+        (version(newer), "one".into())
+    );
+    assert_eq!(
+        wants(old, new, "four", false),
+        (version(new), "four".into())
+    );
+    assert_eq!(
+        wants(old, newer, "five", true),
+        (version(newer), "five".into())
+    );
+    assert_eq!(
+        wants(old, new, "six", true),
+        (version(newer), "five".into())
+    );
+    // Pressed for what runs already, it is for the others alone.
+    install
+        .update_state(&lock, |state| state.wanted = None)
+        .unwrap();
+    assert_eq!(wants(newer, newer, "seven", false), (None, "seven".into()));
+}
+
 /// Somebody named it here, or takes versions early. The others neither get it
 /// ready nor go on to it, also once it runs here.
 #[test]
@@ -235,22 +330,17 @@ fn a_version_that_is_not_offered_to_everybody_stays_here() {
     let asked = Asked::new();
     let install = asked.install();
     let lock = asked.fixture.lock();
-    let offered = |version: &str| {
-        let change = |state: &mut State| {
-            state.checked = Some(Checked {
-                at: 1,
-                version: Some(version.into()),
-                error: None,
-            });
-        };
-        install.update_state(&lock, change).unwrap()
-    };
+    let offered = |version| offered(install, &lock, version);
     let [old, new, _] = &asked.trees[..] else {
         unreachable!()
     };
-    press(install, &lock, old, "0.2.21", "one", false).unwrap();
-    let state = offered("0.2.20");
+    let state = press(install, &lock, old, "0.2.21", "one", false).unwrap();
     let target = state.target.clone().unwrap();
+    // As long as nobody knows what is offered, it is neither told nor over.
+    assert_eq!(super::aims(&state, new.version(), true, Some("0.2.22")), []);
+    assert!(!is_stale(&target, &state, new.version()));
+
+    let state = offered("0.2.20");
     for (running, coming) in [(old, Some("0.2.21")), (new, None), (new, Some("0.2.22"))] {
         assert_eq!(super::aims(&state, running.version(), true, coming), []);
     }
@@ -262,8 +352,20 @@ fn a_version_that_is_not_offered_to_everybody_stays_here() {
     assert!(!is_stale(&target, &state, new.version()));
     assert_eq!(
         super::aims(&state, new.version(), true, Some("0.2.22")),
-        [target]
+        [target.clone()]
     );
+    // It is taken back, also from those who run it.
+    let state = State {
+        withdrawn: vec![crate::Withdrawn {
+            version: "0.2.21".into(),
+            reason: "It loses files".into(),
+            go_back: true,
+        }],
+        ..state
+    };
+    assert_eq!(super::aims(&state, new.version(), true, None), []);
+    assert_eq!(super::aims(&state, old.version(), true, Some("0.2.21")), []);
+    assert!(is_stale(&target, &state, new.version()));
 }
 
 #[test]

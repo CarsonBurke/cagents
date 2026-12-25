@@ -159,6 +159,14 @@ fn target(version: &str, press: Option<&str>) -> Target {
     }
 }
 
+/// Runs what it was told to with the press "one".
+fn followed(version: &str) -> Status {
+    Status {
+        presses: vec!["one".into()],
+        ..runs(version)
+    }
+}
+
 fn runs(version: &str) -> Status {
     Status {
         running: Some(version.into()),
@@ -208,12 +216,12 @@ fn a_press_reaches_each_in_the_conversation_it_has() {
     assert_eq!(world.calls(), 1);
     assert_eq!(world.asked(1), [HELLO, WATCH, PREPARE, WATCH, GO]);
     world.accepts(1);
-    world.says(1, runs("0.2.21"));
+    world.says(1, followed("0.2.21"));
     assert_eq!(world.states(), ["updated"]);
     assert!(world.links.finished());
     assert_eq!(
-        world.links.theirs().collect::<Vec<_>>(),
-        [("mac", &runs("0.2.21"))]
+        world.links.theirs(world.now).collect::<Vec<_>>(),
+        [("mac", &followed("0.2.21"))]
     );
     // It isn't called again, also once the press is forgotten.
     world.tick(100 * MINUTE);
@@ -295,6 +303,64 @@ fn one_that_goes_away_in_the_middle_is_asked_again() {
     assert_eq!(world.calls(), 2);
     world.is(2, fetching(5));
     assert_eq!(world.asked(2), [HELLO, WATCH], "it knows already");
+
+    // It got further, and then no more: it is asked ever more rarely, however
+    // long each conversation lasts.
+    for (number, minutes) in [(2, 1), (3, 2), (4, 5), (5, 15)] {
+        world.tick(SILENCE + MINUTE);
+        assert!(!world.goes_on(number));
+        world.tick(MINUTE * minutes - Duration::from_secs(1));
+        assert_eq!(world.calls(), number);
+        world.tick(Duration::from_secs(1));
+        assert_eq!(world.calls(), number + 1);
+        world.is(number as u64 + 1, fetching(5));
+    }
+}
+
+#[test]
+fn another_network_ends_no_conversation() {
+    let mut world = World::new();
+    world.aim(&["mac", "desk"], &[target("0.2.21", None)]);
+    world.is(1, runs("0.2.20"));
+    world.hears(2, Heard::Ended(Ended::Away));
+    world.links.try_again(world.now);
+    world.tick(Duration::ZERO);
+    assert_eq!(world.calls(), 3);
+    assert!(world.goes_on(1));
+    // Those from before a sleep are over.
+    world.links.wake(world.now);
+    world.tick(Duration::ZERO);
+    assert_eq!(world.calls(), 5);
+    assert!(!world.goes_on(1) && !world.goes_on(3));
+}
+
+/// It reads what is wanted once it starts, and the press waits for that.
+#[test]
+fn one_whose_service_is_off_updates_later() {
+    let mut world = World::new();
+    world.aim(&["mac"], &[target("0.2.21", Some("one"))]);
+    let off = Status {
+        selected: Some("0.2.20".into()),
+        ..Status::default()
+    };
+    world.is(1, off.clone());
+    assert_eq!(world.asked(1), [HELLO, WATCH, GO]);
+    world.accepts(1);
+    world.says(
+        1,
+        Status {
+            wanted: Some("0.2.21".into()),
+            presses: vec!["one".into()],
+            ..off
+        },
+    );
+    assert_eq!(world.states(), ["asleep"]);
+    assert!(!world.goes_on(1) && !world.links.finished());
+    // A window that reaches it has the service started.
+    world.reached = Some(SystemTime::now());
+    world.tick(MINUTE);
+    world.is(2, followed("0.2.21"));
+    assert!(world.links.finished());
 }
 
 #[test]
@@ -326,9 +392,7 @@ fn what_a_person_should_know_is_a_sentence() {
     assert_eq!(back.1, "went_back");
     assert_eq!(
         back.2.as_deref(),
-        Some(
-            "cagents 0.2.21 didn't work there, so 0.2.20 is back. It ended while it opened a chat"
-        )
+        Some("cagents 0.2.21 isn't used there. It ended while it opened a chat")
     );
     assert!(!world.links.waits());
     // One may do better soon, the others not before somebody helps them.
@@ -345,7 +409,10 @@ fn what_a_person_should_know_is_a_sentence() {
             .into(),
         world.now,
     );
-    assert!(world.links.finished());
+    assert!(
+        !world.links.finished(),
+        "the old one may be updated by hand"
+    );
     world.tick(CANT - 2 * MINUTE);
     assert_eq!(world.calls(), 4);
     world.tick(2 * MINUTE);
@@ -368,8 +435,12 @@ fn one_that_is_ready_is_asked_now_and_then_whether_it_went_on() {
     assert_eq!(world.calls(), 2);
     world.is(2, runs("0.2.21"));
     assert_eq!(world.states(), ["updated"]);
-    let (_, there) = world.links.theirs().next().unwrap();
+    let (_, there) = world.links.theirs(world.now).next().unwrap();
     assert_eq!(there.running.as_deref(), Some("0.2.21"));
+    // This computer hasn't followed yet, and what it said is old by then.
+    world.tick(READY + MINUTE);
+    assert_eq!(world.calls(), 3);
+    assert!(world.links.theirs(world.now).next().is_none());
 }
 
 #[test]

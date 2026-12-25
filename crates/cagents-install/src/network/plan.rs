@@ -32,6 +32,8 @@ pub enum Step {
     Go,
     /// It is at it. Its next word tells.
     Wait,
+    /// It can't for now, and only somebody there changes that.
+    Later,
     /// There is nothing more to ask of it for this target.
     Done,
 }
@@ -41,6 +43,8 @@ pub enum Step {
 pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<String>) {
     let version = target.version.as_str();
     let has = |it: &Option<String>| it.as_deref().is_some_and(|it| reaches(it, version));
+    let press = target.press.as_ref();
+    let told = press.is_none_or(|press| status.presses.contains(press));
     let selected = has(&status.selected);
     // One without a service is what it starts next.
     let runs = match &status.running {
@@ -48,32 +52,53 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
         None => selected,
     };
     if runs {
-        // In its first minute it may still go back.
-        let step = if selected { Step::Done } else { Step::Wait };
+        let step = if !selected {
+            // In its first minute it may still go back.
+            Step::Wait
+        } else if told || status.cant.is_some() {
+            Step::Done
+        } else {
+            // Or the press would bring it back once somebody there goes back
+            // from that version.
+            Step::Go
+        };
         return (step, computer::UPDATED, None);
     }
     if let Some(cant) = &status.cant {
-        return (Step::Done, computer::CANT, Some(cant.clone()));
+        return (Step::Later, computer::CANT, Some(cant.clone()));
     }
     if status.withdrawn.iter().any(|it| it == version) {
-        let says = format!("{version} was taken back");
-        return (Step::Done, computer::CANT, Some(says));
+        let says = format!("cagents {version} was taken back");
+        return (Step::Later, computer::CANT, Some(says));
     }
     let ready = has(&status.ready);
-    let failed = status.failed.iter().find(|it| it.version == version);
-    let failed = failed.map(|it| it.reason.clone());
+    // It may have gone on to a later one than it was told to.
+    let failed = |later: bool| {
+        let failed = status
+            .failed
+            .iter()
+            .find(|it| it.version == version || later && reaches(&it.version, version));
+        failed.map(|it| isnt_used(&it.version, &it.reason))
+    };
+    let off = || {
+        let says = "cagents isn't running there. It updates once it is";
+        (Step::Later, computer::ASLEEP, Some(says.to_owned()))
+    };
+    let is_off = status.running.is_none();
     let preparing = status.preparing.as_ref();
     let offline = preparing.is_some_and(|it| it.state == Preparing::OFFLINE);
     let why = preparing
         .and_then(|it| it.why.clone())
         .or_else(|| offline.then(|| "It can't reach the release server".to_owned()));
     let stuck = preparing.is_none_or(|it| it.state == Preparing::FAILED);
-    let Some(press) = &target.press else {
+    if press.is_none() {
         return if ready || has(&status.running) {
             (Step::Done, computer::READY, None)
-        } else if failed.is_some() {
+        } else if let Some(failed) = failed(false) {
             // Only somebody who wants it has it tried again.
-            (Step::Done, computer::CANT, failed)
+            (Step::Done, computer::CANT, Some(failed))
+        } else if is_off {
+            off()
         } else if stuck {
             let state = if why.is_some() {
                 computer::CANT
@@ -84,15 +109,17 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
         } else {
             (Step::Wait, computer::PREPARING, why)
         };
-    };
-    let told = status.presses.contains(press);
+    }
     let wants = has(&status.wanted);
     if told && !wants {
-        return match failed {
-            Some(reason) => (Step::Done, computer::WENT_BACK, Some(reason)),
+        return if let Some(failed) = failed(true) {
+            (Step::Done, computer::WENT_BACK, Some(failed))
+        } else if ready {
             // Somebody there chose otherwise.
-            None if ready => (Step::Done, computer::READY, None),
-            None => (Step::Done, computer::PREPARING, why),
+            (Step::Done, computer::READY, None)
+        } else {
+            let says = format!("It doesn't go on to cagents {version} any more");
+            (Step::Done, computer::CANT, Some(says))
         };
     }
     // It may want a later one, which it was asked for elsewhere.
@@ -101,12 +128,23 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
     } else {
         Step::Go
     };
-    if ready || has(&status.running) {
+    if is_off && step == Step::Wait {
+        off()
+    } else if let Some(trouble) = status.trouble.as_ref().filter(|_| wants) {
+        (step, computer::CANT, Some(trouble.clone()))
+    } else if ready || has(&status.running) {
         (step, computer::UPDATING, None)
     } else {
         // It goes on once it is ready, which may take until its disk has room.
         (step, computer::PREPARING, why)
     }
+}
+
+/// Why a computer runs another version than `version`: that one didn't work
+/// there, or somebody went back from it.
+pub(super) fn isnt_used(version: &str, reason: &str) -> String {
+    let says = format!("cagents {version} isn't used there. {reason}");
+    says.trim_end().to_owned()
 }
 
 /// What the linked computers are to do, the first first: what somebody pressed
@@ -116,7 +154,7 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
     let pressed = state
         .target
         .as_ref()
-        .filter(|it| !is_ahead(state, &it.version) && !is_stale(it, state, running));
+        .filter(|it| is_offered(state, &it.version) && !is_stale(it, state, running));
     let pressed = pressed.map(|target| Target {
         // One that doesn't work here must never reach the others.
         press: (proven && reaches(running, &target.version))
@@ -126,7 +164,7 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
     });
     let newest = pressed.as_ref().map_or(running, |it| it.version.as_str());
     let coming = coming.filter(|it| {
-        is_release(it) && !is_ahead(state, it) && later(it, newest) && later(it, running)
+        is_release(it) && is_offered(state, it) && later(it, newest) && later(it, running)
     });
     let coming = coming.map(|version| Target {
         version: version.to_owned(),
@@ -136,21 +174,31 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
     pressed.into_iter().chain(coming).collect()
 }
 
-/// Whether `version` is later than what everybody is offered. Whoever named it
-/// or takes versions early wants it on that computer alone, and one that was
-/// taken back must not get around.
-fn is_ahead(state: &State, version: &str) -> bool {
-    let offered = state.checked.as_ref();
-    let offered = offered.and_then(|it| it.version.as_deref());
-    offered.is_some_and(|offered| later(version, offered))
+/// The newest version that everybody is offered, as far as is known.
+fn newest(state: &State) -> Option<&str> {
+    state.checked.as_ref()?.version.as_deref()
+}
+
+/// Whether `version` may be told to others. A later one than everybody is
+/// offered may not: whoever named it or takes versions early wants it on that
+/// computer alone. And one that was taken back must not get around.
+fn is_offered(state: &State, version: &str) -> bool {
+    newest(state).is_some_and(|newest| !later(version, newest)) && !is_withdrawn(state, version)
+}
+
+fn is_withdrawn(state: &State, version: &str) -> bool {
+    state.withdrawn.iter().any(|it| it.version == version)
 }
 
 /// Whether nothing comes of `target` for the linked computers any more: it did
 /// not work here, somebody went back, or it is not offered to them. It is best
 /// forgotten, so that a later version doesn't bring it back.
 pub fn is_stale(target: &Target, state: &State, running: &str) -> bool {
+    if is_withdrawn(state, &target.version) {
+        return true;
+    }
     if reaches(running, &target.version) {
-        return is_ahead(state, &target.version);
+        return newest(state).is_some_and(|newest| later(&target.version, newest));
     }
     let wanted = state.wanted.as_ref();
     !wanted.is_some_and(|it| reaches(&it.version, &target.version))
@@ -164,7 +212,9 @@ pub fn forget(install: &Install, lock: &Lock, target: &Target) -> Result<State> 
 }
 
 /// Somebody pressed the button here: this computer is to go on to `version`,
-/// and the linked ones after it. `press` is a name nobody gave another one.
+/// unless it runs that already, and the linked ones after it. `press` is a name
+/// nobody gave another one. An agent can add to what a person or somebody else
+/// wants, but takes nothing back.
 pub fn press(
     install: &Install,
     lock: &Lock,
@@ -174,18 +224,22 @@ pub fn press(
     agent: bool,
 ) -> Result<State> {
     install.update_state(lock, |state| {
-        if !reaches(running.version(), version) {
+        let wants_later = |it: &Wanted| agent && later(&it.version, version);
+        if !reaches(running.version(), version) && !state.wanted.as_ref().is_some_and(wants_later) {
             state.want(Wanted {
                 version: version.to_owned(),
                 by: None,
                 press: Some(press.to_owned()),
             });
         }
-        // What a person wants for every computer, an agent can't narrow.
-        let person = state.target.as_ref().is_some_and(|it| {
-            !it.agent && reaches(&it.version, version) && !is_stale(it, state, running.version())
+        let stays = state.target.as_ref().is_some_and(|it| {
+            agent
+                && reaches(&it.version, version)
+                && (!it.agent || later(&it.version, version))
+                && !is_stale(it, state, running.version())
         });
-        if !(agent && person) {
+        // Only this computer has one that was built here.
+        if !stays && is_release(version) {
             state.target = Some(Target {
                 version: version.to_owned(),
                 press: Some(press.to_owned()),
@@ -199,12 +253,11 @@ pub fn press(
 /// told: that very version has proven itself on a linked one that says `there`.
 /// One that isn't offered to everybody stays with those who asked for it.
 pub fn follows(state: &State, next: &str, there: &Status) -> bool {
-    let offered = state.checked.as_ref();
-    let offered = offered.is_some_and(|it| it.version.as_deref() == Some(next));
+    let offered = newest(state) == Some(next);
     let runs = |it: &Option<String>| it.as_deref() == Some(next);
     let proven = there.serving && runs(&there.running) && runs(&there.selected);
     let refused = state.failed.iter().any(|it| it.version == next)
-        || state.withdrawn.iter().any(|it| it.version == next)
+        || is_withdrawn(state, next)
         || there.withdrawn.iter().any(|it| it == next);
     offered && proven && !refused && is_release(next)
 }

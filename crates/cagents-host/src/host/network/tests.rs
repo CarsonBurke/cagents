@@ -1,4 +1,333 @@
 use super::*;
+use crate::{
+    device::Device,
+    host::service::test_host,
+    install::{
+        Checked,
+        network::{Ask, GO, HELLO, PREPARE, WATCH},
+    },
+};
+use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
+use tempfile::TempDir;
+
+/// This computer with 0.2.20 to 0.2.22, and one that is linked.
+struct World {
+    host: SharedHost,
+    network: Network,
+    trees: Vec<Tree>,
+    /// What the linked one was asked.
+    asked: Arc<Mutex<Vec<Ask>>>,
+    now: Instant,
+    _folder: Arc<TempDir>,
+}
+
+struct Phone(Arc<Mutex<Vec<Ask>>>);
+
+impl links::Line for Phone {
+    fn ask(&mut self, ask: &Ask) -> io::Result<()> {
+        self.0.lock().unwrap().push(ask.clone());
+        Ok(())
+    }
+}
+
+fn mac(aims: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {
+    let device = Device {
+        name: "mac".into(),
+        host: "mac".into(),
+        executable: "cagents".into(),
+    };
+    let together = true;
+    Ok(vec![(Linked { device, together }, aims.to_vec())])
+}
+
+fn nobody(_: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {
+    Ok(Vec::new())
+}
+
+fn unreadable(_: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {
+    Err("devices.json is damaged".into())
+}
+
+impl World {
+    /// Everybody is offered 0.2.21, which is ready here, and 0.2.20 runs.
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let prefix = folder.path().join("install");
+        let private = |path: &Path| {
+            fs::create_dir_all(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        private(&prefix);
+        private(&prefix.join("versions"));
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        let install = Install::at(&prefix).unwrap();
+        let trees: Vec<_> = ["0.2.20", "0.2.21", "0.2.22"]
+            .map(|version| {
+                let bin = prefix.join("versions").join(version).join("bin");
+                private(&bin);
+                for program in ["cagents", "cagentsd"] {
+                    let program = bin.join(program);
+                    fs::write(&program, "").unwrap();
+                    fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                install.tree(version).unwrap()
+            })
+            .into();
+        let lock = install.lock().unwrap();
+        install.select(&lock, &trees[0]).unwrap();
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+        let offered = |state: &mut State| {
+            state.checked = Some(Checked {
+                at: 1,
+                version: Some("0.2.21".into()),
+                error: None,
+            });
+        };
+        install.update_state(&lock, offered).unwrap();
+        drop(lock);
+        Self::running(0, install, trees, Arc::new(folder), None)
+    }
+
+    fn running(
+        running: usize,
+        install: Install,
+        trees: Vec<Tree>,
+        folder: Arc<TempDir>,
+        before: Option<PathBuf>,
+    ) -> Self {
+        let host = test_host();
+        host.services().supervisor().is_after(before);
+        let asked = Arc::<Mutex<Vec<Ask>>>::default();
+        let phone = Arc::clone(&asked);
+        let dial = move |_: u64, _: &Device| {
+            Ok(Box::new(Phone(Arc::clone(&phone))) as Box<dyn links::Line>)
+        };
+        let network = Network::new(
+            install,
+            trees[running].clone(),
+            Handle::idle(),
+            Links::new("laptop".into(), Box::new(dial)),
+            Arc::default(),
+            mac,
+        );
+        Self {
+            host,
+            network,
+            trees,
+            asked,
+            now: Instant::now(),
+            _folder: folder,
+        }
+    }
+
+    /// The version `running` has taken over from this one.
+    fn goes_on_as(self, running: usize) -> Self {
+        let before = self.network.running.program("cagentsd");
+        let install = self.network.install.clone();
+        Self::running(running, install, self.trees, self._folder, Some(before))
+    }
+
+    fn supervisor(&self) -> Arc<supervisor::Line> {
+        self.host.services().supervisor()
+    }
+
+    fn step(&mut self) -> Status {
+        self.now += TICK;
+        self.network.step(&self.host, self.now);
+        let mut shown = Status::default();
+        let board = self.host.services().update_board();
+        board.change(|status| shown = status.clone());
+        shown
+    }
+
+    /// The linked computer says how it is, in its conversation `number`.
+    fn hears(&mut self, number: u64, status: network::Status) {
+        self.answers(
+            number,
+            network::Answer {
+                status: Some(status),
+                ..network::Answer::default()
+            },
+        );
+    }
+
+    fn answers(&mut self, number: u64, answer: network::Answer) {
+        let mut heard = self.network.heard.lock().unwrap();
+        heard.push((number, Heard::Answer(Box::new(answer))));
+        drop(heard);
+        self.step();
+    }
+
+    fn asked(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().map(|ask| ask.ask.clone()).collect()
+    }
+
+    fn state(&self) -> State {
+        self.network.install.state()
+    }
+}
+
+fn there(version: &str) -> network::Status {
+    network::Status {
+        running: some(version),
+        selected: some(version),
+        serving: true,
+        ..network::Status::default()
+    }
+}
+
+#[test]
+fn this_computer_goes_first_and_tells_the_others_once_all_is_well() {
+    let mut world = World::new();
+    assert_eq!(
+        world.network.press("0.2.21", false, false),
+        Ok(some("0.2.21"))
+    );
+    let shown = world.step();
+    assert_eq!(shown.here.updating, some("0.2.21"));
+    let program = world.trees[1].program("cagentsd");
+    assert_eq!(world.supervisor().wanted(), Some(program));
+    world.hears(1, there("0.2.20"));
+    assert_eq!(world.asked(), [HELLO, PREPARE], "it only gets ready");
+
+    let mut world = world.goes_on_as(1);
+    let shown = world.step();
+    assert_eq!(shown.here.updating, some("0.2.21"));
+    assert_eq!(shown.here.updated, None);
+    let ready = network::Status {
+        ready: some("0.2.21"),
+        ..there("0.2.20")
+    };
+    world.hears(1, ready.clone());
+    assert_eq!(world.asked(), [HELLO], "it has yet to prove itself");
+    world.supervisor().healthy();
+    let shown = world.step();
+    assert_eq!(shown.here.updated, some("0.2.20"));
+    assert_eq!(shown.here.updating, None);
+    world.hears(2, ready);
+    assert_eq!(world.asked(), [HELLO, HELLO, GO]);
+
+    // Its first minute is over, and it isn't the selected one yet.
+    world.supervisor().is_after(None);
+    world.step();
+    assert!(world.network.proven);
+    let state = world.state();
+    assert_eq!(state.target.unwrap().version, "0.2.21");
+}
+
+#[test]
+fn a_press_is_kept_while_nobody_knows_whom_it_is_for() {
+    let mut world = World::new();
+    world.network.press("0.2.21", false, false).unwrap();
+    let mut world = world.goes_on_as(1);
+    world.supervisor().healthy();
+    world.network.ask_of = unreadable;
+    world.step();
+    assert!(world.state().target.is_some());
+    world.network.ask_of = nobody;
+    world.step();
+    assert_eq!(world.state().target, None, "it reached everybody there is");
+}
+
+/// The version that was left may have been selected in the last moment, which
+/// has it forget that somebody went back.
+#[test]
+fn one_that_somebody_went_back_from_is_not_offered_again() {
+    let mut world = World::new();
+    world.network.press("0.2.21", false, false).unwrap();
+    let left = world.goes_on_as(1);
+    {
+        let install = &left.network.install;
+        install
+            .keep(&install.lock().unwrap(), &left.trees[1])
+            .unwrap();
+    }
+    let mut world = left.goes_on_as(0);
+    let shown = world.step();
+    assert_eq!(shown.here.updated, some("0.2.21"));
+    let state = world.state();
+    assert_eq!(state.failed[0].version, "0.2.21");
+    assert_eq!(state.failed[0].reason, "Somebody went back to 0.2.20");
+    assert_eq!((state.wanted, state.target), (None, None));
+}
+
+#[test]
+fn one_that_fails_is_over_also_if_an_older_one_was_wanted() {
+    let mut world = World::new();
+    world.network.press("0.2.21", false, false).unwrap();
+    {
+        let install = &world.network.install;
+        let lock = install.lock().unwrap();
+        install.set_next(&lock, Some(&world.trees[2])).unwrap();
+    }
+    assert_eq!(world.step().here.updating, some("0.2.22"));
+    world.supervisor().fails("it doesn't start");
+    let shown = world.step();
+    assert_eq!(shown.here.updating, None);
+    assert_eq!(shown.here.went_back.unwrap().version, "0.2.22");
+    assert_eq!((world.state().wanted, world.state().target), (None, None));
+}
+
+#[test]
+fn pressed_for_what_runs_already_it_is_for_the_others() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    let new = world.trees[1].clone();
+    world.network.install.keep(&lock, &new).unwrap();
+    drop(lock);
+    world.network.running = new;
+    assert_eq!(world.network.press("0.2.21", false, false), Ok(None));
+    world.step();
+    world.hears(1, there("0.2.20"));
+    assert_eq!(world.asked(), [HELLO, GO]);
+    let press = world.state().target.unwrap().press.unwrap();
+    world.answers(
+        1,
+        network::Answer {
+            go: Some(network::Accepted { accepted: true }),
+            ..network::Answer::default()
+        },
+    );
+    assert_eq!(world.asked(), [HELLO, GO, WATCH]);
+    assert!(world.state().target.is_some());
+    world.hears(
+        1,
+        network::Status {
+            presses: vec![press],
+            ..there("0.2.21")
+        },
+    );
+    assert_eq!(world.state().target, None, "everybody has it");
+}
+
+/// Only what somebody named is fetched although nobody is offered it.
+#[test]
+fn a_version_is_only_looked_for_by_name_if_somebody_named_it() {
+    for named in [false, true] {
+        let mut world = World::new();
+        world.network.press("0.2.23", named, false).unwrap();
+        let preparing = world.network.handle.preparing();
+        let asked = preparing.and_then(|preparing| preparing.version);
+        assert_eq!(asked, named.then(|| "0.2.23".to_owned()));
+        world.step();
+        assert!(world.network.handle.preparing().is_some());
+    }
+}
+
+#[test]
+fn it_follows_a_linked_computer_that_runs_what_is_ready_here() {
+    let mut world = World::new();
+    world.step();
+    world.hears(1, there("0.2.21"));
+    let wanted = world.state().wanted.unwrap();
+    assert_eq!((wanted.version, wanted.by), ("0.2.21".into(), some("mac")));
+    assert!(world.supervisor().wanted().is_some());
+}
 
 fn seen() -> Seen {
     Seen {

@@ -1,7 +1,10 @@
 //! One conversation with a linked computer, apart from the connection that
 //! carries it.
 
-use super::{Answer, Ask, GO, HELLO, PREPARE, Refused, Status, Step, WATCH, computer, stands};
+use super::{
+    Answer, Ask, GO, HELLO, PREPARE, Refused, Status, Step, WATCH, computer, plan::isnt_used,
+    stands,
+};
 use crate::Target;
 
 /// What comes next.
@@ -10,11 +13,13 @@ pub enum Turn {
     Ask(Ask),
     /// The other computer goes on by itself, and says how.
     Listen,
-    /// There is nothing more to say. `again` asks for another conversation
-    /// after a while.
-    Over {
-        again: bool,
-    },
+    /// It is over, and another one soon may lead further.
+    Retry,
+    /// The same, but somebody there has to do something first, so that one is
+    /// only worth it after a long while.
+    Later,
+    /// There is nothing more to say.
+    Done,
 }
 
 /// How far the other computer is.
@@ -70,11 +75,6 @@ impl Talk {
         Ask::new(HELLO)
     }
 
-    /// What it last said of itself.
-    pub fn there(&self) -> Option<&Status> {
-        self.there.as_ref()
-    }
-
     /// Goes on with other aims than before.
     pub fn aim(&mut self, aims: Vec<Target>) -> Turn {
         self.aims = aims;
@@ -87,29 +87,40 @@ impl Talk {
             return self.turn();
         }
         self.waiting = false;
-        if let Some(Refused { why, retry, reason }) = answer.refused {
-            let state = match reason.as_deref() {
-                Some(Refused::FAILED) => computer::WENT_BACK,
-                _ if retry => computer::PREPARING,
-                _ => computer::CANT,
-            };
-            self.refused = Some(Standing::new(state, Some(why)));
-            return Turn::Over { again: retry };
-        }
         if answer.unsupported.is_some() {
             self.refused = Some(Standing::new(computer::OLDER, None));
-            return Turn::Over { again: false };
+            return Turn::Later;
         }
-        Turn::Ask(Ask::new(WATCH))
+        let refused = answer.refused;
+        // What came of a press that is over there, it says of itself.
+        let refused = refused.filter(|it| it.reason.as_deref() != Some(Refused::OVER));
+        let Some(Refused { why, retry, reason }) = refused else {
+            return Turn::Ask(Ask::new(WATCH));
+        };
+        let version = self.told.last().and_then(|ask| ask.version.as_deref());
+        let (turn, state, says) = match (reason.as_deref(), version) {
+            (Some(Refused::FAILED), Some(version)) => {
+                (Turn::Done, computer::WENT_BACK, isnt_used(version, &why))
+            }
+            _ if retry => (Turn::Retry, computer::PREPARING, why),
+            _ => (Turn::Later, computer::CANT, why),
+        };
+        self.refused = Some(Standing::new(state, Some(says)));
+        turn
     }
 
     fn turn(&mut self) -> Turn {
         let Some(there) = self.there.as_ref().filter(|_| !self.waiting) else {
             return Turn::Listen;
         };
+        let mut over = Turn::Done;
         for target in &self.aims {
             let word = match stands(there, target).0 {
                 Step::Done => continue,
+                Step::Later => {
+                    over = Turn::Later;
+                    continue;
+                }
                 Step::Wait => return Turn::Listen,
                 Step::Prepare => PREPARE,
                 Step::Go => GO,
@@ -123,13 +134,13 @@ impl Talk {
                 ask.by = Some(self.by.clone());
             }
             if self.told.contains(&ask) {
-                return Turn::Over { again: true };
+                return Turn::Retry;
             }
             self.told.push(ask.clone());
             self.waiting = true;
             return Turn::Ask(ask);
         }
-        Turn::Over { again: false }
+        over
     }
 
     /// How far it is with the first aim it hasn't reached. Nothing before it

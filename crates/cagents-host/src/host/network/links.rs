@@ -20,7 +20,7 @@ const FIRST_WORD: Duration = Duration::from_secs(40);
 /// How long it may then say nothing new while it is at it.
 const SILENCE: Duration = Duration::from_secs(10 * 60);
 /// How often one that is ready is asked whether it has gone on by itself,
-/// which this computer then follows.
+/// which this computer then follows, and how long what it said counts for that.
 const READY: Duration = Duration::from_secs(15 * 60);
 /// How often one that can't is asked whether it still can't.
 const CANT: Duration = Duration::from_secs(60 * 60);
@@ -54,11 +54,13 @@ struct Link {
     /// What is asked of it, the first first.
     aims: Vec<Target>,
     talking: Option<Talking>,
-    /// What it last said of itself.
-    there: Option<Status>,
+    /// What it last said of itself, and when.
+    there: Option<(Status, Instant)>,
     standing: Option<Standing>,
     /// How many conversations in a row led to nothing.
     tries: usize,
+    /// How far the last one got.
+    got: (Option<Status>, Option<&'static str>),
     /// When it is called next; none while it talks or if that is no use.
     next: Option<Instant>,
     /// Nothing more has to be asked of it for these aims.
@@ -161,17 +163,28 @@ impl Links {
                 Err(error) => {
                     let why = format!("It can't be reached: {error}");
                     link.standing = Some(Standing::new(computer::CANT, Some(why)));
-                    link.again(now, now);
+                    link.again(now);
                 }
             }
         }
     }
 
-    /// Calls everybody at once who still has something to do, as after this
-    /// computer slept or joined another network.
+    /// Calls everybody at once who still has something to do. This computer
+    /// slept, so nothing comes of the conversations from before.
     pub(super) fn wake(&mut self, now: Instant) {
         for link in &mut self.links {
-            if link.talking.take().is_some() || link.next.is_some() {
+            if link.talking.take().is_some() {
+                link.next = Some(now);
+            }
+        }
+        self.try_again(now);
+    }
+
+    /// Calls everybody at once who would be called later, as somebody may be
+    /// there on the network this computer has joined.
+    pub(super) fn try_again(&mut self, now: Instant) {
+        for link in &mut self.links {
+            if link.next.is_some() {
                 link.tries = 0;
                 link.next = Some(now);
             }
@@ -194,12 +207,17 @@ impl Links {
             .all(|link| link.aims.is_empty() || link.finished)
     }
 
-    /// What those that are updated together with this one last said, by name.
-    pub(super) fn theirs(&self) -> impl Iterator<Item = (&str, &Status)> {
+    /// What those that are updated together with this one said of themselves
+    /// lately, by name.
+    pub(super) fn theirs(&self, now: Instant) -> impl Iterator<Item = (&str, &Status)> {
         self.links
             .iter()
             .filter(|link| link.linked.together)
-            .filter_map(|link| Some((link.linked.device.name.as_str(), link.there.as_ref()?)))
+            .filter_map(move |link| {
+                let (there, heard) = link.there.as_ref()?;
+                let lately = now.duration_since(*heard) <= READY;
+                lately.then_some((link.linked.device.name.as_str(), there))
+            })
     }
 
     /// How far each is, for the person.
@@ -229,6 +247,7 @@ impl Link {
             there: None,
             standing: None,
             tries: 0,
+            got: (None, None),
             next: None,
             finished: false,
             reached: None,
@@ -268,6 +287,9 @@ impl Link {
         match heard {
             Heard::Answer(answer) => {
                 talking.heard = Some(now);
+                if let Some(there) = &answer.status {
+                    self.there = Some((there.clone(), now));
+                }
                 let turn = talking.talk.hear(*answer);
                 self.go_on(turn, now);
             }
@@ -280,11 +302,8 @@ impl Link {
         let Some(talking) = &mut self.talking else {
             return;
         };
-        if let Some(there) = talking.talk.there() {
-            self.there = Some(there.clone());
-        }
         if let Some(standing) = talking.talk.standing() {
-            self.standing = Some(self.tell(standing));
+            self.standing = Some(standing);
         }
         match turn {
             Turn::Ask(ask) => {
@@ -294,14 +313,12 @@ impl Link {
                 }
             }
             Turn::Listen => {}
-            Turn::Over { again } => {
-                let begun = self.talking.take().map_or(now, |talking| talking.begun);
-                if again {
-                    self.again(begun, now);
-                } else {
-                    self.finish(now);
-                }
+            Turn::Retry => {
+                self.talking = None;
+                self.again(now);
             }
+            Turn::Later => self.finish(false, now),
+            Turn::Done => self.finish(true, now),
         }
     }
 
@@ -319,33 +336,40 @@ impl Link {
                 let says = "Its cagents is from before 0.2.20. Update it there once, and from \
                             then on it is updated together with this computer";
                 self.standing = Some(Standing::new(computer::OLDER, Some(says.into())));
-                self.finish(now);
+                self.finish(false, now);
                 return;
             }
             Ended::Failed(why) => {
                 self.standing = Some(Standing::new(computer::CANT, Some(why)));
             }
         }
-        self.again(talking.begun, now);
+        self.again(now);
     }
 
-    /// Calls again after a pause, which grows with each conversation that was
-    /// no longer than it.
-    fn again(&mut self, begun: Instant, now: Instant) {
-        if now.duration_since(begun) > pause(self.tries) {
+    /// Calls again after a pause, which grows with each conversation that got
+    /// no further than the one before.
+    fn again(&mut self, now: Instant) {
+        let there = self.there.as_ref().map(|(there, _)| there.clone());
+        let got = (there, self.standing.as_ref().map(|it| it.state));
+        if self.got != got {
+            self.got = got;
             self.tries = 0;
         }
         self.tries += 1;
         self.next = Some(now + pause(self.tries));
     }
 
-    /// There is nothing more to ask of it for now.
-    fn finish(&mut self, now: Instant) {
-        self.finished = true;
+    /// The conversation is over for now: nothing more has to be asked of it,
+    /// or, unless `done`, it can't yet.
+    fn finish(&mut self, done: bool, now: Instant) {
+        self.talking = None;
+        self.finished = done;
         self.tries = 0;
+        // This computer may still follow what it runs.
+        let ahead = self.aims.iter().any(|aim| aim.press.is_none());
         self.next = match self.standing.as_ref().map(|it| it.state) {
-            Some(computer::UPDATED) => None,
-            Some(computer::READY) => Some(now + READY),
+            Some(computer::UPDATED) if done && !ahead => None,
+            Some(computer::UPDATED | computer::READY) if done => Some(now + READY),
             _ => Some(now + CANT),
         };
     }
@@ -355,22 +379,6 @@ impl Link {
         self.standing
             .as_ref()
             .is_some_and(|it| it.state == computer::ASLEEP)
-    }
-
-    /// A whole sentence about a version that didn't work there.
-    fn tell(&self, standing: Standing) -> Standing {
-        let running = self.there.as_ref().and_then(|it| it.running.as_ref());
-        let (computer::WENT_BACK, Some(running), Some(aim)) =
-            (standing.state, running, self.aims.first())
-        else {
-            return standing;
-        };
-        let reason = standing.says.unwrap_or_default();
-        let says = format!(
-            "cagents {} didn't work there, so {running} is back. {reason}",
-            aim.version
-        );
-        Standing::new(standing.state, Some(says.trim_end().to_owned()))
     }
 }
 

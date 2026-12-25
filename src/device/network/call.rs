@@ -13,10 +13,13 @@ use std::{
     process::{Child, ChildStdin, ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
+    time::{Duration, Instant},
 };
 
 /// How much of the end of what SSH complains about is kept.
 const COMPLAINT: usize = 4096;
+/// How long SSH may take to end once nothing more is heard from it.
+const ENDS: Duration = Duration::from_secs(5);
 
 /// A conversation with the `cagents network` of a device. It is apart from any
 /// window's session, so it goes on while the service there is replaced, but
@@ -83,7 +86,7 @@ impl Call {
                 });
                 // Both are closed once it ends.
                 let complaints = complaints.join().unwrap_or_default();
-                let ended = match lock(&ssh).wait() {
+                let ended = match last_exit(&ssh) {
                     Ok(exit) => Ended::of(exit, &complaints, &host),
                     Err(error) => Ended::Failed(error.to_string()),
                 };
@@ -108,6 +111,24 @@ impl Drop for Call {
 
 fn lock(ssh: &Mutex<Child>) -> MutexGuard<'_, Child> {
     ssh.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How it ended, which it is about to. Whoever drops the call meanwhile
+/// doesn't wait for that.
+fn last_exit(ssh: &Mutex<Child>) -> io::Result<ExitStatus> {
+    let started = Instant::now();
+    loop {
+        let mut child = lock(ssh);
+        if let Some(exit) = child.try_wait()? {
+            return Ok(exit);
+        }
+        if started.elapsed() > ENDS {
+            child.kill()?;
+            return child.wait();
+        }
+        drop(child);
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The end of what `from` says.
@@ -147,7 +168,7 @@ impl Ended {
 mod tests {
     use super::*;
     use crate::install::network::HELLO;
-    use std::{os::unix::process::ExitStatusExt, process::Command, sync::mpsc, time::Duration};
+    use std::{os::unix::process::ExitStatusExt, process::Command, sync::mpsc};
 
     const PROMPT: Duration = Duration::from_secs(20);
 
@@ -173,6 +194,20 @@ mod tests {
         assert_eq!(answer.hello.unwrap().version, "0.2.21");
         // It would wait for the next question for good.
         drop(call);
+        assert!(matches!(
+            heard.recv_timeout(PROMPT),
+            Ok(Heard::Ended(Ended::Away))
+        ));
+    }
+
+    #[test]
+    fn a_call_that_is_dropped_waits_for_nobody() {
+        // It closes everything and stays.
+        let (call, heard) = call("exec >&- 2>&- <&-; exec sleep 60");
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+        let started = Instant::now();
+        drop(call);
+        assert!(started.elapsed() < ENDS);
         assert!(matches!(
             heard.recv_timeout(PROMPT),
             Ok(Heard::Ended(Ended::Away))

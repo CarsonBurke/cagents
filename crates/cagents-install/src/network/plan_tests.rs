@@ -75,11 +75,26 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         ..first_minute
     };
     assert_eq!(stands(&done, &pressed), (Step::Done, is::UPDATED, false));
+    // It has that already, and is told so that the press counts there.
     let off = Status {
         selected: some("0.2.22"),
         ..Status::default()
     };
-    assert_eq!(stands(&off, &pressed), (Step::Done, is::UPDATED, false));
+    assert_eq!(stands(&off, &prepare), (Step::Done, is::UPDATED, false));
+    assert_eq!(stands(&off, &pressed), (Step::Go, is::UPDATED, false));
+    let counted = Status {
+        presses: vec!["one".into()],
+        ..off.clone()
+    };
+    assert_eq!(stands(&counted, &pressed), (Step::Done, is::UPDATED, false));
+    let packaged = Status {
+        cant: some("a system package"),
+        ..off
+    };
+    assert_eq!(
+        stands(&packaged, &pressed),
+        (Step::Done, is::UPDATED, false)
+    );
 
     let failed = Status {
         failed: vec![Failure {
@@ -97,12 +112,51 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         ..pressed.clone()
     };
     assert_eq!(stands(&failed, &again).0, Step::Go);
+    // It had gone on to a later one, which concerns only this press.
+    let later_failed = Status {
+        failed: vec![Failure {
+            version: "0.2.22".into(),
+            ..Failure::default()
+        }],
+        ..failed
+    };
+    assert_eq!(
+        stands(&later_failed, &pressed),
+        (Step::Done, is::WENT_BACK, true)
+    );
+    assert_eq!(stands(&later_failed, &prepare).0, Step::Prepare);
     // Somebody there chose another version meanwhile.
     let otherwise = Status {
         wanted: None,
-        ..told
+        ..told.clone()
     };
     assert_eq!(stands(&otherwise, &pressed), (Step::Done, is::READY, false));
+    let nothing = Status {
+        ready: None,
+        ..otherwise
+    };
+    assert_eq!(stands(&nothing, &pressed), (Step::Done, is::CANT, true));
+
+    // Its service doesn't go on by itself, or isn't there.
+    let stuck = Status {
+        trouble: some("It is still restoring"),
+        ..told.clone()
+    };
+    assert_eq!(stands(&stuck, &pressed), (Step::Wait, is::CANT, true));
+    let nobody = |status: &Status| Status {
+        running: None,
+        serving: false,
+        ..status.clone()
+    };
+    assert_eq!(
+        stands(&nobody(&told), &pressed),
+        (Step::Later, is::ASLEEP, true)
+    );
+    assert_eq!(stands(&nobody(&old), &pressed).0, Step::Go);
+    assert_eq!(
+        stands(&nobody(&old), &prepare),
+        (Step::Later, is::ASLEEP, true)
+    );
 
     let at_it = |state: &str, why: Option<&str>| Status {
         preparing: Some(Preparing {
@@ -137,7 +191,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
             ..old.clone()
         },
     ] {
-        assert_eq!(stands(&never, &pressed), (Step::Done, is::CANT, true));
+        assert_eq!(stands(&never, &pressed), (Step::Later, is::CANT, true));
     }
 }
 

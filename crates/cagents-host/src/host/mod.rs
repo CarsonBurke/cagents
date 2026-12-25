@@ -2423,9 +2423,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 host.services()
                     .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
                 next_version = keeper;
-                if let Err(error) = network::start(&host) {
-                    tracing::warn!(%error, "this computer won't go on to new versions by itself");
-                }
             }
             Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
         }
@@ -2539,6 +2536,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         // During a trial the supervisor hears nothing, and has the version
         // from before back.
         tracing::error!(%error, "nobody sees whether everything goes on in this daemon");
+    }
+    // It goes by what the supervisor's line says from its first look on.
+    if let Err(error) = network::start(&host) {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
     }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
