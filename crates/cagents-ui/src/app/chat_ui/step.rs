@@ -1753,7 +1753,7 @@ impl Runtime {
                         .into(),
                     );
                 } else if output.is_empty() {
-                    rows.push(design::caption("No output.").into());
+                    rows.push(design::caption(no_output(item.content.status())).into());
                 } else {
                     rows.push(self.tool_code_surface(
                         item,
@@ -1844,7 +1844,7 @@ impl Runtime {
                         );
                     }
                 } else if output.is_empty() {
-                    rows.push(design::caption("No output.").into());
+                    rows.push(design::caption(no_output(item.content.status())).into());
                 } else {
                     rows.push(self.tool_code_surface(
                         item,
@@ -1897,6 +1897,15 @@ impl Runtime {
             }
         }
         rows
+    }
+}
+
+/// What stands for the output of a step that has none. One still under way may
+/// have some yet.
+fn no_output(status: Option<ToolStatus>) -> &'static str {
+    match status {
+        Some(ToolStatus::Running | ToolStatus::Waiting) => "No output yet.",
+        _ => "No output.",
     }
 }
 
@@ -2063,6 +2072,42 @@ mod tests {
                 *output = printed.into();
             }
             assert!(!never_ran(&printing), "{printed:?}");
+        }
+    }
+
+    /// A step still running hasn't ended with nothing to show.
+    #[test]
+    fn only_a_finished_step_says_it_had_no_output() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        for (status, says) in [
+            (ToolStatus::Running, "No output yet."),
+            (ToolStatus::Succeeded, "No output."),
+        ] {
+            let mut silent = command(status, None);
+            if let ItemContent::Command { output, .. } = &mut silent {
+                output.clear();
+            }
+            let tool = ItemContent::Tool {
+                name: "fetch".into(),
+                input: String::new(),
+                output: String::new(),
+                status,
+            };
+            for content in [silent, tool] {
+                let item = chat::Item {
+                    id: "silent".into(),
+                    role: chat::Role::Assistant,
+                    content,
+                    started_at: None,
+                    at: None,
+                };
+                let (runtime, _handle) =
+                    super::super::view::prepared_runtime_for_test(std::slice::from_ref(&item));
+                let mut detail = runtime.step_detail(&item, &runtime.cache[&item.id], settings);
+                let said =
+                    super::super::test_support::texts(&mut detail, iced::Size::new(600.0, 400.0));
+                assert!(said.iter().any(|text| text == says), "{said:?}");
+            }
         }
     }
 
