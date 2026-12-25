@@ -1820,6 +1820,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
                 at_ms: None,
                 detail: Some(reason.into()),
                 restarted_at_ms: None,
+                programs_ended_at_ms: None,
                 pull_request: None,
             },
         };

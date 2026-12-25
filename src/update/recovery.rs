@@ -2697,6 +2697,7 @@ mod tests {
                 at_ms: None,
                 detail: Some("the console did not start.".into()),
                 restarted_at_ms: None,
+                programs_ended_at_ms: None,
                 pull_request: None,
             },
         };

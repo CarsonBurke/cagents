@@ -166,8 +166,9 @@ impl Entry {
         })
     }
 
-    /// What to show of the chat, on a computer that started at `booted_at`.
-    fn fact(&self, booted_at: Option<u64>) -> Option<Fact> {
+    /// What to show of the chat, on a computer that started at `booted_at` and
+    /// last ended the person's programs since at `programs_ended_at`.
+    fn fact(&self, booted_at: Option<u64>, programs_ended_at: Option<u64>) -> Option<Fact> {
         let (kind, words, detail) = match self.state {
             State::Left(Left::CutOff) => (CUT_OFF, "cut off", still_running(&self.commands)),
             State::Left(Left::Crashed) => (CRASHED, "crashed", still_running(&self.commands)),
@@ -175,13 +176,17 @@ impl Entry {
             State::Underway { .. } if self.failed => (FAILED, "failed", None),
             State::Underway { .. } => return None,
         };
+        let since = |at: &u64| matches!(self.state, State::Left(_)) && self.changed_at < *at;
+        let restarted_at_ms = booted_at.filter(since);
         Some(Fact {
             kind: kind.into(),
             words: words.into(),
             unfinished: true,
             at_ms: Some(self.changed_at),
-            restarted_at_ms: booted_at
-                .filter(|at| matches!(self.state, State::Left(_)) && self.changed_at < *at),
+            restarted_at_ms,
+            // Whichever came first after the chat stopped left nothing of it.
+            programs_ended_at_ms: programs_ended_at
+                .filter(|at| restarted_at_ms.is_none() && since(at)),
             detail,
             pull_request: None,
         })
@@ -209,6 +214,8 @@ struct Record {
     /// When this computer started, by the wall clock. Read once: read again
     /// it would differ a little, and so would what the windows are told.
     booted_at: Option<u64>,
+    /// When a logout last ended the person's programs in this boot, if known.
+    programs_ended_at: Option<u64>,
     /// The daemon is on its way out: what happens to a chat from here on is
     /// its doing, and what was at work stays remembered.
     exiting: bool,
@@ -553,7 +560,7 @@ impl Record {
             .filter(|seen| {
                 self.entries
                     .get(&seen.session)
-                    .and_then(|entry| entry.fact(self.booted_at))
+                    .and_then(|entry| entry.fact(self.booted_at, self.programs_ended_at))
                     .is_some_and(|fact| (&fact.kind, fact.at_ms) == (&seen.kind, seen.at_ms))
             })
             .map(|seen| seen.session)
@@ -699,7 +706,7 @@ impl Handle {
         for (id, entry) in &inner.record.entries {
             if !inner.going_on.contains(id)
                 && let Some(failure) = entry
-                    .fact(inner.record.booted_at)
+                    .fact(inner.record.booted_at, inner.record.programs_ended_at)
                     .as_ref()
                     .and_then(Failure::of)
             {
@@ -915,6 +922,12 @@ impl Handle {
         self.change(Record::exit_confirmed);
     }
 
+    /// When a logout last ended the person's programs in this boot. Told
+    /// before a window asks for anything.
+    pub(super) fn programs_ended(&self, at: Option<u64>) {
+        self.lock().record.programs_ended_at = at;
+    }
+
     /// The daemon is on its way out; see [`Record::exiting`].
     pub(super) fn exiting(&self) {
         self.lock().record.exiting = true;
@@ -940,6 +953,7 @@ impl Handle {
         let going_on = self.going_on(host);
         let inner = self.lock();
         let booted_at = inner.record.booted_at;
+        let programs_ended_at = inner.record.programs_ended_at;
         let mut chats: Vec<Chat> = inner
             .record
             .entries
@@ -951,7 +965,7 @@ impl Handle {
                     provider: entry.provider,
                     conversation: entry.conversation.clone(),
                     title: None,
-                    fact: entry.fact(booted_at)?,
+                    fact: entry.fact(booted_at, programs_ended_at)?,
                 })
             })
             .collect();
@@ -1069,6 +1083,7 @@ fn disconnected(host: &SharedHost) -> Vec<Chat> {
                     unfinished: false,
                     at_ms: None,
                     restarted_at_ms: None,
+                    programs_ended_at_ms: None,
                     detail: Some(held.reason.clone()),
                     pull_request: None,
                 },

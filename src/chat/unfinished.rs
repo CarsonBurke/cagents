@@ -42,6 +42,12 @@ pub struct Fact {
     /// from a daemon that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted_at_ms: Option<u64>,
+    /// When the computer ended every program the person ran on it, as it can
+    /// at a logout, in Unix milliseconds, where that was after the chat
+    /// stopped and the computer has not restarted since: again nothing the
+    /// agent had running is left. Absent where that isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs_ended_at_ms: Option<u64>,
     /// What there is to say beyond `words`, such as the commands that were
     /// running. From the conversation, so as private as it is.
     #[serde(default)]
@@ -190,6 +196,7 @@ mod tests {
                 at_ms: None,
                 detail: None,
                 restarted_at_ms: None,
+                programs_ended_at_ms: None,
                 pull_request: None,
             },
         };

@@ -15,7 +15,10 @@
 //! daemon that predates the record or ran outside the manager, proves nothing.
 //! Where there is no systemd nothing is recorded.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,13 +41,23 @@ struct Record {
     /// has been looked after.
     #[serde(default)]
     ended: Vec<HostSessionId>,
+    /// When the last daemon was told to end, in Unix milliseconds, if that was
+    /// while systemd was closing the login, which ends the manager next.
+    #[serde(default)]
+    closing_at: Option<u64>,
+    /// When an earlier manager of this boot was last ended, where that is
+    /// known.
+    #[serde(default)]
+    programs_ended_at: Option<u64>,
 }
 
 /// The login this daemon runs in.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Login {
     directory: PathBuf,
-    record: Record,
+    /// As last written.
+    record: Mutex<Record>,
+    id: String,
 }
 
 impl Login {
@@ -72,39 +85,77 @@ impl Login {
         if let Err(error) = write(&directory, &record) {
             tracing::warn!(%error, "what this daemon runs will not be known to have ended at a logout");
         }
-        Some(Self { directory, record })
+        Some(Self {
+            directory,
+            id: record.manager.clone(),
+            record: Mutex::new(record),
+        })
     }
 
     /// Names this login among those of its boot.
     pub(super) fn id(&self) -> &str {
-        &self.record.manager
+        &self.id
     }
 
-    /// Whether a logout ended daemons, with all they ran, and nothing had
-    /// looked after that when this one started.
+    /// Whether a logout ended daemons, with all they ran, and nothing has
+    /// looked after that since.
     pub(super) fn followed_a_logout(&self) -> bool {
-        !self.record.ended.is_empty()
+        !self.record().ended.is_empty()
     }
 
     /// Whether `daemon` is one of those.
     pub(super) fn ended(&self, daemon: &HostSessionId) -> bool {
-        self.record.ended.contains(daemon)
+        self.record().ended.contains(daemon)
     }
 
     /// What the ended daemons ran was looked after, so no later daemon does
     /// it again.
     pub(super) fn settle(&self) -> Result<(), String> {
-        let mut record = self.record.clone();
-        record.ended.clear();
+        self.change(|record| record.ended.clear())
+    }
+
+    /// When a logout last ended the person's programs in this boot, if a
+    /// daemon was there to be told.
+    pub(super) fn programs_ended_at(&self) -> Option<u64> {
+        self.record().programs_ended_at
+    }
+
+    /// This daemon was told to end. Keeps when, if that is part of a logout:
+    /// by the time another daemon can tell, nothing else says.
+    pub(super) fn told_to_end(&self) {
+        if is_closing()
+            && let Some(now) = crate::chat::now_ms()
+            && let Err(error) = self.closing(now)
+        {
+            tracing::warn!(%error, "when this logout ended the agents will not be known");
+        }
+    }
+
+    fn closing(&self, now: u64) -> Result<(), String> {
+        self.change(|record| record.closing_at = Some(now))
+    }
+
+    fn record(&self) -> MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Record)) -> Result<(), String> {
+        let mut record = self.record();
+        change(&mut record);
         write(&self.directory, &record)
     }
 }
 
 fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -> Record {
     let mut record = match earlier.filter(|earlier| earlier.boot == proof.boot_id) {
-        Some(same) if same.manager == manager => same,
+        // The person came back before the manager was ended.
+        Some(same) if same.manager == manager => Record {
+            closing_at: None,
+            ..same
+        },
         Some(mut before) => {
             before.ended.append(&mut before.daemons);
+            before.programs_ended_at = before.closing_at.take().or(before.programs_ended_at);
             Record { manager, ..before }
         }
         None => Record {
@@ -112,6 +163,8 @@ fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -
             manager,
             daemons: Vec::new(),
             ended: Vec::new(),
+            closing_at: None,
+            programs_ended_at: None,
         },
     };
     if !record.daemons.contains(&proof.host_session_id) {
@@ -152,6 +205,24 @@ fn manager() -> Option<String> {
     None
 }
 
+/// Whether systemd is ending the user's login, by what logind keeps of each
+/// user for `sd_uid_get_state` to read.
+#[cfg(target_os = "linux")]
+fn is_closing() -> bool {
+    let user = format!("/run/systemd/users/{}", crate::daemon::current_uid());
+    std::fs::read_to_string(user).is_ok_and(|user| says_closing(&user))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_closing() -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn says_closing(user: &str) -> bool {
+    user.lines().any(|line| line == "STATE=closing")
+}
+
 /// Whether a process whose `/proc/self/cgroup` reads `groups` is in `unit`.
 #[cfg(any(target_os = "linux", test))]
 fn below(groups: &str, unit: &str) -> bool {
@@ -180,13 +251,9 @@ mod tests {
         }
     }
 
-    fn ended(login: &Login) -> Vec<&str> {
-        login
-            .record
-            .ended
-            .iter()
-            .map(HostSessionId::as_str)
-            .collect()
+    fn ended(login: &Login) -> Vec<String> {
+        let record = login.record();
+        record.ended.iter().map(ToString::to_string).collect()
     }
 
     /// Only daemons of an earlier login of the same boot have ended, until
@@ -222,6 +289,42 @@ mod tests {
         assert_eq!(ended(&enter("boot", "g", "fourth")), ["e", "f"]);
         // A restart ends everything by itself; each session's boot says so.
         assert!(!enter("later", "h", "fifth").followed_a_logout());
+    }
+
+    /// When the programs ended is known only from a daemon that was told to
+    /// end while the login closed, and only once they did end.
+    #[test]
+    fn a_logout_is_dated_by_the_daemon_it_told_to_end() {
+        let data = tempfile::tempdir().unwrap();
+        let enter = |id: &str, manager: &str| {
+            Login::enter_at(
+                data.path().join("data"),
+                &daemon("boot", id),
+                Some(manager.into()),
+            )
+            .unwrap()
+        };
+        enter("a", "first").closing(10).unwrap();
+        // Back before the manager was ended.
+        let same = enter("b", "first");
+        assert_eq!(same.programs_ended_at(), None);
+        same.closing(20).unwrap();
+        let next = enter("c", "second");
+        assert_eq!(next.programs_ended_at(), Some(20));
+        next.settle().unwrap();
+        assert!(!next.followed_a_logout());
+        next.closing(30).unwrap();
+        // Told to end after it had looked after the others.
+        let after = enter("d", "third");
+        assert_eq!(ended(&after), ["c"]);
+        assert_eq!(after.programs_ended_at(), Some(30));
+        // No daemon was told this time, so the last known time stands.
+        let last = enter("e", "fourth");
+        assert_eq!(last.programs_ended_at(), Some(30));
+
+        assert!(says_closing("NAME=someone\nSTATE=closing\nSTOPPING=yes\n"));
+        assert!(!says_closing("NAME=someone\nSTATE=active\n"));
+        assert!(!says_closing("NAME=STATE=closing\nSTATE=online\n"));
     }
 
     #[test]

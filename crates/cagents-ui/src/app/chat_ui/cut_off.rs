@@ -15,6 +15,9 @@ pub(super) struct CutOff {
     commands: Option<String>,
     /// When the computer started, if that was since.
     restarted_at: Option<u64>,
+    /// When the computer ended every program of the person's, if that was
+    /// since and it has not restarted.
+    programs_ended_at: Option<u64>,
 }
 
 impl CutOff {
@@ -29,13 +32,19 @@ impl CutOff {
             crashed,
             commands: fact.detail.clone(),
             restarted_at: fact.restarted_at_ms,
+            programs_ended_at: fact.programs_ended_at_ms,
         })
     }
 
-    /// That the computer restarted since, without a full stop.
-    fn restarted(&self) -> Option<String> {
-        let when = chat::schedule::when(self.restarted_at?, chat::now_ms().unwrap_or_default());
-        Some(format!("The computer restarted at {when}"))
+    /// What `computer` did since that left nothing the agent had running,
+    /// without a full stop.
+    fn ended_by(&self, computer: &str) -> Option<String> {
+        let when = |at| chat::schedule::when(at, chat::now_ms().unwrap_or_default());
+        if let Some(at) = self.restarted_at {
+            return Some(format!("{computer} restarted at {}", when(at)));
+        }
+        let at = self.programs_ended_at?;
+        Some(format!("{computer} ended your programs at {}", when(at)))
     }
 
     /// What Check and continue asks.
@@ -50,9 +59,9 @@ impl CutOff {
             .as_ref()
             .map(|commands| format!(" {commands}."))
             .unwrap_or_default();
-        let running = match self.restarted() {
-            Some(restarted) => {
-                format!("{restarted}, so no command or subagent you had running on it still runs, though agents you started with cagents may have gone on.")
+        let running = match self.ended_by("The computer") {
+            Some(ended) => {
+                format!("{ended}, so no command or subagent you had running on it still runs, though agents you started with cagents may have gone on.")
             }
             None => "Commands and subagents you had running may have stopped, so look at which still run before you start any again.".into(),
         };
@@ -126,12 +135,21 @@ impl Runtime {
             format!("{provider} was cut off")
         };
         let mut text: Vec<String> = Vec::new();
-        let restarted = cut_off.restarted();
+        let computer = self
+            .files_elsewhere
+            .clone()
+            .unwrap_or_else(conversation_place);
+        // A device keeps the case its person gave it.
+        let ended = cut_off.ended_by(if computer == "this computer" {
+            "This computer"
+        } else {
+            &computer
+        });
         text.extend(
             cut_off
                 .commands
                 .into_iter()
-                .chain(restarted)
+                .chain(ended)
                 .map(|sentence| format!("{sentence}.")),
         );
         // The provider runs such a chat again by itself, press or none.

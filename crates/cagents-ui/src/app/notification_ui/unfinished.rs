@@ -328,6 +328,7 @@ impl Cagents {
                     at_ms: None,
                     detail: Some(detail),
                     restarted_at_ms: None,
+                    programs_ended_at_ms: None,
                     pull_request: None,
                 };
                 (card, fact)

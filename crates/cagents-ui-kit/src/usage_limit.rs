@@ -71,6 +71,7 @@ fn out_fact(words: String, detail: Option<String>) -> Fact {
         unfinished: false,
         at_ms: None,
         restarted_at_ms: None,
+        programs_ended_at_ms: None,
         detail,
         pull_request: None,
     }

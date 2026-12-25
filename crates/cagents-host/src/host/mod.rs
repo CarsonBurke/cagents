@@ -1361,6 +1361,8 @@ fn initialize_serving_host(
     // Before any chat is restored, which it learns from.
     let chat_record = match unfinished::Handle::open() {
         Ok((handle, writer)) => {
+            let login = host.services().login();
+            handle.programs_ended(login.and_then(|login| login.programs_ended_at()));
             host.services().set_unfinished(Some(handle));
             Some(writer)
         }
@@ -2293,6 +2295,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         // Before the agents end, so that what they then report
                         // doesn't settle work nobody asked to stop.
                         agent_execution::continuation::cut_off_at_exit(&host);
+                        if let Some(login) = host.services().login() {
+                            login.told_to_end();
+                        }
                     }
                     host.services().set_work(None);
                     drop(work_board.take());

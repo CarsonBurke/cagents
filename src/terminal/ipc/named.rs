@@ -2026,6 +2026,7 @@ mod tests {
                     at_ms: Some(1),
                     detail: crate::chat::unfinished::still_running(&["Build".into()]),
                     restarted_at_ms: None,
+                    programs_ended_at_ms: None,
                     pull_request: None,
                 },
             }],

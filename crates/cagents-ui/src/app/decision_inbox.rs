@@ -1968,6 +1968,7 @@ mod tests {
                     at_ms: Some(1),
                     detail: None,
                     restarted_at_ms: None,
+                    programs_ended_at_ms: None,
                     pull_request: None,
                 },
             }],

@@ -82,7 +82,11 @@ impl Daemon {
     }
 
     fn shown(&self) -> Option<(&'static str, Option<String>)> {
-        let fact = self.0.entries.get(&self.1.id)?.fact(self.0.booted_at)?;
+        let fact = self
+            .0
+            .entries
+            .get(&self.1.id)?
+            .fact(self.0.booted_at, self.0.programs_ended_at)?;
         assert!(fact.unfinished);
         let words = match fact.kind.as_str() {
             CUT_OFF => "cut off",
@@ -105,6 +109,26 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
 }
 
+/// As a logout can, with the computer still on. What came first after the
+/// chat stopped is said.
+#[test]
+fn a_chat_cut_off_says_when_the_persons_programs_were_ended_since() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let chat = chat.restarts(&[]);
+    let entry = &chat.0.entries[&chat.1.id];
+    let stopped = entry.changed_at;
+    for (booted_at, programs_ended_at, expected) in [
+        (stopped - 9, None, (None, None)),
+        (stopped - 9, Some(stopped - 1), (None, None)),
+        (stopped - 9, Some(stopped + 1), (None, Some(stopped + 1))),
+        (stopped + 1, Some(stopped + 2), (Some(stopped + 1), None)),
+    ] {
+        let fact = entry.fact(Some(booted_at), programs_ended_at).unwrap();
+        assert_eq!((fact.restarted_at_ms, fact.programs_ended_at_ms), expected);
+    }
+}
+
 /// Only a computer that started after the chat stopped ended all it had
 /// running there.
 #[test]
@@ -114,7 +138,7 @@ fn a_chat_cut_off_says_when_the_computer_restarted_since() {
     let mut chat = chat.restarts(&[]);
     let restarted = |chat: &Daemon| {
         let entry = &chat.0.entries[&chat.1.id];
-        entry.fact(chat.0.booted_at).unwrap().restarted_at_ms
+        entry.fact(chat.0.booted_at, None).unwrap().restarted_at_ms
     };
     let stopped = chat.0.entries[&chat.1.id].changed_at;
     for (booted_at, expected) in [
@@ -366,7 +390,9 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
 #[test]
 fn only_the_failure_the_person_saw_is_settled() {
     let seen = |chat: &Daemon| {
-        let fact = chat.0.entries[&chat.1.id].fact(chat.0.booted_at).unwrap();
+        let fact = chat.0.entries[&chat.1.id]
+            .fact(chat.0.booted_at, None)
+            .unwrap();
         [Seen {
             session: chat.1.id,
             kind: fact.kind,

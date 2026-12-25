@@ -27,16 +27,17 @@ fn answered() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
 
 /// The daemon says the chat left `kind`, or nothing.
 fn told(app: &mut Cagents, card: CardId, kind: Option<&str>, detail: Option<&str>) {
-    told_since(app, card, kind, detail, None);
+    told_since(app, card, kind, detail, (None, None));
 }
 
-/// As [`told`], by a computer that started at `restarted_at` since.
+/// As [`told`], by a computer that since then started, or ended the person's
+/// programs, at these times.
 fn told_since(
     app: &mut Cagents,
     card: CardId,
     kind: Option<&str>,
     detail: Option<&str>,
-    restarted_at: Option<u64>,
+    (restarted_at, programs_ended_at): (Option<u64>, Option<u64>),
 ) {
     let session = chat_runtime(app, card).session.clone();
     let chats = kind.map(|kind| Chat {
@@ -51,6 +52,7 @@ fn told_since(
             at_ms: Some(1),
             detail: detail.map(str::to_owned),
             restarted_at_ms: restarted_at,
+            programs_ended_at_ms: programs_ended_at,
             pull_request: None,
         },
     });
@@ -123,29 +125,43 @@ fn a_key_that_has_it_go_on_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
-/// After a restart of the computer nothing the agent ran there is left, so it
+/// After a restart of the computer, or a logout that ended everything, nothing the agent ran there is left, so it
 /// needn't look for it, and the reader learns why the chat stopped.
 #[test]
-fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
+fn a_chat_cut_off_by_its_computer_says_what_the_computer_did() {
     let (mut app, card, _, _handle) = answered();
     let request = |app: &Cagents| chat_runtime(app, card).cut_off_request().unwrap();
     told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
     let shown = visible_text(&app, card).join("\n");
-    assert!(!shown.contains("The computer restarted"), "{shown}");
+    assert!(!shown.contains("omputer restarted"), "{shown}");
     assert!(request(&app).contains("look at which still run"));
     assert!(request(&app).contains("cagents inbox --all"));
 
     let at = chat::now_ms().unwrap();
-    told_since(&mut app, card, Some(CUT_OFF), Some(COMMANDS), Some(at));
-    let restarted = format!("The computer restarted at {}", chat::clock_label(at));
+    let clock = chat::clock_label(at);
+    // A logout can end everything too, with the computer still on.
+    for (since, did) in [
+        ((Some(at), None), format!("restarted at {clock}")),
+        ((None, Some(at)), format!("ended your programs at {clock}")),
+    ] {
+        told_since(&mut app, card, Some(CUT_OFF), Some(COMMANDS), since);
+        let shown = visible_text(&app, card).join("\n");
+        assert!(
+            shown.contains(&format!("{COMMANDS}. This computer {did}.")),
+            "{shown}"
+        );
+        let asked = request(&app);
+        assert!(asked.contains(&format!("The computer {did}")), "{asked}");
+        assert!(!asked.contains("look at which still run"), "{asked}");
+    }
+
+    // Another computer is called by its name.
+    chat_runtime_mut(&mut app, card).files_elsewhere = Some("build-host".into());
     let shown = visible_text(&app, card).join("\n");
     assert!(
-        shown.contains(&format!("{COMMANDS}. {restarted}.")),
+        shown.contains(&format!("build-host ended your programs at {clock}.")),
         "{shown}"
     );
-    let asked = request(&app);
-    assert!(asked.contains(&restarted), "{asked}");
-    assert!(!asked.contains("look at which still run"), "{asked}");
 }
 
 /// What the reader has written is theirs to send. A check goes in front of it

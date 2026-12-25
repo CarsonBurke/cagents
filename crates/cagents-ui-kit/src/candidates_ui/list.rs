@@ -1548,6 +1548,7 @@ mod tests {
                     at_ms,
                     detail: None,
                     restarted_at_ms: None,
+                    programs_ended_at_ms: None,
                     pull_request: None,
                 }),
                 true,
