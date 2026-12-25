@@ -1040,6 +1040,7 @@ fn a_write_under_way_is_named_for_what_it_is() {
         (
             Mutation::Edit {
                 comment: "comment".into(),
+                original: Some("Why?".into()),
                 body: "Why not?".into(),
             },
             "Your edited comment is still being saved.",
@@ -1732,6 +1733,29 @@ fn pending_comment() -> PullRequestConversation {
     }
 }
 
+/// The same comment once it is published.
+fn published_comment() -> PullRequestConversation {
+    let mut conversation = pending_comment();
+    let comment = &mut conversation.threads[0].comments[0];
+    comment.viewer_can_update = true;
+    comment.comment_state = Some(crate::github::RemoteValue("SUBMITTED".into()));
+    conversation
+}
+
+/// Has that comment open with `text` added to it, and the GitHub it is on.
+fn editing(text: &str) -> (State, Arc<ScriptedApi>) {
+    let mut state = ready();
+    let api = Arc::new(ScriptedApi::new());
+    *api.context.lock().unwrap() = state.context.clone();
+    *api.conversation.lock().unwrap() = published_comment();
+    state.api = api.clone();
+    state.git = Arc::new(RemoteOnly);
+    read_discussion(&mut state, published_comment());
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, text);
+    (state, api)
+}
+
 fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     drop(state.update_discussion(Action::Loaded {
         generation: state.generation,
@@ -2219,6 +2243,13 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     assert_eq!(lost(&state), Some(Lost::Unread));
 }
 
+/// Whether a press asks to send the open comment. A press on the box also has
+/// the editor clear its selection.
+fn asks_to_send(pressed: &super::super::Action) -> bool {
+    matches!(pressed, super::super::Action::Discussion(Action::Fenced { action, .. })
+        if matches!(**action, Action::Save | Action::SaveNow))
+}
+
 /// A box says why it can't be sent before it is tried, on every kind of
 /// draft. What GitHub didn't return can still be answered, but not edited.
 #[test]
@@ -2233,10 +2264,7 @@ fn a_draft_that_cannot_be_sent_is_not_offered_to_be() {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|action| {
-            matches!(action, super::super::Action::Discussion(Action::Fenced { action, .. })
-                if matches!(*action, Action::Save | Action::SaveNow))
-        })
+        .any(|action| asks_to_send(&action))
     };
     let cut = || PullRequestConversation {
         threads_truncated: true,
@@ -2851,6 +2879,155 @@ fn a_draft_comments_disabled_actions_say_why() {
         described(&state, "Delete draft comment").as_deref(),
         Some("Your review change is still being sent. Try again once it's done.")
     );
+
+    let mut published = published_comment();
+    published.threads[0].comments[0].viewer_can_update = false;
+    read_discussion(&mut state, published);
+    assert_eq!(
+        described(&state, "Edit comment").as_deref(),
+        Some("GitHub doesn't allow you to edit this comment")
+    );
+}
+
+#[test]
+fn a_published_comment_is_edited_in_the_same_box() {
+    use crate::pull_request_review::tests::{element_texts, press_named};
+    let mut state = ready();
+    read_discussion(&mut state, published_comment());
+    let presses = |state: &State, name: &str| {
+        press_named(|| state.annotation("file.rs", None, Some(7), false), name)
+    };
+    assert!(presses(&state, "Delete draft comment").is_none());
+    let pressed = presses(&state, "Edit comment").unwrap().pop().unwrap();
+    drop(state.update_inner(pressed));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Edit("comment".into()), "Rename this".into()))
+    );
+    let texts = element_texts(state.annotation("file.rs", None, Some(7), false));
+    for (text, shown) in [
+        ("Edit comment", true),
+        ("Save comment", true),
+        ("Add to review", false),
+        ("Comment now", false),
+    ] {
+        assert_eq!(texts.iter().any(|shows| shows == text), shown, "{text}");
+    }
+
+    let saves = |state: &State| {
+        let pressed = presses(state, "Save comment").unwrap();
+        pressed.iter().any(asks_to_send)
+    };
+    assert!(!saves(&state), "nothing changed yet");
+    write_draft(&mut state, " too");
+    assert!(saves(&state));
+}
+
+/// A box opened and left as it was gives way to the next one.
+#[test]
+fn an_unchanged_edit_gives_way_to_another_comment() {
+    let (mut state, _) = editing("");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Line(anchor()), String::new()))
+    );
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, " too");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert!(matches!(draft(&state), Some((Destination::Edit(_), _))));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Save or cancel the open comment first.")
+    );
+}
+
+/// Runs a save of the open comment, and has what GitHub answered.
+async fn save_comment(state: &mut State) {
+    let task = state.update_discussion(Action::Save);
+    let answer = reanchor_receipt_tests::outputs(task).await.pop();
+    let Some(super::super::Action::Discussion(finished)) = answer else {
+        panic!("an answer: {answer:?}");
+    };
+    drop(state.update_discussion(finished));
+}
+
+/// Text written elsewhere is replaced only once the person was told of it and
+/// it is on screen.
+#[tokio::test]
+async fn a_refused_edit_keeps_its_text_and_takes_the_comment_as_it_is_now() {
+    let (mut state, api) = editing(" too");
+    let mut changed = published_comment();
+    changed.threads[0].resolved = true;
+    changed.threads[0].comments[0].body = "Rename both".into();
+    *api.conversation.lock().unwrap() = changed.clone();
+    // Read in the background, it may not have been noticed.
+    read_discussion(&mut state, changed.clone());
+
+    for _ in 0..2 {
+        save_comment(&mut state).await;
+        assert_eq!(state.notice.as_deref(), Some(discussion::CHANGED_ELSEWHERE));
+        assert_eq!(draft(&state).unwrap().1, "Rename this too");
+        assert!(api.updates.lock().unwrap().is_empty());
+    }
+
+    read_discussion(&mut state, changed);
+    assert!(state.discussion.expanded.contains("thread"));
+    save_comment(&mut state).await;
+    assert_eq!(
+        *api.updates.lock().unwrap(),
+        [("comment".to_owned(), "Rename this too".to_owned())]
+    );
+    assert_eq!(draft(&state), None);
+    assert_eq!(state.notice.as_deref(), Some("Comment updated."));
+}
+
+#[test]
+fn an_unanswered_edit_settles_when_github_shows_it() {
+    for (body, arrived) in [("Rename this too\r\n", true), ("Rename this", false)] {
+        let (mut state, _) = editing(" too");
+        drop(state.update_discussion(Action::Save));
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Unknown("The connection was lost.".into()),
+        }));
+        let asks = |state: &State| {
+            (state.discussion_notice(false))
+                .map(crate::pull_request_review::tests::element_texts)
+                .is_some_and(|texts| {
+                    (texts.iter()).any(|text| text.starts_with("Your edit may have been saved."))
+                })
+        };
+        assert!(asks(&state));
+
+        state.discussion.drafts_saved = true;
+        drop(state.take_effects());
+        let mut read = published_comment();
+        read.threads[0].comments[0].body = body.into();
+        read_discussion(&mut state, read);
+        // The box went from under the keyboard, which goes back to Edit.
+        let back = Effect::CatchKeyboard(Some(state.edit_id("comment")));
+        assert_eq!(state.take_effects().contains(&back), arrived, "{body}");
+        assert_eq!(asks(&state), !arrived, "{body}");
+        assert_eq!(draft(&state).is_none(), arrived, "{body}");
+        assert_eq!(state.drafts_need_save(), arrived, "{body}");
+    }
+}
+
+#[test]
+fn an_edit_left_halfway_comes_back_with_what_it_started_from() {
+    let (state, _) = editing(" too");
+    let saved = serde_json::to_value(state.local_drafts()).unwrap();
+    let mut older = saved.clone();
+    let composer = older["composer"].as_object_mut().unwrap();
+    composer.remove("original").unwrap();
+    for (saved, original) in [(saved, Some("Rename this")), (older, None)] {
+        let mut restored = ready();
+        restored.restore_drafts(serde_json::from_value(saved).unwrap(), None);
+        assert_eq!(draft(&restored).unwrap().1, "Rename this too");
+        let composer = restored.discussion.composer.as_ref().unwrap();
+        assert_eq!(composer.original.as_deref(), original);
+    }
 }
 
 #[test]
@@ -3222,6 +3399,7 @@ fn a_file_comment_opens_above_the_diff_of_the_selected_file_only() {
     assert!(!state.has_annotation("file.rs", Some(1), Some(1), false));
 
     // One draft at a time: a line comment cannot replace it.
+    write_draft(&mut state, "Rename this");
     drop(state.update_discussion(Action::Begin(anchor())));
     assert!(matches!(
         state.discussion.composer.as_ref().unwrap().destination,
