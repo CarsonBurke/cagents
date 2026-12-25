@@ -422,7 +422,8 @@ pub(super) fn described(
             let when = if !job.description.is_empty() {
                 job.description.clone()
             } else if job.recurring {
-                chat::schedule::describe(&job.cron)
+                cagents::automations::schedule::cadence(&job.cron)
+                    .unwrap_or_else(|| job.cron.trim().to_owned())
             } else {
                 job.next_at.map(at).unwrap_or_default()
             };
