@@ -307,6 +307,11 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     };
     let mut directory = listing.context.into_sessions();
     let elsewhere = Elsewhere::join(devices, &mut directory);
+    let known_channels = if arguments.rollup && super::human_output() {
+        directory_channels(&directory)
+    } else {
+        Vec::new()
+    };
     let directory = filter.filter_sessions(directory);
     if arguments.tree {
         let topology = cagents::agent_execution::topology::build_topology(&directory);
@@ -331,7 +336,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             "sessions",
             &report,
             super::human_output(),
-            |report| rollup_human(report, &channel_titles),
+            |report| rollup_human(report, &channel_titles, &known_channels),
             |report| {
                 json!({
                     "scope": scope_word,
@@ -634,9 +639,19 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
+fn directory_channels(directory: &Sessions) -> Vec<ChannelId> {
+    directory
+        .caller
+        .iter()
+        .chain(&directory.sessions)
+        .filter_map(|member| member.session.channel)
+        .collect()
+}
+
 fn rollup_human(
     report: &cagents::agent_execution::topology::RollupReport,
     channel_titles: &BTreeMap<ChannelId, String>,
+    known_channels: &[ChannelId],
 ) -> String {
     if report.projects.is_empty() {
         return "No chats or terminals".to_owned();
@@ -686,7 +701,15 @@ fn rollup_human(
             .iter()
             .map(|channel| channel.channel.to_string())
             .collect();
-        let length = super::format::abbreviation(ids.iter().map(String::as_str));
+        let known_ids: Vec<String> = channel_titles
+            .keys()
+            .chain(known_channels)
+            .map(ToString::to_string)
+            .collect();
+        let length = super::format::abbreviation_among(
+            ids.iter().map(String::as_str),
+            known_ids.iter().map(String::as_str),
+        );
         for (channel, id) in report.channels.iter().zip(&ids) {
             let short = super::format::prefix(id, length);
             let label = channel_titles

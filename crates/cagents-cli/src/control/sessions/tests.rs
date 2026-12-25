@@ -2193,6 +2193,7 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup(&sessions),
         &BTreeMap::new(),
+        &[],
     );
     assert!(rollup.contains("Total: 2 chats and terminals"));
     assert!(rollup.contains("ctx 90.0k (max 50%)"));
@@ -2228,6 +2229,7 @@ fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup(&sessions),
         &BTreeMap::new(),
+        &[],
     );
     // In its own line and among the pending approvals.
     assert_eq!(tree.matches("Fix [2Jit now").count(), 2, "{tree}");
@@ -2375,6 +2377,7 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
         &BTreeMap::new(),
+        &[],
     );
     assert!(
         rollup.contains("1 cold cache (180.0k)"),
@@ -2421,6 +2424,7 @@ fn rollup_human_shows_channel_titles_and_short_unique_ids() {
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup(&sessions),
         &titles,
+        &[],
     );
 
     assert!(
@@ -2475,6 +2479,7 @@ fn rollup_human_disambiguates_colliding_channel_prefixes_and_sanitizes_titles() 
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup(&sessions),
         &titles,
+        &[],
     );
 
     assert!(
@@ -2496,6 +2501,156 @@ fn rollup_human_disambiguates_colliding_channel_prefixes_and_sanitizes_titles() 
     assert!(
         !rollup.contains(['\u{1b}', '\u{9b}', '\u{200b}']),
         "{rollup:?}"
+    );
+}
+
+#[test]
+fn rollup_human_disambiguates_against_unlisted_workspace_and_directory_channels() {
+    let listed: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_workspace: ChannelId = "2d1a5c66-9999-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let filtered_out: ChannelId = "2d1a5c66-07bb-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let clean: ChannelId = "55aa1234-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_pair_a: ChannelId = "9999aaaa-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_pair_b: ChannelId = "9999aaaa-1111-4c95-ae6c-dee2efafc908".parse().unwrap();
+
+    let session_in = |channel: ChannelId, provider: cagents::agent::Provider| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.provider = Some(provider);
+        session.state = ActivityState::Working;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let model_channel = |id: ChannelId, title: &str, ordinal: u32| ModelChannel {
+        id,
+        repository: PathBuf::from("/repos/cagents/.git"),
+        title: title.to_owned(),
+        title_source: Default::default(),
+        ordinal,
+        checkout: None,
+        internal: false,
+        agent_title: None,
+    };
+
+    // Only `listed` appears in the rollup, while `unlisted_workspace` exists in
+    // the workspace model with no active sessions and shares its 8-char prefix.
+    let single = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(listed, cagents::agent::Provider::Claude)],
+    };
+    let titles = BTreeMap::from([
+        (listed, "Rate limiter".to_owned()),
+        (unlisted_workspace, "Empty channel".to_owned()),
+    ]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&single),
+        &titles,
+        &[],
+    );
+    assert!(
+        rollup.contains("  Rate limiter (2d1a5c66-0)  1 chat or terminal  (1 working)"),
+        "expected prefix expanded past unlisted workspace channel collision:\n{rollup}"
+    );
+    let model = WorkspaceModel {
+        channels: vec![
+            model_channel(listed, "Rate limiter", 1),
+            model_channel(unlisted_workspace, "Empty channel", 2),
+        ],
+        ..WorkspaceModel::default()
+    };
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&model),
+            "2d1a5c66"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap_err()
+        .kind,
+        "ambiguous"
+    );
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&model),
+            "2d1a5c66-0"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap(),
+        listed
+    );
+
+    // Even when the workspace model cannot be read (`channel_titles` empty),
+    // channels filtered out of the session directory still disambiguate the
+    // displayed rollup IDs.
+    let unfiltered = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![
+            session_in(listed, cagents::agent::Provider::Claude),
+            session_in(filtered_out, cagents::agent::Provider::Codex),
+        ],
+    };
+    let known = directory_channels(&unfiltered);
+    let filtered = cagents::agent_execution::topology::SessionFilter {
+        provider: Some(cagents::agent::Provider::Claude),
+        attention: false,
+    }
+    .filter_sessions(unfiltered);
+    let fallback_rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&filtered),
+        &BTreeMap::new(),
+        &known,
+    );
+    assert!(
+        fallback_rollup.contains("  2d1a5c66-07b4  1 chat or terminal  (1 working)"),
+        "expected prefix expanded past filtered-out directory channel collision:\n{fallback_rollup}"
+    );
+
+    // Collisions only among unlisted workspace channels do not inflate a
+    // non-colliding displayed channel past the compact 8-char prefix.
+    let clean_sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(clean, cagents::agent::Provider::Claude)],
+    };
+    let clean_titles = BTreeMap::from([
+        (clean, "Clean".to_owned()),
+        (unlisted_pair_a, "Dormant A".to_owned()),
+        (unlisted_pair_b, "Dormant B".to_owned()),
+    ]);
+    let clean_rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&clean_sessions),
+        &clean_titles,
+        &[],
+    );
+    assert!(
+        clean_rollup.contains("  Clean (55aa1234)  1 chat or terminal  (1 working)"),
+        "expected non-colliding displayed channel to stay compact:\n{clean_rollup}"
+    );
+    let clean_model = WorkspaceModel {
+        channels: vec![
+            model_channel(clean, "Clean", 1),
+            model_channel(unlisted_pair_a, "Dormant A", 2),
+            model_channel(unlisted_pair_b, "Dormant B", 3),
+        ],
+        ..WorkspaceModel::default()
+    };
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&clean_model),
+            "55aa1234"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap(),
+        clean
     );
 }
 
