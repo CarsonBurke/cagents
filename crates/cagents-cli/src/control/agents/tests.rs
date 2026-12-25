@@ -1534,7 +1534,7 @@ fn requests_shell_quote_multi_word_field_keys_and_prefer_unique_headers() {
     );
     assert!(
         text.contains(
-            "  --field engine=…  Engine Pick one. (one of pg, or an answer of your own)\n"
+            "  --field engine=…  Engine: Pick one. (one of pg, or an answer of your own)\n"
         ),
         "{text}"
     );
@@ -1643,6 +1643,12 @@ fn prompt_and_message_files_share_bounded_reads_and_keep_path_errors() {
     assert_eq!(
         read_text(None, Some(path.clone()), "prompt", "", 4).unwrap(),
         "éé"
+    );
+    let dashed = directory.path().join("dashed.txt");
+    std::fs::write(&dashed, "--not-a-flag\n- item").unwrap();
+    assert_eq!(
+        read_text(None, Some(dashed), "message", "", 64).unwrap(),
+        "--not-a-flag\n- item"
     );
     let error = read_text(None, Some(path.clone()), "message", "", 3).unwrap_err();
     assert!(error.message.contains("exceeds 3 bytes"));
@@ -1755,14 +1761,24 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
         .is_err(),
         "one placement"
     );
+    for refused in [
+        &["spawn", "--provider", "claude", "--fake-flag"][..],
+        &["spawn", "--flag-like", "--wait"],
+        &["spawn", "-z"],
+        &["send", "1a2b", "--bogus-flag"],
+        &["send", "1a2b", "-z"],
+    ] {
+        let error = Cli::try_parse_from(["cagents", "agent"].iter().chain(refused)).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{refused:?}");
+    }
     let AgentCommand::Spawn { prompt, wait, .. } =
-        parse(&["spawn", "--wait", "- fix the parser\n- add tests"])
+        parse(&["spawn", "--wait", "--", "- fix the parser\n- add tests"])
     else {
         panic!("agent spawn")
     };
     assert_eq!(read(prompt).unwrap(), "- fix the parser\n- add tests");
     assert!(wait.wait);
-    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--flag-like", "--wait"])
+    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--wait", "--", "--flag-like"])
     else {
         panic!("agent spawn")
     };
@@ -2890,18 +2906,50 @@ fn a_send_woke_its_agent_unless_the_waited_run_left_the_same_cache() {
     assert!(!woke(Some(&json!({"cache": before.clone()})), &before));
 }
 
+fn hosted_chat(provider: Provider) -> HostedSession {
+    HostedSession::Chat(cagents::chat::Session {
+        id: TerminalId::new(),
+        launch: cagents::chat::Launch {
+            provider,
+            recipe: LaunchRecipe {
+                program: provider.executable().into(),
+                arguments: Vec::new(),
+                working_directory: "/repo".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    })
+}
+
 /// Each state suggests what follows from it, on a line the native app
 /// does not take for the agent's result.
 #[test]
 fn a_run_names_what_to_run_next() {
     use cagents::agent::Provider;
     use cagents::agent_execution::State;
+    let started = |provider| {
+        let mut entry = summary(
+            "1a2b3c4d-0000-4000-8000-000000000001",
+            "5e6f7a8b-0000-4000-8000-000000000001",
+        )
+        .agent;
+        entry.spec.provider = provider;
+        entry.session = Some(hosted_chat(provider));
+        entry
+    };
     let hint = |program: &str, provider, state| {
-        super::super::format::hint(&run_steps(program, "1a2b3c4d", provider, state))
+        super::super::format::hint(&run_steps(program, "1a2b3c4d", &started(provider), state))
     };
     // What follows a working or finished run goes without saying.
     for state in [State::Accepted, State::Running, State::Succeeded] {
-        assert!(run_steps("cagents", "1a2b3c4d", Provider::Claude, state).is_empty());
+        assert!(run_steps("cagents", "1a2b3c4d", &started(Provider::Claude), state).is_empty());
     }
     assert_eq!(
         hint("cagents --device fw16", Provider::Codex, State::Waiting),
@@ -2914,7 +2962,15 @@ fn a_run_names_what_to_run_next() {
         );
     }
     // An Omp conversation cannot be read back, so none is suggested.
-    assert!(run_steps("cagents", "1a2b3c4d", Provider::Omp, State::Failed).is_empty());
+    assert!(
+        run_steps(
+            "cagents",
+            "1a2b3c4d",
+            &started(Provider::Omp),
+            State::Failed
+        )
+        .is_empty()
+    );
     {
         let status = format!(
             "agent 1a2b3c4d (claude) run 5e6f7a8b Failed\n{}\n\nDone.",
@@ -2952,6 +3008,7 @@ fn several_runs_share_one_hint() {
                 agent.chars().rev().collect::<String>()
             ),
         );
+        entry.agent.session = Some(hosted_chat(Provider::Claude));
         entry.state = state;
         entry
     })
@@ -4002,4 +4059,638 @@ fn agent_spawn_without_channel_keeps_cwd_or_directory() {
 
     drop(session);
     server.join().unwrap();
+}
+
+#[test]
+fn answers_against_fields_preserves_equals_in_claude_question_id() {
+    use cagents::chat::{Answer, Choice, Field, Request, RequestKind};
+    use cagents::terminal::ipc::ProtocolError;
+
+    let field = |id: &str| Field {
+        id: id.into(),
+        label: String::new(),
+        description: id.into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let question = "Use timeout=60 or timeout=300?";
+    let known = vec![field(question), field("a"), field("a=b"), field("scope")];
+
+    // Claude question IDs containing `=` stay whole, including repeated values.
+    assert_eq!(
+        answers_against_fields(
+            &[
+                format!("{question}=timeout=60"),
+                format!("{question}=timeout=300"),
+            ],
+            &known,
+        )
+        .unwrap(),
+        vec![Answer {
+            field: question.into(),
+            values: vec!["timeout=60".into(), "timeout=300".into()],
+        }]
+    );
+    // Longest known `{id}=` prefix wins over a shorter prefix.
+    assert_eq!(
+        answers_against_fields(&["a=b=c".into(), "a=x".into()], &known).unwrap(),
+        vec![
+            Answer {
+                field: "a=b".into(),
+                values: vec!["c".into()],
+            },
+            Answer {
+                field: "a".into(),
+                values: vec!["x".into()],
+            },
+        ]
+    );
+    // Unknown fields fall back to `split_once('=')` for daemon validation.
+    assert_eq!(
+        answers_against_fields(&["other=value=1".into()], &known).unwrap(),
+        vec![Answer {
+            field: "other".into(),
+            values: vec!["value=1".into()],
+        }]
+    );
+    assert!(answers_against_fields(&["scope".into()], &known).is_err());
+
+    // End-to-end: `answer_command` fetches pending requests once to match `=` in field IDs.
+    let entry = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "22222222-0000-4000-8000-000000000001",
+    );
+    let agent_id = entry.agent.id;
+    let pending = Request {
+        kind: RequestKind::Question,
+        id: "q-1".into(),
+        title: "Claude questions".into(),
+        description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: vec![field(question)],
+        actions: vec![Choice {
+            id: "submit".into(),
+            label: "Submit".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    let expected_answer = vec![Answer {
+        field: question.into(),
+        values: vec!["timeout=300".into()],
+    }];
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![pending])),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Control {
+                            agent,
+                            command: Control::Answer {
+                                request_id,
+                                action,
+                                answers,
+                            },
+                        },
+                        ..
+                    } if *agent == agent_id
+                        && request_id == "q-1"
+                        && action == "submit"
+                        && *answers == expected_answer
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(Vec::new())),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = answer_command(
+        &mut session,
+        &agent_id.to_string(),
+        "q-1".into(),
+        "submit".into(),
+        &[format!("{question}=timeout=300")],
+    )
+    .unwrap();
+    assert_eq!(output.human, "Answered \"Claude questions\" with submit");
+    drop(session);
+    server.join().unwrap();
+
+    // If fetching pending requests fails, `answer_command` falls back to `split_once('=')`.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        let req: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert!(matches!(
+            req.request,
+            ClientRequest::Agent {
+                operation: Operation::Requests(id),
+                ..
+            } if id == agent_id
+        ));
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(req.request_id),
+                proof: proof(),
+                message: ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "requests unavailable",
+                    false,
+                )),
+            },
+        )
+        .unwrap();
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Control {
+                            agent,
+                            command: Control::Answer {
+                                request_id,
+                                action,
+                                answers,
+                            },
+                        },
+                        ..
+                    } if *agent == agent_id
+                        && request_id == "q-1"
+                        && action == "submit"
+                        && *answers
+                            == [Answer {
+                                field: "scope".into(),
+                                values: vec!["api=v2".into()],
+                            }]
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(Vec::new())),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = answer_command(
+        &mut session,
+        &agent_id.to_string(),
+        "q-1".into(),
+        "submit".into(),
+        &["scope=api=v2".into()],
+    )
+    .unwrap();
+    assert_eq!(output.human, "Answered q-1 with submit");
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn requests_lines_includes_choice_descriptions_and_separates_field_label_and_description() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
+    let choice = |id: &str, label: &str, description: &str| Choice {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+    };
+    let request = Request {
+        kind: RequestKind::Question,
+        id: "q-1".into(),
+        title: "Claude questions".into(),
+        description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: vec![
+            Field {
+                id: "Use timeout=60 or timeout=300?".into(),
+                label: "Timeout".into(),
+                description: "Use timeout=60 or timeout=300?".into(),
+                choices: vec![
+                    choice("60s", "60s", "Fail fast on CI."),
+                    choice("300s", "300s", "Allow cold caches."),
+                ],
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+            Field {
+                id: "store".into(),
+                label: String::new(),
+                description: String::new(),
+                choices: vec![
+                    choice("pg", "PostgreSQL", "Production default."),
+                    choice("sqlite", "SQLite", ""),
+                ],
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            },
+            Field {
+                id: cagents::chat::DENIAL_NOTE.into(),
+                label: "Note to Claude".into(),
+                description: "Sent only if you deny: why, or what to do instead.".into(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+            Field {
+                id: "Use mode=fast?".into(),
+                label: "Mode".into(),
+                description: "Use mode=fast?".into(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+            Field {
+                id: "Use mode=safe?".into(),
+                label: "Mode".into(),
+                description: "Use mode=safe?".into(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            },
+        ],
+        actions: vec![choice("submit", "Submit", "")],
+        subject: None,
+    };
+    let text = requests_lines(AgentId::new(), &[request], Handles::default());
+    assert!(
+        text.contains(
+            "\n  --field Timeout=…  Use timeout=60 or timeout=300? (one of 60s, 300s, or an answer of your own)\
+             \n    60s  Fail fast on CI.\
+             \n    300s  Allow cold caches.\
+             \n  --field store=… (one of pg, sqlite)\
+             \n    pg  PostgreSQL: Production default.\
+             \n    sqlite  SQLite\
+             \n  --field denial_note=…  Note to Claude: Sent only if you deny: why, or what to do instead.\
+             \n  --field 'Use mode=fast?=…'  Mode\
+             \n  --field 'Use mode=safe?=…'  Mode\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn person_in_shell_wait_does_not_poll_personal_inbox() {
+    use cagents::agent_execution::mailbox::{Inbox, Message, Party, State as MailState};
+
+    // A person's interactive shell inside cagents carries a session token,
+    // and an external shell carries none; neither polls the mailbox while waiting.
+    for context in [
+        ServiceRequestContext {
+            authority: Authority::session("shell-token".into()),
+            person_in_shell: Some(true),
+        },
+        ServiceRequestContext {
+            authority: Authority::default(),
+            person_in_shell: None,
+        },
+    ] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (run_id, running_reply) = running();
+        let mut done_reply = running_reply.clone();
+        let Reply::Status { run, .. } = &mut done_reply else {
+            panic!("expected status");
+        };
+        run.state = State::Succeeded;
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            for reply in [running_reply, done_reply] {
+                answer(
+                    &mut server_stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::Run(id),
+                                ..
+                            } if *id == run_id
+                        )
+                    },
+                    ServerResponse::Agent(reply),
+                );
+            }
+            assert!(
+                read_frame::<ClientEnvelope>(&mut server_stream)
+                    .unwrap()
+                    .is_none(),
+                "person shell wait must not poll the personal inbox"
+            );
+        });
+        let mut session = Session::new(&context);
+        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+        let waited = session
+            .wait(&[WaitTarget::Run(run_id)], false, 5.0)
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert!(waited.messages.is_empty());
+        assert_eq!(waited.statuses[0].state, State::Succeeded);
+        drop(session);
+        server.join().unwrap();
+    }
+
+    // A hosted agent (person_in_shell == Some(false)) still wakes on arrived mail.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let (run_id, running_reply) = running();
+    let message = Message {
+        id: cagents::model::MessageId::new(),
+        from: Party::user(),
+        to: Party::user(),
+        reply_to: None,
+        body: "Stop and check".into(),
+        wait_until_ms: None,
+        state: MailState::Read,
+        created_ms: 1,
+    };
+    let delivered = vec![message.clone()];
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Run(id),
+                        ..
+                    } if *id == run_id
+                )
+            },
+            ServerResponse::Agent(running_reply),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::PeekInbox(Inbox {
+                            all: false,
+                            replies_to: None
+                        }),
+                        ..
+                    }
+                )
+            },
+            ServerResponse::Agent(Reply::Inbox(delivered)),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("agent-token".into()),
+        person_in_shell: Some(false),
+    });
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let waited = session
+        .wait(&[WaitTarget::Run(run_id)], false, 5.0)
+        .unwrap();
+    assert_eq!(waited.ended_by(), "messages");
+    assert_eq!(waited.messages, vec![message]);
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn wait_any_immediate_success_leaves_unresolved_runs_empty() {
+    use cagents::terminal::ipc::ProtocolError;
+
+    let mut first = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "aaaa1111-0000-4000-8000-000000000001",
+    );
+    first.state = State::Succeeded;
+    let second = summary(
+        "22222222-0000-4000-8000-000000000002",
+        "bbbb2222-0000-4000-8000-000000000002",
+    );
+    let first_run = Run {
+        id: first.run,
+        agent: first.agent.id,
+        state: State::Succeeded,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: Some(1),
+        finished_ms: Some(2),
+        provider_key: None,
+        result: Default::default(),
+    };
+    let first_agent = first.agent.clone();
+    let first_agent_id = first.agent.id;
+    let first_run_id = first.run;
+    let listed = vec![first.clone(), second.clone()];
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Run(id),
+                        ..
+                    } if *id == first_run_id
+                )
+            },
+            ServerResponse::Agent(Reply::Status {
+                agent: first_agent,
+                run: first_run,
+            }),
+        );
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::List,
+                        ..
+                    }
+                )
+            },
+            ServerResponse::Agent(Reply::Listed(listed)),
+        );
+        let sessions: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert!(matches!(
+            sessions.request,
+            ClientRequest::Agent {
+                operation: Operation::Sessions(_),
+                ..
+            }
+        ));
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(sessions.request_id),
+                proof: proof(),
+                message: ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "no sessions",
+                    false,
+                )),
+            },
+        )
+        .unwrap();
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none(),
+            "second handle must not be polled once the first is ready"
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![first.clone(), second.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = wait_command(
+        &mut session,
+        &[first.agent.id.to_string(), second.agent.id.to_string()],
+        true,
+        5.0,
+        ShowArgs {
+            full: false,
+            tail: 20,
+        },
+    )
+    .unwrap();
+    assert_eq!(output.data["timed_out"], false);
+    assert_eq!(output.data["ended_by"], "runs");
+    assert_eq!(output.data["outcome"], "succeeded");
+    assert_eq!(output.data["results"].as_array().unwrap().len(), 1);
+    assert_eq!(output.data["unresolved_runs"], json!([]));
+    drop(session);
+    server.join().unwrap();
+
+    // Timed-out waits still report runs whose initial status was never read.
+    let targets = [WaitTarget::Run(first.run), WaitTarget::Run(second.run)];
+    let first_status = ObservedStatus {
+        agent: first.agent,
+        run: Run {
+            id: first.run,
+            agent: first_agent_id,
+            state: State::Running,
+            revision: 1,
+            accepted_ms: 0,
+            started_ms: Some(1),
+            finished_ms: None,
+            provider_key: None,
+            result: Default::default(),
+        },
+        state: State::Running,
+    };
+    assert_eq!(
+        unresolved_runs(&targets, std::slice::from_ref(&first_status), true),
+        vec![second.run]
+    );
+    assert!(unresolved_runs(&targets, &[first_status], false).is_empty());
+}
+
+#[test]
+fn never_started_cancelled_agent_omits_transcript_hint() {
+    let unstarted = summary(
+        "06d754f7-0000-4000-8000-000000000001",
+        "11112222-0000-4000-8000-000000000001",
+    );
+    assert!(unstarted.agent.session.is_none());
+    assert!(unstarted.agent.console.is_none());
+    for state in [State::Cancelled, State::Failed, State::Interrupted] {
+        assert!(
+            run_steps("cagents", "06d754f7", &unstarted.agent, state).is_empty(),
+            "{state:?}"
+        );
+    }
+    let status = ObservedStatus {
+        agent: unstarted.agent.clone(),
+        run: Run {
+            id: unstarted.run,
+            agent: unstarted.agent.id,
+            state: State::Cancelled,
+            revision: 1,
+            accepted_ms: 0,
+            started_ms: None,
+            finished_ms: Some(1),
+            provider_key: None,
+            result: Default::default(),
+        },
+        state: State::Cancelled,
+    };
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+    let rendered = status.lines(false, show, Handles::default(), true);
+    assert!(rendered.contains("Cancelled"), "{rendered}");
+    assert!(!rendered.contains("transcript"), "{rendered}");
+    assert!(!rendered.contains("hint:"), "{rendered}");
+    assert!(runs_steps("cagents", std::slice::from_ref(&status), Handles::default()).is_empty());
+
+    // Once an agent has a hosted session, its transcript hint returns, and
+    // a mixed batch names only the started agent.
+    let mut started = status.clone();
+    started.agent.id = "99998888-0000-4000-8000-000000000002".parse().unwrap();
+    started.run.agent = started.agent.id;
+    started.agent.session = Some(hosted_chat(Provider::Claude));
+    let rendered = started.lines(false, show, Handles::default(), true);
+    assert!(
+        rendered.contains("hint: `cagents transcript 99998888` reads its chat"),
+        "{rendered}"
+    );
+    assert_eq!(
+        super::super::format::hint(&runs_steps(
+            "cagents",
+            &[status, started],
+            Handles::default()
+        )),
+        "hint: `cagents transcript 99998888` reads its chat"
+    );
 }

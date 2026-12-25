@@ -3173,3 +3173,109 @@ fn changes_to_the_sessions_are_counted_apart_from_mail() {
     posted.wait_past(before.mail, far);
     assert!(started.elapsed() < Duration::from_secs(30));
 }
+
+/// A relayed reply whose peer has no readable label in `device-trust.json`
+/// (blank, whitespace-only, or concurrently forgotten) names `"another computer"`,
+/// never the peer's internal UUID.
+#[test]
+fn a_relayed_reply_without_a_peer_label_names_another_computer() {
+    use crate::{
+        device_trust::{LinkKey, Relay, RelayReply, Request, peer_lineage, relay_proof},
+        host::device_trust,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    assert!(host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap()
+    ));
+    let store = registry(&host).unwrap();
+    let trust = directory.path().join("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    let (laptop, here) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let linked = peer_lineage(peer, laptop);
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let original = Message {
+        id: MessageId::new(),
+        from: party(here),
+        to: party(linked),
+        reply_to: None,
+        body: "Found it in parse()".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::super::now(),
+    };
+    {
+        let mut store = store.lock().unwrap();
+        store.note_peer_lineage(peer, laptop, linked, 1).unwrap();
+        store.post_message(&original).unwrap();
+    }
+
+    let peer_uuid = peer.to_string();
+    let mut client: crate::host::state::ClientId = 80;
+    let mut authenticate_and_reply = |label: &str, forget_after_auth: bool| {
+        client += 1;
+        let _delivery = host.lock().unwrap().register_client(client);
+        device_trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: label.into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        let nonce = device_trust::challenge(&host, client).unwrap();
+        assert_eq!(
+            relay::serve_at(
+                &trust,
+                &host,
+                client,
+                Relay::Authenticate {
+                    peer,
+                    proof: relay_proof(&key, &nonce, peer),
+                },
+            )
+            .unwrap(),
+            RelayReply::Authenticated
+        );
+        if forget_after_auth {
+            device_trust::process_at(&trust, Request::ForgetPeer { peer }).unwrap();
+        }
+        let id = MessageId::new();
+        let replied = relay::serve_at(
+            &trust,
+            &host,
+            client,
+            Relay::Reply {
+                id,
+                lineage: laptop,
+                title: Some("Lead".into()),
+                reply_to: original.id,
+                body: "Thanks, fixing it".into(),
+                wait_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(replied, RelayReply::Replied { .. }), "{replied:?}");
+        let reply = store.lock().unwrap().message(id).unwrap().unwrap();
+        assert_eq!(
+            reply.from.device.as_deref(),
+            Some("another computer"),
+            "label={label:?}, forget_after_auth={forget_after_auth}"
+        );
+        let framed = crate::agent_execution::mailbox::frame(&reply, super::super::now());
+        assert!(framed.contains("; sent from another computer"), "{framed}");
+        assert!(!framed.contains(&peer_uuid), "{framed}");
+    };
+
+    authenticate_and_reply("", false);
+    authenticate_and_reply("   ", false);
+    authenticate_and_reply("; []", false);
+    authenticate_and_reply("laptop", true);
+}

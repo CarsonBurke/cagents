@@ -57,8 +57,12 @@ pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-fn page_control_id(card: CardId, page: Page) -> widget::Id {
+pub(super) fn page_control_id(card: CardId, page: Page) -> widget::Id {
     card_control_id(card, &format!("chat-permission-page-{page:?}"))
+}
+
+pub(super) fn mode_control_id(card: CardId, mode: &str) -> widget::Id {
+    card_control_id(card, &format!("chat-permission-mode-{mode}"))
 }
 
 fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
@@ -115,11 +119,54 @@ impl Runtime {
                         .capabilities
                         .permission_modes
                         .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
+                        .map(|mode| mode_control_id(card, mode)),
                 );
             }
         }
         controls
+    }
+
+    /// Where the keyboard lands in `ring` when no permission mode in `ring`
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
+    /// Returns `None` when only popover chrome (such as Close or Make default)
+    /// is enabled, leaving the caller to fall back to the start of `ring`.
+    pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
+        let card = self.target.card;
+        for request in self
+            .snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+        {
+            let request_card = self.request_cards.get(&request.id);
+            for choice in view::ordered_answers(request) {
+                let id = view::answer_control_id(self.target, request_card, choice);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        for denial in self.snapshot.permission_denials.iter().rev() {
+            for retry in [true, false] {
+                if retry && denial.tool_input.is_none() {
+                    continue;
+                }
+                let id = denial_control_id(card, &denial.tool_use_id, retry);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
@@ -378,10 +425,7 @@ impl Runtime {
                     self.session.launch.provider,
                     mode,
                 ))
-                .id(card_control_id(
-                    target.card,
-                    &format!("chat-permission-mode-{mode}"),
-                ))
+                .id(mode_control_id(target.card, mode))
                 .selected(current)
                 .on_press_maybe(
                     (enabled && !waits_for_turn)
