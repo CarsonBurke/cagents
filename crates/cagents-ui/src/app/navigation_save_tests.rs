@@ -499,6 +499,26 @@ async fn a_seen_notice_is_remembered_while_the_settings_file_cannot_be_read() {
     }
 }
 
+/// Asks `app` to get ready for an update, and returns its answer.
+async fn prepare_update(app: &mut Cagents) -> String {
+    let (response, answer) = std::sync::mpsc::sync_channel(1);
+    let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
+        action: instance::UiUpdateAction::Prepare,
+        response,
+    }));
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    while let Some(action) = messages.next().await {
+        if let iced::runtime::Action::Output(cosmic::Action::App(
+            message @ Message::UiUpdateFlushed { .. },
+        )) = action
+        {
+            drop(app.update(message));
+            break;
+        }
+    }
+    answer.try_recv().unwrap()
+}
+
 /// Settings that can't be written keep neither an update nor a new window
 /// from having this window's panes on disk.
 #[tokio::test]
@@ -517,23 +537,7 @@ async fn an_update_prepares_a_window_whose_settings_file_cannot_be_read() {
     app.settings_write_blocked = true;
     app.session = Some(session);
 
-    let (response, answer) = std::sync::mpsc::sync_channel(1);
-    let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
-        action: instance::UiUpdateAction::Prepare,
-        response,
-    }));
-    let mut messages = iced::runtime::task::into_stream(task).unwrap();
-    while let Some(action) = messages.next().await {
-        if let iced::runtime::Action::Output(cosmic::Action::App(
-            message @ Message::UiUpdateFlushed { .. },
-        )) = action
-        {
-            drop(app.update(message));
-            break;
-        }
-    }
-
-    assert_eq!(answer.try_recv().unwrap(), "ok");
+    assert_eq!(prepare_update(&mut app).await, "ok");
     assert!(app.window_exit.update_prepared);
     assert!(
         store
@@ -543,4 +547,38 @@ async fn an_update_prepares_a_window_whose_settings_file_cannot_be_read() {
     );
     assert!(store.load_window_view().unwrap().is_some());
     assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+}
+
+/// The update starts the window again from settings.toml, so it waits for a
+/// setting changed here that isn't in there.
+#[tokio::test]
+async fn an_update_waits_for_a_changed_setting_that_could_not_be_saved() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-setting"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+    // What the person did not set holds nothing up.
+    app.settings.palette_recents = vec!["command:open_settings".into()];
+    app.settings.sidebar_width += 20.0;
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    app.window_exit.cancel_update_prepare();
+
+    drop(app.apply_setting_input(SettingsField::TerminalFontSize, "18".into()));
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+    assert!(!app.window_exit.update_prepared);
+
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 18.0);
 }

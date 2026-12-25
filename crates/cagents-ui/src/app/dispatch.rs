@@ -1612,6 +1612,7 @@ impl Cagents {
                 saved,
                 result,
             } => {
+                let unsaved = saved.is_err();
                 self.settle_settings_save(saved);
                 if !self.window_exit.matches_active_update(generation) {
                     let _ =
@@ -1619,6 +1620,17 @@ impl Cagents {
                     return Task::none();
                 }
                 self.window_exit.update_flush_pending = false;
+                // The review quotes the reason; the notice has the cause.
+                let result = match result {
+                    Err(error) => Err((
+                        "Its panes couldn't be saved. Its notice says why.",
+                        error,
+                    )),
+                    Ok(()) => match unsaved.then(|| self.unsaved_setting()).flatten() {
+                        Some(reason) => Err((reason, reason.to_owned())),
+                        None => Ok(()),
+                    },
+                };
                 match result {
                     Ok(()) => {
                         if response.try_send("ok".into()).is_err() {
@@ -1637,7 +1649,7 @@ impl Cagents {
                             return self.exit_after_language_servers();
                         }
                     }
-                    Err(error) => {
+                    Err((reason, error)) => {
                         self.window_exit.update_prepared = false;
                         self.status = Some(
                             TransientNotice::failure(
@@ -1647,7 +1659,7 @@ impl Cagents {
                             )
                             .with_key(NoticeKey::UpdatePreparation),
                         );
-                        let _ = response.try_send(format!("error: {error}").replace('\n', " "));
+                        let _ = response.try_send(format!("error: {reason}"));
                     }
                 }
                 Task::none()

@@ -466,6 +466,44 @@ impl Cagents {
         }
     }
 
+    /// Why an update would lose a setting the person changed in this window,
+    /// which starts again from settings.toml. A width is in the window's
+    /// layout too, and what was only used last is no setting they changed.
+    pub(super) fn unsaved_setting(&self) -> Option<&'static str> {
+        let saved = &self.settings_persistence.base;
+        let mut settings = AppSettings {
+            palette_recents: saved.palette_recents.clone(),
+            sidebar_width: saved.sidebar_width,
+            inspector_width: saved.inspector_width,
+            inspector_fit: saved.inspector_fit,
+            chat_permission_modes: saved.chat_permission_modes.clone(),
+            chat_model_preferences: saved.chat_model_preferences.clone(),
+            ..self.settings.clone()
+        };
+        settings
+            .new_agents
+            .harness
+            .clone_from(&saved.new_agents.harness);
+        // A default for new chats is told from what a chat last used only by
+        // the save it still waits for.
+        let changed = settings != **saved
+            || self
+                .settings_persistence
+                .pending_chat_preferences
+                .contains_key(&settings::ChatPreference::NewAgents);
+        let refused = self.settings_write_blocked
+            || self
+                .settings_persistence
+                .file_problem
+                .as_ref()
+                .is_some_and(settings::FileProblem::refuses_file);
+        changed.then_some(if refused {
+            "A setting you changed isn't saved, because settings.toml can't be read. Fix the file, or change the setting back, then update."
+        } else {
+            "A setting you changed couldn't be saved. Try the update again, or change the setting back first."
+        })
+    }
+
     /// Takes in how a save of the settings beside the workspace's ended. The
     /// workspace doesn't depend on it, and one that failed was told of by the
     /// change it was for.
