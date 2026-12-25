@@ -5,19 +5,21 @@ use cagents::terminal::{
     KeyAction, KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey,
 };
 
-struct MockHost {
+pub(super) struct MockHost {
     _directory: tempfile::TempDir,
     listener: UnixListener,
-    stream: UnixStream,
-    handle: HostedTerminalHandle,
-    proof: HostSessionProof,
-    session: TerminalSession,
-    attachment: u64,
+    pub(super) stream: UnixStream,
+    pub(super) handle: HostedTerminalHandle,
+    pub(super) proof: HostSessionProof,
+    pub(super) session: TerminalSession,
+    pub(super) attachment: u64,
+    /// The turn that the next connection's reply names.
+    pub(super) turn: Option<DaemonTurn>,
     wakes: Arc<AtomicUsize>,
 }
 
 impl MockHost {
-    fn begin(spawn: bool) -> Self {
+    pub(super) fn begin(spawn: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("host.sock");
         let listener = cagents::descriptor::bind(&socket).unwrap();
@@ -85,13 +87,14 @@ impl MockHost {
             proof,
             session,
             attachment: attachment.request_id,
+            turn: None,
             wakes,
         };
         this.response(visibility.request_id, ServerResponse::Accepted);
         this
     }
 
-    fn attach(&mut self) {
+    pub(super) fn attach(&mut self) {
         self.response(
             self.attachment,
             ServerResponse::Attached {
@@ -126,7 +129,7 @@ impl MockHost {
         assert_eq!(self.handle.proof(), Some(self.proof.clone()));
     }
 
-    fn send(&mut self, request_id: Option<u64>, message: ServerMessage) {
+    pub(super) fn send(&mut self, request_id: Option<u64>, message: ServerMessage) {
         write_frame(
             &mut self.stream,
             &ServerEnvelope {
@@ -138,10 +141,10 @@ impl MockHost {
         )
         .unwrap();
     }
-    fn response(&mut self, id: u64, response: ServerResponse) {
+    pub(super) fn response(&mut self, id: u64, response: ServerResponse) {
         self.send(Some(id), ServerMessage::Response { response });
     }
-    fn refuse(&mut self, id: Option<u64>, code: ProtocolErrorCode, retryable: bool) {
+    pub(super) fn refuse(&mut self, id: Option<u64>, code: ProtocolErrorCode, retryable: bool) {
         self.send(
             id,
             ServerMessage::Error(ProtocolError::new(
@@ -151,17 +154,17 @@ impl MockHost {
             )),
         );
     }
-    fn request(&mut self) -> ClientEnvelope {
+    pub(super) fn request(&mut self) -> ClientEnvelope {
         let request: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert_eq!(request.proof, Some(self.proof.clone()));
         request
     }
-    fn no_reconnect(&self) {
+    pub(super) fn no_reconnect(&self) {
         assert!(
             matches!(cagents::descriptor::accept(&self.listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
-    fn reconnect(&self) -> UnixStream {
+    pub(super) fn reconnect(&self) -> UnixStream {
         let mut next = accept_connection(&self.listener);
         let request: ClientEnvelope = read_frame(&mut next).unwrap().unwrap();
         assert!(
@@ -170,30 +173,53 @@ impl MockHost {
         next
     }
     /// Ends the connection, and returns once the handle has opened another.
-    fn drop_connection(&mut self) {
+    pub(super) fn drop_connection(&mut self) {
         self.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        self.accept_next();
+    }
+    /// Waits for the connection the handle opens after it gave up this one.
+    pub(super) fn accept_next(&mut self) {
         self.stream = accept_connection(&self.listener);
     }
+    /// Says that the daemon leaves, and returns as [`Self::drop_connection`].
+    pub(super) fn leave(&mut self) {
+        let leaving = Leaving::envelope(self.proof.clone()).unwrap();
+        write_frame(&mut self.stream, &leaving.wire()).unwrap();
+        self.drop_connection();
+    }
     /// Takes the new connection as far as [`Self::begin`] does.
-    fn resume(&mut self) {
+    pub(super) fn resume(&mut self) {
         let restored = self.resume_view();
         assert!(restored.is_empty(), "nothing to restore: {restored:?}");
     }
-    /// [`Self::resume`], returning what the handle restored ahead of the
-    /// terminal's visibility.
-    fn resume_view(&mut self) -> Vec<ClientRequest> {
+    /// Takes the new connection up to the request for the terminal.
+    pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
-        self.response(
-            connect.request_id,
-            ServerResponse::Connected {
-                proof: self.proof.clone(),
-                resumed: Vec::new(),
+        let reply = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: self.proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: self.proof.clone(),
+                    resumed: Vec::new(),
+                },
             },
-        );
+        };
+        let trailer = Trailer {
+            turn: self.turn,
+            ..Trailer::default()
+        };
+        write_frame(&mut self.stream, &trailer.with_frame(reply)).unwrap();
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
+    }
+    /// [`Self::resume`], returning what the handle restored ahead of the
+    /// terminal's visibility.
+    pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
+        self.greet();
         let mut restored = Vec::new();
         loop {
             let request = self.request();
@@ -204,7 +230,17 @@ impl MockHost {
             restored.push(request.request);
         }
     }
-    fn event(&mut self, sequence: u64, event: WireTerminalEvent) {
+    /// Says which worker runs the terminal, as follows each attachment.
+    pub(super) fn worker(&mut self, instance: uuid::Uuid) {
+        self.send(
+            None,
+            ServerMessage::TerminalWorker {
+                terminal_id: self.session.id,
+                instance,
+            },
+        );
+    }
+    pub(super) fn event(&mut self, sequence: u64, event: WireTerminalEvent) {
         self.send(
             None,
             ServerMessage::Event {
@@ -214,7 +250,7 @@ impl MockHost {
             },
         );
     }
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.handle.stop_for_test();
         let worker = self.handle.inner.worker.lock().unwrap().take().unwrap();
         let (sent, received) = crossbeam_channel::bounded(1);
@@ -228,6 +264,15 @@ impl MockHost {
         );
         join.join().unwrap();
     }
+}
+
+/// Returns once the handle has acted on everything sent to it before.
+pub(super) fn settle(mock: &mut MockHost, sequence: u64) {
+    mock.event(sequence, WireTerminalEvent::Bell);
+    assert_eq!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Bell)
+    );
 }
 
 fn wait_for_rejection(mock: &MockHost) {
@@ -517,22 +562,25 @@ fn clear_scrollback_keeps_proof_and_connection_failures_on_the_recovery_path() {
         let request_id = mock.request().request_id;
         let proof_failure = code == ProtocolErrorCode::ProofMismatch;
         mock.refuse(proof_failure.then_some(request_id), code, !proof_failure);
-        let operation = if proof_failure {
-            "clear terminal scrollback"
-        } else {
-            "cagents daemon connection"
-        };
-        assert!(
-            matches!(mock.handle.events().recv_timeout(Duration::from_secs(2)).unwrap(), TerminalEvent::Error { operation: actual, .. } if actual == operation)
-        );
-        let updates = mock.handle.take_scrollback_clear_updates();
-        assert!(!updates.accepted);
-        assert!(updates.refusal.is_none());
         if proof_failure {
+            assert!(matches!(
+                mock.handle
+                    .events()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                TerminalEvent::Error {
+                    operation: "clear terminal scrollback",
+                    ..
+                }
+            ));
             assert!(mock.handle.current_attachment().is_err());
         } else {
             drop(mock.reconnect());
+            assert!(mock.handle.events().try_iter().next().is_none());
         }
+        let updates = mock.handle.take_scrollback_clear_updates();
+        assert!(!updates.accepted);
+        assert!(updates.refusal.is_none());
         mock.stop();
     }
 }
@@ -637,18 +685,14 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
     mock.drop_connection();
     mock.handle.input(b"ho hello\n".to_vec()).unwrap();
     mock.handle.focus(true).unwrap();
-    mock.resume();
-    let kept = mock.request();
-    assert!(matches!(kept.request, ClientRequest::Focus { .. }));
-    mock.response(kept.request_id, ServerResponse::Accepted);
+    assert!(matches!(
+        mock.resume_view().as_slice(),
+        [ClientRequest::Focus { focused: true, .. }]
+    ));
+    mock.attach();
+    settle(&mut mock, 1);
     assert!(mock.handle.take_typing_lost());
     assert!(!mock.handle.take_typing_lost(), "told once");
-    mock.attach();
-    mock.event(1, WireTerminalEvent::Bell);
-    assert_eq!(
-        mock.handle.events().recv_timeout(Duration::from_secs(2)),
-        Ok(TerminalEvent::Bell)
-    );
     // Typed on without a pause, it still belongs to what was lost.
     mock.handle.input(b"; rm old\n".to_vec()).unwrap();
     mock.handle.focus(false).unwrap();
@@ -695,10 +739,9 @@ fn a_command_typed_anew_before_the_connection_is_back_is_told_as_lost() {
         thread::sleep(Duration::from_millis(1));
     }
     mock.handle.input(b"echo hello\n".to_vec()).unwrap();
-    mock.handle.focus(true).unwrap();
     mock.resume();
-    let kept = mock.request();
-    assert!(matches!(kept.request, ClientRequest::Focus { .. }));
+    mock.attach();
+    settle(&mut mock, 1);
     assert!(mock.handle.take_typing_lost(), "the new command went too");
     mock.stop();
 }
@@ -756,15 +799,10 @@ fn a_view_keeps_its_size_focus_and_place_across_a_dropped_connection() {
                     ..
                 },
                 ClientRequest::Focus { focused: true, .. },
-            ] if *restored == WireTerminalSize::from(size(100))
+            ] if *restored == WireTerminalSize::from(size(120))
         ),
-        "{restored:?}"
+        "as it is now: {restored:?}"
     );
-    // What changed meanwhile follows, and so holds.
-    assert!(matches!(
-        mock.request().request,
-        ClientRequest::Resize { size: newer, .. } if newer == WireTerminalSize::from(size(120))
-    ));
     mock.stop();
 }
 
@@ -814,8 +852,8 @@ fn typing_that_waits_for_a_terminal_that_is_gone_is_told_as_lost() {
     assert!(mock.handle.take_typing_lost());
 }
 
-/// The daemon answers again but no longer has the terminal, after what was
-/// typed meanwhile went out behind the request to attach.
+/// The daemon answers again but no longer has the terminal, so what was typed
+/// meanwhile goes nowhere.
 #[test]
 fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
     let mut mock = MockHost::begin(false);
@@ -823,8 +861,6 @@ fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
     mock.drop_connection();
     mock.handle.input(b"make deploy\n".to_vec()).unwrap();
     mock.resume();
-    let typed = mock.request();
-    assert!(matches!(typed.request, ClientRequest::Input { .. }));
     mock.refuse(
         Some(mock.attachment),
         ProtocolErrorCode::TerminalNotFound,
@@ -835,6 +871,11 @@ fn typing_for_a_terminal_the_daemon_no_longer_has_is_told_as_lost() {
         Ok(TerminalEvent::Error { .. })
     ));
     assert!(mock.handle.take_typing_lost());
+    assert!(
+        read_frame::<ClientEnvelope>(&mut mock.stream)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Nothing was under way when the connection dropped, so what was typed
@@ -846,11 +887,11 @@ fn typing_while_disconnected_is_sent_once_connected_again() {
     mock.drop_connection();
     mock.handle.input(b"echo hello\n".to_vec()).unwrap();
     mock.resume();
+    mock.attach();
     let typed = mock.request();
     assert!(
         matches!(typed.request, ClientRequest::Input { bytes, .. } if bytes == b"echo hello\n")
     );
-    mock.attach();
     mock.stop();
 }
 
@@ -910,14 +951,16 @@ fn queue_full_outside_correlated_input_preserves_existing_failure_paths() {
                 .iter()
                 .all(|event| !matches!(event, TerminalEvent::InputRejected { .. }))
         );
-        if !matches!(kind, "unknown" | "wrong-proof") {
-            assert!(
-                events
-                    .iter()
-                    .any(|event| matches!(event, TerminalEvent::Error { .. })),
-                "old failure must remain visible for {kind}"
-            );
-        }
+        // Only a refused request of the person's is theirs to know of. The
+        // rest is tried again until the terminal is given up.
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| matches!(event, TerminalEvent::Error { .. })),
+            kind == "control",
+            "{kind}: {events:?}"
+        );
+        assert!(mock.handle.attachment_expected(), "{kind}");
         mock.stop();
     }
 }
@@ -1157,8 +1200,8 @@ fn unavailable_refusals_require_the_exact_pre_effect_input_contract() {
         if retryable {
             let _next = mock.reconnect();
         }
-        if matches!(kind, "unknown" | "wrong-proof" | "wrong-version") {
-            assert!(mock.handle.events().try_recv().is_err());
+        if !matches!(kind, "input" | "control") {
+            assert!(mock.handle.events().try_recv().is_err(), "{kind}");
         } else {
             let first = mock.handle.events().recv_timeout(Duration::from_secs(2));
             assert!(
