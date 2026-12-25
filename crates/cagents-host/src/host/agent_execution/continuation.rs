@@ -66,7 +66,7 @@ use std::{
 };
 
 mod automation;
-mod network;
+pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
@@ -2065,10 +2065,12 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::after(After::Stays).into());
         }
         // The switch gave its admission up when it failed.
-        let reopened = mailbox::with_control(self.host, || {
+        let Some(reopened) = mailbox::with_control(self.host, || {
             resume::reopen(self.host, &source, resume::Basis::Prompt)
-        })
-        .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
+        }) else {
+            // The next daemon opens it, or this one once its update ends.
+            return Err(Outcome::after(After::Look).into());
+        };
         match reopened {
             Ok(reopened) => {
                 let session = reopened.session;

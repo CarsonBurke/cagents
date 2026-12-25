@@ -9,11 +9,14 @@ impl Acp {
     ) -> Result<prompt::Prompt, String> {
         let mut next = 0;
         let base = self.next_item;
+        // What waits can come to share this message's frame.
+        let (_, held) = self.held_for_agent();
         let prompt = prompt::build(
             text,
             attachments,
             self.images == Some(true),
             self.profile.max_image_bytes,
+            super::super::file_references::MAX_INLINE_IMAGES.saturating_sub(held),
             &mut || {
                 next += 1;
                 format!("acp:{}", base + next)
