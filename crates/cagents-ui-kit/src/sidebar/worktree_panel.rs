@@ -1799,6 +1799,14 @@ fn files_section_parts<'a>(
             key: filter_key.clone(),
             query,
         });
+        if !state.files_query().is_empty() {
+            filter = filter.trailing_icon(crate::ui_controls::field::clear(
+                SidebarAction::FilesQueryChanged {
+                    key: key.clone(),
+                    query: String::new(),
+                },
+            ));
+        }
     }
     let folded = fold(view.files_query.trim());
     // File browsing is always a tree: the flat list exists only for

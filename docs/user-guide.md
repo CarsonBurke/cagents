@@ -50,6 +50,14 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
+- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+  an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
+  put the copy in. Git runs in a terminal you can watch and answer. If you are still
+  looking at it when it is done, the project opens; otherwise a notice says how it
+  went, and the terminal offers **Open project**, or **Try again** if it failed.
+  Nothing already in the folder is changed. An address with a password or token in
+  it is refused, what the terminal shows isn't saved to a file, and submodules are not
+  fetched. This works on this computer, not in a window that shows a device.
 - **Projects** on the left lists your folders and repositories. Under a
   repository are its channels and the chats, terminals and other panes open in
   it; under a folder without Git, only its channels. A repository's worktrees are
@@ -175,8 +183,10 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
-  are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
-  nested repository; the dialog names the first few and counts the rest. A linked
+  aren't in the snapshot. Their editor stays open in its channel, but its file is
+  deleted; save first to have them in the snapshot too. What a snapshot can't
+  hold, such as an ignored `.env` or a nested repository, is lost; the dialog
+  names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -977,7 +987,9 @@ or an agent's work. A card's column is the first of these that applies:
 `cagents work pin BRANCH in-review` keeps a card in a column of your choice until
 `cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
 pin outlasts its worktree, and goes once the branch is gone or its pull request has
-merged or closed. A worktree's goes with the worktree.
+merged or closed. A worktree's goes with the worktree. Where several pull
+requests come from branches of one name, a card the list shows as `branch:number`,
+such as `fix/login:21`, is named that way here too.
 
 ### Notes to yourself about a branch
 
@@ -994,7 +1006,9 @@ cagents work comments remove 3f2a
 
 A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
-with that worktree. Agents can read your comments, and only you can write them.
+with that worktree. A card the board shows as `branch:number` is named that way
+here too, and the branch's name alone means the branch's own card. Agents can
+read your comments, and only you can write them.
 
 ### Who holds a card
 
@@ -1116,7 +1130,10 @@ A card shows the Linear ticket its worktree is
 [linked to](#link-a-ticket-to-a-worktree). Otherwise a branch such as
 `fix/main-123-title` shows the ticket it names, once Linear confirms that there is
 one. This needs a [Linear key](#linear-tickets-from-the-cli); without one, the
-board says so under its cards.
+board says so under its cards. After you save a key or unlock your keyring, run
+`cagents work --fresh` yourself to have Linear asked again right away; otherwise
+that happens within the hour. It asks again at most every three minutes, since a
+locked keyring may ask for your password each time, and an agent's refresh doesn't.
 
 ### Worktrees
 
@@ -1784,7 +1801,11 @@ what you typed for it. To place those yourself, as a slash command needs,
 write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
 command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
-the time left in its window; you can pin it to chosen accounts instead.
+the time left in its window; you can pin it to chosen accounts instead, and it
+then picks among those. An account whose usage for the command's model is used
+up is passed over, and so is one that would charge you beyond its plan, that
+doesn't offer the model, or that is signed in as someone else than when you
+added it. When that leaves none for an agent, the command tries the next agent.
 A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
@@ -1895,9 +1916,11 @@ replies again.
 
 **Restart background service** asks first. Its chats and terminals close, and what
 their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
-`cagents daemon restart`.
+chat afterwards if its agent saved it. Agents given a task by another agent, the
+command line or a phone may go on by themselves, in the mode they had
+([Results and retries](agent-execution.md#results-and-retries)). Files and drafts
+are kept. cagents never restarts it by itself because it doesn't reply. From a
+terminal, use `cagents daemon restart`.
 
 ### Alerts while windows are closed
 
@@ -2154,6 +2177,11 @@ under **Settings → Closing & restarting → When this computer restarts**
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
 SSH: it also starts that computer's daemon when it starts.
+
+Agents given a task by another agent, the command line or a phone need no
+setting: one cut off in the middle of it goes on by itself, in the mode it had
+([Results and retries](agent-execution.md#results-and-retries)). Agent
+apps in terminals, such as Claude Code, aren't reopened.
 
 After a restart, every stopped chat and agent is resumed, as
 `cagents resume --all` would, also those that had stopped before the restart. It
@@ -2491,11 +2519,11 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
 **Switch to chat**,
-and the New tab menu starts a native chat without a terminal.
+and the New tab menu starts a chat without a terminal.
 The focused tab has a switch button next to its close control; the same action
-is in its context menu. **Return to terminal** resumes an existing chat
-in the provider's TUI. **Open in terminal** starts the selected provider's CLI
-when the chat has not started, preserving its account and permission settings.
+is in its context menu. On a chat it is **Open in terminal**, which goes on with
+the chat in the agent's own terminal program. A chat that has not started starts
+there, with the account and permissions you chose.
 
 The switch goes on with the same chat; it never copies it or picks another. If
 cagents can't tell which chat a terminal is in, the terminal stays as it is. For
@@ -2512,10 +2540,10 @@ terminal and try again.
   otherwise say which chat it is in. On macOS a terminal can't switch. cagents
   always runs Antigravity's chats with telemetry off.
 - **Muse** switches the same way, except that on macOS its terminal can't. Before
-  returning to the terminal, choose a permission mode in chat that Muse's terminal
+  opening one in a terminal, choose a permission mode in chat that Muse's terminal
   also has.
 - **Codex** can switch while it answers, and keeps drafts and attachments. Only a
-  chat you returned to its terminal, or an agent run in one, can switch to chat. If
+  chat you opened in a terminal, or an agent run in one, can switch to chat. If
   you typed `codex` in a shell, quit Codex and open the chat from **Resume chat**.
 
 The switch keeps the account and environment the terminal had. If cagents can't
@@ -2602,7 +2630,8 @@ path.
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
-  Links such as `src/main.rs:42:5` open the editor at that line and column.
+  Links such as `src/main.rs:42:5` open the editor at that line and column, and
+  `src/main.rs:42-50` or `src/main.rs#L42-L50` at the first line of the range.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
   On a pull request in a message, **Space** or the **Menu** key shows its card
@@ -2665,8 +2694,16 @@ notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
-still working. It asks first. A terminal that runs an agent follows the same
-rule while the agent is known to be working or waiting for you.
+still working. It asks first. If the background service doesn't answer, cagents
+says so and stops the chat once it does; **Keep it running** in that notice, or
+opening the chat again, takes the stop back until it has been sent. For a chat
+on another computer that isn't connected, only **Keep it running** does. A chat
+that went on meanwhile, with a new message or on another account, isn't stopped,
+and neither is one whose window closed first, on this computer or another: the
+notice then offers **Stop it** and **Open**. If the chat runs somewhere else by
+then, the notice says so and offers **Open**, to end it there. A terminal that
+runs an agent follows the same rule while the agent is known to be working or
+waiting for you.
 
 A chat that loses its connection, as when the daemon restarts, keeps its draft and
 reconnects by itself, starting its agent again if that went down too. Its pane shows

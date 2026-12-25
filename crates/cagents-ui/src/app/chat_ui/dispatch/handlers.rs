@@ -350,15 +350,8 @@ impl Cagents {
                 // while it was busy only once it is free. Sending
                 // again no longer applies: the provider's own report
                 // and the way back to it stand instead.
-                if runtime.snapshot.exited
-                    && runtime
-                        .error
-                        .as_deref()
-                        .is_some_and(chat::failure::answers_one_send)
-                {
-                    runtime.error = None;
-                }
                 if runtime.snapshot.exited {
+                    runtime.withdraw_send_answer();
                     runtime.side_question_stopped();
                 }
                 let settle_part =
@@ -767,6 +760,23 @@ impl Cagents {
         // A confirmed update holds new turns: the prompt waits in
         // the queue like any other until the update is installed.
         if runtime.holds_composer_prompt(mode, held_for_update) {
+            // What waits goes as words, which a command sent outright isn't.
+            if mode == PromptMode::Send
+                && matches!(
+                    slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                    Some(SlashInvocation::Command(_) | SlashInvocation::Compact)
+                )
+            {
+                return self.decline_send(
+                    target,
+                    SendRefusal::SubmissionRejected,
+                    if held_for_update {
+                        "This chat is about to be updated. Use this command once that is done."
+                    } else {
+                        "Send or remove the messages waiting here first, then use this command."
+                    },
+                );
+            }
             let id = runtime.next_written;
             runtime.next_written += 1;
             let text = runtime.composer.text().trim_end().to_owned();

@@ -2354,10 +2354,22 @@ impl Application for Editor {
                     self.set_ui_scale(scale);
                     Task::batch([self.save_settings(false), self.appearance()])
                 }
-                Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
-                Message::ImageEncoded(_, Ok(png)) => {
-                    self.set_notice(NoticeSource::ImageCopy, Some("Copied image".into()));
-                    iced::clipboard::write_data(png).map(cosmic::Action::App)
+                Message::ImageEncoded(copy, _) | Message::ImageWritten(copy, _)
+                    if copy != self.clipboard_copy =>
+                {
+                    Task::none()
+                }
+                Message::ImageEncoded(copy, Ok(png)) => {
+                    iced::runtime::clipboard::write_data_if_result(png, || true)
+                        .map(move |result| cosmic::Action::App(Message::ImageWritten(copy, result)))
+                }
+                Message::ImageWritten(_, result) => {
+                    let notice = match result {
+                        Ok(()) => "Copied image".into(),
+                        Err(error) => cagents_ui_kit::image_clipboard::not_copied("image", error),
+                    };
+                    self.set_notice(NoticeSource::ImageCopy, Some(notice));
+                    Task::none()
                 }
                 Message::ImageEncoded(_, Err(error)) => {
                     self.set_notice(

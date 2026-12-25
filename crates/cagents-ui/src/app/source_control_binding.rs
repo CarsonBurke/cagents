@@ -50,6 +50,7 @@ impl Cagents {
             || self.refresh_ui.source_missed
             || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
+        crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
@@ -88,6 +89,9 @@ impl Cagents {
             } else {
                 let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
+                if !self.folder_scope(&key) {
+                    crate::ui_trace::asked("changes shown");
+                }
                 self.source_control_snapshot_task(key)
             };
         let secondary = self.sync_inspector_sources();
@@ -106,18 +110,26 @@ impl Cagents {
 
     /// Asks for the first page of history once, and only once the `History`
     /// tab is showing: a page is a `git log` walk, and a view nobody opened is
-    /// not worth one. Covers both the primary bound worktree and any open
-    /// secondary inspector's Git worktree.
+    /// not worth one. The base branch shows it in place of its Branch view,
+    /// which nobody chose, so that also waits for an open inspector. Covers
+    /// both the primary bound worktree and any open secondary inspector's Git
+    /// worktree.
     pub(super) fn load_pending_history(&mut self) -> Task<Message> {
-        let shown = |state: &SidebarState, key: &ActiveWorktreeKey| {
-            state.changes_tab_for(key) == sidebar::ChangesTab::History
+        let workspace_shown = self.workspace_shown();
+        let shown = |state: &SidebarState, source: &SourceControlModel| {
+            let asks = match state.changes_tab_for(&source.key) {
+                sidebar::ChangesTab::History => true,
+                sidebar::ChangesTab::Branch => workspace_shown,
+                sidebar::ChangesTab::Changes => false,
+            };
+            asks && state.shows_history(source)
         };
         let mut tasks = Vec::new();
         if !self.active_folder_scope()
             && let Some(source) = self.sidebar_model.source_control.as_mut()
-            && shown(&self.sidebar_state, &source.key)
             && source.wants_history()
             && !source.history_requested()
+            && shown(&self.sidebar_state, source)
         {
             source.mark_history_requested();
             let key = source.key.clone();
@@ -133,10 +145,10 @@ impl Cagents {
             .entries
             .iter()
             .filter(|(key, entry)| {
-                shown(&self.sidebar_state, key)
-                    && !self.folder_scope(key)
+                !self.folder_scope(key)
                     && entry.model.wants_history()
                     && !entry.model.history_requested()
+                    && shown(&self.sidebar_state, &entry.model)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -350,6 +362,7 @@ impl Cagents {
             return Task::batch([reveal, go]);
         }
         let path = path.as_path().to_path_buf();
+        crate::ui_trace::asked("file shown");
         match self.repository_panel_destination(&key.canonical_path, &path, opener) {
             Some(card) => {
                 self.pending_panel_open = Some(PendingPanelOpen {

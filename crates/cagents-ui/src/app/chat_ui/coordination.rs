@@ -1088,13 +1088,13 @@ impl MessageRun {
             _ => count_terms(&every).collect::<Vec<_>>().join(" · "),
         };
         // The verb counts the messages not sent, and the leading glyph marks
-        // them, so the state's words go to how the rest stand; the tooltip
-        // says which went to whom.
+        // them, so the state's words go to how the rest stand, such as a
+        // run that failed; the tooltip says which went to whom.
         let state = if status == Some(disclosure::Status::PartlyFailed) {
             rollup(
                 states
                     .into_iter()
-                    .filter(|state| state.tone != Tone::Error)
+                    .filter(|state| state.text != "Not sent")
                     .collect(),
             )
         } else {
@@ -1157,9 +1157,9 @@ impl MessageRun {
 }
 
 /// Whether a message in `state` went to its recipient, or may have: not
-/// one refused, denied or never run.
+/// one refused, denied or never run. A prompt whose run failed went.
 fn went(state: &RowStatus) -> bool {
-    state.tone != Tone::Error && !matches!(state.text.as_ref(), "Denied" | "Not run")
+    !matches!(state.text.as_ref(), "Not sent" | "Denied" | "Not run")
 }
 
 /// How several messages stand together. Where they all stand alike that is
@@ -1241,6 +1241,13 @@ fn message_state(
 ) -> RowStatus {
     let receipt = reading.outcome.receipt.as_ref();
     let answered = !reading.outcome.messages.is_empty();
+    // The prompt went: what failed is the run it began, or the wait for it.
+    if status == ToolStatus::Failed
+        && message.waits
+        && let Some(run) = &reading.outcome.run
+    {
+        return run_status(run);
+    }
     match (status, receipt) {
         (ToolStatus::Running, _) if message.waits => RowStatus::live("Waiting for an answer"),
         (ToolStatus::Running, _) => RowStatus::live("Sending"),
@@ -1364,7 +1371,9 @@ fn delivered(delivery: Delivery) -> &'static str {
 /// How a started agent's run stands, as a reader would say it.
 pub(super) fn state_phrase(state: State) -> &'static str {
     match state {
-        State::Accepted => "Accepted",
+        // It can wait for hours: behind another run, for a free slot, or
+        // for its account's usage.
+        State::Accepted => "Queued",
         State::Running => "Running",
         State::Waiting => "Waiting for an answer",
         State::Succeeded => "Finished",
@@ -1414,6 +1423,11 @@ const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went th
 
 /// Why an agent didn't start, where its launch gave no reason.
 const NO_REASON: &str = "No reason was given.";
+
+/// How many agents a chat can list and still be sure to list every one it
+/// started. The daemon drops the oldest finished ones past 256; half of that
+/// leaves room for the rows of refused launches, taken off the list since.
+const WHOLE_AGENT_LIST: usize = 128;
 
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
@@ -2065,17 +2079,21 @@ impl RowStatus {
 
 /// How a run stands, as a row's status. The agent that runs it is known
 /// here only by its ID, an address rather than a name, so it is not said.
+///
+/// The state is the one the command printed, and nothing updates it: a run
+/// it left accepted may have finished since, so the row says what stays true.
 fn run_status(run: &Run) -> RowStatus {
-    let Some(state) = run.state else {
-        return RowStatus::plain("Launch accepted", disclosure::Mark::Pending);
-    };
-    let mut status = match state {
-        State::Failed => RowStatus::error(state_phrase(state)).quiet(),
-        State::Interrupted => RowStatus::warning(state_phrase(state)),
-        State::Cancelled => RowStatus::warning(state_phrase(state)),
-        State::Running => RowStatus::live(state_phrase(state)).quiet(),
-        State::Accepted | State::Waiting => RowStatus::live(state_phrase(state)),
-        State::Succeeded => {
+    let mut status = match run.state {
+        None | Some(State::Accepted) => {
+            RowStatus::plain("Launch accepted", disclosure::Mark::Pending)
+        }
+        Some(state @ State::Failed) => RowStatus::error(state_phrase(state)).quiet(),
+        Some(state @ (State::Interrupted | State::Cancelled)) => {
+            RowStatus::warning(state_phrase(state))
+        }
+        Some(state @ State::Running) => RowStatus::live(state_phrase(state)).quiet(),
+        Some(state @ State::Waiting) => RowStatus::live(state_phrase(state)),
+        Some(state @ State::Succeeded) => {
             RowStatus::plain(state_phrase(state), disclosure::Mark::Finished).quiet()
         }
     };
@@ -2131,7 +2149,8 @@ impl widget::menu::Action for RunCommand<'_> {
 
     fn message(&self) -> Message {
         action(if self.copy {
-            Action::Copy(self.target, self.first.clone(), CopyPart::Text)
+            // Its first item can hold several of them, all in these words.
+            Action::Copy(self.target, self.first.clone(), CopyPart::Step(0))
         } else {
             Action::ToggleTurn(self.target, self.key.to_owned())
         })
@@ -2632,7 +2651,10 @@ impl Runtime {
         };
         // A session the CLI refused to send to may not exist, so there is
         // no way into it; the row's detail gives the reason and the command.
-        let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
+        // One that began a run has a recipient, however the run went.
+        let refused = status == ToolStatus::Failed
+            && reading.outcome.receipt.is_none()
+            && reading.outcome.run.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
             ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
             (_, Some(session)) if recipient_whole.live && !refused => {
@@ -3124,21 +3146,19 @@ impl Runtime {
             full.insert(0, destination.clone());
         }
         let run = reading.outcome.run.as_ref();
-        // A launch refused before its agent did anything, such as one past
-        // the provider's limit of agents at once: there is no agent to open,
-        // and the row's detail shows why in its tool call. The CLI names the
-        // agent it started; a native agent that started has a transcript.
-        // One the person denied never ran, whether or not it is listed.
+        // A launch refused before its agent ran, such as one past the
+        // provider's limit of agents at once: there is no agent to open, and
+        // the row's detail shows why in its tool call. The CLI names the
+        // agent it started; a native agent that started is listed. A listed
+        // one without its steps ran all the same: only the newest agents
+        // keep theirs. One the person denied never ran.
         let unstarted = match status {
             _ if reading.cli => {
                 matches!(status, ToolStatus::Failed | ToolStatus::Denied) && run.is_none()
             }
-            // Codex records the agents a launch reached, so one whose record
-            // names none reached none.
-            ToolStatus::Failed => match listed {
-                Some(agent) => agent.items.is_empty(),
-                None => reading.output_is_agent_states() && reading.subagents.is_empty(),
-            },
+            ToolStatus::Failed | ToolStatus::Stopped => {
+                listed.is_none() && self.reached_no_agent(reading)
+            }
             ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
             _ => false,
         };
@@ -3252,7 +3272,7 @@ impl Runtime {
             verb: match status {
                 _ if at_work => "Running",
                 _ if !unstarted => "Started",
-                ToolStatus::Denied => "Didn't start",
+                ToolStatus::Denied | ToolStatus::Stopped => "Didn't start",
                 _ => "Couldn't start",
             }
             .into(),
@@ -3281,6 +3301,27 @@ impl Runtime {
             } else {
                 "Copy tool call"
             },
+        }
+    }
+
+    /// Whether a native launch that did not go through, and whose agent is
+    /// not listed, is known to have started none.
+    fn reached_no_agent(&self, reading: &Coordination) -> bool {
+        match (self.session.launch.provider, reading.subagents.as_slice()) {
+            // These list every agent of the conversation that starts, by the
+            // call that made it. One made inside another agent is in no list,
+            // and a long list has dropped its oldest finished agents.
+            (Provider::Claude | Provider::Antigravity, [call]) => {
+                self.snapshot.subagents.len() < WHOLE_AGENT_LIST
+                    && !self.agent_addresses.values().any(|known| known == call)
+                    && !self
+                        .snapshot
+                        .subagents
+                        .iter()
+                        .any(|agent| agent.items.iter().any(|item| item.id == *call))
+            }
+            // Codex records the agents a launch reached.
+            _ => reading.output_is_agent_states() && reading.subagents.is_empty(),
         }
     }
 

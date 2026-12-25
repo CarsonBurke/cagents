@@ -239,6 +239,8 @@ thread_local! {
     static RECORDER: RefCell<Recorder> = RefCell::new(Recorder::new());
     /// The view that is opening, and when that began.
     static OPENING: Cell<Option<(&'static str, Instant)>> = const { Cell::new(None) };
+    /// What was [`asked`] for and has yet to arrive, and since when.
+    static ASKED: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
     /// Moments waiting for the next presented frame, by what they began.
     static AWAITING_FRAME: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
 }
@@ -336,6 +338,38 @@ pub fn opened() {
     if let Some((label, since)) = OPENING.take() {
         latency_to_next_frame(label, since);
     }
+}
+
+/// Begins timing something read beside whatever view is [`opening`], such as
+/// Changes, until it [`arrived`]. Asking again starts it over.
+pub fn asked(label: &'static str) {
+    if enabled() {
+        ASKED.with_borrow_mut(|asked| {
+            asked.retain(|(other, _)| *other != label);
+            asked.push((label, Instant::now()));
+        });
+    }
+}
+
+/// What was [`asked`] for is in the next view, so the time runs to the first
+/// frame that shows it. Does nothing when it wasn't asked for.
+pub fn arrived(label: &'static str) {
+    if let Some(since) = no_longer_asked(label) {
+        latency_to_next_frame(label, since);
+    }
+}
+
+/// What was [`asked`] for could not be read or is no longer wanted, so no
+/// time is logged.
+pub fn forget(label: &'static str) {
+    no_longer_asked(label);
+}
+
+fn no_longer_asked(label: &'static str) -> Option<Instant> {
+    ASKED.with_borrow_mut(|asked| {
+        let index = asked.iter().position(|(other, _)| *other == label)?;
+        Some(asked.swap_remove(index).1)
+    })
 }
 
 #[derive(Default)]
@@ -991,6 +1025,31 @@ fn child(layout: Layout<'_>) -> Layout<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_asked_for_is_timed_once_until_it_arrives() {
+        let waiting = || {
+            AWAITING_FRAME
+                .take()
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        capture_labels(|| {
+            // A read nobody waits for, as a poll's, logs nothing.
+            arrived("changes shown");
+            assert!(waiting().is_empty());
+            asked("changes shown");
+            asked("file shown");
+            asked("changes shown");
+            arrived("changes shown");
+            arrived("changes shown");
+            assert_eq!(waiting(), ["changes shown"]);
+            forget("file shown");
+            arrived("file shown");
+            assert!(waiting().is_empty());
+        });
+    }
 
     #[test]
     fn frame_quantiles_are_nearest_rank() {
