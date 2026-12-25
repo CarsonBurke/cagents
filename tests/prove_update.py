@@ -210,7 +210,7 @@ class Ending(unittest.TestCase):
         run.shown, run.version, run.legs, run.has_desktop = "a chat", "new", [{"leg": 1}], True
         run.windows = SimpleNamespace(stopped=threading.Event(), join=lambda timeout: None, error=None,
                                       is_alive=lambda: False, now=lambda: titles(at[0]),
-                                      longest_without_ms=lambda title=None: 90)
+                                      seen=[], longest_without_ms=lambda title=None: 90)
         run.rehearse, run.window_versions = rehearse, window_versions
         run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
         with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
@@ -218,6 +218,7 @@ class Ending(unittest.TestCase):
                 patch.object(proof.time, "monotonic", lambda: at[0]):
             run.verify_post_restart(1, 10, 20)
             run.settle_and_verify_end()
+        self.leg = run.legs[-1]
         return failures
 
     def test_a_window_has_a_moment_to_follow_and_its_watcher_to_end(self):
@@ -237,13 +238,16 @@ class Ending(unittest.TestCase):
                          [("chat_not_reconnected", 1), ("chat_not_reconnected", None)])
         for wrong in (tries, ["Message"], []):
             self.assertEqual(self.after_a_switch(says=lambda at: wrong), [("chat_not_reconnected", None)])
+        self.assertNotIn("chat_in_window_ms", self.leg)
         self.assertEqual(self.after_a_switch(says=lambda at: tries if at < 12.0 else ["Ran echo step-1-t1"]), [])
+        self.assertAlmostEqual(self.leg["chat_in_window_ms"], 12000, delta=100)
 
     def test_a_window_nobody_can_read_ends_no_run(self):
         def unread(at):
             raise RuntimeError("no picture")
         self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
-        self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1)])
+        self.assertEqual(self.after_a_switch(no_picture=True),
+                         [("window_unread", 1), ("window_unread", 1), ("window_unread", None)])
 
     def test_a_switch_that_begins_without_a_window_is_a_failure_and_not_watched(self):
         run, failures = object.__new__(proof.InstalledProof), []
@@ -876,11 +880,18 @@ class Installed(unittest.TestCase):
         windows.seen.append((9.1, []))
         self.assertEqual(windows.longest_without_ms(), 6000)
 
+    def test_a_window_is_back_since_the_end_of_its_last_absence(self):
+        self.assertIsNone(proof.back_since([(0.0, ["a"]), (1.0, ["a"])]))
+        self.assertEqual(proof.back_since([(0.0, ["a"]), (1.0, []), (2.0, ["a"]), (3.0, []), (4.0, []), (5.0, ["b"]),
+                                           (6.0, ["b"])]), 5.0)
+
     def test_what_is_wrong_with_a_chat_is_read_from_the_picture(self):
         seen = {"t3": "chat-1", "t12": "Could not reconnect this chat. Retry to", "t13": "Retry"}
         self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Retry to'")
         self.assertEqual(proof.chat_trouble({"t1": "Disconnected"}, over=False), "says 'Disconnected'")
         self.assertIsNone(proof.chat_trouble({"t1": "Reconnecting"}, over=False))
+        self.assertIsNone(proof.chat_trouble({"t1": "Reopen chat"}, over=False))
+        self.assertEqual(proof.chat_trouble({"t1": "step-1", "t2": "Reopen chat"}, over=True), "says 'Reopen chat'")
 
     def test_the_chat_to_open_is_one_in_the_list(self):
         seen = {"t1": "quiet-heron", "t2": "4 Work of omp-5 [torture-pro", "t3": "* Initial check for chat-12..."}
