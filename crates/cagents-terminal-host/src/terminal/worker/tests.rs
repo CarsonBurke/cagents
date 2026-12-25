@@ -4229,7 +4229,7 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
 }
 
 #[test]
-fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
+fn refused_carry_keeps_an_independent_alternate_screen_viewport() {
     let (mut worker, _) = capture_worker();
     worker.process_output(b"primary\x1b[?1049halternate".to_vec());
     present(&worker);
@@ -4237,10 +4237,12 @@ fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
     assert!(alternate.scroll.alternate_screen);
 
     carry_refusal(&mut worker).expect("there is no holder to detach into");
-    let primary = read_worker_viewport(&mut worker, Some(0), 5, true);
+    // The covered screen is read from a copy, so this one was never left.
+    let kept = read_worker_viewport(&mut worker, Some(0), 5, true);
     let uncached = read_worker_viewport(&mut worker, Some(0), 5, false);
-    assert!(!primary.scroll.alternate_screen);
-    assert_eq!(primary, uncached);
+    assert!(kept.scroll.alternate_screen);
+    assert_eq!(kept.lines, alternate.lines);
+    assert_eq!(kept, uncached);
     worker.run();
 }
 

@@ -1029,6 +1029,7 @@ impl Registry {
     }
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
+    #[cfg(test)]
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
         Ok(self
             .active_agents()?
@@ -1036,8 +1037,9 @@ impl Registry {
             .map(|agent| agent.spec.target.directory)
             .collect())
     }
-    /// The agents [`Self::active_agent_directories`] is about, among them the
-    /// ones a daemon stop ended, whose conversations can still resume.
+    /// Durable agent work that is running, or accepted and yet to launch,
+    /// among them the ones a daemon stop ended, whose conversations can still
+    /// resume.
     pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
