@@ -751,6 +751,10 @@ fn a_listing_says_which_problems_went_back_or_need_the_user() {
     assert_eq!(json["cards"][1].get("sent_back"), None);
     let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
     assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
+    // `--fields` takes every name a card reports.
+    for field in json["cards"][0].as_object().unwrap().keys() {
+        assert!(FIELDS.contains(&field.as_str()), "{field}");
+    }
 }
 
 /// The listing's own options carry into its hints: the device, the

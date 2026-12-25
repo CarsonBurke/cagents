@@ -927,7 +927,7 @@ fn list(
         board.items.retain(|item| item.column == column);
     }
     let holders_shown = !board.items.is_empty()
-        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+        && (arguments.fields.is_empty() || selects_holders(&arguments.fields));
     // The board is worth listing without its holders.
     let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
@@ -1081,6 +1081,13 @@ impl Listing<'_> {
     }
 }
 
+/// Whether any of the `fields` asked for comes from reading who holds each card.
+fn selects_holders(fields: &[String]) -> bool {
+    fields
+        .iter()
+        .any(|field| matches!(field.as_str(), "holder" | "sent_back"))
+}
+
 /// The listed board as `--json` reports it: the scope it was asked for,
 /// each project once, with the default branch its cards compare against,
 /// and the cards the listing shows, newest activity first, as compact rows.
@@ -1118,9 +1125,7 @@ fn board_json(
         })
         .collect();
     if detail == Detail::Complete {
-        let holders = selected
-            .iter()
-            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
+        let holders = selects_holders(selected);
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)
