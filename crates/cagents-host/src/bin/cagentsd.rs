@@ -295,6 +295,9 @@ fn main() -> std::process::ExitCode {
     tracing::info!(version = cagents::version(), "starting cagentsd");
     // The work board polls every active worktree's status.
     cagents::repository::PrivateIndexes::enable();
+    // The background service's sessions to devices go through SSH connections
+    // it shares with windows and commands, and it may start them.
+    cagents::device::lead_shared_ssh_masters();
     match cagents_host::host::run(admission) {
         Ok(()) => {
             cagents::diagnostics::record(cagents::diagnostics::Event::Exit { success: true });
