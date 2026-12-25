@@ -570,14 +570,14 @@ fn source_control_header_parts_scoped<'a>(
                         if source.untracked_overflow {
                             "Too many untracked files to stash. Add their folder to .gitignore."
                         } else if source.untracked_unread() {
-                            "Expand Untracked to stash. Those files are stashed too."
+                            "Stash changes, once untracked files are listed"
                         } else {
                             "Stash changes"
                         },
                     ))
                     .on_press_maybe(gated(
                         SidebarAction::Stash { key: key.clone() },
-                        modal_open || !source.can_stash(),
+                        modal_open || !(source.can_stash() || source.stash_reads_first()),
                     ))
                     .id(scope.entity("panel.stash", key.worktree_id))
                     .into(),

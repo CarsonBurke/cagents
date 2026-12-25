@@ -3544,7 +3544,14 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let stashed = self.stash_after_read(&read);
+                Task::batch([
+                    loaded,
+                    found,
+                    stashes,
+                    stashed,
+                    self.review_read_changes(&read),
+                ])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3569,7 +3576,14 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let stashed = self.stash_after_read(&read);
+                Task::batch([
+                    loaded,
+                    found,
+                    stashes,
+                    stashed,
+                    self.review_read_changes(&read),
+                ])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,

@@ -70,6 +70,7 @@ impl SourceControlModel {
     /// Records that reading the worktree or folder failed. The reason is shown
     /// with a retry, above whatever rows were read before.
     pub fn read_failed(&mut self, reason: impl Into<String>) {
+        self.stash_waits = false;
         self.set_reloading(false);
         let reason = reason.into();
         // What an earlier filter found doesn't answer the one that failed.
@@ -169,6 +170,7 @@ impl SourceControlModel {
             history_complete: false,
             next_history_page: 0,
             reloading: false,
+            stash_waits: false,
             chrome,
             file_search: FileSearch::Inactive,
             files_built: true,
@@ -292,6 +294,7 @@ impl SourceControlModel {
             history_complete: false,
             next_history_page: 0,
             reloading: false,
+            stash_waits: false,
             branch,
             key,
             chrome,
@@ -438,8 +441,10 @@ impl SourceControlModel {
     }
 
     /// Forgets the history page and the commit's files that were being read,
-    /// so that they are asked for again rather than waited for.
+    /// so that they are asked for again rather than waited for, and the stash
+    /// that waited on a read.
     pub fn reads_cancelled(&mut self) {
+        self.stash_waits = false;
         if self.history_loading {
             self.history_loading = false;
             self.history_requested = self.history_loaded;
@@ -463,6 +468,8 @@ impl SourceControlModel {
     }
 
     pub fn set_mutation(&mut self, mutation: Option<MutationKind>) {
+        // What was pressed since goes instead.
+        self.stash_waits &= mutation.is_none();
         self.mutation = mutation;
         self.mutation_wait = MutationWait::default();
     }
@@ -581,6 +588,7 @@ impl SourceControlModel {
         }
         next.mutation = self.mutation;
         next.mutation_wait = self.mutation_wait;
+        next.stash_waits = self.stash_waits;
         // The rows just read show every click settled before the read began,
         // which a read does afresh each time some settle.
         next.index_clicks = self.index_clicks.clone();
@@ -644,6 +652,31 @@ impl SourceControlModel {
     /// too, so none may have been left out unsaid.
     pub fn can_stash(&self) -> bool {
         self.can_restore_stash() && !self.totals.untracked_omitted
+    }
+
+    /// Whether changes could be put aside once untracked files are read, as
+    /// they would go along.
+    pub fn stash_reads_first(&self) -> bool {
+        self.can_restore_stash() && self.untracked_unread() && self.has_uncommitted_changes()
+    }
+
+    pub fn wait_to_stash(&mut self) {
+        self.stash_waits = true;
+    }
+
+    /// Whether the read a stash waits on is still out.
+    pub fn stash_waits(&self) -> bool {
+        self.stash_waits && self.reloading
+    }
+
+    /// Ends the wait of a stash, now that a read has landed. True if it can go
+    /// on: files the read found have yet to be shown.
+    pub fn stash_waited(&mut self) -> bool {
+        std::mem::take(&mut self.stash_waits)
+            && self.can_stash()
+            && self
+                .group(ChangeArea::Untracked)
+                .is_none_or(ChangeGroup::is_empty)
     }
 
     /// Whether changes can be taken back now. As with putting them aside, Git

@@ -1125,6 +1125,33 @@ impl Cagents {
         .chain(list)
     }
 
+    /// Opens `key`'s Untracked section, which reads it, for the stash pressed
+    /// there to go on once nothing is left unshown.
+    pub(super) fn read_then_stash(&mut self, key: &ActiveWorktreeKey) -> Handled {
+        let opened = self.update_sidebar(SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        });
+        if let Some(source) = self.source_control_model_mut(key) {
+            source.wait_to_stash();
+        }
+        opened
+    }
+
+    /// Goes on with the stash that waited for `key` to be read, unless the
+    /// read found untracked files, which nobody was shown yet.
+    pub(super) fn stash_after_read(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        if !self
+            .source_control_model_mut(key)
+            .is_some_and(SourceControlModel::stash_waited)
+        {
+            return Task::none();
+        }
+        match self.update_sidebar(SidebarAction::Stash { key: key.clone() }) {
+            ControlFlow::Break(task) | ControlFlow::Continue(task) => task,
+        }
+    }
+
     /// Lists the stash of a worktree whose changes were just read. An agent
     /// that stashes changes the worktree too, so nothing asks in between.
     pub(super) fn load_stashes(&self, key: &ActiveWorktreeKey) -> Task<Message> {

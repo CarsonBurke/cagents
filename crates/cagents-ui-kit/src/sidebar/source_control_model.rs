@@ -794,6 +794,9 @@ pub struct SourceControlModel {
     /// for them. Set only by [`Self::carry_mutation_into`], which is what keeps
     /// a reload from blanking the panel.
     pub(super) reloading: bool,
+    /// True from a press of Stash until the read it asked for lands, which
+    /// says whether there are untracked files to show first.
+    pub(super) stash_waits: bool,
     pub(super) chrome: SourceControlChrome,
     pub file_search: FileSearch,
     /// False when the snapshot's Files tree was left unbuilt because only

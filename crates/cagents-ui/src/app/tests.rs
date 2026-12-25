@@ -11708,6 +11708,134 @@ mod repository_clone_navigation {
         }
     }
 
+    /// Stash pressed over untracked files that weren't read reads them, and
+    /// goes on by itself only when there are none.
+    #[tokio::test]
+    async fn a_stash_waits_for_untracked_files_to_be_read() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        app.active_workspace = Some(fixture.root.clone());
+        let none = snapshot(&fixture);
+        std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+        let some = snapshot(&fixture);
+        let mut unread = none.clone();
+        unread.status.untracked_omitted = true;
+        let press = |app: &mut Cagents| {
+            drop(app.update(Message::Sidebar(SidebarAction::Stash { key: key.clone() })));
+        };
+        let land = |app: &mut Cagents,
+                    read: Result<&crate::repository::RepositorySnapshot, &str>| {
+            drop(
+                app.update(Message::SourceControlLoaded {
+                    key: key.clone(),
+                    request: app.refresh_ui.source_generation,
+                    result: read
+                        .map_err(str::to_owned)
+                        .map(|read| read_answer(&key, read)),
+                }),
+            );
+        };
+        let stashing = |app: &Cagents| {
+            app.source_control_mutations
+                .get(&key.canonical_path)
+                .map(|mutation| (mutation.kind, mutation.id))
+        };
+        for (read, goes_on) in [
+            (Ok(&none), true),
+            (Ok(&some), false),
+            (Err("Git stopped"), false),
+        ] {
+            app.source_control_mutations.clear();
+            app.cancel_source_read();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &unread));
+            if app.sidebar_state.section_expanded(PanelSection::Untracked) {
+                app.sidebar_state.apply(&SidebarAction::ToggleSection {
+                    key: key.clone(),
+                    section: PanelSection::Untracked,
+                });
+            }
+            press(&mut app);
+            assert!(app.sidebar_state.section_expanded(PanelSection::Untracked));
+            assert!(app.refresh_ui.source_cancel.is_some());
+            let reading = app.refresh_ui.source_generation;
+            press(&mut app);
+            assert_eq!(app.refresh_ui.source_generation, reading, "one read is out");
+            assert_eq!(stashing(&app), None);
+
+            land(&mut app, read);
+            let stash = stashing(&app);
+            assert_eq!(
+                stash.map(|(kind, _)| kind),
+                goes_on.then_some(MutationKind::Stash)
+            );
+            // The press is spent, whatever a later read finds.
+            land(&mut app, Ok(&none));
+            assert_eq!(stashing(&app), stash);
+            if read == Ok(&some) {
+                land(&mut app, Ok(&some));
+                press(&mut app);
+                assert!(stashing(&app).is_some(), "they are shown by now");
+            }
+        }
+    }
+
+    /// What reading `key` answers where nothing it showed can be kept.
+    fn read_answer(
+        key: &ActiveWorktreeKey,
+        read: &crate::repository::RepositorySnapshot,
+    ) -> SourceControlRead {
+        source_control_ui::source_control_read(
+            key.clone(),
+            None,
+            read.clone(),
+            None,
+            FileTree::Deferred,
+        )
+    }
+
+    /// Going to another worktree gives up a stash still waiting to be read
+    /// for, though its worktree stays on screen and is read there.
+    #[tokio::test]
+    async fn a_stash_does_not_go_on_once_the_panel_has_left_its_worktree() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let elsewhere = PathBuf::from("/fixture/elsewhere");
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                elsewhere.clone(),
+                None,
+            ));
+        let read = snapshot(&fixture);
+        let mut unread = read.clone();
+        unread.status.untracked_omitted = true;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &unread));
+        drop(app.update_sidebar(SidebarAction::Stash { key: key.clone() }));
+        assert!(app.source_control_model(&key).unwrap().stash_waits());
+
+        app.active_workspace = Some(elsewhere);
+        drop(app.rebind_source_control());
+        assert!(!app.source_control_is_bound(&key));
+        let request = app.inspector_sources.entries[&key].generation;
+        drop(app.update(Message::SecondarySourceControlLoaded {
+            key: key.clone(),
+            request,
+            result: Ok(read_answer(&key, &read)),
+        }));
+        assert!(app.source_control_model(&key).unwrap().can_stash());
+        assert!(app.source_control_mutations.is_empty());
+    }
+
     /// The files of a commit are stepped through once the panel has gone back
     /// to the history, too.
     #[tokio::test]

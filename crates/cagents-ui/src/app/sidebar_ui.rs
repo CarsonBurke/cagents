@@ -522,6 +522,17 @@ impl Cagents {
         {
             return ControlFlow::Continue(self.reload_source_control(key));
         }
+        if let SidebarAction::Stash { key } = &action
+            && let Some(source) = self
+                .source_control_model(key)
+                .filter(|source| source.stash_reads_first())
+        {
+            return if source.stash_waits() {
+                ControlFlow::Break(Task::none())
+            } else {
+                self.read_then_stash(key)
+            };
+        }
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),

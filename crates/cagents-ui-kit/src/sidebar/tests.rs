@@ -20871,6 +20871,35 @@ fn untracked_files_left_unread_are_said_and_never_called_clean() {
     }
 }
 
+/// Stash is offered over files that weren't read, as pressing it reads them,
+/// but not over more than can be listed.
+#[test]
+fn stash_is_offered_before_untracked_files_are_read() {
+    let mut snapshot = snapshot();
+    snapshot
+        .status
+        .entries
+        .retain(|entry| entry.conflict.is_none());
+    snapshot.status.untracked_omitted = true;
+    for overflow in [false, true] {
+        snapshot.status.untracked_overflow = overflow;
+        let (model, mut state) = operation_panel(&snapshot);
+        state.apply(&SidebarAction::StashesRead {
+            key: main_key(),
+            stashes: Some(Vec::new()),
+        });
+        let actions = frame_enter_presses(
+            &headless_renderer(),
+            git_panel(&model, &state, 380.0, false),
+        );
+        assert_eq!(
+            actions.contains(&SidebarAction::Stash { key: main_key() }),
+            !overflow,
+            "{actions:?}"
+        );
+    }
+}
+
 /// Someone who wrote a message to amend one commit must see that another came
 /// after it, and can't put the message on that one by pressing the button.
 #[test]
