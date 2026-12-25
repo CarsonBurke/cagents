@@ -36349,6 +36349,8 @@ fn an_agent_that_stopped_for_its_sign_in_resumes_in_its_pane() {
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
     let text = visible_text(&app, card).join("\n");
     assert!(text.contains("Sign in, then resume this chat."), "{text}");
+    // It may never have been signed in, so nothing says that it lost one.
+    assert!(text.contains("Antigravity sign-in required"), "{text}");
     let buttons = super::blocked_recovery_tests::buttons(&app, card);
     for name in ["Sign in", "Resume chat"] {
         assert!(
