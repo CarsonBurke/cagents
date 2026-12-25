@@ -644,24 +644,28 @@ impl File {
                     .into(),
             );
         }
-        let mut rows: Vec<Element<'static, M>> = vec![
-            widget::container(
-                widget::row::with_children(head)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-            )
-            .padding([0.0, space::S])
-            .height(HEAD_HEIGHT)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into(),
-        ];
-        let tooltip = self
+        let header = widget::container(
+            widget::row::with_children(head)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, space::S])
+        .height(HEAD_HEIGHT)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        // The full path, only where it says more than the card shows, and
+        // only over the heading: the pointer resting on the diff is reading
+        // it, not asking where the file is.
+        let full = self
             .full_path
             .as_deref()
-            .map(|full| (self.path.as_str(), full));
+            .filter(|full| !full.is_empty() && *full != self.path);
+        let mut rows: Vec<Element<'static, M>> = vec![match full {
+            Some(full) => crate::interaction::tooltip(header, full.to_owned()),
+            None => header.into(),
+        }];
         if !self.change.shows_lines() {
-            return card(rows, self.name(), tooltip, open, id);
+            return card(rows, self.name(), full, open, id);
         }
         if self.pending {
             rows.push(
@@ -723,40 +727,29 @@ impl File {
                 .into(),
             );
         }
-        card(rows, self.name(), tooltip, open, id)
+        card(rows, self.name(), full, open, id)
     }
 }
 
-/// `rows` in a card's frame, as the control `id` named `name`, opening the
-/// full patch with `open` when pressed. When `tooltip` carries `(shown, full)`,
-/// hovering the card shows the full absolute path.
+/// `rows` in a card's frame, as the control `id` named `name` and described
+/// by the file's `full` path, opening the full patch with `open` when pressed.
 fn card<M: Clone + 'static>(
     rows: Vec<Element<'static, M>>,
     name: String,
-    tooltip: Option<(&str, &str)>,
+    full: Option<&str>,
     open: Option<M>,
     id: widget::Id,
 ) -> Element<'static, M> {
-    let button: Element<'static, M> =
-        widget::button::custom(widget::column::with_children(rows).width(Length::Fill))
-            .id(id)
-            .name(name)
-            .padding(design::BORDER_WIDTH)
-            .width(Length::Fill)
-            .class(card_style())
-            .on_press_maybe(open)
-            .into();
-    match tooltip {
-        Some((shown, full)) if !full.is_empty() => crate::interaction::tooltip_described(
-            button,
-            full.to_owned(),
-            if full == shown {
-                String::new()
-            } else {
-                full.to_owned()
-            },
-        ),
-        _ => button,
+    let button = widget::button::custom(widget::column::with_children(rows).width(Length::Fill))
+        .id(id)
+        .name(name)
+        .padding(design::BORDER_WIDTH)
+        .width(Length::Fill)
+        .class(card_style())
+        .on_press_maybe(open);
+    match full {
+        Some(full) => button.description(full.to_owned()).into(),
+        None => button.into(),
     }
 }
 
@@ -1202,14 +1195,16 @@ mod tests {
     }
 
     #[test]
-    fn shortened_file_card_shows_full_absolute_path_tooltip() {
+    fn shortened_file_card_shows_full_path_tooltip_over_its_heading_only() {
         use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
         use cosmic::iced::{Event, Point, Rectangle, Size, Vector, time::Instant, window};
         use std::time::Duration;
 
         let renderer = crate::tests::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(600.0, 400.0));
-        let hover_opens_tooltip = |file: &File| -> (bool, Option<String>) {
+        // Whether resting the pointer `y` below the card's top opens a tip,
+        // and the card's accessible description.
+        let hover_opens_tooltip = |file: &File, y: f32| -> (bool, Option<String>) {
             let mut card = file.view::<()>(Some(()), widget::Id::unique());
             let mut tree = Tree::new(card.as_widget());
             let node = card.as_widget_mut().layout(
@@ -1218,8 +1213,7 @@ mod tests {
                 &layout::Limits::new(Size::ZERO, viewport.size()),
             );
             let bounds = node.bounds();
-            let center = Point::new(bounds.center_x(), bounds.center_y());
-            let cursor = mouse::Cursor::Available(center);
+            let cursor = mouse::Cursor::Available(Point::new(bounds.center_x(), bounds.y + y));
             let accessible = card
                 .as_widget()
                 .a11y_nodes(Layout::new(&node), &tree, cursor);
@@ -1254,33 +1248,52 @@ mod tests {
                 .is_some();
             (opened, description)
         };
+        let heading = HEAD_HEIGHT / 2.0;
+        let diff = HEAD_HEIGHT + 1.5 * LINE_HEIGHT;
 
+        let line = |text: &str| {
+            CardLine::new(
+                Line {
+                    added: true,
+                    text: text.into(),
+                    opens: false,
+                    starts_run: false,
+                },
+                None,
+                0,
+            )
+        };
         let shortened = File {
             path: "src/auth.rs".into(),
             full_path: Some("/project/src/auth.rs".into()),
             change: Change::Edited,
             counts: Some((3, 1)),
-            lines: Vec::new(),
+            lines: vec![line("let a = 1;"), line("let b = 2;"), line("let c = 3;")],
             hidden: 0,
             pending: false,
             patch_too_large: false,
         };
-        let (opened, description) = hover_opens_tooltip(&shortened);
+        let (opened, description) = hover_opens_tooltip(&shortened, heading);
         assert!(
             opened,
-            "shortened edit card must open its full-path tooltip on hover"
+            "shortened edit card must open its full-path tooltip over its heading"
         );
         assert_eq!(description.as_deref(), Some("/project/src/auth.rs"));
+        let (opened, _) = hover_opens_tooltip(&shortened, diff);
+        assert!(
+            !opened,
+            "reading the card's diff lines must not open the path tooltip"
+        );
 
         let same = File {
             path: "/etc/hosts".into(),
             full_path: Some("/etc/hosts".into()),
             ..shortened.clone()
         };
-        let (opened, description) = hover_opens_tooltip(&same);
+        let (opened, description) = hover_opens_tooltip(&same, heading);
         assert!(
-            opened,
-            "external path edit card still opens tooltip for elided paths"
+            !opened,
+            "a tooltip repeating the path the card already shows says nothing"
         );
         assert!(
             description.as_deref().unwrap_or_default().is_empty(),
@@ -1291,7 +1304,7 @@ mod tests {
             full_path: None,
             ..shortened
         };
-        let (opened, description) = hover_opens_tooltip(&without_full);
+        let (opened, description) = hover_opens_tooltip(&without_full, heading);
         assert!(!opened, "card without a full path must not open a tooltip");
         assert!(description.as_deref().unwrap_or_default().is_empty());
     }
