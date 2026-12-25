@@ -20517,6 +20517,10 @@ fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
 #[test]
 fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
     use chat::PlanState::{Active, Done, Pending};
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation as _, Tree},
+    };
     let plan = [
         plan_step("Reproduce with 50 concurrent requests", Done),
         plan_step("Hold the token behind the single-flight lock", Active),
@@ -20554,7 +20558,7 @@ fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
     assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
 
     // Keyboard focus must stay on the toggle button across collapse and expand.
-    let mut card = plan_card_in(
+    let card = plan_card_in(
         &plan,
         true,
         false,
