@@ -3057,23 +3057,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         {
             paths.insert(entry.to_vec());
         }
-        // Without `AUTO_MERGE`, unmodified conflict markers differ from `HEAD`
-        // and would otherwise be counted as extra edits.
-        if !has_auto_merge {
-            let unmerged_command = self
-                .git_literal_read(worktree, ["ls-files", "--unmerged", "-z"])
-                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
-            let unmerged = self.run_checked(&unmerged_command, cancellation)?;
-            for record in unmerged
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|record| !record.is_empty())
-            {
-                if let Some(tab) = record.iter().position(|byte| *byte == b'\t') {
-                    paths.remove(&record[tab + 1..]);
-                }
-            }
-        }
         let cached_command = self
             .git_read(
                 worktree,
@@ -3100,7 +3083,134 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         {
             paths.insert(entry.to_vec());
         }
+        // Older Git (e.g. 2.43) can still report unmerged index entries in
+        // `git diff AUTO_MERGE`, and without `AUTO_MERGE` unmodified conflict
+        // markers differ from `HEAD`. Exclude unmerged paths that match the
+        // operation's own stopped state so they are not counted as extra edits.
+        if !paths.is_empty() {
+            let unmerged_command = self
+                .git_literal_read(worktree, ["ls-files", "--unmerged", "-z"])
+                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+            let unmerged = self.run_checked(&unmerged_command, cancellation)?;
+            let mut unmerged_in_paths = Vec::new();
+            for record in unmerged
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|record| !record.is_empty())
+            {
+                if let Some(tab) = record.iter().position(|byte| *byte == b'\t') {
+                    let path = &record[tab + 1..];
+                    if !has_auto_merge {
+                        paths.remove(path);
+                    } else if paths.contains(path) {
+                        unmerged_in_paths.push(path.to_vec());
+                    }
+                }
+            }
+            unmerged_in_paths.sort();
+            unmerged_in_paths.dedup();
+            if !unmerged_in_paths.is_empty() {
+                let entries = self.ls_tree_entries(worktree, "AUTO_MERGE", cancellation)?;
+                for path in unmerged_in_paths {
+                    if self.worktree_matches_tree_entry(
+                        worktree,
+                        &path,
+                        entries.get(&path),
+                        cancellation,
+                    )? {
+                        paths.remove(&path);
+                    }
+                }
+            }
+        }
         Ok(u32::try_from(paths.len()).unwrap_or(u32::MAX))
+    }
+
+    fn ls_tree_entries(
+        &self,
+        worktree: &Path,
+        tree_ish: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<std::collections::HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)>, RepositoryError> {
+        let command = self
+            .git_read(worktree, ["ls-tree", "-r", "-z", "--full-tree", tree_ish])
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT);
+        let output = self.run_checked(&command, cancellation)?;
+        let mut entries = std::collections::HashMap::new();
+        for record in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let mut header = record[..tab].split(|byte| *byte == b' ');
+            let (Some(mode), Some(_kind), Some(oid)) =
+                (header.next(), header.next(), header.next())
+            else {
+                continue;
+            };
+            entries.insert(record[tab + 1..].to_vec(), (mode.to_vec(), oid.to_vec()));
+        }
+        Ok(entries)
+    }
+
+    fn worktree_matches_tree_entry(
+        &self,
+        worktree: &Path,
+        path: &[u8],
+        expected: Option<&(Vec<u8>, Vec<u8>)>,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        #[cfg(unix)]
+        let rel = Path::new(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path));
+        #[cfg(not(unix))]
+        let rel = match std::str::from_utf8(path) {
+            Ok(text) => Path::new(text),
+            Err(_) => return Ok(false),
+        };
+        let full = worktree.join(rel);
+        match std::fs::symlink_metadata(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected.is_none()),
+            Err(_) => Ok(false),
+            Ok(meta) if meta.is_file() => {
+                let Some((mode, expected_oid)) = expected else {
+                    return Ok(false);
+                };
+                if mode != b"100644" && mode != b"100755" {
+                    return Ok(false);
+                }
+                let command = self.git_literal_read(
+                    worktree,
+                    [OsStr::new("hash-object"), OsStr::new("--"), rel.as_os_str()],
+                );
+                let output = self.run(&command, cancellation)?;
+                Ok(output.success && output.stdout.trim_ascii() == expected_oid.as_slice())
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Some((mode, expected_oid)) = expected else {
+                    return Ok(false);
+                };
+                if mode != b"120000" {
+                    return Ok(false);
+                }
+                let Ok(target) = std::fs::read_link(&full) else {
+                    return Ok(false);
+                };
+                #[cfg(unix)]
+                let bytes =
+                    <OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(target.as_os_str()).to_vec();
+                #[cfg(not(unix))]
+                let bytes = target.to_string_lossy().into_owned().into_bytes();
+                let command = self
+                    .git_read(worktree, ["hash-object", "--stdin"])
+                    .stdin(bytes);
+                let output = self.run(&command, cancellation)?;
+                Ok(output.success && output.stdout.trim_ascii() == expected_oid.as_slice())
+            }
+            Ok(_) => Ok(false),
+        }
     }
 
     /// The cherry-pick or revert whose pseudo-ref Git holds, resolved
