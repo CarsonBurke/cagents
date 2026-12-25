@@ -666,6 +666,13 @@ recovers from its saved record. Conversation IDs that only that archive holds
 are saved from it, as from an abandoned update's. Failures that concern the
 checkpoint itself still stop startup and keep it replayable.
 
+A process that can't be read, as when the daemon is out of file descriptors,
+doesn't count as gone. If another user's process now has a dead holder's ID, the
+holder counts as gone, since a holder never changes user. The program it ran may
+have, as `sudo` does. So if another user's process has that program's ID and
+macOS, or Linux with `/proc` mounted `hidepid=1`, won't describe it, the
+terminal is treated as possibly running until that process exits.
+
 An interrupted checkpoint is never blindly replayed. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
 the checkpoint. The button first looks for agent programs the stopped daemon

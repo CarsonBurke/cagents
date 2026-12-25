@@ -2663,7 +2663,7 @@ pub(super) fn forget_departed_unattached(store: &crate::upgrade::handoff::Store)
                 Ok(None) => true,
                 // A record outliving its holder process, as after that holder
                 // was killed, leaves nothing to reattach or close either.
-                Ok(Some(record)) => record.holder.is_gone(),
+                Ok(Some(record)) => record.holder_gone(),
                 Err(error) => {
                     tracing::warn!(session = %conversation.id, %error,
                         "kept unattached conversation whose holder evidence cannot be read");
@@ -2986,7 +2986,7 @@ fn carried_terminal_ended(
         || holders.is_some_and(|holders| {
             matches!(
                 crate::terminal::holder::evidence(&holder_socket(holders, id)),
-                Ok(Some(record)) if record.holder.is_gone() && record.root.is_gone()
+                Ok(Some(record)) if record.holder_gone() && record.root.is_gone()
             )
         })
 }
@@ -3152,7 +3152,7 @@ pub(super) fn adopt_carried_terminal(
         // registered holder still owns the result. Adoption failure must not
         // reinterpret that result as permission to execute its recipe again.
         match crate::terminal::holder::evidence(&socket) {
-            Ok(Some(record)) if !record.holder.is_gone() => {
+            Ok(Some(record)) if !record.holder_gone() => {
                 tracing::warn!(terminal = %id, %error,
                     "registered holder still owns this terminal; recipe fallback is refused");
                 return false;

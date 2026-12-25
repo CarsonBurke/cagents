@@ -2012,7 +2012,7 @@ impl Residence {
             // A daemon can exit after writing the record and before the
             // holder receives it. Retry may retire that exact dead owner.
             let Some(previous) = registry::evidence(&socket)?
-                .filter(|previous| previous.holder.is_gone() && previous.root.is_gone())
+                .filter(|previous| previous.holder_gone() && previous.root.is_gone())
             else {
                 return Err("A terminal holder already owns this endpoint".into());
             };
