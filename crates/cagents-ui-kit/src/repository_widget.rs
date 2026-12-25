@@ -684,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -695,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
