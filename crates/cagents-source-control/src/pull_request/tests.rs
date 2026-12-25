@@ -588,8 +588,8 @@ fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
     fixture.assert_kept(
         "topic",
         &why(
-            "In a terminal, “git push --force-with-lease --force-if-includes” sends yours and \
-             deletes those there, whoever made them",
+            "In a terminal, “git push --force-with-lease --force-if-includes origin topic:topic” \
+             sends yours and deletes those there, whoever made them",
         ),
     );
 
@@ -611,7 +611,7 @@ fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
         "topic",
         &why(
             "It also has commits from elsewhere. In a terminal, cherry-pick those unless you have \
-             already, then run “git push --force-with-lease”",
+             already, then run “git push --force-with-lease origin topic:topic”",
         ),
     );
 }

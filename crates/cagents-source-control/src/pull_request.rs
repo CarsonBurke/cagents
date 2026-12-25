@@ -6,8 +6,8 @@ use cagents::{
         CancellationToken, HeadState, HistoryRevision, MutationFailure, NoPushPlace, Oid,
         ProcessFailureKind, PushOutcome, PushPlace, PushPreview, PushRequest, RemoteBranch,
         RemoteRefRecord, RepositoryReply, RepositoryRequest, RepositorySnapshot, SnapshotOptions,
-        SnapshotRead, TrackingState, ValidatedBranchName, ValidatedRefName, WorkRange, push_place,
-        remote_branch,
+        SnapshotRead, TrackingState, ValidatedBranchName, ValidatedRefName, WorkRange,
+        force_push_command, push_place, remote_branch,
     },
 };
 use std::path::PathBuf;
@@ -379,17 +379,24 @@ pub fn read_pull_request_branch(
             found.sends = Sends::More(push);
         }
         _ if follows_there && snapshot.upstream_replaced > 0 => {
-            // As Changes has it: with others' commits brought over as copies,
-            // `--force-if-includes` would refuse.
-            let replace = match snapshot.status.tracking {
-                TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced => {
+            // As Changes has it.
+            let others = matches!(
+                snapshot.status.tracking,
+                TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced
+            );
+            let request = &push.request;
+            let command = force_push_command(&request.branch, &request.target, Some(at), others)
+                .map_err(|error| error.to_string())?;
+            let replace = if others {
+                format!(
                     "It also has commits from elsewhere. In a terminal, cherry-pick those unless \
-                     you have already, then run “git push --force-with-lease”"
-                }
-                _ => {
-                    "In a terminal, “git push --force-with-lease --force-if-includes” sends yours \
-                     and deletes those there, whoever made them"
-                }
+                     you have already, then run “{command}”"
+                )
+            } else {
+                format!(
+                    "In a terminal, “{command}” sends yours and deletes those there, whoever made \
+                     them"
+                )
             };
             let why = format!(
                 "{} still has commits that {name} replaced, as an amend or rebase does, and the \
