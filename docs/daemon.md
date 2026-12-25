@@ -658,8 +658,12 @@ the reason when reopened. Each later daemon start tries again to reattach the
 retained holder; the record is cleared once the conversation is reattached or
 explicitly closed, or at the next daemon start after its holder is gone (for
 example after a reboot), when only the log names it for manual recovery from
-provider storage. Failures that concern the checkpoint itself still stop
-startup and keep it replayable.
+provider storage. A carried terminal that ended before its new daemon adopted
+it, because the computer restarted or because its holder and its program are
+both recorded as gone, is not run again: startup goes on without it, archives
+the checkpoint beside the others, and its card recovers from its saved record.
+Failures that concern the checkpoint itself still stop startup and keep it
+replayable.
 
 An interrupted checkpoint is never blindly replayed. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without

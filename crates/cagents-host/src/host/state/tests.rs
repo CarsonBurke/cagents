@@ -2855,6 +2855,107 @@ fn a_carried_terminal_whose_holder_is_gone_restarts_from_its_recipe() {
     );
 }
 
+/// Only a restarted computer, or a holder and program recorded as gone, show
+/// that a terminal carried across a confirmed update ended. Startup then goes
+/// on without it. Anything less keeps the checkpoint and says how to leave it.
+/// Nothing is ever run again.
+#[test]
+fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
+    use crate::daemon::holder_registry::{Kind, Process, Record};
+    use crate::upgrade::handoff::{Carried, Checkpoint, Phase, Store};
+
+    let live = Process::read(std::process::id() as i32).unwrap();
+    let mut dead = live.clone();
+    dead.start += 1;
+    for (case, saved_boot, processes, ended) in [
+        ("restarted", "earlier-boot", None, true),
+        ("both gone", "test-boot", Some((&dead, &dead)), true),
+        ("no record", "test-boot", None, false),
+        ("program runs", "test-boot", Some((&dead, &live)), false),
+        ("holder runs", "test-boot", Some((&live, &dead)), false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let empty_proc = directory.path().join("proc");
+        fs::create_dir(&empty_proc).unwrap();
+        let holders = directory.path().join("holders");
+        crate::secure_file::prepare_private_directory(&holders).unwrap();
+        let mut old = test_host().proof().clone();
+        old.boot_id = BootId::new(saved_boot);
+        let source = TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: crate::model::LaunchRecipe::shell(directory.path().to_owned()).unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: old.host_session_id.clone(),
+                boot_id: old.boot_id.clone(),
+                host_incarnation: old.host_incarnation.clone(),
+            },
+        };
+        if let Some((holder, root)) = processes {
+            Record {
+                version: 4,
+                build: None,
+                kind: Kind::Terminal,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: crate::daemon::read_boot_id().unwrap(),
+                terminal: source.id,
+                holder: holder.clone(),
+                root: root.clone(),
+            }
+            .create(&holders)
+            .unwrap();
+        }
+        let mut checkpoint = Checkpoint::new(
+            old,
+            Vec::new(),
+            vec![Carried {
+                source,
+                previous_sources: Vec::new(),
+                relaunches: Vec::new(),
+                options: TerminalSpawnOptions::default(),
+            }],
+            Vec::new(),
+        );
+        checkpoint.phase = Phase::Ready;
+        checkpoint.preserve_carried = true;
+        let store = Store::open(directory.path()).unwrap();
+        store.save(&checkpoint).unwrap();
+        let host = Arc::new(crate::host::state::HostLock::new(
+            test_host_with_incarnation("second"),
+        ));
+        let restored = restore_upgrade_from(&host, store, &empty_proc, Some(&holders));
+        assert!(host.lock().unwrap().terminals.is_empty(), "{case}");
+        let kept = Store::open(directory.path()).unwrap().load().unwrap();
+        let archives = fs::read_dir(directory.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("daemon-upgrade.interrupted-setup.")
+            })
+            .count();
+        if ended {
+            assert_eq!(restored, Ok(Vec::new()), "{case}");
+            assert!(kept.is_none(), "{case}");
+            assert_eq!(archives, 1, "{case}: the evidence is kept");
+        } else {
+            let refusal = restored.unwrap_err();
+            assert!(
+                refusal.contains("cagents daemon abandon-upgrade --yes"),
+                "{case}: {refusal}"
+            );
+            assert_eq!(kept.unwrap().phase, Phase::Ready, "{case}");
+            assert_eq!(archives, 0, "{case}");
+        }
+    }
+}
+
 #[test]
 pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed_checkpoint() {
     if !upgrade_fixture_in_fresh_process() {

@@ -1771,7 +1771,7 @@ impl RestoredUpgrade {
         let result = if finalization.interrupted_setups {
             store.archive_interrupted_setup().map(|evidence| {
                 tracing::warn!(evidence = %evidence.display(),
-                    "Interrupted worktree setup requires explicit review; its checkpoint was preserved and other sessions were restored");
+                    "An interrupted worktree setup or a lost terminal requires explicit review; its checkpoint was preserved and other sessions were restored");
             })
         } else {
             store.remove()
@@ -2229,6 +2229,7 @@ pub(super) fn restore_upgrade_checkpoint(
     let mut unattached = Vec::new();
     let mut reattached = Vec::new();
     let mut interrupted_setups = false;
+    let mut lost_terminals = false;
     // Restarts stay serial: a Codex TUI needs its exact listener first, and a
     // failed restart must be positively stopped before restore proceeds. Share
     // lock queue time so one external lock holder cannot delay every restart
@@ -2291,6 +2292,14 @@ pub(super) fn restore_upgrade_checkpoint(
                 setup_restore::retain_pane(host, &terminal.source, &terminal.source.launch);
             } else if checkpoint.preserve_carried {
                 let id = terminal.source.id;
+                if carried_terminal_ended(host, &checkpoint.proof, id, holders) {
+                    tracing::warn!(terminal = %id,
+                        program = %terminal.source.launch.program,
+                        working_directory = %terminal.source.launch.working_directory.display(),
+                        "a terminal carried across the upgrade ended before it was adopted; nothing was run again and its pane reopens from its saved record");
+                    lost_terminals = true;
+                    continue;
+                }
                 let resumed = if can_resume_console {
                     restore_interrupted_console(
                         host,
@@ -2325,8 +2334,7 @@ pub(super) fn restore_upgrade_checkpoint(
                     Err(error) => return Err(error),
                 }
                 return Err(format!(
-                    "Terminal {} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery",
-                    terminal.source.id
+                    "Terminal {id} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery. Once nothing of that terminal is still running, `cagents daemon stop` and then `cagents daemon abandon-upgrade --yes` archive the checkpoint, and the daemon starts without it"
                 ));
             }
         }
@@ -2606,7 +2614,8 @@ pub(super) fn restore_upgrade_checkpoint(
         unattached: unattached.iter().map(|chat| chat.summary.id).collect(),
         finalization: Some(RestoreFinalization {
             store,
-            interrupted_setups,
+            // A lost terminal's checkpoint is evidence worth keeping too.
+            interrupted_setups: interrupted_setups || lost_terminals,
             #[cfg(target_os = "macos")]
             restoring_digest: Some(restoring_digest),
         }),
@@ -2946,6 +2955,32 @@ pub(super) fn restore_interrupted_console(
         ));
     }
     Ok(true)
+}
+
+/// Whether a carried terminal that could not be adopted has certainly ended:
+/// the computer restarted since the checkpoint, or this boot's own record of
+/// its holder names a holder and a program that are both gone. A record that is
+/// missing or unreadable proves nothing, since the original may still run.
+///
+/// This never authorizes a launch. Reopening the pane checks again for anything
+/// the terminal left running.
+fn carried_terminal_ended(
+    host: &SharedHost,
+    saved_by: &HostSessionProof,
+    id: TerminalId,
+    holders: Option<&std::path::Path>,
+) -> bool {
+    let rebooted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        saved_by.boot_id != state.proof().boot_id
+    };
+    rebooted
+        || holders.is_some_and(|holders| {
+            matches!(
+                crate::terminal::holder::evidence(&holder_socket(holders, id)),
+                Ok(Some(record)) if !record.holder.is_current() && !record.root.is_current()
+            )
+        })
 }
 
 /// Adopts a carried terminal from the holder its predecessor left it with,
