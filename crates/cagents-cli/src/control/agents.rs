@@ -1992,8 +1992,10 @@ pub(super) fn execute_with_context(
                 wait,
                 show,
             )?;
-            if let Some(run) = cut_off {
-                output.human = format!("{}\n{WENT_ON}", output.human);
+            // A retry of what was accepted before goes on from nothing.
+            let sent = [&output.data["created"], &output.data["retried"]].contains(&&json!(true));
+            if let Some(run) = cut_off.filter(|_| sent) {
+                output.human = with_second_line(&output.human, WENT_ON);
                 output.data["continues"] = json!(run);
             }
             if let Some(limit) = limit {

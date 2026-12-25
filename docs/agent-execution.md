@@ -306,8 +306,9 @@ If the stopped conversation requires an explicit resume, run
 only if RUN, its ID or at least four characters of it, is the run that was cut
 off. The new run takes the slot the interrupted one held. `agent status` and
 `agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
-the original interrupted result. Prompts previously queued behind the
-interruption are marked unsent. Pending mailbox messages can follow the new run.
+the original interrupted result. Prompts already queued behind the interruption
+are not sent; their runs say so, and you can send them again. Messages waiting
+for the agent follow the new run.
 
 A private pending launch record preserves ownership if a process started but
 its final descriptor could not be committed. Such a record is not exposed as
