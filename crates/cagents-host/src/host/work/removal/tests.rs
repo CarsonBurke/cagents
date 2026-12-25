@@ -365,6 +365,16 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     std::fs::remove_file(&note).unwrap();
     age();
 
+    // Only the log of this worktree's HEAD knows this commit, and goes with it.
+    git(&landed, &["switch", "-q", "--detach"]);
+    git(&landed, &["commit", "-q", "--allow-empty", "-m", "an idea"]);
+    let idea = git(&landed, &["rev-parse", "HEAD"]);
+    git(&landed, &["switch", "-q", "landed"]);
+    age();
+    let error = stays(2, "on no branch or tag");
+    assert!(matches!(error, Stays::Lasting(_)));
+    git(&fixture.repository, &["branch", "idea", &idea]);
+
     let removed = remove(2).unwrap();
     assert_eq!(removed.path, landed);
     assert_eq!(removed.deleted_branch, None);
