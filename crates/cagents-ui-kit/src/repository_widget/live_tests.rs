@@ -2841,8 +2841,8 @@ async fn a_commit_being_read_that_head_leaves_stays_on_screen() {
 }
 
 /// A rebase stops at the commit being read, on a conflict in its file. The rows
-/// stay, and go on to what the commit becomes, also if the resolved file is seen
-/// staged before that.
+/// stay, and go on to what the commit becomes, also if the resolved file, which
+/// isn't the change being read, is seen staged before that.
 #[tokio::test]
 async fn a_commit_being_read_that_conflicts_in_a_rebase_is_followed_through_it() {
     for sees_staged in [false, true] {
@@ -2874,7 +2874,8 @@ async fn a_commit_being_read_that_conflicts_in_a_rebase_is_followed_through_it()
         git(root, &["add", "notes.md"]);
         if sees_staged {
             refresh(&mut runtime, card).await;
-            assert_reading(&runtime, &DiffBasis::HeadToIndex);
+            assert_reading(&runtime, &committed);
+            assert!(runtime.followed_commit_is_gone());
         }
         git(root, &["-c", "core.editor=true", "rebase", "--continue"]);
         refresh(&mut runtime, card).await;
@@ -2882,6 +2883,126 @@ async fn a_commit_being_read_that_conflicts_in_a_rebase_is_followed_through_it()
         assert!(!runtime.followed_commit_is_gone());
         assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
     }
+}
+
+/// The conflict is in an earlier commit to the file. What that one is resolved
+/// to isn't the change being read.
+#[tokio::test]
+async fn a_commit_being_read_is_not_taken_for_an_earlier_ones_resolution() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    let old = git(root, &["show", "HEAD:notes.md"]) + "\n";
+    git(root, &["stash", "-q"]);
+    commit(root, &old.replace("line 5\n", "earlier 5\n"));
+    git(root, &["stash", "pop", "-q"]);
+    refresh(&mut runtime, card).await;
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    let committed = head_change(root, "HEAD");
+    assert_reading(&runtime, &committed);
+    git(root, &["checkout", "-q", "-b", "upstream", "HEAD~2"]);
+    commit(root, &old.replace("line 5\n", "upstream 5\n"));
+    git(root, &["checkout", "-q", "main"]);
+
+    git_fails(root, &["rebase", "-q", "upstream"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+    std::fs::write(root.join("notes.md"), old.replace("line 5\n", "both 5\n")).unwrap();
+    git(root, &["add", "notes.md"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+    assert!(runtime.followed_commit_is_gone());
+    git(root, &["-c", "core.editor=true", "rebase", "--continue"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+    assert!(!runtime.followed_commit_is_gone());
+}
+
+/// The commit is gone, and the file is edited since. Only the change itself is
+/// shown as the one being read.
+#[tokio::test]
+async fn a_gone_commit_goes_on_to_its_own_change_and_not_to_another_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    let committed = head_change(root, "HEAD");
+    let oid = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    let old = std::fs::read_to_string(root.join("notes.md")).unwrap();
+    std::fs::write(
+        root.join("notes.md"),
+        old.replace("was 120\n", "another 120\n"),
+    )
+    .unwrap();
+    for staged in [false, true] {
+        if staged {
+            git(root, &["add", "notes.md"]);
+        }
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &committed);
+        assert!(runtime.followed_commit_is_gone());
+    }
+
+    git(root, &["checkout", "-q", &oid, "--", "notes.md"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &DiffBasis::HeadToIndex);
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+}
+
+/// An amend of both the message and the text is found by what is on disk, also
+/// before the open buffer has read that.
+#[tokio::test]
+async fn a_commit_being_read_is_followed_when_its_message_and_text_are_amended() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    let text = tests::numbered(1..=200).replace("line 160\n", "amended 160\n");
+    std::fs::write(root.join("notes.md"), text).unwrap();
+    git(root, &["commit", "-qam", "reworded", "--amend"]);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("an editable document");
+    };
+    assert!(!document.saved_text.contains("amended 160"));
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
+}
+
+/// Git failing to read the old commit's history isn't the commit being pruned.
+/// The rows stay as they were, and the next list asks again.
+#[tokio::test]
+async fn an_unreadable_history_does_not_make_the_commit_being_read_a_gone_one() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qm", "before", "--allow-empty"]);
+    let before = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    let committed = head_change(root, "HEAD");
+    git(root, &["checkout", "-q", "-b", "upstream", "HEAD~2"]);
+    let old = std::fs::read_to_string(root.join("notes.md")).unwrap();
+    commit(root, &old.replace("line 5\n", "upstream 5\n"));
+    git(root, &["checkout", "-q", "main"]);
+    git(root, &["rebase", "-q", "--onto", "upstream", "HEAD~1"]);
+
+    let object = root
+        .join(".git/objects")
+        .join(&before[..2])
+        .join(&before[2..]);
+    let aside = root.join(".git/aside");
+    std::fs::rename(&object, &aside).unwrap();
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+    assert!(!runtime.followed_commit_is_gone());
+
+    std::fs::rename(&aside, &object).unwrap();
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &head_change(root, "HEAD"));
 }
 
 /// The index has no version of a file in conflict, so a staged change that comes
@@ -3036,10 +3157,12 @@ async fn a_failed_search_for_the_change_being_read_is_tried_again() {
     let committed = head_change(root, "HEAD");
     assert_reading(&runtime, &committed);
 
-    // A commit is on screen as it was, and is searched for once with each `HEAD`.
+    // A commit is on screen as it was. It is searched for with the next lists,
+    // but not with each of them until `HEAD` moves.
     git(root, &["commit", "-qm", "reworded", "--amend"]);
-    assert_eq!(refresh_unanswered(&mut runtime, card).await, 1);
-    assert_eq!(refresh_unanswered(&mut runtime, card).await, 0);
+    for asked in [1, 1, 1, 0, 0] {
+        assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
+    }
     assert_reading(&runtime, &committed);
     assert!(!runtime.finds_change());
     git(root, &["commit", "-qm", "reworded again", "--amend"]);

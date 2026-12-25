@@ -2121,6 +2121,20 @@ impl KeyPress {
         }
     }
 
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
+    }
+
     pub(in crate::app) fn message(self, captured: bool) -> Message {
         Message::KeyEvent {
             event: self.event(),
@@ -15971,6 +15985,19 @@ impl<'a> Keyboard<'a> {
         self.deliver_event(KeyPress::named(key).event())
     }
 
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
+    }
+
     /// As [`Self::deliver`], for any key press.
     pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
         let (messages, mut heard) = self.deliver_together(vec![event]);
@@ -16037,6 +16064,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -16061,7 +16098,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }

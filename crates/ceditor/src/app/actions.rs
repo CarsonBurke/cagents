@@ -2089,6 +2089,10 @@ impl Editor {
             return Task::none();
         }
         let Some(tab) = self.tab_mut(id) else {
+            // The tab closed before GitHub answered for marks made there.
+            if let Some(said) = action.refused_marks() {
+                self.notice = Some(said);
+            }
             return Task::none();
         };
         let Some(action) = tab.review.resolve_action(action, |_| None) else {

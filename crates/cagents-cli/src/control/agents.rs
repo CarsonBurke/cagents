@@ -1421,7 +1421,6 @@ pub(super) fn execute_with_context(
     let mut session = Session::new(context);
     match command {
         AgentCommand::Console { .. } => unreachable!("handled console presentation"),
-        AgentCommand::Limits { per_caller, total } => limits(per_caller, total, context),
         AgentCommand::Spawn {
             prompt,
             name,
@@ -2189,69 +2188,6 @@ fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
     })
 }
 
-/// Shows the agent concurrency limits, after changing those given. Only a
-/// person changes them: a session's agents are what they limit.
-fn limits(
-    per_caller: Option<usize>,
-    total: Option<usize>,
-    context: &ServiceRequestContext,
-) -> Result<CommandOutput, AppError> {
-    use cagents::agent_execution::concurrency;
-    let refused = |message: String| AppError::new("agent.limits", message);
-    if cagents::device::is_remote() {
-        return Err(refused(
-            "Agent limits are set on the device itself; run this there".into(),
-        ));
-    }
-    let changed = per_caller.is_some() || total.is_some();
-    if changed && context.scoped() {
-        return Err(refused(
-            "Only a person can change the agent limits, from a shell cagents does not host".into(),
-        ));
-    }
-    let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
-    let unreadable = |error| {
-        refused(format!(
-            "{}: {error}. The background service keeps the last limits it could read, or, if it started with the file like this, {} for each caller and {} in all; `--per-caller N --total N` together replace the file",
-            path.display(),
-            concurrency::DEFAULT_PER_CALLER,
-            concurrency::DEFAULT_TOTAL,
-        ))
-    };
-    let limits = if changed {
-        concurrency::update(per_caller, total).map_err(|error| match error {
-            concurrency::UpdateError::Read(error) => unreadable(error),
-            concurrency::UpdateError::Invalid(error) => refused(error),
-            concurrency::UpdateError::Write(error) => {
-                refused(format!("{}: {error}", path.display()))
-            }
-        })?
-    } else {
-        concurrency::load().map_err(unreadable)?
-    };
-    let runs = match limits.per_caller {
-        1 => "1 agent run".to_owned(),
-        many => format!("{many} agent runs"),
-    };
-    Ok(CommandOutput {
-        command: "agent.limits",
-        human: if changed {
-            format!(
-                "Each chat, terminal or automation may now have {} at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
-                runs, limits.total
-            )
-        } else {
-            format!(
-                "Each chat, terminal or automation may have {} at once; all runs together, yours included, may be {} ({}).",
-                runs,
-                limits.total,
-                path.display()
-            )
-        },
-        data: json!({ "limits": limits, "changed": changed, "path": path }),
-    })
-}
-
 /// The daemon's refusal of a follow-up for an agent a usage limit stops
 /// until a known reset, reported as `agent_limited`. The refusal names the
 /// reset in the provider's words; the limit read before submitting dates it
@@ -2313,17 +2249,12 @@ fn limit_message(
     handles: Handles,
     names: &std::collections::HashMap<AgentId, String>,
 ) -> String {
-    use cagents::agent_execution::{State, concurrency::Scope};
+    use cagents::agent_execution::State;
     let program = super::format::program();
     let (running, limit) = (refusal.running, refusal.limit);
-    let mut text = match refusal.scope {
-        Scope::Caller => format!(
-            "Agent limit reached: you have {running} agent runs active or unconfirmed, and may have {limit} at once. Nothing was started."
-        ),
-        Scope::Global => format!(
-            "Agent limit reached: {running} agent runs are active or unconfirmed across all callers, and the background service allows {limit} at once. Nothing was started."
-        ),
-    };
+    let mut text = format!(
+        "Agent limit reached: {running} agent runs are active or unconfirmed, and {limit} may be at once. Nothing was started."
+    );
     if !refusal.holders.is_empty() {
         text.push_str("\nYours:");
         for holder in &refusal.holders {
@@ -2420,7 +2351,7 @@ fn ended_run(error: &AppError) -> bool {
         .any(|prefix| error.message.starts_with(prefix))
 }
 
-/// How a follow-up's acceptance line reports whether dispatch started or waits.
+/// How an acceptance line reports whether dispatch started or waits.
 fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
@@ -2434,7 +2365,7 @@ fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Han
             "; a cagents update holds it, unsent, until the update ends, then it starts".into()
         }
         Start::Queued { behind: None } if waits_for_slot(start, run) => {
-            "; no agent slot is free for you, so it waits, unsent, and starts once one is".into()
+            "; no agent slot is free, so it waits, unsent, and starts once one is".into()
         }
         Start::Queued { behind } => {
             let ahead = match behind {
@@ -2446,15 +2377,15 @@ fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Han
     }
 }
 
-/// Whether an accepted follow-up waits for an agent slot, so nothing of its
-/// agent's is what it waits for.
+/// Whether an accepted run waits for an agent slot, so nothing of its agent's
+/// is what it waits for.
 fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
     use cagents::agent_execution::{Start, WAITS_FOR_SLOT};
     *start == Start::Queued { behind: None }
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
-/// What shows and frees the slots a follow-up waits for. An interrupted run
+/// What shows and frees the slots a run waits for. An interrupted run
 /// keeps its slot until its owner says so, so waiting frees none of those.
 fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
@@ -2515,15 +2446,19 @@ fn spawned(
     wait: WaitArgs,
     show: ShowArgs,
 ) -> Result<(CommandOutput, Vec<String>), AppError> {
+    use cagents::agent_execution::Start;
     let key = submission_key(&request)?;
     let (started, retried) = session
         .submit(|client, authority| client.start_agent(authority, request.clone()))
         .map_err(|error| with_retry_key(limit_holders(session, error), &key))?;
+    // A new agent's prompt goes as soon as it runs, unless it waits for a slot.
+    let start = Some(Start::Queued { behind: None })
+        .filter(|start| waits_for_slot(start, &started.accepted.run));
     let output = acceptance(
         session,
         "agent.spawn",
         started.accepted,
-        None,
+        start,
         false,
         retried,
         key,
