@@ -1648,8 +1648,8 @@ struct SectionHeader {
     title: &'static str,
     /// Drawn as a badge after the title.
     count: Option<RowCount>,
-    /// The accessible name and the tooltip. Both name the action rather than
-    /// the section, because the row is a control.
+    /// The tooltip, which names what a press does. The accessible name is the
+    /// title: the row says whether the section is open itself.
     action_name: String,
     /// `None` while a dialog is on screen; see [`gated`].
     toggle: Option<SidebarAction>,
@@ -1724,13 +1724,16 @@ fn panel_section<'a>(
     )
     .class(sidebar_button_style(false))
     .id(id)
-    .name(parts.action_name.clone())
+    .name(parts.title)
     .padding([0.0, space::XS])
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
-        crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip(
+            crate::interaction::expanded(row, expanded),
+            parts.action_name,
+        )),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
     );
@@ -1916,6 +1919,11 @@ fn files_section_parts<'a>(
             selected,
             modal_open,
         );
+        let row_button = if row.directory {
+            crate::interaction::expanded(row_button, expanded)
+        } else {
+            row_button
+        };
         let identity = if menus.file_management {
             file_row_target(key.worktree_id, row.path.clone(), row_button)
         } else {
@@ -2879,11 +2887,7 @@ fn branch_changes_section<'a>(
                 directory: true,
                 element: RowInteraction::listed(
                     panel_folder_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -2899,6 +2903,7 @@ fn branch_changes_section<'a>(
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
                         },
+                        !folded,
                         modal_open,
                     ),
                     review_row_mark(
@@ -3012,11 +3017,7 @@ fn change_group_view<'a>(
                 directory: true,
                 element: RowInteraction::listed(
                     panel_folder_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -3032,6 +3033,7 @@ fn change_group_view<'a>(
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
                         },
+                        !folded,
                         modal_open,
                     ),
                     change_row_mark(
@@ -4775,12 +4777,13 @@ fn publish_picker<'a>(
             .publish_remote_names
             .get(index)
             .map_or(remote.as_str(), |name| name);
-        remotes = remotes.push(
+        let chosen = publish.remote == *remote;
+        remotes = remotes.push(crate::interaction::radio(
             button::custom(design::caption(remote.as_str()))
-                .class(sidebar_button_style(publish.remote == *remote))
+                .class(sidebar_button_style(chosen))
                 .id(id)
                 .name(name)
-                .selected(publish.remote == *remote)
+                .selected(chosen)
                 .on_press_maybe(gated(
                     SidebarAction::PublishRemoteChanged {
                         key: key.clone(),
@@ -4788,7 +4791,8 @@ fn publish_picker<'a>(
                     },
                     modal_open,
                 )),
-        );
+            chosen,
+        ));
     }
     let branch_key = key.clone();
     let mut branch_input = crate::ui_controls::field::text("Remote branch", &publish.remote_branch)
@@ -5107,15 +5111,16 @@ fn panel_row<'a>(
 }
 
 /// A folder's [`panel_row`] in a tree that pins the folders it is scrolled
-/// into to its top.
+/// into to its top, saying whether it is `open`.
 fn panel_folder_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
     content: impl Into<Element<'a, SidebarAction>>,
     action: SidebarAction,
+    open: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
-    styled_panel_row(
+    let row = styled_panel_row(
         name,
         depth,
         content,
@@ -5123,7 +5128,8 @@ fn panel_folder_row<'a>(
         pinning_row_style(false),
         false,
         modal_open,
-    )
+    );
+    crate::interaction::expanded(row, open)
 }
 
 fn styled_panel_row<'a>(
@@ -5151,6 +5157,7 @@ fn styled_panel_row<'a>(
         .class(style)
         .name(name)
         .selected(selected)
+        .current(selected)
         .padding([0.0, space::XS])
         .height(Length::Fixed(PANEL_ROW_HEIGHT))
         .width(Length::Fill)

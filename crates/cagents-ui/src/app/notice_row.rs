@@ -295,6 +295,17 @@ impl Cagents {
         }
     }
 
+    /// Gives the pane in front the keyboard once the control that had it is
+    /// gone from the row.
+    pub(super) fn keyboard_after_answer(&self) -> Task<Message> {
+        match self.workspace.focused() {
+            Some(card) if self.card_holds_keyboard(card) => {
+                self.focus_unless_held_outside(self.card_keyboard_focus(card), None, None)
+            }
+            _ => Task::none(),
+        }
+    }
+
     pub(super) fn update_notice_row(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Attended(attended) => self.notice_row.attended = attended,
@@ -314,15 +325,8 @@ impl Cagents {
                 }
                 // The next one, if any, has its own control in the same
                 // place, for the pointer and the keyboard alike.
-                if self.standing_answers().is_empty()
-                    && let Some(card) = self.workspace.focused()
-                    && self.card_holds_keyboard(card)
-                {
-                    let target = self.card_keyboard_focus(card);
-                    return Task::batch([
-                        recorded,
-                        self.focus_unless_held_outside(target, None, None),
-                    ]);
+                if self.standing_answers().is_empty() {
+                    return Task::batch([recorded, self.keyboard_after_answer()]);
                 }
                 return recorded;
             }
