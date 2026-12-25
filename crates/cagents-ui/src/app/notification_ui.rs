@@ -1,8 +1,6 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
 mod device_desktop;
 
-use super::automation_ui::transport;
-use super::request_failure::{Activity, Failure};
 use super::update_resume::out_of_usage;
 use super::*;
 use crate::{
@@ -50,10 +48,6 @@ pub enum Action {
     /// The established notification watch disconnected before a fresh watch
     /// bound, so live panes owe one catch-up read on the next `HostBound`.
     HostDisconnected,
-    LifecycleResolved {
-        generation: u64,
-        result: Result<crate::automations::LifecyclePage, LifecycleReadError>,
-    },
     SessionActivationExpired {
         session: TerminalId,
         generation: u64,
@@ -73,25 +67,6 @@ pub enum Action {
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
-}
-
-/// Why the pause a notice is about couldn't be read: it is no longer kept, or
-/// this window may not read it, which the refusal explains.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LifecycleReadError {
-    Unavailable,
-    Refused(Failure),
-}
-
-#[derive(Clone)]
-struct LifecycleActivation {
-    id: uuid::Uuid,
-    sequence: u64,
-    generation: u64,
-    registry: uuid::Uuid,
-    host: HostSessionProof,
-    backend: Option<(String, String, String)>,
-    workspace: Weak<WorkspaceState>,
 }
 
 fn lifecycle_backend() -> Option<(String, String, String)> {
@@ -155,56 +130,6 @@ impl ViewedRun {
                 | (RunState::Cancelled, Kind::Cancelled)
         ) && evidence.key == self.run.id.to_string()
     }
-}
-
-fn read_lifecycle(
-    activation: &LifecycleActivation,
-    context: transport::Context,
-) -> Result<crate::automations::LifecyclePage, LifecycleReadError> {
-    if lifecycle_backend() != activation.backend {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    let scoped = context.is_scoped();
-    let mut client = context
-        .connect_existing()
-        .map_err(|_| LifecycleReadError::Unavailable)?;
-    if client.proof() != &activation.host {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    if client
-        .workspace_registry_identity()
-        .map_err(|_| LifecycleReadError::Unavailable)?
-        != activation.registry
-    {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    // At SQLite's maximum sequence there cannot be a later receipt. The
-    // receiver still requires exact equality; it never substitutes the latest.
-    let before = activation
-        .sequence
-        .checked_add(1)
-        .filter(|value| *value <= i64::MAX as u64);
-    let page = match client
-        .request(crate::automations::Request::Audit {
-            id: activation.id,
-            before,
-            limit: 1,
-        })
-        .map_err(|error| {
-            Failure::permission_denied(&error, Activity::ViewLifecycle, scoped)
-                .map_or(LifecycleReadError::Unavailable, LifecycleReadError::Refused)
-        })? {
-        crate::automations::Response::Audit(page) => page,
-        _ => return Err(LifecycleReadError::Unavailable),
-    };
-    if client
-        .workspace_registry_identity()
-        .map_err(|_| LifecycleReadError::Unavailable)?
-        != activation.registry
-    {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    Ok(page)
 }
 
 mod unfinished;
@@ -289,8 +214,6 @@ pub(super) struct State {
     pub testing: bool,
     /// In a device window, how its notices reach this computer's desktop.
     device_desktop: Option<device_desktop::DeviceDesktop>,
-    lifecycle_activation: Option<LifecycleActivation>,
-    lifecycle_read: Option<u64>,
     pending_run_read: Option<(CardId, ViewedRun)>,
     viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
     host: Option<HostSessionProof>,
@@ -340,8 +263,6 @@ impl Default for State {
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
             device_desktop: None,
-            lifecycle_activation: None,
-            lifecycle_read: None,
             pending_run_read: None,
             viewed_runs: Default::default(),
             host: None,
@@ -1322,7 +1243,7 @@ impl Cagents {
             && self.window_exit.exit.is_none()
             && self.workspace.pending_close().is_none()
             && !self.window_exit.update_prepared
-            && self.automation_ui.can_open_lifecycle()
+            && self.automation_ui.can_open_run()
     }
 
     pub(super) fn update_notifications(&mut self, action: Action) -> Task<Message> {
@@ -1331,7 +1252,6 @@ impl Cagents {
             self.notification_ui.inbox_activation = None;
         }
         if matches!(&action, Action::Activated(_)) {
-            self.notification_ui.lifecycle_activation = None;
             self.notification_ui.session_activation = None;
             self.notification_ui.merged_worktree_activation = None;
             self.notification_ui.activation_attempt = None;
@@ -1341,9 +1261,6 @@ impl Cagents {
         match action {
             Action::HostBound(proof) => {
                 self.notification_ui.snapshot_host = None;
-                if self.notification_ui.host.as_ref() != Some(&proof) {
-                    self.notification_ui.lifecycle_activation = None;
-                }
                 self.notification_ui.host = Some(proof);
                 // Watching again after a disconnect or outage: catch live
                 // panes up once, merged with `DaemonHealth`'s return signal.
@@ -1352,21 +1269,11 @@ impl Cagents {
             Action::HostDisconnected => {
                 if self.notification_ui.host.take().is_some() {
                     self.notification_ui.snapshot_host = None;
-                    self.notification_ui.lifecycle_activation = None;
                     self.live_panes.note_host_disconnected(Instant::now());
                 }
                 Task::none()
             }
-            Action::Activated(Target::Automation { id, sequence }) => {
-                // Invalidating the desired target does not cancel blocking I/O.
-                // Keep one real read outstanding, including across host changes.
-                if self.notification_ui.lifecycle_read.is_some() {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Another automation's notification is still opening. Try again in a moment, or find this one in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                }
+            Action::Activated(Target::Automation { id, .. }) => {
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
@@ -1374,81 +1281,9 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
-                let Some(host) = self
-                    .notification_ui
-                    .host
-                    .clone()
-                    .filter(|proof| proof.is_complete())
-                else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "The notification service is not connected. This automation's current state is in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                };
-                if id.is_nil()
-                    || sequence == 0
-                    || sequence > i64::MAX as u64
-                    || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
-                {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This automation notice can't be opened here. The automation's current state is in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                }
-                let activation = LifecycleActivation {
-                    id,
-                    sequence,
-                    generation: self.notification_ui.activation_generation,
-                    registry: self.workspace_model.identity,
-                    host,
-                    backend: lifecycle_backend(),
-                    workspace: Arc::downgrade(&self.durable),
-                };
-                self.notification_ui.lifecycle_read = Some(activation.generation);
-                self.notification_ui.lifecycle_activation = Some(activation.clone());
-                let context = transport::Context::capture();
-                cosmic::task::future(async move {
-                    let generation = activation.generation;
-                    let result =
-                        tokio::task::spawn_blocking(move || read_lifecycle(&activation, context))
-                            .await
-                            .unwrap_or(Err(LifecycleReadError::Unavailable));
-                    Message::NotificationUi(Action::LifecycleResolved { generation, result })
-                })
-            }
-            Action::LifecycleResolved { generation, result } => {
-                if self.notification_ui.lifecycle_read != Some(generation) {
-                    return Task::none();
-                }
-                self.notification_ui.lifecycle_read = None;
-                let Some(activation) = self
-                    .notification_ui
-                    .lifecycle_activation
-                    .as_ref()
-                    .filter(|current| current.generation == generation)
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                self.notification_ui.lifecycle_activation = None;
-                if activation.registry != self.workspace_model.identity
-                    || self.notification_ui.host.as_ref() != Some(&activation.host)
-                    || lifecycle_backend() != activation.backend
-                    || activation.workspace.as_ptr() != Arc::as_ptr(&self.durable)
-                    || !self.can_open_lifecycle_notice()
-                {
-                    return Task::none();
-                }
-                if let Err(LifecycleReadError::Refused(failure)) = result {
-                    self.status = Some(failure.into_notice(Raised::Asked));
-                    return self.activate_main_window(None);
-                }
                 // Its page says why it is paused, or what it waits for, as it
-                // stands now. A receipt that is gone changes nothing of that.
-                self.automation_ui.make_way();
-                let open = self.open_automation(activation.id);
+                // stands now, and reports a read that fails.
+                let open = self.open_automation(id);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {

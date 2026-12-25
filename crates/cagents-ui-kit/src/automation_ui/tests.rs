@@ -7218,8 +7218,9 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
     }
 }
 
+/// A notice or link leaves an edit alone, and has what is being read make way.
 #[test]
-fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership() {
+fn opening_an_automation_keeps_an_edit_and_overtakes_a_read() {
     let owner = automation();
     let mut draft = State {
         selected: Some(owner.clone()),
@@ -7227,48 +7228,12 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
     };
     draft.update(Action::Edit);
     draft.update(Action::Field(Field::Name, "Keep this draft".into()));
-    assert!(!draft.can_open_lifecycle());
+    assert!(!draft.can_open_run());
     assert_eq!(draft.draft.as_ref().unwrap().name, "Keep this draft");
     let mut selecting = State::default();
-    let Some(Effect::Request { sequence, .. }) = selecting.update(Action::Select(owner.id)) else {
-        panic!("foreground selection")
-    };
-    assert!(!selecting.can_open_lifecycle());
-    assert_eq!(selecting.pending.unwrap().0, sequence);
-    let owner_id = owner.id;
-    let Some(Effect::Request { sequence, request }) = selecting.update(Action::Received {
-        sequence,
-        result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-    }) else {
-        panic!("selection must finish its foreground history request");
-    };
-    assert!(matches!(request, Request::History {
-        id: Some(actual), before: None, limit: PAGE,
-    } if actual == owner_id));
-    assert!(!selecting.can_open_lifecycle());
-    assert!(
-        matches!(selecting.pending, Some((actual, Pending::History { append: false })) if actual == sequence)
-    );
-    // The paused owner's cause is read in the background, which a
-    // notice may supersede.
-    assert!(matches!(
-        selecting.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(crate::automations::HistoryPage {
-                firings: Vec::new(),
-                next: None,
-            }))),
-        }),
-        Some(Effect::Request {
-            request: Request::Audit {
-                limit: PAUSE_CAUSE_EVENTS,
-                ..
-            },
-            ..
-        })
-    ));
-    assert!(selecting.pending.unwrap().1.background_read());
-    assert!(selecting.can_open_lifecycle());
+    assert!(selecting.update(Action::Select(owner.id)).is_some());
+    assert!(selecting.pending.is_some());
+    assert!(selecting.can_open_run());
     selecting.make_way();
     assert!(selecting.pending.is_none());
 }

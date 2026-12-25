@@ -1983,15 +1983,6 @@ impl State {
             && !self.pending.is_some_and(|(_, pending)| pending.command())
     }
 
-    /// Notification reads may supersede background polling, never a draft,
-    /// confirmation or foreground request owned by the user.
-    pub fn can_open_lifecycle(&self) -> bool {
-        self.can_open_run()
-            && self
-                .pending
-                .is_none_or(|(_, pending)| pending.background_read())
-    }
-
     /// Makes way for a notice or link that opens an automation: what was
     /// being read behind it is let go, and read again after it.
     pub fn make_way(&mut self) {

@@ -1,4 +1,3 @@
-mod authority;
 mod control_connection;
 mod unfinished;
 
@@ -2602,13 +2601,6 @@ fn activation_selects_the_owning_channel_and_exact_pane() {
 }
 fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     let mut app = super::super::tests::context_inspector_test_app(true);
-    app.workspace_model.identity = uuid::Uuid::new_v4();
-    let proof = HostSessionProof {
-        host_session_id: crate::model::HostSessionId::new("lifecycle-fixture"),
-        boot_id: crate::model::BootId::new("lifecycle-fixture"),
-        host_incarnation: crate::model::HostIncarnation::new("lifecycle-fixture"),
-    };
-    drop(app.update_notifications(Action::HostBound(proof)));
     let id = uuid::Uuid::new_v4();
     let sequence = 42;
     let notice = uuid::Uuid::new_v4();
@@ -2636,143 +2628,14 @@ fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     (app, id, sequence, notice)
 }
 
-fn exact_notice_page(id: uuid::Uuid, sequence: u64) -> crate::automations::LifecyclePage {
-    crate::automations::LifecyclePage {
-        events: vec![crate::automations::LifecycleEvent {
-            automation: id,
-            sequence,
-            revision: 3,
-            occurred_ms: 600,
-            cause: crate::automations::LifecycleCause::PrecheckInterrupted,
-            actor: crate::automations::LifecycleActor::System,
-            enabled: false,
-            blocked: true,
-            firing: None,
-        }],
-        next: None,
-        earlier_events_unavailable: false,
-    }
-}
-
 #[test]
-fn a_pause_notice_opens_its_automation_and_ends_once_that_is_shown() {
-    for available in [true, false] {
+fn an_automation_notice_waits_for_what_is_open_in_front() {
+    for open in ["modal", "draft", "update", "close"] {
         let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        let original = app.durable.cards.clone();
-        // Drop, never poll, the real Task: these are typed completion and
-        // routing tests, not daemon/RPC/native execution evidence.
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        assert_eq!(
-            app.durable.cards, original,
-            "read happens before utility/state opening"
-        );
-        let generation = app
-            .notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation;
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation,
-            result: if available {
-                Ok(exact_notice_page(id, sequence))
-            } else {
-                Err(LifecycleReadError::Unavailable)
-            },
-        }));
-        assert!(
-            app.durable
-                .cards
-                .iter()
-                .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
-        );
-        assert!(matches!(
-            app.card_state(app.workspace.focused().unwrap())
-                .unwrap()
-                .kind,
-            CardKind::Automations
-        ));
-        assert!(app.notification_ui.lifecycle_activation.is_none());
-        assert!(!app.notification_ui.acknowledged_for_test(notice));
-        assert_eq!(app.notification_ui.snapshot.notices.len(), 1);
-        assert!(!app.notification_ui.snapshot.notices[0].acknowledged);
-        assert_eq!(
-            app.durable
-                .cards
-                .iter()
-                .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
-                .count(),
-            original
-                .iter()
-                .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
-                .count()
-        );
-        super::activation_tests::show_automation(&mut app, id);
-        assert!(app.notification_ui.acknowledged_for_test(notice));
-    }
-}
-
-/// What an automation waits for is on its own page, not in the lifecycle
-/// entry that happens to be its newest.
-#[test]
-fn a_notice_that_paused_nothing_opens_the_automation() {
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let generation = app.notification_ui.lifecycle_read.unwrap();
-    let mut page = exact_notice_page(id, sequence);
-    page.events[0].cause = crate::automations::LifecycleCause::Enabled;
-    page.events[0].actor = crate::automations::LifecycleActor::UserManagement;
-    page.events[0].enabled = true;
-    page.events[0].blocked = false;
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation,
-        result: Ok(page),
-    }));
-    assert!(
-        app.durable
-            .cards
-            .iter()
-            .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
-    );
-    // Seeing the automation is seeing what it waits for.
-    super::activation_tests::show_automation(&mut app, id);
-    assert!(app.notification_ui.acknowledged_for_test(notice));
-}
-
-#[test]
-fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_generation() {
-    for changed in [
-        "modal",
-        "draft",
-        "registry",
-        "host",
-        "workspace",
-        "update",
-        "close",
-    ] {
-        let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        let generation = app
-            .notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation;
-        match changed {
+        match open {
             "modal" => app.settings_ui.reset_confirm = true,
             "draft" => {
                 drop(app.update_automation_ui(crate::automation_ui::Action::New));
-            }
-            "registry" => app.workspace_model.identity = uuid::Uuid::new_v4(),
-            "host" => {
-                let mut proof = app.notification_ui.host.clone().unwrap();
-                proof.host_incarnation = crate::model::HostIncarnation::new("replacement");
-                drop(app.update_notifications(Action::HostBound(proof)));
-            }
-            "workspace" => {
-                let mut workspace = (*app.durable).clone();
-                workspace.generation += 1;
-                app.durable = Arc::new(workspace);
             }
             "update" => app.window_exit.update_prepared = true,
             "close" => {
@@ -2785,158 +2648,15 @@ fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_ge
         }
         let cards = app.durable.cards.clone();
         let focused = app.workspace.focused();
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation,
-            result: Ok(exact_notice_page(id, sequence)),
-        }));
-        assert_eq!(
-            app.durable.cards, cards,
-            "late reply mounted a utility after {changed}"
-        );
+        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
+        assert_eq!(app.durable.cards, cards, "{open} keeps Automations shut");
         assert_eq!(app.workspace.focused(), focused);
+        assert!(app.status.is_some(), "{open} is said to be in the way");
         assert!(!app.notification_ui.acknowledged_for_test(notice));
-        if changed == "draft" {
+        if open == "draft" {
             assert!(app.automation_ui.has_draft());
         }
     }
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    app.settings_ui.reset_confirm = true;
-    let cards = app.durable.cards.clone();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert_eq!(app.durable.cards, cards);
-    app.settings_ui.reset_confirm = false;
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let first = app
-        .notification_ui
-        .lifecycle_activation
-        .as_ref()
-        .unwrap()
-        .generation;
-    drop(
-        app.update_notifications(Action::Activated(Target::Automation {
-            id,
-            sequence: sequence + 1,
-        })),
-    );
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert_eq!(app.durable.cards, cards);
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
-}
-#[test]
-fn a_stale_lifecycle_refusal_does_not_replace_the_current_notice() {
-    for changed_host in [false, true] {
-        let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        let generation = app.notification_ui.lifecycle_read.unwrap();
-        let cards = app.durable.cards.clone();
-        if changed_host {
-            let mut replacement = app.notification_ui.host.clone().unwrap();
-            replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
-            drop(app.update_notifications(Action::HostBound(replacement)));
-        }
-        app.status = Some(TransientNotice::success(
-            Raised::Background,
-            "Current action completed",
-        ));
-        let refusal = Failure::permission_denied(
-            &crate::control::ControlError::Remote {
-                code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
-                message: "Synthetic stale authority refusal".into(),
-                retryable: false,
-            },
-            Activity::ViewLifecycle,
-            true,
-        )
-        .unwrap();
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation: if changed_host {
-                generation
-            } else {
-                generation + 1
-            },
-            result: Err(LifecycleReadError::Refused(refusal)),
-        }));
-        assert_eq!(
-            app.status.as_ref().unwrap().message,
-            "Current action completed"
-        );
-        assert_eq!(app.durable.cards, cards);
-        assert!(!app.notification_ui.acknowledged_for_test(notice));
-    }
-}
-
-#[test]
-fn lifecycle_activation_churn_keeps_one_actual_read_until_its_matching_completion() {
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    let cards = app.durable.cards.clone();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let first = app.notification_ui.lifecycle_read.unwrap();
-    for offset in 0..64 {
-        drop(
-            app.update_notifications(Action::Activated(Target::Automation {
-                id: if offset % 2 == 0 {
-                    id
-                } else {
-                    uuid::Uuid::new_v4()
-                },
-                sequence: sequence + offset,
-            })),
-        );
-        assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-        assert!(app.notification_ui.lifecycle_activation.is_none());
-    }
-    let mut replacement = app.notification_ui.host.clone().unwrap();
-    replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
-    drop(app.update_notifications(Action::HostBound(replacement)));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first + 1,
-        result: Err(LifecycleReadError::Unavailable),
-    }));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert_eq!(app.durable.cards, cards);
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let retry = app.notification_ui.lifecycle_read.unwrap();
-    assert_ne!(retry, first);
-    assert_eq!(
-        app.notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation,
-        retry
-    );
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Err(LifecycleReadError::Unavailable),
-    }));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(retry));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: retry,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert!(
-        app.durable
-            .cards
-            .iter()
-            .any(|card| card.kind == CardKind::Automations)
-    );
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
 }
 
 /// A window that works with a device asks this computer's desktop for the
