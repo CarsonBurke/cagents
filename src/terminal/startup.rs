@@ -5,7 +5,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -21,7 +21,7 @@ use crate::upgrade::handoff::{STARTUP_BASE, StartupInventory};
 ))]
 use super::ipc::client_session::connect_until_with_owner;
 use super::ipc::{
-    PROTOCOL_VERSION, ShutdownState, client_session::connect_until, daemon_socket_path,
+    DISK_FULL, PROTOCOL_VERSION, ShutdownState, client_session::connect_until, daemon_socket_path,
 };
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +33,10 @@ const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// stopping, as long as the CLI waits for a stop it asked for.
 const DAEMON_STOPPING_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long nothing starts another daemon by itself after one ended because a
+/// newer version saved what it opens. Open windows ask every two seconds, and
+/// only a newer version or an older store changes the answer.
+const NEWER_STORE_PAUSE: Duration = Duration::from_secs(60);
 
 /// Why the daemon couldn't be started or reached. Apps show this text to the
 /// person, so a variant they can meet leads with what happened and what to do,
@@ -97,6 +101,32 @@ pub enum HostedTerminalStartError {
         "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
     )]
     HostExited { path: PathBuf, status: ExitStatus },
+    /// The daemon ended while it started, on a disk with no room for what it
+    /// writes then.
+    #[error("Cagents couldn't start its background service. {DISK_FULL}")]
+    DiskFull,
+    /// The daemon refuses projects and chats that only a newer release can use.
+    /// Trying again meets the same refusal.
+    #[error(
+        "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed. Install the latest version of cagents, then open it again."
+    )]
+    NewerStore,
+    /// The daemon refuses a checkpoint an update left partway, whose replay
+    /// could start a second program on a conversation. Trying again meets the
+    /// same refusal.
+    #[error(
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To set the update aside, close Cagents and open it again. Or run `{} daemon abandon-upgrade --yes` in a terminal, then open Cagents. Both first look for agents that were left running in your chats, and change nothing if they find one. You find your chats under Resume chat.",
+        crate::upgrade::this_command()
+    )]
+    UpdateInterrupted,
+    /// The daemon refuses a checkpoint of another boot that another computer
+    /// saved, or that it can't show to be this computer's and can't replay.
+    /// Trying again meets the same refusal.
+    #[error(
+        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept. To set the update aside, first make sure that no other computer that uses this data is running or updating Cagents. Then run `{} daemon abandon-upgrade --yes` in a terminal and open Cagents again. You find your chats under Resume chat.",
+        crate::upgrade::this_command()
+    )]
+    UpdateFromAnotherBoot,
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
     StateServedElsewhere(#[source] crate::instance::state_claim::StateInUse),
@@ -259,8 +289,34 @@ fn prove_daemon_ready(
     if endpoint.is_remote() {
         return Ok((socket, None));
     }
-    let client = ensure_daemon_ready_at(&socket, application)?;
+    static NEWER_STORE: NewerStorePause = NewerStorePause(Mutex::new(None));
+    let client = ensure_daemon_ready_at(&socket, application, Some(&NEWER_STORE))?;
     Ok((socket, Some(client)))
+}
+
+/// When a daemon this process started last ended because a newer version saved
+/// what it opens.
+struct NewerStorePause(Mutex<Option<Instant>>);
+
+impl NewerStorePause {
+    /// What `launch` returns, unless a launch within [`NEWER_STORE_PAUSE`] of
+    /// `now` already ended for that reason.
+    fn launch<T>(
+        &self,
+        now: Instant,
+        launch: impl FnOnce() -> Result<T, HostedTerminalStartError>,
+    ) -> Result<T, HostedTerminalStartError> {
+        let ended = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = *ended();
+        if last.is_some_and(|last| now.saturating_duration_since(last) < NEWER_STORE_PAUSE) {
+            return Err(HostedTerminalStartError::NewerStore);
+        }
+        launch().inspect_err(|error| {
+            if matches!(error, HostedTerminalStartError::NewerStore) {
+                *ended() = Some(Instant::now());
+            }
+        })
+    }
 }
 
 /// [`connect_ready_daemon`] for provider activation requested by a person,
@@ -284,15 +340,17 @@ pub fn connect_ready_daemon_for_explicit_action_at(
             .map_err(HostedTerminalStartError::Connect)?;
         return Ok(ReadyDaemon { socket, client });
     }
-    let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)?;
+    let client = ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents, None)?;
     Ok(ReadyDaemon { socket, client })
 }
 
 /// Proves the daemon at `socket` ready, starting it if nothing listens there,
-/// and returns the connection whose handshake proved it.
+/// and returns the connection whose handshake proved it. A start nobody asked
+/// for waits out `pause`.
 fn ensure_daemon_ready_at(
     socket: &Path,
     application: crate::notifications::Application,
+    pause: Option<&NewerStorePause>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
     match connect_remaining_daemon(socket) {
         Ok(Some(client)) => return Ok(client),
@@ -341,17 +399,104 @@ fn ensure_daemon_ready_at(
     // a standard error nobody reads. Say why before starting it, and again if
     // it exits for that reason after all.
     refuse_state_served_elsewhere(socket)?;
-    start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
-        spawn_daemon(&daemon_binary, application, scoped)
-    })
-    // However the start failed, as a daemon that exited or, under a service
-    // manager, one that never became ready.
-    .or_else(|error| {
-        refuse_state_served_elsewhere(socket).inspect_err(|_| {
-            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
-        })?;
-        Err(error)
-    })
+    let launch = || {
+        start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
+            spawn_daemon(&daemon_binary, application, scoped)
+        })
+        // However the start failed, as a daemon that exited or, under a service
+        // manager, one that never became ready.
+        .or_else(|error| {
+            refuse_state_served_elsewhere(socket).inspect_err(|_| {
+                tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
+            })?;
+            // Setting an interrupted update aside makes no room, so a full disk is
+            // said first.
+            let error = name_full_disk(name_newer_store(error), crate::instance::data_disk_is_full);
+            Err(name_interrupted_update(error, || {
+                // An update still at work recovers from this on its own.
+                if launch_is_updating(socket).map_err(|error| error.to_string())? {
+                    return Ok(None);
+                }
+                match crate::upgrade::handoff::Store::observe_existing()? {
+                    Some(store) => update_in_the_way(&store),
+                    None => Ok(None),
+                }
+            }))
+        })
+    };
+    match pause {
+        Some(pause) => pause.launch(Instant::now(), launch),
+        None => launch(),
+    }
+}
+
+fn update_in_the_way(
+    store: &crate::upgrade::handoff::Store,
+) -> Result<Option<HostedTerminalStartError>, String> {
+    if store.interrupted_update()?.is_some() {
+        return Ok(Some(HostedTerminalStartError::UpdateInterrupted));
+    }
+    Ok(store
+        .update_from_another_boot()?
+        .map(|_| HostedTerminalStartError::UpdateFromAnotherBoot))
+}
+
+/// A daemon that refuses an interrupted update's checkpoint ends with its
+/// reason on a standard error nobody reads. One that is only slow may still be
+/// restoring that checkpoint, so running out of time says nothing.
+fn name_interrupted_update(
+    error: HostedTerminalStartError,
+    interrupted: impl FnOnce() -> Result<Option<HostedTerminalStartError>, String>,
+) -> HostedTerminalStartError {
+    if !ended_while_starting(&error) {
+        return error;
+    }
+    match interrupted() {
+        Ok(Some(named)) => {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; an interrupted update's checkpoint is in the way");
+            named
+        }
+        Ok(None) => error,
+        Err(unread) => {
+            tracing::warn!(target: "cagents::terminal::hosted",%unread, "could not read whether an update was interrupted");
+            error
+        }
+    }
+}
+
+/// Whether the daemon ended while it started, rather than being slow or never
+/// launched.
+fn ended_while_starting(error: &HostedTerminalStartError) -> bool {
+    match error {
+        HostedTerminalStartError::HostExited { .. } => true,
+        HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
+        _ => false,
+    }
+}
+
+fn name_newer_store(error: HostedTerminalStartError) -> HostedTerminalStartError {
+    match &error {
+        HostedTerminalStartError::HostExited { status, .. }
+            if status.code() == Some(i32::from(crate::daemon::NEWER_STORE_EXIT)) =>
+        {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; a newer version saved what it opens");
+            HostedTerminalStartError::NewerStore
+        }
+        _ => error,
+    }
+}
+
+/// A daemon with no room for what it writes ends with its reason on a standard
+/// error nobody reads.
+fn name_full_disk(
+    error: HostedTerminalStartError,
+    is_full: impl FnOnce() -> bool,
+) -> HostedTerminalStartError {
+    if !ended_while_starting(&error) || !is_full() {
+        return error;
+    }
+    tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; the disk is full");
+    HostedTerminalStartError::DiskFull
 }
 
 fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStartError> {
@@ -771,9 +916,12 @@ fn start_daemon_at(
             // A user manager may disappear or reject transient units after
             // our availability check. Fall back only after the launcher has
             // exited and no concurrent daemon owns the lease. Never terminate
-            // an existing daemon or retry while restoration owns its lease.
+            // an existing daemon or retry while restoration owns its lease,
+            // nor when the exit code says the launcher had become the daemon.
             Err(HostedTerminalStartError::HostExited { status, .. })
-                if scoped && started.elapsed() < timeout =>
+                if scoped
+                    && status.code() != Some(i32::from(crate::daemon::NEWER_STORE_EXIT))
+                    && started.elapsed() < timeout =>
             {
                 tracing::warn!(target: "cagents::terminal::hosted",%status, "daemon user scope exited before readiness; using process-group fallback");
                 scoped = false;
@@ -792,6 +940,31 @@ fn systemd_user_manager_available() -> bool {
         && std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .is_some_and(|runtime| runtime.join("systemd/private").exists())
+}
+
+/// Whether the user manager lets a scope outlive a process of it that the
+/// kernel ended for want of memory. Scopes accept `OOMPolicy` from systemd 253.
+/// Older ones refuse a launch that names it, and don't stop the scope.
+fn scopes_take_oom_policy() -> bool {
+    Command::new("systemd-run")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            systemd_version(&String::from_utf8_lossy(&output.stdout))
+                .is_some_and(|version| version >= 253)
+        })
+}
+
+/// The version in what a systemd tool says of itself, such as
+/// `systemd 252 (252.39-1~deb12u1)`.
+fn systemd_version(said: &str) -> Option<u32> {
+    let version = said.strip_prefix("systemd ")?;
+    let end = version
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(version.len());
+    version[..end].parse().ok()
 }
 
 fn daemon_launch_command(
@@ -820,6 +993,12 @@ fn daemon_command(
     let mut command = if scoped {
         let mut command = Command::new("systemd-run");
         command.args(["--user", "--scope", "--quiet", "--collect"]);
+        // By default systemd stops the whole scope, this daemon and every
+        // chat and terminal it hosts, once the kernel ends one process in it
+        // for want of memory, such as a command an automation checks first.
+        if scopes_take_oom_policy() {
+            command.arg("--property=OOMPolicy=continue");
+        }
         // systemd may expand `$` in the command; only an argument with one
         // can change. systemd before 254 refuses the option that turns that
         // off, and the daemon would then start without a scope, so it is
@@ -849,6 +1028,7 @@ fn daemon_command(
         // instead of inheriting stale variables from the user service manager.
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env_remove(crate::instance::UI_LAUNCH_FROM_APP_ENV)
         .env_remove(crate::instance::DEVELOPMENT_UI_LOG_ENV);
     command
 }

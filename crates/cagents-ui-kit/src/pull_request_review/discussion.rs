@@ -61,6 +61,7 @@ pub struct PendingComment {
     side: ReviewDiffSide,
     line: Option<u64>,
     start_line: Option<u64>,
+    start_side: Option<ReviewDiffSide>,
 }
 
 pub fn pending_snapshot(
@@ -91,8 +92,18 @@ pub fn pending_snapshot(
                 side: thread.side,
                 line: thread.line,
                 start_line: thread.start_line,
+                start_side: thread.start_side,
             });
         }
+    }
+    // Reading again would find no more of them.
+    if (comments.len() as u64) < expected
+        && (conversation.threads_truncated
+            || conversation.threads.iter().any(|thread| thread.truncated))
+    {
+        return Err(Outcome::Refused(
+            "This pull request has more comments than can be read here, some of your pending ones among them, so nothing was submitted. Submit the review on GitHub.".into(),
+        ));
     }
     comments.sort_by(|a, b| a.id.cmp(&b.id));
     if comments.len() as u64 != expected || comments.windows(2).any(|pair| pair[0].id == pair[1].id)
@@ -456,10 +467,14 @@ fn execute_current(
             body,
             add_to_review,
         } => {
-            if !conversation
-                .threads
-                .iter()
-                .any(|candidate| candidate.id == *thread)
+            // One GitHub left out of a long list may still take an answer, which
+            // GitHub then decides. The draft was begun on it in this pull
+            // request, as this account: both were just checked again.
+            if !conversation.threads_truncated
+                && !conversation
+                    .threads
+                    .iter()
+                    .any(|candidate| candidate.id == *thread)
             {
                 return Err(Outcome::Refused(
                     "That review thread is no longer available.".into(),
@@ -536,7 +551,15 @@ fn own_pending_comment<'a>(
             comment.id.as_deref() == Some(id) && comment.viewer_did_author && comment.is_pending()
         })
         .ok_or_else(|| {
-            Outcome::Refused("Only your own pending comments can be changed here.".into())
+            let known = (conversation.threads.iter().flat_map(|thread| &thread.comments))
+                .any(|comment| comment.id.as_deref() == Some(id));
+            let cut = conversation.threads_truncated
+                || conversation.threads.iter().any(|thread| thread.truncated);
+            Outcome::Refused(if cut && !known {
+                "GitHub didn’t return this comment, so it can’t be checked that it is still yours to change.".into()
+            } else {
+                "Only your own pending comments can be changed here.".into()
+            })
         })
 }
 
@@ -749,6 +772,64 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(replies[0].review_id.is_none());
     }
+    /// GitHub returns only so many discussions. An answer to another one goes
+    /// out, while an edit needs to know whose comment it changes.
+    #[test]
+    fn a_discussion_github_left_out_can_be_answered_but_not_edited() {
+        let repo = repository();
+        let key = PullRequestKey::new(repo.clone(), 1).unwrap();
+        let current = context();
+        let mut other = current.clone();
+        other.viewer = "another".into();
+        let reply = |add_to_review| Mutation::Reply {
+            thread: "thread".into(),
+            body: "Agreed".into(),
+            add_to_review,
+        };
+        let edit = Mutation::Edit {
+            comment: "comment".into(),
+            body: "Agreed".into(),
+        };
+        let send = |api: &ScriptedApi, expected: &ReviewContext, mutation: &Mutation| {
+            execute_current(
+                api,
+                &repo,
+                &key,
+                &current,
+                expected,
+                mutation,
+                &CancellationToken::new(),
+            )
+        };
+
+        // Every one was returned, so this one is gone.
+        let api = ScriptedApi::new();
+        assert!(matches!(
+            send(&api, &current, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        api.conversation.lock().unwrap().threads_truncated = true;
+        for (add_to_review, review) in [(false, None), (true, Some("REVIEW_1"))] {
+            assert_eq!(send(&api, &current, &reply(add_to_review)), Ok(()));
+            let sent = api.replies.lock().unwrap().pop().unwrap();
+            assert_eq!(sent.thread_id, "thread");
+            assert_eq!(sent.review_id.as_deref(), review);
+        }
+        assert!(matches!(
+            send(&api, &other, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        // The scripted GitHub takes no edit, so none may reach it.
+        let Err(Outcome::Refused(why)) = send(&api, &current, &edit) else {
+            panic!("whose comment it is isn't known");
+        };
+        assert!(why.contains("GitHub didn’t return"), "{why}");
+    }
+
     #[test]
     fn stale_review_can_be_discarded_without_current_head_match() {
         let api = ScriptedApi::new();
@@ -1015,14 +1096,14 @@ mod tests {
                 &mutation,
                 &cancellation
             ),
-            Err(Outcome::Refused(_))
+            Err(Outcome::Refused(message)) if message.contains("Submit the review on GitHub")
         ));
         assert!(api.submitted.lock().unwrap().is_empty());
         conversation.threads[0].comments.push(saved_comment);
-        // Unrelated threads and issue comments may truncate while every
-        // confirmed pending comment is still present and uniquely identified.
+        // Unrelated threads may be left out while every confirmed pending
+        // comment is still present and uniquely identified.
         conversation.threads_truncated = true;
-        conversation.truncated = true; // Only issue comments/reviews hit their page cap.
+        conversation.truncated = true;
         *api.conversation.lock().unwrap() = conversation;
         assert_eq!(
             execute_current(
@@ -1132,14 +1213,24 @@ pub(super) fn reanchor(
     anchor: &Anchor,
     cancellation: &CancellationToken,
 ) -> Result<Anchor, String> {
+    let path = RepoPath::parse(&anchor.path).map_err(|error| error.to_string())?;
     let read = |range: &PullRequestRange| {
+        let old_path = if anchor.side == ReviewDiffSide::Left {
+            git.range_diff_entries(worktree, &range.merge_base, &range.head, cancellation)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|entry| entry.path == path)
+                .and_then(|entry| entry.old_path)
+        } else {
+            None
+        };
         let diff = git
             .diff(
                 &crate::repository::DiffRequest {
                     worktree: worktree.to_path_buf(),
                     basis: range.basis(),
-                    path: RepoPath::parse(&anchor.path).map_err(|error| error.to_string())?,
-                    old_path: None,
+                    path: path.clone(),
+                    old_path,
                 },
                 cancellation,
             )
@@ -1174,6 +1265,45 @@ pub(super) fn reanchor(
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
+    use crate::repository::ValidatedRefName;
+
+    fn git(root: &Path, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Review fixture",
+                "-c",
+                "user.email=review-fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .arg("-C")
+            .arg(root)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn range(merge_base: &Oid, head: &Oid) -> PullRequestRange {
+        PullRequestRange {
+            number: 1,
+            base_branch: ValidatedBranchName::parse("main").unwrap(),
+            head_mirror: ValidatedRefName::parse("refs/cagents/pull/1/head").unwrap(),
+            base_mirror: ValidatedRefName::parse("refs/cagents/pull/1/base").unwrap(),
+            head: head.clone(),
+            base_tip: merge_base.clone(),
+            merge_base: merge_base.clone(),
+        }
+    }
+
     #[test]
     fn reanchor_maps_unchanged_surroundings_and_refuses_ambiguous_text() {
         assert_eq!(
@@ -1187,5 +1317,119 @@ mod anchor_tests {
         );
         assert!(map_range("a\nb\nc\n", "a\nb\nc\na\nb\nc\n", 2, 2).is_err());
         assert!(map_range("a\nb\nc\n", "a\nchanged\nc\n", 2, 2).is_err());
+    }
+
+    #[test]
+    fn reanchor_left_side_uses_old_path_on_renamed_file_across_push_and_rebase() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "--quiet"]);
+
+        let base_text = "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight\n";
+        std::fs::write(root.join("old.rs"), base_text).unwrap();
+        git(root, &["add", "--", "old.rs"]);
+        git(root, &["commit", "--quiet", "-m", "base1"]);
+        let base1 = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        git(root, &["mv", "old.rs", "new.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_pr1\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rename with edits"]);
+        let old_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        std::fs::write(
+            root.join("new.rs"),
+            "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_pr2\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "second commit"]);
+        let new_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        let service = RepositoryService::system("git");
+        let cancellation = CancellationToken::new();
+        let anchor = Anchor {
+            path: "new.rs".into(),
+            side: ReviewDiffSide::Left,
+            start_line: 4,
+            line: 5,
+        };
+
+        // Pushing another commit keeps the same merge_base and rename pair.
+        assert_eq!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base1, &new_head),
+                &anchor,
+                &cancellation,
+            ),
+            Ok(anchor.clone())
+        );
+
+        // Rebasing onto a newer merge_base that shifts lines and renames the base file
+        // still remaps the Left-side anchor using each range's own old_path.
+        git(root, &["checkout", "--quiet", "--detach", base1.as_str()]);
+        git(root, &["mv", "old.rs", "mid.rs"]);
+        std::fs::write(root.join("mid.rs"), format!("inserted\n{base_text}")).unwrap();
+        git(root, &["add", "--", "mid.rs"]);
+        git(root, &["commit", "--quiet", "-m", "base2"]);
+        let base2 = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        git(root, &["mv", "mid.rs", "new.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "inserted\nline_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_rebased\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rebased"]);
+        let rebased_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        assert_eq!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base2, &rebased_head),
+                &anchor,
+                &cancellation,
+            ),
+            Ok(Anchor {
+                start_line: 5,
+                line: 6,
+                ..anchor.clone()
+            })
+        );
+
+        // When the new commit no longer pairs new.rs as a rename from old.rs,
+        // the new range has no Left side and reanchor refuses it cleanly.
+        git(root, &["checkout", "--quiet", "--detach", base1.as_str()]);
+        git(root, &["rm", "--quiet", "old.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "alpha_1\nbeta_2\ngamma_3\ndelta_4\nepsilon_5\nzeta_6\neta_7\ntheta_8\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rewrite without rename"]);
+        let rewritten_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        assert!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base1, &rewritten_head),
+                &anchor,
+                &cancellation,
+            )
+            .is_err()
+        );
     }
 }

@@ -392,8 +392,8 @@ fn restore_with_policy_for_start(
                 record.handle().owns_work()
                     && same_conversation(&record.session().launch, &source.launch)
             })
-            || state.chat_spawning.iter().any(|(id, pending)| {
-                *id != source.id && same_conversation(&pending.launch, &source.launch)
+            || state.chat_spawning.owners().any(|pending| {
+                pending.id != source.id && same_conversation(&pending.launch, &source.launch)
             })
         {
             return Err(retryable_unavailable(
@@ -776,6 +776,9 @@ fn restore_authenticated(
         session.launch.provider,
         &session.launch.recipe,
     );
+    if let Some(previous) = host.chat_presentation().handle(id) {
+        handle.continue_from(previous.seen_generation());
+    }
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
@@ -865,7 +868,13 @@ fn restore_authenticated(
         .handle()
         .commit_native_installation()
         .map_err(SetupError::Unavailable)?;
+    if let Some(previous) = state.chats.get(&id) {
+        record.carry_subscribers(previous, record.handle().observe_next_update());
+    }
     let retired = state.chats.insert(id, record);
+    if retired.is_some() {
+        state.chat_presentation.announce_changed(id);
+    }
     state.chat_added(id);
     if let Some(context) = execution_context {
         context.installed();
@@ -1038,8 +1047,11 @@ fn publish_reopened_owner(
         });
     if claims {
         drop(state);
-        let mut writer = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match (agent, writer.agent_for_session(id)?) {
+        let bound = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)?;
+        match (agent, bound) {
             (Some(expected), Some(bound))
                 if bound.id == expected
                     && bound
@@ -1047,14 +1059,13 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
-                writer.claim_chat_interaction(&bound)?;
+                super::super::agent_execution::claim_from_owner(host, registry, &bound)?;
             }
             (None, None) => {}
             _ => {
                 return Err("The native agent changed before restoring interactive control".into());
             }
         }
-        drop(writer);
         state = host.lock().unwrap_or_else(|p| p.into_inner());
     }
     // Inspecting an absent claim and removing deferred admission is atomic
@@ -1106,59 +1117,116 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
         .clone();
     let directory = registry::directory(Kind::Native)?;
     let stopped = crate::upgrade::floor::load()?;
-    for record in registry::recovery_candidates(&directory, &proof.boot_id, Kind::Native)? {
-        if (stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal))
-            || refused.contains(&record.terminal)
-        {
-            continue;
-        }
-        if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&record.terminal)
-        {
-            continue;
-        }
-        let result = if Handle::is_remote_record(&record) {
-            match super::retained_actor::finish_interrupted_exit(host, &record) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(session = %record.terminal, %error, "an interrupted exit could not be finished; holder evidence preserved");
-                    continue;
-                }
+    let mut records = registry::recovery_candidates(&directory, &proof.boot_id, Kind::Native)?;
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        records.retain(|record| {
+            (!stopped.blocks_id(record.terminal) || preserved.contains(&record.terminal))
+                && !refused.contains(&record.terminal)
+                && !state.chats.contains_key(&record.terminal)
+        });
+    }
+    let begun = Begun::default();
+    let settled = super::super::state::side_by_side::each(&records, |record| {
+        match reattach_orphan(host, record, &proof, preserved, |source| {
+            begun.first(&source.launch)
+        }) {
+            // One that is still being reattached can fail and give its room back.
+            Err(error) if error.code == ProtocolErrorCode::ChatCapacity => false,
+            Err(error) => {
+                warn_unattached(record, &error);
+                true
             }
-            Handle::inspect_remote(&record, proof.clone()).and_then(|inspection| {
-                restore_with_policy(
-                    host,
-                    0,
-                    &inspection.source,
-                    None,
-                    preserved.contains(&inspection.source.id),
-                )
-            })
-        } else {
-            chat::native_holder::inspect_sources(&record, &proof, &[]).and_then(|(recovery, _)| {
-                restore_with_policy(
-                    host,
-                    0,
-                    &recovery.source,
-                    None,
-                    preserved.contains(&recovery.source.id),
-                )
-            })
-        };
-        if let Err(error) = result {
-            tracing::warn!(session = %record.terminal, %error, "retained native conversation could not be reattached; holder evidence preserved");
+            Ok(settled) => settled,
+        }
+    });
+    for (record, _) in records.iter().zip(settled).filter(|(_, settled)| !settled) {
+        if let Err(error) = reattach_orphan(host, record, &proof, preserved, |_| true) {
+            warn_unattached(record, &error);
         }
     }
     Ok(())
 }
 
+/// The conversations whose reattachment has begun. Two helpers can hold one
+/// conversation, and only one of them can be its writer here. The second waits
+/// for what becomes of the first, which would refuse it while it is still
+/// being reattached.
+#[derive(Default)]
+struct Begun(Mutex<Vec<chat::Launch>>);
+
+impl Begun {
+    fn first(&self, launch: &chat::Launch) -> bool {
+        let mut begun = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let first = !begun.iter().any(|other| same_conversation(other, launch));
+        if first {
+            begun.push(launch.clone());
+        }
+        first
+    }
+}
+
+fn warn_unattached(record: &registry::Record, error: &ProtocolError) {
+    tracing::warn!(session = %record.terminal, error = %error.message, "retained native conversation could not be reattached; holder evidence preserved");
+}
+
+/// Reattaches the conversation of one helper that an earlier daemon left, or
+/// finishes the exit that daemon had begun. Its failure is this conversation's
+/// alone. Returns false, changing nothing, when `begin` refuses its source.
+fn reattach_orphan(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+    preserved: &std::collections::BTreeSet<TerminalId>,
+    begin: impl FnOnce(&Session) -> bool,
+) -> Result<bool, ProtocolError> {
+    let remote = Handle::is_remote_record(record);
+    let source = if remote {
+        Handle::inspect_remote(record, proof.clone()).map(|inspection| inspection.source)
+    } else {
+        chat::native_holder::inspect_sources(record, proof, &[])
+            .map(|(recovery, _)| recovery.source)
+    }
+    .map_err(retryable_unavailable)?;
+    if !begin(&source) {
+        return Ok(false);
+    }
+    if remote
+        && super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
+            retryable_unavailable(format!(
+                "An interrupted exit could not be finished: {error}"
+            ))
+        })?
+    {
+        return Ok(true);
+    }
+    restore_with_policy_for_start(host, 0, &source, None, preserved.contains(&source.id))
+        .map(|_| true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_begins_once_and_an_unnamed_one_never_waits() {
+        let mut launch = crate::chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            "/var/tmp".into(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap()
+        .launch;
+        let begun = Begun::default();
+        launch.session_id = None;
+        assert!(begun.first(&launch) && begun.first(&launch));
+        launch.session_id = Some("one".into());
+        assert!(begun.first(&launch));
+        assert!(!begun.first(&launch));
+        launch.session_id = Some("another".into());
+        assert!(begun.first(&launch));
+    }
 
     #[test]
     fn adoption_diagnostics_are_bounded_exact_and_retired() {

@@ -214,6 +214,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
                 // arrow keys here while letters still went to the composer.
                 state.is_focused = false;
                 if let Some(position) = cursor.position_over(bounds) {
+                    crate::input_trace::mark_press_on_resize_handle();
                     let now = std::time::Instant::now();
                     if state.last_click.take().is_some_and(|previous| {
                         now.duration_since(previous) <= std::time::Duration::from_millis(400)
@@ -347,6 +348,8 @@ struct SplitterState {
     /// [`HIGHLIGHT_DWELL`]: only then does the rule light up and the resize
     /// cursor appear. A press resizes at once either way.
     hover_shown: bool,
+    /// Whether this handle last reported the pointer to be over it.
+    marked: bool,
     is_focused: bool,
     keyboard_gesture: bool,
     last_click: Option<std::time::Instant>,
@@ -453,6 +456,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         let hovered = !self.modal_open && cursor.is_over(bounds);
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+                state.marked = hovered;
                 if hovered {
                     crate::input_trace::mark_on_resize_handle();
                     if state.hovered_since.is_none() {
@@ -470,6 +474,12 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
             // what it will show: a splitter that moved under a still pointer
             // is then repainted when the pointer leaves it.
             Event::Window(window::Event::RedrawRequested(now)) => {
+                if hovered {
+                    crate::input_trace::mark_on_resize_handle();
+                } else if state.marked {
+                    crate::input_trace::unmark_on_resize_handle();
+                }
+                state.marked = hovered;
                 if !hovered {
                     state.hovered_since = None;
                     state.hover_shown = false;
@@ -1126,7 +1136,7 @@ mod tests {
     #[test]
     fn dragging_leaves_the_arrow_keys_to_the_pane() {
         let renderer = headless_renderer();
-        let mut tree = Tree::new(&element(Edge::Trailing));
+        let mut tree = Tree::new(element(Edge::Trailing));
         // Reached with Tab, a press lets go of it too.
         tree.state.downcast_mut::<SplitterState>().is_focused = true;
         let cursor = mouse::Cursor::Available(Point::new(2.0, 120.0));

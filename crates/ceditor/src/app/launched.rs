@@ -89,13 +89,18 @@ impl Editor {
     }
 
     /// Leaves the closing state and resumes any deferred targets belonging to
-    /// this window.
+    /// this window, and autosave of the edits it would have discarded.
     pub(super) fn cancel_exit(&mut self) -> Task<Message> {
-        if std::mem::replace(&mut self.exiting, false) {
-            self.open_deferred_launches()
-        } else {
-            Task::none()
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            if std::mem::take(&mut tab.discard_on_exit) {
+                tasks.push(repository_task(tab.runtime.auto_save_task(tab.id)));
+            }
         }
+        if std::mem::replace(&mut self.exiting, false) {
+            tasks.push(self.open_deferred_launches());
+        }
+        Task::batch(tasks)
     }
 
     /// Brings the window forward: with the desktop's token on Wayland,
@@ -264,8 +269,11 @@ impl Editor {
         if current {
             // The launch is what the reader asked for now; a palette or the
             // notices list left open would hide it.
-            self.quick_open = None;
+            let palette_closed = self.quick_open.take().is_some();
             tasks.push(self.close_notices());
+            if palette_closed {
+                tasks.push(self.resume_pending_files());
+            }
         }
         let focus = current && !self.modal_open();
         for (line, result) in opened {

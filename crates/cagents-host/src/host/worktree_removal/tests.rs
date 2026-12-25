@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     agent::Provider,
     agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+    host::chat::capacity::Holder,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind, TerminalId},
     workspace_model::ModelEdit,
 };
@@ -192,6 +193,8 @@ fn only_the_worktrees_own_sessions_take_their_processes_with_them() {
         symlink(program, process.join("exe")).unwrap();
         symlink(directory, process.join("cwd")).unwrap();
     }
+    // Linux cuts a name to 15 bytes, here inside a character.
+    std::fs::write(proc.join("22/stat"), b"22 (long-editor-na\xd0) S 21 0 0\n").unwrap();
     let mut closing = closing_processes(&proc, 10, &worktree).unwrap();
     closing.sort_unstable();
     assert_eq!(closing, [10, 11, 20, 21, 22]);
@@ -266,10 +269,16 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
-    host.lock().unwrap().chat_spawning.insert(id, session);
-    let error = reservation.ensure_unoccupied(&host).unwrap_err();
-    assert!(error.starts_with("A starting chat"), "{error}");
-    host.lock().unwrap().chat_spawning.remove(&id);
+    // A page being opened to read uses the worktree as much as a start does.
+    for holder in [Holder::Owner, Holder::Reader] {
+        host.lock()
+            .unwrap()
+            .chat_spawning
+            .hold(id, session.clone(), holder);
+        let error = reservation.ensure_unoccupied(&host).unwrap_err();
+        assert!(error.starts_with("A starting chat"), "{holder:?}: {error}");
+        host.lock().unwrap().chat_spawning.remove(&id);
+    }
 
     let submit = |directory: PathBuf, key: &str| {
         registry

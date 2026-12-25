@@ -221,7 +221,10 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
     "sessions.sqlite3-wal",
     "sessions.sqlite3-shm",
     "sessions.sqlite3-journal",
+    OPENING_MARK_FILE,
 ];
+/// What a window that ended as it opened leaves. It holds nothing.
+const OPENING_MARK_FILE: &str = "sessions.sqlite3.opening";
 
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
@@ -302,16 +305,10 @@ pub(crate) fn reap_stale_device_windows(
         };
         // Again, as a window can have opened and closed meanwhile.
         let Some(directory) = due() else { continue };
-        if !directory.saved {
-            if fs::remove_dir(&path).is_ok() {
-                reaped += 1;
-            }
-            continue;
-        }
-        // A window starts with the chat drafts of the one it was opened from,
-        // so those can't keep it for good.
-        let chats = !is_older_than(directory.used, now, UNSENT_CHAT_RETENTION);
-        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), chats) {
+        // A window starts with the chat drafts and reviews of the one it was
+        // opened from, so those can't keep it for good.
+        let drafts = !is_older_than(directory.used, now, UNSENT_DRAFT_RETENTION);
+        if directory.saved && may_hold_unsent_text(&path.join(WINDOW_DB_FILE), drafts) {
             continue;
         }
         let mut removed_all = true;
@@ -331,9 +328,9 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
-/// How long a closed window is kept for what was typed in its chats, the same
-/// as a closed chat's draft is.
-const UNSENT_CHAT_RETENTION: Duration =
+/// How long a closed window is kept for what was typed in its chats and
+/// reviews, the same as a closed chat's draft is.
+const UNSENT_DRAFT_RETENTION: Duration =
     Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
 
 /// A private window directory with nothing in it but a window's database.
@@ -365,7 +362,7 @@ impl WindowDirectory {
             {
                 return None;
             }
-            directory.saved = true;
+            directory.saved |= name != OPENING_MARK_FILE;
             if name != "sessions.sqlite3-shm" {
                 directory.used = directory.used.max(metadata.modified().ok());
             }
@@ -409,10 +406,10 @@ fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance
 }
 
 /// Whether the window database at `path` holds something typed and not sent,
-/// in its chats too with `chats`, or can't be read to tell. One that is no
-/// database holds nothing.
+/// in its chats and reviews too with `drafts`, or can't be read to tell. One
+/// that is no database holds nothing.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
+fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
     use rusqlite::{Connection, OpenFlags};
     use std::io::Read;
 
@@ -444,7 +441,7 @@ fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
         }) {
             return Ok(true);
         }
-        if chats {
+        if drafts {
             let mut statement = connection.prepare(
                 "SELECT EXISTS(SELECT 1 FROM metadata
                  WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
@@ -453,6 +450,23 @@ fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
                 if statement.query_row([field], |row| row.get(0))? {
                     return Ok(true);
                 }
+            }
+            // Comments, replies and summaries wait with the pull request they
+            // are for. A window from before there were any has no table for
+            // them.
+            let reviews: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'review_cache')",
+                [],
+                |row| row.get(0),
+            )?;
+            if reviews {
+                return connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM review_cache
+                     WHERE json_extract(record, '$.drafts') IS NOT NULL)",
+                    [],
+                    |row| row.get(0),
+                );
             }
         }
         Ok(false)
@@ -836,6 +850,44 @@ mod tests {
         }
     }
 
+    /// One that crashed as it opened, or lost power, is reaped like any other.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn the_mark_of_a_window_that_ended_early_does_not_keep_it() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let fresh = super::super::fresh_window_slot();
+        seed(data.path(), &fresh);
+        let windows = data.path().join("windows");
+        let directories = [
+            windows.join(&fresh),
+            windows.join("device-0123456789abcdef"),
+        ];
+        let long_ago = SystemTime::now() - 2 * HOUR;
+        for directory in &directories {
+            fs::create_dir_all(directory).unwrap();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(directory.join(OPENING_MARK_FILE), b".").unwrap();
+            for file in fs::read_dir(directory).unwrap() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(file.unwrap().path())
+                    .unwrap()
+                    .set_modified(long_ago)
+                    .unwrap();
+            }
+            fs::File::open(directory)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 2);
+        assert!(directories.iter().all(|directory| !directory.exists()));
+    }
+
     /// The last place that has what was typed in a window nothing reopens.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
@@ -894,6 +946,59 @@ mod tests {
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
         assert!(!empty.exists());
+    }
+
+    /// A review is saved in a table of its own, and one with nothing written
+    /// is only a copy of what GitHub has. As with a chat's draft, the window may
+    /// have only been copied it, so it isn't kept for good.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_with_an_unsent_review_is_kept_for_a_month() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let store = |record: &str, closed: Duration| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let database = directory.join(WINDOW_DB_FILE);
+            let store = rusqlite::Connection::open(&database).unwrap();
+            store
+                .execute_batch(
+                    "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     CREATE TABLE review_cache(record TEXT NOT NULL);",
+                )
+                .unwrap();
+            store
+                .execute("INSERT INTO review_cache VALUES(?1)", [record])
+                .unwrap();
+            drop(store);
+            for path in [&database, &directory] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - closed)
+                    .unwrap();
+            }
+            directory
+        };
+        let typed = r#"{"drafts":{"comment":"this can be null"}}"#;
+        let written = store(typed, 29 * DAY);
+        let forgotten = store(typed, 31 * DAY);
+        let unreadable = store("not a review", DAY);
+        let read_only = store(r#"{"drafts":null}"#, DAY);
+        let older = store("{}", DAY);
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 3);
+        assert!(!forgotten.exists());
+        assert!(written.join(WINDOW_DB_FILE).is_file());
+        assert!(unreadable.join(WINDOW_DB_FILE).is_file());
+        assert!(!read_only.exists());
+        assert!(!older.exists());
     }
 
     #[cfg(any(feature = "ui", feature = "host"))]

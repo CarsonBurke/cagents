@@ -1,22 +1,13 @@
 use super::*;
 
-#[test]
-fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+/// What pressing the button labelled `label` in `login`'s row sends.
+fn pressed_in_row(login: &Login, label: &str) -> Vec<Message> {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
 
-    let key = uuid::Uuid::from_u128(622);
-    let login = Login {
-        phase: LoginPhase::CallbackBlocked,
-        ..Login::new(
-            Provider::Codex,
-            key,
-            "/cagents-fixture/accounts/codex".into(),
-        )
-    };
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
-        login_row(&login),
+        login_row(login),
         iced::Size::new(1_100.0, 100.0),
         Cache::new(),
         &mut renderer,
@@ -32,9 +23,9 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         .root()
         .iter()
         .chain(tree.children())
-        .find(|node| node.node().label() == Some("Use code"))
+        .find(|node| node.node().label() == Some(label))
         .and_then(|node| node.node().bounds())
-        .expect("the blocked row offers Use code");
+        .expect("the row offers it");
     let point = iced::Point::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -51,9 +42,57 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         &mut clipboard::Null,
         &mut messages,
     );
+    messages
+}
+
+fn codex_login(phase: LoginPhase) -> Login {
+    Login {
+        phase,
+        ..Login::new(
+            Provider::Codex,
+            uuid::Uuid::from_u128(622),
+            "/cagents-fixture/accounts/codex".into(),
+        )
+    }
+}
+
+#[test]
+fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+    let login = codex_login(LoginPhase::CallbackBlocked);
     assert!(matches!(
-        messages.as_slice(),
-        [Message::AccountUi(Action::UseCodeForBlockedLogin(login))] if *login == key
+        pressed_in_row(&login, "Use code").as_slice(),
+        [Message::AccountUi(Action::UseCodeForBlockedLogin(key))] if *key == login.key
+    ));
+}
+
+#[test]
+fn a_login_row_left_to_the_reader_says_what_to_do_next() {
+    for (phase, caption) in [
+        (
+            LoginPhase::Unconfirmed,
+            "Couldn't check which account signed in.",
+        ),
+        (LoginPhase::SaveFailed, "The account couldn't be saved."),
+    ] {
+        let login = codex_login(phase);
+        assert_eq!(login_caption(&login), caption);
+        assert!(matches!(
+            pressed_in_row(&login, "Try again").as_slice(),
+            [Message::AccountUi(Action::CheckLogin(key))] if *key == login.key
+        ));
+        assert!(matches!(
+            pressed_in_row(&login, "Leave it for later").as_slice(),
+            [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
+        ));
+    }
+    let login = codex_login(LoginPhase::Unfinished);
+    assert_eq!(
+        login_caption(&login),
+        "The sign-in didn't finish. Try again from its tab."
+    );
+    assert!(matches!(
+        pressed_in_row(&login, "Cancel sign-in").as_slice(),
+        [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
     ));
 }
 
@@ -65,6 +104,7 @@ fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
         home: "/cagents-fixture/accounts/codex/1".into(),
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: 0,
         recovered: false,
@@ -159,6 +199,152 @@ fn providers_that_report_no_usage_share_one_compact_list() {
     );
 }
 
+/// A provider without a heading still has Rename, a project's choice and
+/// failed checks in its row: each shows there as it does in a figured one.
+#[test]
+fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let now = app.account_ui.now_ms;
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", now));
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let list = |app: &Cagents, width: f32| {
+        let layout = layout(width);
+        assert_eq!(layout.stacked, width < 500.0);
+        rendered_texts(
+            unreported_list(app, &[Provider::Muse], &layout, Some(project))
+                .expect("Muse has a row"),
+            width,
+        )
+    };
+    let shows = |texts: &[String], words: &str| texts.iter().any(|text| text.contains(words));
+    let hint = "Enter to save, Escape to cancel";
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for absent in ["Fixture", "Muse did not answer", hint, "Try again"] {
+            assert!(!shows(&texts, absent), "{width}: {texts:?}");
+        }
+    }
+
+    app.choose_accounts_for_test(|registry| {
+        registry.set_label(&muse, Some("Personal".into()));
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    app.account_ui
+        .account_mut(&muse.id())
+        .unwrap()
+        .usage_for_test()
+        .failure = Some("Muse did not answer within 30 seconds".into());
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for shown in [
+            "Muse · Personal",
+            "Fixture",
+            "Usage not reported",
+            "Check failed: Muse did not answer within 30 seconds",
+            "Try again",
+        ] {
+            assert!(shows(&texts, shown), "{width}, {shown}: {texts:?}");
+        }
+        // There were no figures to show in the first place.
+        assert!(!shows(&texts, "figures"), "{width}: {texts:?}");
+    }
+
+    drop(app.update_account_ui(Action::Rename(muse.id())));
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        assert!(shows(&texts, hint), "{width}: {texts:?}");
+    }
+}
+
+/// A long name shortens in a wide row as in a narrow one: the way to check
+/// again after a failure keeps its room.
+#[test]
+fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = None;
+    state.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
+    app.choose_accounts_for_test(|registry| {
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let width = 640.0;
+    let layout = layout(width);
+    assert!(!layout.stacked);
+    let mut retry = |name: &str| {
+        app.choose_accounts_for_test(|registry| registry.set_label(&muse, Some(name.into())));
+        let list = unreported_list(&app, &[Provider::Muse], &layout, Some(project))
+            .expect("Muse has a row");
+        accessible(list, iced::Size::new(width, 200.0))
+            .into_iter()
+            .filter(|(label, ..)| label == "Try again")
+            .map(|(_, bounds, _)| bounds)
+            .find(|bounds| bounds.width > 0.0)
+            .expect("the check can be tried again")
+    };
+    // It stands in the same place on every row, as the other accounts' do.
+    let short = retry("Me");
+    assert_eq!(
+        retry("a-very-long-login-name-for-one-person@a-long-domain.example.test"),
+        short
+    );
+}
+
+/// The form an existing home is typed into holds one at a time, so the menu
+/// offers no other while that one is being added, and says why.
+#[test]
+fn a_home_being_added_leaves_the_menus_other_homes_waiting() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let size = iced::Size::new(420.0, 900.0);
+    let unavailable = |app: &Cagents| {
+        accessible(add_menu(&app.account_ui, false), size)
+            .into_iter()
+            .filter(|(_, _, enabled)| !enabled)
+            .map(|(label, ..)| label)
+            .collect::<Vec<_>>()
+    };
+    let waiting = |app: &Cagents| {
+        rendered_texts(add_menu(&app.account_ui, false), size.width)
+            .iter()
+            .filter(|text| *text == "Another home is still being added")
+            .count()
+    };
+    let homes = [
+        "Existing Claude home",
+        "Existing Codex home",
+        "Existing Antigravity home",
+    ];
+    for home in homes {
+        assert!(!unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), 0);
+
+    app.account_ui.table.linking = true;
+    for home in homes {
+        assert!(unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), homes.len());
+}
+
 #[test]
 fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
@@ -229,29 +415,58 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session says it is low in words beside a
-    // glyph, not in its bar's colour; the week says nothing of the kind.
-    let label = |window| {
-        accessible(
-            meter(
-                Ok(window),
-                None,
-                None,
-                1_000,
-                AccountUsageDisplay::Left,
-                Some(&account),
-                false,
-                false,
-            ),
-            iced::Size::new(240.0, 60.0),
+    // Without a forecast, the session warns with its reset beside a glyph,
+    // which a screen reader hears in words; the week does nothing of the
+    // kind.
+    let session_meter = |window: &UsageWindow, narrow: bool| {
+        meter(
+            Ok(window),
+            None,
+            None,
+            1_000,
+            AccountUsageDisplay::Left,
+            Some(&account),
+            false,
+            narrow,
         )
-        .into_iter()
-        .map(|(label, _, _)| label)
-        .collect::<Vec<_>>()
-        .join("\n")
+    };
+    let label = |window| {
+        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     assert!(label(session).contains("Running low"), "{}", label(session));
     assert!(!label(week).contains("Running low"), "{}", label(week));
+    let countdown = reset_countdown(session, 1_000).unwrap();
+    let unscheduled = UsageWindow {
+        resets_at: None,
+        ..session.clone()
+    };
+    let passed = UsageWindow {
+        resets_at: Some(0),
+        ..session.clone()
+    };
+    for narrow in [false, true] {
+        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let warns = if narrow {
+            countdown.clone()
+        } else {
+            format!("resets {countdown}")
+        };
+        assert!(texts.contains(&warns), "{narrow}: {texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("low")),
+            "{narrow}: {texts:?}"
+        );
+        // A reading may still carry a reset that has passed.
+        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
+        // With no reset to give, the word stands in for it.
+        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
+    }
 
     // A warning a model's own allowance explains is not the session's.
     let mut account = account_with(Provider::Claude, 2, Some((0.1, resets_at)));
@@ -344,6 +559,51 @@ fn a_missing_figure_says_why() {
     assert!(
         !labels.iter().any(|label| label.contains("session limit")),
         "{labels:?}"
+    );
+}
+
+/// A provider's heading titles the figures beneath it, so it has no titles
+/// while there are none. Accounts are added from the pane's one Add account.
+#[test]
+fn a_heading_titles_only_figures_and_adds_no_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    let width = 1_200.0;
+    let texts = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, width);
+        assert!(!layout.stacked);
+        rendered_texts(
+            group(app, Provider::Claude, &layout, None),
+            width - 2.0 * GUTTER,
+        )
+    };
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let figures = texts(&app);
+    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+
+    let account = app.account_ui.account_mut(&id).unwrap();
+    account.usage_for_test().snapshot = None;
+    account.usage_for_test().failure = Some(account::claude::USAGE_UNREAD.into());
+    let failed = texts(&app);
+    assert!(
+        failed.contains(&"Couldn't check usage".to_owned()),
+        "{failed:?}"
+    );
+    assert!(
+        !failed
+            .iter()
+            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+        "{failed:?}"
+    );
+
+    let adds = accessible(table(&app, width), iced::Size::new(width, 2_000.0))
+        .into_iter()
+        .filter(|(label, _, _)| label.starts_with("Add "))
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>();
+    assert!(
+        !adds.is_empty() && adds.iter().all(|label| label == "Add account"),
+        "{adds:?}"
     );
 }
 
@@ -577,22 +837,6 @@ fn failed_system_rows_keep_their_reason_and_retry_at_every_width() {
 }
 
 #[test]
-fn escape_closes_a_menu_before_a_rename() {
-    let id = Account::system(Provider::Claude).id();
-    let mut table = Table {
-        menu: Some(id.clone()),
-        rename: Some((id.clone(), "Work".into())),
-        ..Table::default()
-    };
-    table.escape();
-    assert_eq!(table.menu, None);
-    assert!(table.rename.is_some());
-    table.escape();
-    assert_eq!(table.rename, None);
-    assert!(!table.has_popup());
-}
-
-#[test]
 fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
     use iced::{
         Size,
@@ -612,8 +856,13 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
         let label = format!("Work <{mailbox}>");
         app.account_ui.set_fixture_label(&id, Some(&label));
         let alias = app.account_ui.display_address(mailbox);
-        let expected_label = format!("Work <{alias}>");
+        let shown = format!("Work <{alias}>");
         for renaming in [false, true] {
+            let expected_label = if renaming {
+                format!("Name for {shown}")
+            } else {
+                shown.clone()
+            };
             app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
             let account = app.account_ui.account(&id).unwrap();
             let mut ui = UserInterface::build(
@@ -643,6 +892,81 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
             };
             assert_eq!(entry.value(), renaming.then_some(expected_value.as_str()));
         }
+    }
+}
+
+/// What `element` says to a screen reader by itself, as it comes.
+fn said(mut element: Element<'_, Message>) -> Vec<String> {
+    let nodes = crate::app::tests::accessible_nodes(
+        &mut element,
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(500.0, 200.0),
+    );
+    nodes
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Status)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
+/// A name another account has is refused as it is typed, in a caption the
+/// keyboard isn't on.
+#[test]
+fn a_name_already_taken_is_said_as_it_is_typed() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 41);
+    let other = app.account_ui.add_managed_fixture(Provider::Codex, 42);
+    app.account_ui.set_fixture_label(&other, Some("Work"));
+    let mut typed = |name: &str| {
+        app.account_ui.table.rename = Some((id.clone(), name.to_owned()));
+        said(account_cell(
+            &app,
+            app.account_ui.account(&id).unwrap(),
+            None,
+        ))
+    };
+    assert!(typed("Wor").is_empty());
+    assert_eq!(typed("Work"), [NAME_TAKEN]);
+}
+
+/// A sign-in says each step that lasts as it comes to it, and at once why it
+/// stopped at a busy port. Its row opens with the terminal the person asked
+/// for, and a notice tells of one that couldn't be discarded.
+#[test]
+fn a_sign_in_says_the_steps_it_goes_through() {
+    let mut listener = crate::app::tests::Listener::new();
+    let steps: [(LoginPhase, u64, &[&str]); 6] = [
+        (LoginPhase::Waiting, 1_000, &[]),
+        (LoginPhase::Verifying, 100, &[]),
+        (
+            LoginPhase::Verifying,
+            1_000,
+            &["Checking which account signed in…"],
+        ),
+        (
+            LoginPhase::CallbackBlocked,
+            100,
+            &[account::login::PORT_BUSY],
+        ),
+        (LoginPhase::CodeStarted, 1_000, &["Code sign-in started."]),
+        (LoginPhase::DiscardFailed, 1_000, &[]),
+    ];
+    for (phase, millis, heard) in steps {
+        let step = format!("{phase:?} for {millis} ms");
+        let login = Login {
+            phase,
+            ..Login::new(
+                Provider::Codex,
+                uuid::Uuid::from_u128(43),
+                "/cagents-fixture/accounts/codex".into(),
+            )
+        };
+        assert_eq!(
+            listener.hears(login_row(&login), Duration::from_millis(millis)),
+            heard,
+            "{step}"
+        );
     }
 }
 
@@ -869,8 +1193,11 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
         Outcome::Failed("Codex could not read usage just now.".into()),
     );
     let (texts, _, _) = measure(&app, &id, 520.0);
-    assert!(texts.iter().any(|(text, _)| text
-        == "Check failed: Codex could not read usage just now · showing figures from just now"));
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text == "Couldn't check usage · showing figures from just now")
+    );
     // A first failed check explains the failure without claiming cached figures.
     let unchecked = app.account_ui.add_managed_fixture(Provider::Codex, 1168);
     probe(&mut app, &unchecked, Outcome::Failed(failure.into()));
@@ -1480,7 +1807,8 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
         // The menu is the row's one control: usage keeps itself current.
         assert!(bounds("Check now").is_none(), "{reported} {width}");
         {
-            let label = "Account actions";
+            let account = app.account_ui.account(&id).unwrap();
+            let label = &format!("Actions for {}", app.account_ui.display_name(account));
             let target = bounds(label).expect("essential action remains accessible");
             assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
             assert_eq!(target.height, design::COMPACT_CONTROL_SIZE);
@@ -1656,18 +1984,26 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         failed.remedy,
         Some(("Try again", Some(Message::AccountUi(Action::Refresh(ref retried))))) if *retried == id
     ));
-    // The figures' place says the check failed; beneath is why.
+    // The figures' place says that the check failed, which is all there is
+    // to say until the provider gives a cause.
+    assert_eq!(failure_caption(&account, now, true), None);
+    account.usage_for_test().failure = Some("Codex did not answer within 30 seconds".into());
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Codex could not read usage just now"
+        failure_caption(&account, now, true).unwrap(),
+        "Codex did not answer within 30 seconds"
     );
     account.schedule_for_test().start(Trigger::Manual, now);
     let retrying = problem_of(&account).unwrap();
     assert_eq!(retrying.text, "Checking…");
     assert!(retrying.busy);
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Check failed: Codex could not read usage just now · checking again…"
+        failure_caption(&account, now, true).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds"
+    );
+    // Beside something else, such as a sign-out, the line says it all.
+    assert_eq!(
+        failure_caption(&account, now, false).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds · checking again…"
     );
     account.schedule_for_test().fail(now + 1);
 
@@ -1698,14 +2034,14 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at;
     assert_eq!(
-        failure_caption(&account, observed).unwrap(),
+        failure_caption(&account, observed, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from just now"
     );
     assert_eq!(
-        failure_caption(&account, observed + 2 * 60 * 60 * 1_000).unwrap(),
+        failure_caption(&account, observed + 2 * 60 * 60 * 1_000, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from 2 hours ago"
     );
-    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000).unwrap();
+    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000, false).unwrap();
     assert!(
         older.starts_with("Check failed: Codex did not answer · showing figures from ")
             && !older.contains("from on "),
@@ -1718,7 +2054,7 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at = 0;
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
+        failure_caption(&account, now, false).unwrap(),
         "Check failed: Codex did not answer · showing the last figures"
     );
 
@@ -1730,6 +2066,40 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         used_up.text.starts_with("Out of usage until "),
         "{}",
         used_up.text
+    );
+
+    // One model's limit, though the provider marks it, doesn't hold the
+    // account past its own.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly_scoped:fable".into(),
+        kind: account::WindowKind::Scoped,
+        label: "Weekly · Fable".into(),
+        used: 1.0,
+        resets_at: Some(resets_at + 5 * 86_400),
+        span_secs: None,
+        binding: true,
+    });
+    assert_eq!(problem_of(&account).unwrap().text, used_up.text);
+
+    // Out of two limits of its own, it is back once both have reset.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    let weekly_resets_at = resets_at + 3 * 86_400;
+    snapshot.windows.push(UsageWindow {
+        key: "codex:secondary".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 1.0,
+        resets_at: Some(weekly_resets_at),
+        span_secs: None,
+        binding: false,
+    });
+    assert_eq!(
+        problem_of(&account).unwrap().text,
+        format!(
+            "Out of usage until {}",
+            account::format_local_moment(weekly_resets_at, unix_seconds(now))
+        )
     );
 }
 
@@ -1792,6 +2162,26 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     // A narrow meter keeps only when it runs out.
     let narrow = texts(&runs_out, true);
     assert!(narrow.contains(&out), "{narrow:?}");
+    // One already empty reads so, and keeps when it comes back instead.
+    let empty = UsageWindow {
+        used: 1.0,
+        ..window.clone()
+    };
+    let spent = rendered_texts(
+        meter(
+            Ok(&empty),
+            None,
+            None,
+            now,
+            AccountUsageDisplay::Left,
+            None,
+            false,
+            true,
+        ),
+        METER_WIDTH,
+    );
+    assert!(spent.contains(&countdown), "{spent:?}");
+    assert!(!spent.contains(&"out now".to_owned()), "{spent:?}");
     // One that only the fastest plausible pace runs out says it may.
     let may = forecast(Verdict::MayRunOut {
         earliest: at,
@@ -1970,7 +2360,12 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
             .map(|(_, checked, description)| (*checked, description.clone()))
             .unwrap_or_else(|| panic!("a radio named {label:?}: {heard:?}"))
     };
-    assert_eq!(heard_as(&heard, &automatic_name), (true, None));
+    let automatic_tip =
+        "cagents picks the account for each new chat by what every account has left".to_owned();
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (true, Some(automatic_tip.clone()))
+    );
     let (checked, description) = heard_as(
         &heard,
         &format!("Start new chats on {}", name(&app, &system)),
@@ -2066,7 +2461,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let heard = radios(group(&app, Provider::Claude, &layout, None), size);
-    assert_eq!(heard_as(&heard, &automatic_name), (false, None));
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (false, Some(automatic_tip))
+    );
     assert_eq!(
         heard_as(
             &heard,
@@ -2351,7 +2749,11 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let history = bounds(format!("{} usage history", Provider::Claude.label()));
     let menu = bounds(format!("{} actions", Provider::Claude.label()));
-    let account_actions = bounds("Account actions".to_owned());
+    let account = app.account_ui.account(&id).unwrap();
+    let account_actions = bounds(format!(
+        "Actions for {}",
+        app.account_ui.display_name(account)
+    ));
     for control in [history, menu] {
         assert!(control.x + control.width <= size.width + 0.5, "{control:?}");
     }

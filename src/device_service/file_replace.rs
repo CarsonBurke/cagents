@@ -268,12 +268,20 @@ fn replace<G>(
 pub enum Failure {
     /// The device's cagents predates these saves, so nothing was sent.
     Outdated,
+    /// The device's file is as it was.
     Failed(String),
+    /// Asked for without hearing how it went, so it may have happened.
+    Unanswered(String),
 }
 
 #[cfg(feature = "ui")]
 fn client() -> Result<crate::control::ControlClient, Failure> {
-    let client = super::editor_client().map_err(Failure::Failed)?;
+    able(super::editor_client().map_err(Failure::Failed)?)
+}
+
+/// `client`, whose daemon must know these saves.
+#[cfg(feature = "ui")]
+fn able(client: crate::control::ControlClient) -> Result<crate::control::ControlClient, Failure> {
     if client.supports(Capability::DeviceFileReplace) {
         Ok(client)
     } else {
@@ -281,29 +289,68 @@ fn client() -> Result<crate::control::ControlClient, Failure> {
     }
 }
 
+/// Both [`Request::Look`] and [`Request::Replace`] read and hash whole files
+/// on the device's disk, so they share [`crate::control::FILE_DIGEST_DEADLINE`]
+/// rather than the ordinary 120-second operation budget.
 #[cfg(feature = "ui")]
-fn request(client: &mut crate::control::ControlClient, request: Request) -> Result<Reply, Failure> {
+pub(super) fn request(
+    client: &mut crate::control::ControlClient,
+    request: Request,
+    failed: impl FnOnce(crate::control::ControlError) -> Failure,
+) -> Result<Reply, Failure> {
     client
         .request_named_until(
             request,
-            std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
+            std::time::Instant::now() + crate::control::FILE_DIGEST_DEADLINE,
         )
-        .map_err(|error| Failure::Failed(super::reader_message(error)))?
+        .map_err(failed)?
         .ok_or(Failure::Outdated)
 }
 
+/// Why a look, which changes nothing, failed.
 #[cfg(feature = "ui")]
-fn unexpected() -> Failure {
-    Failure::Failed("Unexpected device file reply".into())
+fn unseen(error: crate::control::ControlError) -> Failure {
+    Failure::Failed(super::reader_message(error))
 }
 
-/// Which version of `path` in `root` the selected device holds.
+/// Why asking to replace the file failed.
 #[cfg(feature = "ui")]
-pub fn request_look(root: PathBuf, path: PathBuf) -> Result<Looked, Failure> {
-    match request(&mut client()?, Request::Look { root, path })? {
-        Reply::Looked(looked) => Ok(looked),
-        Reply::Replaced(_) => Err(unexpected()),
+fn unreplaced(error: crate::control::ControlError) -> Failure {
+    let failure = super::editor_save_failure(error);
+    if failure.outcome_unknown {
+        Failure::Unanswered(failure.message)
+    } else {
+        Failure::Failed(failure.message)
     }
+}
+
+#[cfg(feature = "ui")]
+const UNEXPECTED: &str = "Unexpected device file reply";
+
+/// Which version of `path` in `root` the selected device holds. It reads the
+/// whole file to say, which `cancel` ends the wait for.
+#[cfg(feature = "ui")]
+pub fn request_look(
+    root: PathBuf,
+    path: PathBuf,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Looked, Failure> {
+    let (client, _hang_up) =
+        super::connect_unless(cancel, super::reader_message).map_err(Failure::Failed)?;
+    match request(&mut able(client)?, Request::Look { root, path }, unseen)? {
+        Reply::Looked(looked) => Ok(looked),
+        Reply::Replaced(_) => Err(Failure::Failed(UNEXPECTED.into())),
+    }
+}
+
+/// Whether the device, holding `looked`, needs no save of `sha256` over
+/// `expected`: an earlier one whose answer was lost left it there. A file
+/// still at `expected` is replaced even by the same content. That takes back
+/// an unanswered save the device may still be carrying out, which only a new
+/// revision refuses.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn already_saved(looked: &Looked, expected: &Looked, sha256: &str) -> bool {
+    looked.sha256 == sha256 && looked != expected
 }
 
 /// Sends what `copy` holds to the selected device, over the version of
@@ -325,10 +372,10 @@ pub fn request_replace(
         root: root.clone(),
         path: path.clone(),
     };
-    let Reply::Looked(looked) = request(&mut client()?, look)? else {
-        return Err(unexpected());
+    let Reply::Looked(looked) = request(&mut client()?, look, unseen)? else {
+        return Err(Failure::Failed(UNEXPECTED.into()));
     };
-    if looked.sha256 == sha256 {
+    if already_saved(&looked, &expected, &sha256) {
         return Ok(Saved {
             revision: Some(looked.revision),
             durability_error: None,
@@ -359,10 +406,11 @@ pub fn request_replace(
             staged,
             sha256,
         },
+        unreplaced,
     )?;
     match replaced {
         Reply::Replaced(saved) => Ok(saved),
-        Reply::Looked(_) => Err(unexpected()),
+        Reply::Looked(_) => Err(Failure::Unanswered(UNEXPECTED.into())),
     }
 }
 
@@ -569,6 +617,38 @@ mod tests {
             )
             .unwrap_err();
         assert!(refused.contains("file changed on the device"), "{refused}");
+    }
+
+    /// The person undoes an edit while the device still carries out its save,
+    /// which nobody hears the answer of: the original goes over itself, and
+    /// the edit can't follow it.
+    #[test]
+    fn an_edit_undone_during_its_save_is_not_published_after_the_original() {
+        let device = Device::holding(b"\0original");
+        let before = device.look();
+        let original = sha256_hex(b"\0original");
+        let refused = device
+            .replace_admitted(
+                before.clone(),
+                Some(device.stage(b"\0edit")),
+                sha256_hex(b"\0edit"),
+                || {
+                    assert!(!already_saved(&device.look(), &before, &original));
+                    device
+                        .replace(
+                            before.clone(),
+                            Some(device.stage(b"\0original")),
+                            original.clone(),
+                        )
+                        .map(drop)
+                },
+            )
+            .unwrap_err();
+        assert!(refused.contains("file changed on the device"), "{refused}");
+        assert_eq!(std::fs::read(device.file()).unwrap(), b"\0original");
+
+        // Its new version answers for a save of it whose answer was lost.
+        assert!(already_saved(&device.look(), &before, &original));
     }
 
     #[test]

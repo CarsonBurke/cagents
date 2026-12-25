@@ -21,6 +21,20 @@ pub struct ChannelBinding {
     pub checkout_birth: Option<i64>,
 }
 
+impl ChannelBinding {
+    /// Whether `current` is the channel and checkout the row offered. A
+    /// repository read since may have found the checkout or its age, but
+    /// what the row knew of either must still hold.
+    fn still_names(&self, current: &Self) -> bool {
+        self.incarnation == current.incarnation
+            && self.checkout == current.checkout
+            && (current.checkout_listed || !self.checkout_listed)
+            && self
+                .checkout_birth
+                .is_none_or(|seen| current.checkout_birth == Some(seen))
+    }
+}
+
 /// The destination seen by a click, keyboard choice, or frozen switcher row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Destination {
@@ -130,6 +144,12 @@ impl ProjectPrimary {
             },
         }
     }
+}
+
+/// Whether pressing a project's heading folds or unfolds what is under it,
+/// rather than opening the project or reading it again.
+pub(super) fn heading_folds(project: &SidebarProject, listed: Listed) -> bool {
+    ProjectPrimary::of(project, listed) == Some(ProjectPrimary::Fold)
 }
 
 impl Activation {
@@ -342,7 +362,11 @@ impl Destination {
                 Current::Channel(project, channel),
             ) => {
                 channel.ordinal == *ordinal
-                    && &channel.navigation_binding == binding
+                    && match (binding, &channel.navigation_binding) {
+                        (Some(seen), Some(current)) => seen.still_names(current),
+                        (None, None) => true,
+                        _ => false,
+                    }
                     && project.folder() == primary
             }
             (Member::Card(worktree), Current::Card(_, card)) => card.worktree == *worktree,
@@ -502,5 +526,67 @@ mod tests {
             .incarnation
             .registry = Uuid::new_v4();
         assert!(remapped.resolve(&model).is_none());
+    }
+
+    #[test]
+    fn a_channel_chosen_before_the_first_repository_read_opens_after_it() {
+        let project_id = ProjectId::new();
+        let channel_id = ChannelId::new();
+        let unread = ChannelBinding {
+            incarnation: ChannelIncarnation {
+                registry: Uuid::new_v4(),
+                channel: channel_id,
+                creation_ordinal: 1,
+            },
+            checkout: Some("/project/checkout".into()),
+            checkout_listed: false,
+            checkout_birth: None,
+        };
+        let listed = ChannelBinding {
+            checkout_listed: true,
+            ..unread.clone()
+        };
+        let read = ChannelBinding {
+            checkout_birth: Some(20),
+            ..listed.clone()
+        };
+        let mut project = project(project_id, "/project");
+        project.channels.push(
+            SidebarChannel::new(
+                channel_id,
+                "Channel".into(),
+                false,
+                None,
+                false,
+                0,
+                false,
+                1,
+            )
+            .with_navigation_binding(unread.clone()),
+        );
+        let mut model = SidebarModel::default();
+        model.projects.push(project);
+        let mut resolves = |seen: &ChannelBinding, current: &ChannelBinding| {
+            let binding = &mut model.projects[0].channels[0].navigation_binding;
+            *binding = Some(seen.clone());
+            let chosen = Current::find(&model, SelectionRow::Channel(channel_id))
+                .unwrap()
+                .destination();
+            model.projects[0].channels[0].navigation_binding = Some(current.clone());
+            chosen.resolve(&model).is_some()
+        };
+        assert!(resolves(&unread, &listed));
+        assert!(resolves(&unread, &read));
+        assert!(resolves(&listed, &read));
+
+        // What the row knew has gone, or is another checkout's.
+        let replaced = ChannelBinding {
+            checkout_birth: Some(25),
+            ..read.clone()
+        };
+        for current in [&unread, &listed, &replaced] {
+            assert!(!resolves(&read, current));
+        }
+        assert!(!resolves(&listed, &unread));
     }
 }

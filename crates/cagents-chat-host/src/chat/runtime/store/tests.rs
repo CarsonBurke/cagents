@@ -1436,6 +1436,468 @@ fn a_reader_away_from_the_end_keeps_their_window_as_the_turn_grows() {
     assert_eq!(following.items.last().unwrap().id, "row-999");
 }
 
+#[test]
+fn the_newest_rows_are_read_while_the_window_stays_with_its_reader() {
+    let shown = |window: &Window| {
+        window
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::History {
+            items: rows(0, 400),
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.window().unwrap();
+    store.seek(100).unwrap();
+    let held = store.window().unwrap();
+    assert!(held.has_later);
+
+    let mut newest = crate::chat::Snapshot::default();
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.len(), WINDOW_ITEMS);
+    assert_eq!(newest.items.last().unwrap().id, "row-399");
+    assert!(newest.has_earlier);
+    assert!(!newest.has_later);
+    assert_eq!(newest.history.before, 400 - WINDOW_ITEMS as u64);
+    assert_eq!(newest.history.after, 0);
+    assert_eq!(
+        newest.text_copy_sources.conversation.len(),
+        newest.items.len()
+    );
+    assert!(!store.dirty, "the reader's window is still current");
+    assert_eq!(shown(&store.window().unwrap()), shown(&held));
+
+    // A message arrives before the reader's window is read again.
+    store
+        .apply(Event::Item(history_item("row-400", "message")))
+        .unwrap();
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "row-400");
+    assert!(store.dirty, "the reader's window is still to be read");
+    let after = store.window().unwrap();
+    assert_eq!(shown(&after), shown(&held));
+    assert!(after.has_later);
+
+    // The reader pages back from where they are.
+    assert_eq!(store.earlier().unwrap(), PageResult::Cached);
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "row-400");
+    let earlier = store.window().unwrap();
+    assert!(earlier.history.before < held.history.before);
+    assert!(earlier.items.iter().any(|item| item.id == held.items[0].id));
+
+    // The page a reader waits for still slides their full window once it
+    // comes.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::History {
+            items: rows(100, 100 + WINDOW_ITEMS),
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.window().unwrap();
+    assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
+    let waiting = (store.pending_earlier, store.pending_pivot);
+    assert!(waiting.0.is_some());
+    store.newest_into(&mut newest).unwrap();
+    assert_eq!((store.pending_earlier, store.pending_pivot), waiting);
+}
+
+fn own(rows: u32) -> crate::chat::own_window::Ask {
+    crate::chat::own_window::Ask {
+        chat: crate::model::TerminalId::new(),
+        rows,
+        from: None,
+        before: None,
+        after: None,
+        more: false,
+        held: None,
+    }
+}
+
+fn item_ids(items: &[Arc<Item>]) -> Vec<&str> {
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+fn with_rows(count: usize, has_earlier: bool) -> Store {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::History {
+            items: rows(0, count),
+            has_earlier,
+            unfetched: None,
+        })
+        .unwrap();
+    store
+}
+
+/// What a reader loaded before the newest messages stays with them while
+/// more arrive, and the window that other readers share is not touched.
+#[test]
+fn a_window_of_ones_own_keeps_the_rows_loaded_before_the_newest() {
+    let mut store = with_rows(600, false);
+    store.window().unwrap();
+    store.seek(100).unwrap();
+    let held = store.window().unwrap();
+
+    let mut mine = crate::chat::Snapshot::default();
+    let (full, earlier) = store.own_into(&mut mine, &own(256), true).unwrap();
+    assert!(!full);
+    assert_eq!(earlier, crate::chat::find::Earlier::None);
+    assert_eq!(mine.items.len(), 256);
+    assert_eq!(mine.items[0].id, "row-344");
+    assert_eq!(mine.items[255].id, "row-599");
+    assert!(mine.has_earlier);
+    assert!(!mine.has_later);
+    assert_eq!(mine.history.before, 344);
+    assert_eq!(mine.text_copy_sources.conversation.len(), 256);
+    assert!(!store.dirty, "the shared window is still current");
+
+    for number in 600..603 {
+        store
+            .apply(Event::Item(history_item(
+                &format!("row-{number}"),
+                "message",
+            )))
+            .unwrap();
+    }
+    let kept = crate::chat::own_window::Ask {
+        from: Some("row-344".into()),
+        ..own(256)
+    };
+    store.own_into(&mut mine, &kept, true).unwrap();
+    assert_eq!(mine.items.len(), 259);
+    assert_eq!(mine.items[0].id, "row-344");
+    assert_eq!(mine.items[258].id, "row-602");
+    assert!(store.dirty, "the shared window is still to be read");
+    assert_eq!(
+        item_ids(&store.window().unwrap().items),
+        item_ids(&held.items)
+    );
+}
+
+/// A window that can hold no more keeps the first of its rows as messages
+/// arrive, and leaves out the newest. That holds for its rows and its bytes.
+#[test]
+fn a_full_window_of_ones_own_keeps_its_first_row_as_messages_arrive() {
+    let large = "message ".repeat(8 * 1024);
+    for (body, count) in [("message", OWN_WINDOW_ITEMS), (large.as_str(), 40)] {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        let arrive = |numbers: std::ops::Range<usize>, store: &mut Store| {
+            for number in numbers {
+                store
+                    .apply(Event::Item(history_item(&format!("row-{number}"), body)))
+                    .unwrap();
+            }
+        };
+        arrive(0..2 * count, &mut store);
+        let first = format!("row-{count}");
+        let kept = crate::chat::own_window::Ask {
+            from: Some(first.clone()),
+            ..own(count as u32)
+        };
+        let mut mine = crate::chat::Snapshot::default();
+        store.own_into(&mut mine, &kept, true).unwrap();
+        assert_eq!(mine.items[0].id, first);
+        assert_eq!(mine.items.len(), count);
+        assert!(!mine.has_later);
+        arrive(2 * count..4 * count, &mut store);
+        let (full, earlier) = store.own_into(&mut mine, &kept, true).unwrap();
+        assert!(full);
+        assert_eq!(earlier, crate::chat::find::Earlier::None);
+        assert_eq!(mine.items[0].id, first, "the reader's rows stay");
+        assert!(mine.items.len() >= count);
+        assert!(mine.has_earlier && mine.has_later);
+        assert!(mine.history.after > 0);
+        assert_eq!(mine.history.before, count as u64);
+    }
+}
+
+/// The rows of a window that left out the newest messages stand while
+/// messages arrive after them, and until any of them can have changed.
+#[test]
+fn rows_a_reader_holds_stand_until_one_of_them_changes() {
+    use crate::chat::own_window::Held;
+    let mut store = with_rows(600, false);
+    let ask = crate::chat::own_window::Ask {
+        before: Some("row-300".into()),
+        ..own(128)
+    };
+    let mut mine = crate::chat::Snapshot::default();
+    let mut read = |store: &mut Store| {
+        store.own_into(&mut mine, &ask, true).unwrap();
+        Held {
+            last: mine.items.last().unwrap().id.clone(),
+            rows: store.own_rows(),
+        }
+    };
+    let arrives = |store: &mut Store, id: &str, body: &str| {
+        store.apply(Event::Item(history_item(id, body))).unwrap();
+    };
+    let mut held = read(&mut store);
+    assert_eq!(held.last, "row-299");
+    assert!(store.still_holds(&held).unwrap());
+    arrives(&mut store, "row-600", "message");
+    arrives(&mut store, "row-600", "and more of it");
+    arrives(&mut store, "row-450", "rewritten after them");
+    assert!(store.still_holds(&held).unwrap());
+
+    arrives(&mut store, "row-250", "rewritten");
+    assert!(!store.still_holds(&held).unwrap());
+    held = read(&mut store);
+    assert!(store.still_holds(&held).unwrap());
+    // Earlier messages change what is before them, and a row can go.
+    store
+        .apply(Event::History {
+            items: vec![history_item("before", "message")],
+            has_earlier: false,
+            unfetched: None,
+        })
+        .unwrap();
+    assert!(!store.still_holds(&held).unwrap());
+    held = read(&mut store);
+    assert!(
+        !store
+            .still_holds(&Held {
+                rows: 0,
+                ..held.clone()
+            })
+            .unwrap()
+    );
+    assert!(
+        !with_rows(600, false).still_holds(&held).unwrap(),
+        "nothing of one conversation's cache stands for another's"
+    );
+    store
+        .apply(Event::Reset {
+            reason: "another session".into(),
+        })
+        .unwrap();
+    assert!(!store.still_holds(&held).unwrap());
+}
+
+/// More changes than are told apart count as a change to every row.
+#[test]
+fn changes_past_what_is_told_apart_leave_no_row_standing() {
+    let mut edits = edits::Edits::new();
+    let read = edits.revision();
+    for number in 0..256 {
+        edits.changed(&format!("row-{number}"));
+    }
+    edits.changed("row-0");
+    assert_eq!(edits.since(read).unwrap().count(), 256);
+    let later = edits.revision();
+    assert_eq!(edits.since(later).unwrap().count(), 0);
+    edits.changed("row-256");
+    assert!(edits.since(read).is_none());
+    assert!(edits.since(later).is_none());
+    assert_eq!(edits.since(edits.revision()).unwrap().count(), 0);
+}
+
+/// Going back does not end where a window is full: it moves, always to
+/// messages before those it held, until the conversation's first one.
+#[test]
+fn a_full_window_of_ones_own_moves_back_to_the_first_message() {
+    let mut store = with_rows(2600, false);
+    let mut mine = crate::chat::Snapshot::default();
+    let (full, _) = store.own_into(&mut mine, &own(u32::MAX), true).unwrap();
+    assert!(full);
+    assert_eq!(mine.items.len(), OWN_WINDOW_ITEMS);
+    assert_eq!(mine.items.last().unwrap().id, "row-2599");
+
+    let mut moves = 0;
+    while mine.has_earlier {
+        let (first, middle) = (mine.items[0].id.clone(), mine.items.len() / 2);
+        let earlier = mine.history.before;
+        let before = mine.items[middle].id.clone();
+        let last = mine.items[middle - 1].id.clone();
+        store
+            .own_into(
+                &mut mine,
+                &crate::chat::own_window::Ask {
+                    before: Some(before),
+                    ..own(u32::MAX)
+                },
+                true,
+            )
+            .unwrap();
+        assert!(mine.history.before < earlier);
+        assert!(mine.items.iter().any(|item| item.id == first));
+        assert_eq!(mine.items.last().unwrap().id, last);
+        assert!(mine.has_later);
+        moves += 1;
+        assert!(moves < 10);
+    }
+    assert_eq!(mine.items[0].id, "row-000");
+    assert_eq!(mine.history.before, 0);
+
+    // The row it ended before can be gone. The newest messages are what is
+    // left to show then.
+    let gone = crate::chat::own_window::Ask {
+        before: Some("gone".into()),
+        ..own(128)
+    };
+    store.own_into(&mut mine, &gone, true).unwrap();
+    assert_eq!(mine.items.last().unwrap().id, "row-2599");
+    assert!(!mine.has_later);
+}
+
+/// A window of one's own can end inside a message too long for one, and
+/// goes on from exactly there.
+#[test]
+fn a_window_of_ones_own_moves_within_a_long_message() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::Item(history_item(
+            "long",
+            &"0123456789abcdef".repeat((OWN_WINDOW_BYTES + 1024 * 1024) / 16),
+        )))
+        .unwrap();
+    let mut mine = crate::chat::Snapshot::default();
+    let (full, _) = store.own_into(&mut mine, &own(u32::MAX), true).unwrap();
+    assert!(full, "its bytes are all it can hold");
+    assert!(mine.has_earlier);
+    let middle = mine.items.len() / 2;
+    let before = mine.items[middle].id.clone();
+    let last = mine.items[middle - 1].id.clone();
+    store
+        .own_into(
+            &mut mine,
+            &crate::chat::own_window::Ask {
+                before: Some(before),
+                ..own(u32::MAX)
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(mine.items.last().unwrap().id, last);
+    assert_eq!(mine.items[0].id, "long");
+    assert!(!mine.has_earlier);
+}
+
+/// A window of one's own that runs out of cached history has the provider's
+/// earlier page read, one for each time it is read, whatever the shared
+/// window waits for.
+#[test]
+fn a_short_window_of_ones_own_asks_for_one_earlier_page() {
+    use crate::chat::find::Earlier;
+    let mut store = with_rows(200, true);
+    store.window().unwrap();
+    assert!(!store.fill(), "the shared window is full");
+    let mut mine = crate::chat::Snapshot::default();
+    let mut read = |store: &mut Store, ask: &crate::chat::own_window::Ask, live| {
+        store.own_into(&mut mine, ask, live).unwrap().1
+    };
+    assert_eq!(read(&mut store, &own(128), true), Earlier::None);
+    assert!(!store.fill(), "it holds what was asked for");
+    assert_eq!(read(&mut store, &own(256), false), Earlier::NeedsResume);
+    assert!(!store.fill());
+
+    store
+        .apply(Event::Item(history_item("row-200", "message")))
+        .unwrap();
+    assert!(store.dirty);
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Loading);
+    assert!(store.fill());
+    assert!(!store.fill(), "one page for one read");
+    store.history_failed();
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Failed);
+    assert!(!store.fill());
+    let again = crate::chat::own_window::Ask {
+        more: true,
+        ..own(256)
+    };
+    assert_eq!(read(&mut store, &again, true), Earlier::Loading);
+    assert!(store.fill());
+    // A provider that ends its request without the page, or an error, gave
+    // none either.
+    store.apply(Event::HistoryLoading(false)).unwrap();
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Failed);
+    assert_eq!(read(&mut store, &again, true), Earlier::Loading);
+    assert!(store.fill());
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Loading);
+    store
+        .apply(Event::History {
+            items: vec![history_item("nearer", "message")],
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    assert!(!store.fill(), "a read that waits asks for no page more");
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Loading);
+    assert!(store.fill());
+    store
+        .apply(Event::History {
+            items: vec![history_item("before", "message")],
+            has_earlier: false,
+            unfetched: None,
+        })
+        .unwrap();
+    assert_eq!(read(&mut store, &own(256), true), Earlier::None);
+    assert!(!store.fill());
+    assert_eq!(mine.items[0].id, "before");
+}
+
+/// A conversation that starts anew is not asked for the earlier page that a
+/// reader of the one before it wanted.
+#[test]
+fn a_conversation_that_starts_anew_is_asked_for_no_page_wanted_before() {
+    let mut store = with_rows(100, true);
+    let mut mine = crate::chat::Snapshot::default();
+    store.own_into(&mut mine, &own(1024), true).unwrap();
+    assert!(store.own_short);
+    store
+        .apply(Event::Reset {
+            reason: "another session".into(),
+        })
+        .unwrap();
+    store
+        .apply(Event::History {
+            items: rows(0, WINDOW_ITEMS + 1),
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.window().unwrap();
+    assert!(!store.fill());
+}
+
+/// How long the largest window of one's own takes to build at the end of a
+/// long conversation while messages arrive. Run it on its own, optimized:
+/// `-- --ignored --nocapture the_largest_window`.
+#[test]
+#[ignore = "a measurement"]
+fn the_largest_window_of_ones_own_while_messages_arrive() {
+    let mut store = with_rows(20_000, false);
+    store.window().unwrap();
+    let mut mine = crate::chat::Snapshot::default();
+    let mut times = Vec::new();
+    for number in 20_000..20_100 {
+        store
+            .apply(Event::Item(history_item(
+                &format!("row-{number}"),
+                &"message ".repeat(128),
+            )))
+            .unwrap();
+        let started = std::time::Instant::now();
+        store.own_into(&mut mine, &own(1024), true).unwrap();
+        times.push(started.elapsed());
+        assert_eq!(mine.items.len(), OWN_WINDOW_ITEMS);
+    }
+    times.sort_unstable();
+    println!(
+        "1,024 rows of {}: median {:?}, slowest {:?}",
+        store.item_count, times[50], times[99]
+    );
+}
+
 /// A reader who scrolls up within a message too long for one window, at
 /// the end of the conversation, keeps the part they are reading. Rebuilt
 /// around that message, the window went back to its start and ended

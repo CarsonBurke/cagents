@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -17,6 +18,9 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+#[cfg(feature = "host")]
+pub use missing_worktree::may_be_disconnected;
+pub use missing_worktree::{MissingWorktree, RecordedWork};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]
@@ -41,6 +45,8 @@ use parse::{
 };
 mod remedy;
 pub use remedy::git_remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::{bring_over_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -52,19 +58,20 @@ use worktree_journal::worktree_lease;
 pub use worktree_journal::{
     RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
     WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
-    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
     destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
-#[cfg(feature = "ui")]
-use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
+#[cfg(any(feature = "ui", feature = "host"))]
+use worktree_journal::{
+    is_recorded_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
+};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 mod stale_worktree_lock;
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod stashed_work;
 mod worktree_setup_intent;
@@ -88,7 +95,9 @@ use std::{
 mod complete_inventory;
 mod created_base;
 mod default_branch;
-pub use default_branch::is_ref_of_branch;
+pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
+pub mod conflict;
+pub use conflict::{Conflict, ConflictSide, IndexVersion, ResolveConflictRequest, ShownConflict};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -1345,6 +1354,17 @@ pub struct IndexPaths {
     pub gitlinks: bool,
 }
 
+/// Commits an upstream has that its branch never had, against the copies the
+/// branch has of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamOthers {
+    /// Those without a copy, oldest first.
+    pub missing: Vec<Oid>,
+    /// Whether any other counts as copied only because a commit of the branch
+    /// says so, as `git cherry-pick -x` writes. Its changes may differ.
+    pub noted: bool,
+}
+
 /// Everything the source-control surfaces need about one worktree in one shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositorySnapshot {
@@ -1364,6 +1384,11 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// The commits the upstream has beside those. `None` where that wasn't
+    /// read, or where they are not a few plain commits to bring over one by
+    /// one.
+    #[serde(default)]
+    pub upstream_others: Option<UpstreamOthers>,
     /// What the checked-out branch was started from, where that says more
     /// about its changes than the default branch does.
     #[serde(default)]
@@ -1455,6 +1480,17 @@ impl OperationKind {
             Self::Rebase => "rebase",
             Self::CherryPick => "cherry-pick",
             Self::Revert => "revert",
+        }
+    }
+
+    /// The short status phrase naming this in-progress operation, such as
+    /// `"Merge in progress"`.
+    pub const fn in_progress(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge in progress",
+            Self::Rebase => "Rebase in progress",
+            Self::CherryPick => "Cherry-pick in progress",
+            Self::Revert => "Revert in progress",
         }
     }
 }
@@ -1776,6 +1812,10 @@ pub enum DiffContent {
         ours: DiffSide,
         theirs: DiffSide,
         worktree: DiffSide,
+        /// What choosing a side takes, read before the sides. `None` when it
+        /// couldn't be read, or from a device that predates it.
+        #[serde(default)]
+        conflict: Option<Box<Conflict>>,
     },
 }
 
@@ -2792,6 +2832,10 @@ pub enum RepositoryError {
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
     PullRequestHeadMoved { expected: Oid, actual: Oid },
+    /// A new worktree would need the record of a missing one gone that may
+    /// hold work, in words for the person who asked.
+    #[error("{0}")]
+    ReplacesWork(String),
     /// An editor pane's file could not be read or saved, in words for the
     /// person who asked.
     #[error("{0}")]
@@ -2927,7 +2971,9 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// `git diff`: a refresh loop that spins Git processes for as long as the
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
-/// than trusting the stat cache.
+/// than trusting the stat cache. Only `--name-only`, `--name-status` and
+/// `--raw` don't: against the working tree they also name files that were
+/// written again with the same content.
 ///
 /// [`git_read`] says what the rest is for.
 #[doc(hidden)]
@@ -3002,6 +3048,11 @@ pub struct WorktreeHeadLock(GitFileLock);
 impl WorktreeHeadLock {
     pub fn check(&self) -> Result<(), String> {
         self.0.check()
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn file(&self) -> &GitFileLock {
+        &self.0
     }
 
     /// Successful removal already took the containing directory.
