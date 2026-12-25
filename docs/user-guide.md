@@ -3079,12 +3079,12 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   and around again. While the pointer is over the list they hold still, so no
   row moves as you press it, and the bell counts what arrived meanwhile.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
-  waiting for you first, then the failed ones, then those out of usage, then
-  unread runs with an unknown outcome, then the finished ones you haven't read,
-  and around again. `Alt+Shift+Z` goes the other way. To return to where you
-  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
-  command palette has both, as **Next agent to look at** and **Previous agent to look
-  at**.
+  waiting for you first, then the failed ones, then those out of usage that
+  won't continue by themselves or haven't been read, then unread runs with an
+  unknown outcome, then the finished ones you haven't read, and around again.
+  `Alt+Shift+Z` goes the other way. To return to where you were, press
+  `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The command palette
+  has both, as **Next agent to look at** and **Previous agent to look at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.
