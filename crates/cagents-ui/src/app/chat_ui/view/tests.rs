@@ -16659,6 +16659,110 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     );
 }
 
+/// When the queue heading counts more rows than Send now can deliver (such as
+/// app-held follow-ups, other senders' work, or messages already with the
+/// provider), the Send now tooltip explains why the counts differ.
+#[test]
+fn send_now_tooltip_explains_when_fewer_messages_can_go_now() {
+    let send_now_tip = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| {
+                label == "Send the queued message now"
+                    || (label.starts_with("Send the ") && label.ends_with(" queued messages now"))
+            })
+            .expect("Send now button")
+            .1
+    };
+
+    // App-held follow-up beside two provider-queued messages -> "3 queued" / "Send 2 now".
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![
+        chat::QueuedMessage::new("a".into(), "First".into()),
+        chat::QueuedMessage::new("b".into(), "Second".into()),
+    ];
+    let equal_tip = send_now_tip(&runtime);
+    assert!(
+        !equal_tip.contains("held here") && !equal_tip.contains("Only "),
+        "{equal_tip}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        1,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_one = send_now_tip(&runtime);
+    assert!(
+        held_one
+            .contains("The other message is held here until this turn ends, so it can't go early."),
+        "{held_one}"
+    );
+    assert!(
+        held_one.ends_with("With nothing typed, Enter does the same."),
+        "{held_one}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        2,
+        "Second follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_two = send_now_tip(&runtime);
+    assert!(
+        held_two
+            .contains("The other 2 are held here until this turn ends, so they can't go early."),
+        "{held_two}"
+    );
+
+    // Mixed excluded causes (app-held follow-ups + another sender's work).
+    runtime.waiting_work = waiting_on([(lead(), "From lead")]);
+    let mixed = send_now_tip(&runtime);
+    assert!(
+        mixed.contains("Only 2 of the 5 queued messages can be sent now."),
+        "{mixed}"
+    );
+
+    // Only another sender's work excluded -> matches Stop's wording.
+    runtime.followups.clear();
+    let others_only = send_now_tip(&runtime);
+    assert!(
+        others_only.contains("What others sent stays queued."),
+        "{others_only}"
+    );
+
+    // Already with the provider.
+    runtime.waiting_work = Default::default();
+    let mut with_agent = chat::QueuedMessage::new("c".into(), "Already handed over".into());
+    with_agent.delivery = chat::QueueDelivery::WithAgent;
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(with_agent);
+    let handed_over = send_now_tip(&runtime);
+    assert!(
+        handed_over.contains("The other message is already with Claude Code."),
+        "{handed_over}"
+    );
+
+    // Transitioning keeps only the transitioning reason.
+    let mut control = runtime
+        .send_now_control(true, true, 3, 900.0)
+        .expect("transitioning control");
+    let transitioning_nodes = described_element(&mut control, iced::Size::new(900.0, 100.0));
+    assert!(
+        transitioning_nodes
+            .iter()
+            .any(|(_, tip)| tip.contains("finish changing") && !tip.contains("already with")),
+        "{transitioning_nodes:?}"
+    );
+}
+
 /// An agent started, a step, a thought and a report are each a line of the
 /// timeline by the one rule, so the space between any two of them is the
 /// one gap between lines, the same gap a group of steps puts between its
