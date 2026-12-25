@@ -325,6 +325,8 @@ pub struct SessionReview {
     pub warns_about_agent_run: bool,
     /// It waits for background tasks nothing the update sends can stop.
     pub waits_for_tasks: bool,
+    /// Its provider stopped before the update, which starts and stops nothing.
+    pub already_stopped: bool,
 }
 
 impl SessionReview {
@@ -333,6 +335,8 @@ impl SessionReview {
             "Waits for input"
         } else if self.waits_for_tasks {
             "Waits for tasks"
+        } else if self.already_stopped {
+            "Already stopped"
         } else {
             self.disposition.label()
         }
@@ -410,9 +414,16 @@ impl SessionImpact {
     /// Whether the source's checkpoint must carry this owner. Only a
     /// conversation whose provider already ended is reviewed without one.
     pub fn checkpointed(&self) -> bool {
-        !(self.kind == SessionKind::NativeChat
+        !self.already_stopped()
+    }
+
+    /// Whether this chat's provider stopped before the update. Its row says
+    /// [`Disposition::Resumes`], as it always has, but whether it starts again
+    /// by itself afterwards depends on its provider, so no review promises it.
+    pub fn already_stopped(&self) -> bool {
+        self.kind == SessionKind::NativeChat
             && self.disposition == Disposition::Resumes
-            && self.reason == SessionCause::ProviderEnded)
+            && self.reason == SessionCause::ProviderEnded
     }
 
     pub fn review(&self) -> SessionReview {
@@ -460,6 +471,9 @@ impl SessionImpact {
                 SessionKind::NativeChat if warns_about_agent_run => "The chat keeps running.".into(),
                 SessionKind::NativeChat => "The chat and its running work stay alive.".into(),
             },
+            Disposition::Resumes if self.already_stopped() => {
+                "Its provider already stopped. The saved chat is kept.".into()
+            }
             Disposition::Resumes => "Restarts on its recorded chat.".into(),
             Disposition::WaitsForIdle => {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
@@ -551,6 +565,7 @@ impl SessionImpact {
             reason,
             warns_about_agent_run,
             waits_for_tasks: self.waits_for_tasks(),
+            already_stopped: self.already_stopped(),
         }
     }
 }
@@ -1141,11 +1156,16 @@ impl DaemonImpact {
                     && current.reason == SessionCause::BackgroundUnstoppable))
             || !permitted_disposition
         {
+            let now = current.review();
             Some(format!(
                 "{title} went from \"{}\" to \"{}\": {}",
-                previous.disposition.label(),
-                current.disposition.label(),
-                current.reason
+                previous.review().label(),
+                now.label(),
+                if now.already_stopped {
+                    now.reason.as_str()
+                } else {
+                    current.reason.as_str()
+                }
             ))
         } else {
             None
@@ -2156,6 +2176,41 @@ pub(super) mod tests {
         }
     }
 
+    /// A chat whose provider crashed is said to have stopped, not to restart,
+    /// while the wire keeps the words older windows and updaters know.
+    #[test]
+    fn a_chat_whose_provider_already_stopped_is_not_said_to_restart() {
+        let mut chat = waiting().sessions.remove(0);
+        chat.disposition = Disposition::Resumes;
+        assert_eq!(chat.review().label(), "Resumes");
+        chat.reason = SessionCause::ProviderEnded;
+        let review = chat.review();
+        assert_eq!(review.label(), "Already stopped");
+        assert_eq!(
+            review.reason,
+            "Its provider already stopped. The saved chat is kept."
+        );
+        let wire = serde_json::to_value(&chat).unwrap();
+        assert_eq!(wire["disposition"], "resumes");
+        assert_eq!(wire["reason"], PROVIDER_ENDED);
+    }
+
+    /// A provider that crashes while a confirmed update waits for its turn, or
+    /// after the review of an idle chat, asks nothing again.
+    #[test]
+    fn a_provider_that_stops_after_the_review_stays_covered() {
+        for reviewed in [Disposition::WaitsForIdle, Disposition::Resumes] {
+            let mut approved = preview_with_daemon(waiting());
+            approved.daemon.as_mut().unwrap().sessions[0].disposition = reviewed;
+            let mut ended = approved.clone();
+            let session = &mut ended.daemon.as_mut().unwrap().sessions[0];
+            session.disposition = Disposition::Resumes;
+            session.reason = SessionCause::ProviderEnded;
+            assert_eq!(approved.uncovered(&ended), None, "{reviewed:?}");
+            assert!(approved.preserves_consent(&ended), "{reviewed:?}");
+        }
+    }
+
     #[test]
     fn preview_activity_settlement_cannot_hide_changed_review_content_or_owners() {
         let approved = preview_with_daemon(waiting());
@@ -2537,8 +2592,9 @@ impl Preview {
 
     /// The commands stopping `session`'s provider ends, in words. A blocked
     /// one stops only once the person says so, which names them then.
+    /// One whose provider already stopped has none left for the update to end.
     pub fn stopped_commands(&self, session: &SessionImpact) -> Option<String> {
-        if session.disposition == Disposition::Continues {
+        if session.disposition == Disposition::Continues || session.already_stopped() {
             return None;
         }
         crate::chat::running_commands::will_stop(self.labels.running_commands.get(&session.id)?)
@@ -2720,6 +2776,10 @@ impl Preview {
                     // delays carrying it.
                     || now.reason == SessionCause::TerminalInputSettling
                     || session.reason == SessionCause::TerminalInputSettling
+                    // Nor does a provider that stopped by itself, which
+                    // leaves the update less to stop.
+                    || now.already_stopped()
+                    || session.reason == SessionCause::ProviderEnded
                 {
                     session.reason.clone_from(&now.reason);
                 }

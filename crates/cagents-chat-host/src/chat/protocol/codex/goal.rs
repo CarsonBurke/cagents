@@ -177,6 +177,11 @@ impl Goals {
         self.is("active") || self.starting
     }
 
+    /// Whether Codex is known to have no goal it would work on by itself.
+    pub(super) fn at_rest(&self) -> bool {
+        self.heard && self.asked.is_none() && !self.goes_on()
+    }
+
     /// Takes the goal Codex reports and returns the row that tells it. Usage
     /// updates change nothing a row says.
     fn observe(&mut self, next: Option<Goal>) -> Option<String> {
@@ -708,9 +713,13 @@ impl Codex {
             return Ok(());
         }
         let turn = self.goals.unwanted.take();
-        if self.goals.latest_turn == Began::Itself {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(step, "turn/interrupt", params, Pending::Other)?;
+        if self.goals.latest_turn == Began::Itself
+            && let Some(turn) = turn
+        {
+            // Closing the chat may have interrupted it already.
+            if self.interrupted_turn.as_ref() != Some(&turn) {
+                self.send_interrupt(turn, step)?;
+            }
         } else if !self.stop_unconfirmed() {
             // A message began it, and Codex goes on to its queue after it,
             // unless it has been stopped too.

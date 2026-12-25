@@ -146,11 +146,12 @@ fn hand_waiting_messages(
         let waiting = registry.deliverable_to(lineage, now)?;
         let waiting = within_one_prompt(waiting, now);
         // A hook that stopped waiting would drop what it was given.
-        if waiting.is_empty() || super::super::now() + REPLY_MARGIN_MS > until {
+        let listens = || super::super::now() + REPLY_MARGIN_MS <= until;
+        if waiting.is_empty() || !listens() {
             return Ok(None);
         }
         let ids: Vec<_> = waiting.iter().map(|message| message.id).collect();
-        let settled = registry.hand_messages_to_hook(&ids, session, now)?;
+        let settled = registry.hand_messages_to_hook(&ids, session, now, listens)?;
         waiting
             .into_iter()
             .filter(|message| settled.contains(&message.id))
