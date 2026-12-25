@@ -121,19 +121,68 @@ impl ProjectSessionScope {
 
     pub fn contains(&self, directory: &Path) -> bool {
         let directory = resolve_scope_path(directory).unwrap_or_else(|| directory.to_path_buf());
-        let depth = |roots: &[PathBuf]| {
-            roots
-                .iter()
-                .filter(|root| directory.starts_with(root))
-                .map(|root| root.components().count())
-                .max()
-        };
-        match (depth(&self.roots), depth(&self.protected)) {
-            (Some(owned), Some(protected)) => owned > protected,
-            (Some(_), None) => true,
-            _ => false,
+        let owned = depth_in(&self.roots, &directory);
+        owned > depth_in(&self.protected, &directory)
+            && self.worktree_of_missing(&directory).is_none()
+    }
+
+    /// Protects by its own path every worktree that holds one of `directories`
+    /// and whose repository is missing, for a window on another computer. It
+    /// can't read the file that says so.
+    pub fn protect_worktrees_of_missing<'a>(
+        &mut self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) {
+        for directory in directories {
+            let directory =
+                resolve_scope_path(directory).unwrap_or_else(|| directory.to_path_buf());
+            if let Some(worktree) = self.worktree_of_missing(&directory).map(Path::to_path_buf)
+                && !self.protected.contains(&worktree)
+            {
+                self.protected.push(worktree);
+            }
         }
     }
+
+    /// The linked worktree inside the owned roots that holds `directory` and
+    /// belongs to a protected repository that is missing. Such a repository
+    /// can't list its worktrees, but Git leaves its path in each of them.
+    fn worktree_of_missing<'a>(&self, directory: &'a Path) -> Option<&'a Path> {
+        if self.protected.is_empty() || crate::device::is_remote() {
+            return None;
+        }
+        let owned = depth_in(&self.roots, directory)?;
+        directory
+            .ancestors()
+            .take_while(|path| path.components().count() >= owned)
+            .find(|path| {
+                crate::workspace_model::gitdir_line(&path.join(".git"))
+                    .and_then(|git| {
+                        crate::project_location::canonicalize_with_missing_tail(&git).ok()
+                    })
+                    .is_some_and(|git| {
+                        is_missing(&git)
+                            && depth_in(&self.protected, &git) > depth_in(&self.roots, &git)
+                    })
+            })
+    }
+}
+
+/// How deep the deepest of `roots` that holds `directory` is, which owns it.
+/// `None`, less than any depth, when none does.
+fn depth_in(roots: &[PathBuf], directory: &Path) -> Option<usize> {
+    roots
+        .iter()
+        .filter(|root| directory.starts_with(root))
+        .map(|root| root.components().count())
+        .max()
+}
+
+fn is_missing(path: &Path) -> bool {
+    matches!(
+        path.symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 pub fn shared_project_session_scope(
@@ -152,18 +201,11 @@ pub fn shared_project_session_scope(
             ProjectKind::Git => match list_worktree_paths(&project.repository) {
                 Ok(worktrees) => protected.extend(worktrees),
                 // Deleted, or on a drive that isn't mounted. Its own place
-                // stays protected, and nothing more can be learned of it.
-                Err(_)
-                    if matches!(
-                        project.repository.symlink_metadata(),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    protected.extend([
-                        crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
-                        project.repository.clone(),
-                    ])
-                }
+                // stays protected, and the scope finds its worktrees by it.
+                Err(_) if is_missing(&project.repository) => protected.extend([
+                    crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
+                    project.repository.clone(),
+                ]),
                 Err(error) => {
                     return Err(format!(
                         "Could not verify worktrees owned by {} before removing this project: {error}",

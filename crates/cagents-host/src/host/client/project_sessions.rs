@@ -224,8 +224,15 @@ pub(super) fn close(
             ownership,
             only_if_closed,
         } => {
-            let closure =
-                project_closure(host, &repository, kind, roots, ownership, saved_windows)?;
+            let closure = project_closure(
+                host,
+                client_id,
+                &repository,
+                kind,
+                roots,
+                ownership,
+                saved_windows,
+            )?;
             // Ensure the success reply can be sent before closing anything.
             if !postcard::experimental::serialized_size(&closure)
                 .is_ok_and(|size| size < crate::terminal_ipc::MAX_FRAME_BYTES - 4096)
@@ -260,6 +267,7 @@ pub(super) fn close(
 
 fn project_closure(
     host: &SharedHost,
+    client_id: ClientId,
     repository: &Path,
     kind: ProjectKind,
     mut roots: Vec<PathBuf>,
@@ -292,7 +300,7 @@ fn project_closure(
         roots.sort();
         roots.dedup();
     }
-    let scope =
+    let mut scope =
         shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
     add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
         registry
@@ -301,6 +309,25 @@ fn project_closure(
             .channel_was_deleted(id)
     })
     .map_err(refusal)?;
+    let running = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        chat::chat_list_inventory(&state)
+            .into_iter()
+            .map(|chat| chat.launch.recipe.working_directory)
+            .chain(
+                state
+                    .list(client_id)
+                    .into_iter()
+                    .map(|terminal| terminal.session.launch.working_directory),
+            )
+            .collect::<Vec<_>>()
+    };
+    scope.protect_worktrees_of_missing(
+        running
+            .iter()
+            .chain(ownership.directories.values().flatten())
+            .map(PathBuf::as_path),
+    );
     Ok(ProjectSessionClosure { scope, ownership })
 }
 
