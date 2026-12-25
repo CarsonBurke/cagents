@@ -4883,7 +4883,10 @@ fn commit_changes_section<'a>(
                 );
         }
         Some(Ok(entries)) => {
-            column = column.push(design::caption(format!("{} changed files", entries.len())));
+            column = column.push(design::caption(match entries.len() {
+                1 => "1 changed file".to_owned(),
+                files => format!("{} changed files", grouped_count(files as u64)),
+            }));
             let scope = ReviewScope::Commit(commit.oid.clone());
             for entry in entries.iter().take(changes.visible_files) {
                 let label = entry.old_path.as_ref().map_or_else(

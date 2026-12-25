@@ -8204,6 +8204,48 @@ fn the_keyboard_returns_from_a_dialog_to_the_file_or_the_one_after_it() {
     assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
 }
 
+#[test]
+fn a_commit_counts_the_files_it_changed() {
+    let author = CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    let mut model = panel_model();
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::History;
+    for (files, counted) in [(1, "1 changed file"), (2, "2 changed files")] {
+        let mut source = changed_files(&[], &[]);
+        source.commit_changes = Some(CommitChanges {
+            commit: CommitRow::new(
+                &CommitSummary {
+                    oid: oid_of(1),
+                    parents: vec![],
+                    author: author.clone(),
+                    committer: author.clone(),
+                    subject: "Change it".into(),
+                    body: String::new(),
+                },
+                &crate::ui_controls::Calendar::now(),
+            ),
+            visible_files: 200,
+            result: Some(Ok((0..files)
+                .map(|index| crate::repository::DiffEntry {
+                    path: repo_path(&format!("src/f{index}.rs")),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    added_lines: Some(1),
+                    removed_lines: Some(0),
+                })
+                .collect())),
+        });
+        model.source_control = Some(source);
+        let texts = panel_texts(&model, &state);
+        assert!(texts.iter().any(|text| text == counted), "{texts:?}");
+    }
+}
+
 /// A comparison gives the keyboard back to the row it was opened from, in
 /// each list, scrolled into view, and only in the panel it was opened in.
 #[test]
