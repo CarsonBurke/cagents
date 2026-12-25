@@ -440,27 +440,68 @@ impl Waiting {
     fn look(&mut self, host: &SharedHost) -> Health {
         // Before that it hasn't tried to open everything.
         let startup = host.lifecycle().startup_state_for_clients();
+        let open = host.lifecycle().taking_up().is_open();
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             self.sessions.retain(|&id| {
                 !is_here(&state, Kind::Terminal, id) && !is_here(&state, Kind::Native, id)
             });
         }
-        // Not while the host is locked: each reads a file.
-        self.sessions.retain(|id| helper_lives(*id));
-        self.windows.retain(|pid| is_window(*pid));
         let connected = host.client_standing().connected_pids();
+        // Not while the host is locked: each reads a file.
+        let gone = self.check_liveness(&connected, helper_lives, is_window);
         let without = goes_without(host);
-        self.judge(self.started.elapsed(), startup, &connected, without)
+        self.judge(
+            self.started.elapsed(),
+            startup,
+            open,
+            &connected,
+            without,
+            gone,
+        )
+    }
+
+    /// Drops helpers and windows that ended while on trial: their end is not
+    /// the new version's fault. While in doubt, remembers windows that have
+    /// already connected here, and returns whether any expected helper or
+    /// window ended before this service could take it up.
+    fn check_liveness(
+        &mut self,
+        connected: &BTreeSet<u32>,
+        mut helper_lives: impl FnMut(TerminalId) -> bool,
+        mut window_lives: impl FnMut(u32) -> bool,
+    ) -> bool {
+        if self.in_doubt {
+            self.windows.retain(|pid| !connected.contains(pid));
+            self.sessions.iter().any(|id| !helper_lives(*id))
+                || self.windows.iter().any(|pid| !window_lives(*pid))
+        } else {
+            self.sessions.retain(|id| helper_lives(*id));
+            self.windows.retain(|pid| window_lives(*pid));
+            false
+        }
     }
 
     fn judge(
         &self,
         elapsed: Duration,
         startup: StartupState,
+        open: bool,
         connected: &BTreeSet<u32>,
         mut without: Vec<String>,
+        gone: bool,
     ) -> Health {
+        // A returned service in doubt holds its own launch fence and may still
+        // be adopting sessions until its start is open; excusing earlier makes
+        // `let_go` fail against its own fence and put off the retry.
+        if self.in_doubt && !open {
+            return Health::Coming;
+        }
+        if self.in_doubt && gone {
+            return Health::Unwell(
+                "what was waited for ended before this version took it up".into(),
+            );
+        }
         without.retain(|name| self.without.contains(name) == self.in_doubt);
         let windows: Vec<u32> = self.windows.difference(connected).copied().collect();
         let started = match startup {
@@ -672,7 +713,14 @@ mod tests {
         );
         let judge = |waiting: &Waiting, elapsed, connected: &[u32]| {
             let connected = connected.iter().copied().collect();
-            waiting.judge(elapsed, StartupState::Ready, &connected, Vec::new())
+            waiting.judge(
+                elapsed,
+                StartupState::Ready,
+                true,
+                &connected,
+                Vec::new(),
+                false,
+            )
         };
         assert_eq!(judge(&waiting, Duration::ZERO, &[1]), Health::Coming);
         assert_eq!(
@@ -700,7 +748,14 @@ mod tests {
         assert_eq!(judge(&waiting, Duration::ZERO, &[1, 2]), Health::Well);
         let restoring = StartupState::Restoring { awaiting: 1 };
         assert_eq!(
-            waiting.judge(Duration::ZERO, restoring, &BTreeSet::from([1]), Vec::new()),
+            waiting.judge(
+                Duration::ZERO,
+                restoring,
+                false,
+                &BTreeSet::from([1]),
+                Vec::new(),
+                false,
+            ),
             Health::Coming
         );
     }
@@ -717,8 +772,10 @@ mod tests {
                 StartupState::Retained {
                     detail: "a chat's helper is out of reach".into(),
                 },
+                true,
                 &BTreeSet::new(),
                 Vec::new(),
+                false,
             )
         };
         let failed = Health::Unwell(Unwell {
@@ -744,7 +801,14 @@ mod tests {
                 without: names(theirs),
                 ..Note::default()
             };
-            Waiting::new(note, in_doubt).judge(elapsed, startup, &BTreeSet::new(), names(own))
+            Waiting::new(note, in_doubt).judge(
+                elapsed,
+                startup,
+                true,
+                &BTreeSet::new(),
+                names(own),
+                false,
+            )
         };
         let lacks = |why: &str, name: &str| {
             Health::Unwell(Unwell {
@@ -795,5 +859,101 @@ mod tests {
         assert!(names_window(Path::new("/a/bin/cagents-ui")));
         assert!(names_window(Path::new("/a/bin/cagents-ui (deleted)")));
         assert!(!names_window(Path::new("/a/bin/cagents")));
+    }
+
+    #[test]
+    fn a_returned_service_in_doubt_waits_for_its_own_start_and_excuses_ended_work() {
+        let id = TerminalId::new();
+        let mut waiting = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid()],
+                ..Note::default()
+            },
+            true,
+        );
+        // While its own start is not open yet (holding its launch fence), it
+        // must not excuse early even past TAKING_UP.
+        assert_eq!(
+            waiting.judge(
+                TAKING_UP,
+                StartupState::Restoring { awaiting: 1 },
+                false,
+                &BTreeSet::new(),
+                Vec::new(),
+                false,
+            ),
+            Health::Coming
+        );
+        // If the missing helper died before this service took it up, it must
+        // excuse the other version rather than blame it.
+        let gone = waiting.check_liveness(&BTreeSet::new(), |_| false, |_| true);
+        assert!(gone);
+        assert_eq!(
+            waiting.judge(
+                Duration::ZERO,
+                StartupState::Restoring { awaiting: 1 },
+                false,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Coming
+        );
+        assert!(matches!(
+            waiting.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Unwell(_)
+        ));
+
+        // Same for a window that closed before reconnecting to the returned
+        // service, whereas one that did connect proves the other version was
+        // at fault even if closed later.
+        let mut closed_before_connect = Waiting::new(
+            Note {
+                windows: vec![42],
+                ..Note::default()
+            },
+            true,
+        );
+        let gone = closed_before_connect.check_liveness(&BTreeSet::new(), |_| true, |_| false);
+        assert!(gone);
+        assert!(matches!(
+            closed_before_connect.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Unwell(_)
+        ));
+
+        let mut connected_then_closed = Waiting::new(
+            Note {
+                windows: vec![42],
+                ..Note::default()
+            },
+            true,
+        );
+        assert!(!connected_then_closed.check_liveness(&BTreeSet::from([42]), |_| true, |_| true));
+        assert!(!connected_then_closed.check_liveness(&BTreeSet::new(), |_| true, |_| false));
+        assert_eq!(
+            connected_then_closed.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                false,
+            ),
+            Health::Well
+        );
     }
 }
