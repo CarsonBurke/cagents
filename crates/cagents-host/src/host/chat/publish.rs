@@ -193,6 +193,7 @@ pub(super) fn start_publishing(
         source.as_ref(),
         retrying,
         replacing_login,
+        reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
