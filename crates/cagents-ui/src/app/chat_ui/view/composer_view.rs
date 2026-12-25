@@ -93,7 +93,7 @@ impl Runtime {
         }
     }
 
-    /// The control that cancels the active turn.
+    /// The control that stops the turn.
     ///
     /// A provider whose interrupt does not spare background subagents takes
     /// them down with the turn. Saying so on the control is not enough for
@@ -151,14 +151,14 @@ impl Runtime {
             crate::interaction::RichTip::new("Stopping…")
         } else if armed {
             crate::interaction::RichTip::new(format!(
-                "Confirm: cancel the active turn and stop {at_stake} background {subagents}"
+                "Confirm: stop the turn and its {at_stake} background {subagents}"
             ))
         } else if at_stake > 0 {
             crate::interaction::RichTip::new(format!(
-                "Cancel active turn and its {at_stake} background {subagents}"
+                "Stop the turn and its {at_stake} background {subagents}"
             ))
         } else if self.turn_running() {
-            crate::interaction::RichTip::new("Cancel active turn")
+            crate::interaction::RichTip::new("Stop the turn")
         } else {
             crate::interaction::RichTip::new("Stop before the turn begins")
                 .note("Unsent messages return to the composer.")
@@ -191,11 +191,13 @@ impl Runtime {
         control.into()
     }
 
-    /// Whether the composer is empty and nothing is on its way into it, so
-    /// a message written for the reader would displace nothing of theirs.
+    /// Whether the composer is empty, nothing is on its way into it and no
+    /// file waits there for its device, so a message written for the reader
+    /// would displace nothing of theirs and take nothing along.
     pub(in crate::app::chat_ui) fn composer_is_untouched(&self) -> bool {
         !self.composer_has_draft()
             && self.attachment_inserts.count() == 0
+            && !self.attachment_inserts.owes_device()
             && !self.choosing_attachments()
     }
 
@@ -229,7 +231,7 @@ impl Runtime {
             };
             widget::container(
                 widget::text(format!(
-                    "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
+                    "Press {again} again to stop the turn and its {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
                 .live(Live::Polite)
@@ -819,7 +821,10 @@ impl Runtime {
             } else {
                 self.composer_menu_view(transitioning, waiting_for_workspace)
             };
-            widget::container(content).width(COMPOSER_MENU_WIDTH).into()
+            widget::container(content)
+                .id(card_control_id(target.card, COMPOSER_MENU))
+                .width(COMPOSER_MENU_WIDTH)
+                .into()
         });
         Some((anchor.into(), popup))
     }
@@ -1119,13 +1124,14 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                controls.push(crate::interaction::tooltip_above(
+                controls.push(crate::interaction::menu_tooltip_above(
                     anchor,
                     crate::workspace_widget::shortcut_tooltip_named(
                         crate::workspace_widget::GlobalShortcut::ChatPermissions,
                         shortcuts,
                         "Choose permissions",
                     ),
+                    open,
                 ));
             }
         }
@@ -1276,7 +1282,7 @@ impl Runtime {
             Some(why) => tip.note(why),
             None => tip,
         };
-        let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
+        let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);
         let choices = open.then(|| {
             // Past a handful, the accounts are quicker named than found: a
             // search leads the list, takes the keyboard as it opens, and
@@ -1525,7 +1531,7 @@ impl Runtime {
         .class(crate::ui_controls::control_style(open, None))
         .padding(CONTROL_PADDING)
         .on_press(action(Action::ModelPicker(target, !open)));
-        let anchor = crate::interaction::tooltip_above(anchor, tooltip);
+        let anchor = crate::interaction::menu_tooltip_above(anchor, tooltip, open);
         crate::ui_controls::popover(
             anchor,
             self.model_search(offers, default_footer),

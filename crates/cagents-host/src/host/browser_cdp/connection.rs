@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     os::{fd::AsRawFd, unix::net::UnixStream},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,12 +21,31 @@ use tungstenite::{
 use super::{
     Bridge,
     endpoint::Grant,
-    hub::{Budget, ClientLink, Outgoing},
+    hub::{Budget, ClientKey, ClientLink, Outgoing, path_fault},
 };
 
 /// Messages that may wait for the agent to read them before its connection
 /// is closed as too slow.
 const QUEUE: usize = 4096;
+
+/// The agent at the other end, whose relative paths are taken from
+/// `directory`.
+struct Agent {
+    key: ClientKey,
+    directory: Option<PathBuf>,
+}
+
+impl Agent {
+    /// Gives the hub a message the agent sent. What the message names on disk
+    /// is looked at first: that can hang, and must hold up only this agent.
+    fn sent(&self, bridge: &Arc<Bridge>, text: &str) {
+        let fault = path_fault(text, self.directory.as_deref());
+        let work = bridge.hub().client_message(self.key, text, fault);
+        if let Some(work) = work {
+            bridge.run(work);
+        }
+    }
+}
 
 /// Serves an admitted connection until it closes.
 pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<TcpStream>) {
@@ -73,7 +93,7 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
     let queued = Budget::default();
     let key = bridge.hub().add_client(
         grant,
-        directory,
+        directory.clone(),
         controls,
         ClientLink {
             sender,
@@ -95,7 +115,7 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
     tracing::info!(client = key, "an agent connected to drive browser panes");
     let ended = run(
         bridge,
-        key,
+        &Agent { key, directory },
         &mut socket,
         &outgoing,
         &wake,
@@ -113,7 +133,7 @@ pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<Tc
 /// daemon ends it.
 fn run(
     bridge: &Arc<Bridge>,
-    key: super::hub::ClientKey,
+    agent: &Agent,
     socket: &mut WebSocket<TcpStream>,
     outgoing: &mpsc::Receiver<Outgoing>,
     wake: &Wake,
@@ -156,20 +176,12 @@ fn run(
         let mut drained = false;
         for _ in 0..256 {
             match socket.read() {
-                Ok(Message::Text(text)) => {
-                    let work = bridge.hub().client_message(key, text.as_str());
-                    if let Some(work) = work {
-                        bridge.run(work);
-                    }
-                }
+                Ok(Message::Text(text)) => agent.sent(bridge, text.as_str()),
                 Ok(Message::Binary(bytes)) => {
                     let Ok(text) = std::str::from_utf8(&bytes) else {
                         continue;
                     };
-                    let work = bridge.hub().client_message(key, text);
-                    if let Some(work) = work {
-                        bridge.run(work);
-                    }
+                    agent.sent(bridge, text);
                 }
                 Ok(Message::Close(_)) => return None,
                 Ok(_) => {

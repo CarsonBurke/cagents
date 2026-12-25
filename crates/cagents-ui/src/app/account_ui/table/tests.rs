@@ -229,29 +229,58 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session says it is low in words beside a
-    // glyph, not in its bar's colour; the week says nothing of the kind.
-    let label = |window| {
-        accessible(
-            meter(
-                Ok(window),
-                None,
-                None,
-                1_000,
-                AccountUsageDisplay::Left,
-                Some(&account),
-                false,
-                false,
-            ),
-            iced::Size::new(240.0, 60.0),
+    // Without a forecast, the session warns with its reset beside a glyph,
+    // which a screen reader hears in words; the week does nothing of the
+    // kind.
+    let session_meter = |window: &UsageWindow, narrow: bool| {
+        meter(
+            Ok(window),
+            None,
+            None,
+            1_000,
+            AccountUsageDisplay::Left,
+            Some(&account),
+            false,
+            narrow,
         )
-        .into_iter()
-        .map(|(label, _, _)| label)
-        .collect::<Vec<_>>()
-        .join("\n")
+    };
+    let label = |window| {
+        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     assert!(label(session).contains("Running low"), "{}", label(session));
     assert!(!label(week).contains("Running low"), "{}", label(week));
+    let countdown = reset_countdown(session, 1_000).unwrap();
+    let unscheduled = UsageWindow {
+        resets_at: None,
+        ..session.clone()
+    };
+    let passed = UsageWindow {
+        resets_at: Some(0),
+        ..session.clone()
+    };
+    for narrow in [false, true] {
+        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let warns = if narrow {
+            countdown.clone()
+        } else {
+            format!("resets {countdown}")
+        };
+        assert!(texts.contains(&warns), "{narrow}: {texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("low")),
+            "{narrow}: {texts:?}"
+        );
+        // A reading may still carry a reset that has passed.
+        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
+        // With no reset to give, the word stands in for it.
+        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
+    }
 
     // A warning a model's own allowance explains is not the session's.
     let mut account = account_with(Provider::Claude, 2, Some((0.1, resets_at)));
@@ -344,6 +373,51 @@ fn a_missing_figure_says_why() {
     assert!(
         !labels.iter().any(|label| label.contains("session limit")),
         "{labels:?}"
+    );
+}
+
+/// A provider's heading titles the figures beneath it, so it has no titles
+/// while there are none. Accounts are added from the pane's one Add account.
+#[test]
+fn a_heading_titles_only_figures_and_adds_no_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    let width = 1_200.0;
+    let texts = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, width);
+        assert!(!layout.stacked);
+        rendered_texts(
+            group(app, Provider::Claude, &layout, None),
+            width - 2.0 * GUTTER,
+        )
+    };
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let figures = texts(&app);
+    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+
+    let account = app.account_ui.account_mut(&id).unwrap();
+    account.usage_for_test().snapshot = None;
+    account.usage_for_test().failure = Some(account::claude::USAGE_UNREAD.into());
+    let failed = texts(&app);
+    assert!(
+        failed.contains(&"Couldn't check usage".to_owned()),
+        "{failed:?}"
+    );
+    assert!(
+        !failed
+            .iter()
+            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+        "{failed:?}"
+    );
+
+    let adds = accessible(table(&app, width), iced::Size::new(width, 2_000.0))
+        .into_iter()
+        .filter(|(label, _, _)| label.starts_with("Add "))
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>();
+    assert!(
+        !adds.is_empty() && adds.iter().all(|label| label == "Add account"),
+        "{adds:?}"
     );
 }
 
@@ -869,8 +943,11 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
         Outcome::Failed("Codex could not read usage just now.".into()),
     );
     let (texts, _, _) = measure(&app, &id, 520.0);
-    assert!(texts.iter().any(|(text, _)| text
-        == "Check failed: Codex could not read usage just now · showing figures from just now"));
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text == "Couldn't check usage · showing figures from just now")
+    );
     // A first failed check explains the failure without claiming cached figures.
     let unchecked = app.account_ui.add_managed_fixture(Provider::Codex, 1168);
     probe(&mut app, &unchecked, Outcome::Failed(failure.into()));
@@ -1656,18 +1733,26 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         failed.remedy,
         Some(("Try again", Some(Message::AccountUi(Action::Refresh(ref retried))))) if *retried == id
     ));
-    // The figures' place says the check failed; beneath is why.
+    // The figures' place says that the check failed, which is all there is
+    // to say until the provider gives a cause.
+    assert_eq!(failure_caption(&account, now, true), None);
+    account.usage_for_test().failure = Some("Codex did not answer within 30 seconds".into());
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Codex could not read usage just now"
+        failure_caption(&account, now, true).unwrap(),
+        "Codex did not answer within 30 seconds"
     );
     account.schedule_for_test().start(Trigger::Manual, now);
     let retrying = problem_of(&account).unwrap();
     assert_eq!(retrying.text, "Checking…");
     assert!(retrying.busy);
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Check failed: Codex could not read usage just now · checking again…"
+        failure_caption(&account, now, true).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds"
+    );
+    // Beside something else, such as a sign-out, the line says it all.
+    assert_eq!(
+        failure_caption(&account, now, false).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds · checking again…"
     );
     account.schedule_for_test().fail(now + 1);
 
@@ -1698,14 +1783,14 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at;
     assert_eq!(
-        failure_caption(&account, observed).unwrap(),
+        failure_caption(&account, observed, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from just now"
     );
     assert_eq!(
-        failure_caption(&account, observed + 2 * 60 * 60 * 1_000).unwrap(),
+        failure_caption(&account, observed + 2 * 60 * 60 * 1_000, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from 2 hours ago"
     );
-    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000).unwrap();
+    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000, false).unwrap();
     assert!(
         older.starts_with("Check failed: Codex did not answer · showing figures from ")
             && !older.contains("from on "),
@@ -1718,7 +1803,7 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at = 0;
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
+        failure_caption(&account, now, false).unwrap(),
         "Check failed: Codex did not answer · showing the last figures"
     );
 
@@ -1792,6 +1877,26 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     // A narrow meter keeps only when it runs out.
     let narrow = texts(&runs_out, true);
     assert!(narrow.contains(&out), "{narrow:?}");
+    // One already empty reads so, and keeps when it comes back instead.
+    let empty = UsageWindow {
+        used: 1.0,
+        ..window.clone()
+    };
+    let spent = rendered_texts(
+        meter(
+            Ok(&empty),
+            None,
+            None,
+            now,
+            AccountUsageDisplay::Left,
+            None,
+            false,
+            true,
+        ),
+        METER_WIDTH,
+    );
+    assert!(spent.contains(&countdown), "{spent:?}");
+    assert!(!spent.contains(&"out now".to_owned()), "{spent:?}");
     // One that only the fastest plausible pace runs out says it may.
     let may = forecast(Verdict::MayRunOut {
         earliest: at,

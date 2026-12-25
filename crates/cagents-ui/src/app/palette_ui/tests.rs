@@ -678,7 +678,8 @@ fn page_home_and_end_move_the_selection_without_wrapping() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     drop(app.update(Message::Palette(Action::Open)));
     let count = app.palette.matches.len();
-    assert!(count > 2 * PAGE, "the fixture offers pages of results");
+    let page = ROWS.page(RESULTS_HEIGHT);
+    assert!(count > 2 * page, "the fixture offers pages of results");
     let press = |app: &mut Cagents, key: keyboard::key::Named, modifiers: keyboard::Modifiers| {
         let event = super::super::tests::KeyPress::named(key)
             .modifiers(modifiers)
@@ -689,9 +690,9 @@ fn page_home_and_end_move_the_selection_without_wrapping() {
     use keyboard::key::Named;
     let none = keyboard::Modifiers::empty();
     assert_eq!(app.selected_palette_index(), Some(0));
-    assert_eq!(press(&mut app, Named::PageDown, none), Some(PAGE));
-    assert_eq!(press(&mut app, Named::PageDown, none), Some(2 * PAGE));
-    assert_eq!(press(&mut app, Named::PageUp, none), Some(PAGE));
+    assert_eq!(press(&mut app, Named::PageDown, none), Some(page));
+    assert_eq!(press(&mut app, Named::PageDown, none), Some(2 * page));
+    assert_eq!(press(&mut app, Named::PageUp, none), Some(page));
     assert_eq!(press(&mut app, Named::End, none), Some(count - 1));
     assert_eq!(
         press(&mut app, Named::PageDown, none),

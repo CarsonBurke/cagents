@@ -373,7 +373,7 @@ pub(super) fn meter<'a>(
     let countdown = reset_countdown(window, now);
     // When the forecast has the window run out before it resets, or only
     // its fastest plausible pace does. Without a forecast to go by, a
-    // window near its limit says only that it is low; one the forecast has
+    // window near its limit warns with its reset alone; one the forecast has
     // lasting until its reset needs no warning, however little is left.
     let low = !dim
         && account.is_some_and(|account| {
@@ -382,45 +382,64 @@ pub(super) fn meter<'a>(
                 ChipTone::Low | ChipTone::Exhausted
             )
         });
-    let warning = match forecast.map(|forecast| forecast.verdict) {
-        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => Some("out now".to_owned()),
-        Some(Verdict::RunsOut { at, .. }) => Some(format!(
-            "out {}",
-            cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
-        )),
-        Some(Verdict::MayRunOut { .. }) => Some("may run out".to_owned()),
-        Some(Verdict::Exhausted { .. }) => Some("out now".to_owned()),
-        _ if window.used >= 1.0 && !dim => Some("out now".to_owned()),
+    let (warning, running_low) = match forecast.map(|forecast| forecast.verdict) {
+        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
+            (Some("out now".to_owned()), false)
+        }
+        Some(Verdict::RunsOut { at, .. }) => (
+            Some(format!(
+                "out {}",
+                cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
+            )),
+            false,
+        ),
+        Some(Verdict::MayRunOut { .. }) => (Some("may run out".to_owned()), false),
+        Some(Verdict::Exhausted { .. }) => (Some("out now".to_owned()), false),
+        _ if window.used >= 1.0 && !dim => (Some("out now".to_owned()), false),
         // A forecast that has it last until its reset even at its fastest
         // pace needs no warning. An idle one makes no such promise.
-        Some(Verdict::LastsUntilReset { .. }) => None,
-        _ if low => Some("low".to_owned()),
-        _ => None,
+        Some(Verdict::LastsUntilReset { .. }) => (None, false),
+        _ => (None, low),
     };
-    let running_low = warning.as_deref() == Some("low");
+    // When the window resets, which the glyph's tone warns of by itself. A
+    // window with no reset to give has only the word.
+    let warning = if running_low {
+        Some(match &countdown {
+            // Beside "out 3h" elsewhere, a bare time would read as one.
+            Some(countdown)
+                if !narrow && window.resets_at.is_some_and(|at| at > unix_seconds(now)) =>
+            {
+                format!("resets {countdown}")
+            }
+            Some(countdown) => countdown.clone(),
+            None => "low".to_owned(),
+        })
+    } else {
+        warning.map(|when| match &countdown {
+            // A meter that reads empty has said that it is out.
+            Some(countdown) if narrow && window.used >= 1.0 => countdown.clone(),
+            Some(countdown) if !narrow => format!("{when} · {countdown}"),
+            _ => when,
+        })
+    };
     let end: Element<'a, Message> = match warning {
-        Some(when) => {
-            let words = match countdown.as_ref().filter(|_| !narrow) {
-                Some(countdown) => format!("{when} · {countdown}"),
-                None => when,
-            };
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        iced::widget::svg::Style {
-                            color: Some(design::warning_color(theme)),
-                        }
-                    })))
-                    .into(),
-                design::caption(words)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
-        }
+        Some(words) => widget::row::with_children(vec![
+            widget::icon(Icon::Warning.handle())
+                .size(design::COMPACT_ICON_SIZE)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                    iced::widget::svg::Style {
+                        color: Some(design::warning_color(theme)),
+                    }
+                })))
+                .into(),
+            design::caption(words)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into(),
         None => design::caption(countdown.unwrap_or_default())
             .class(cosmic::theme::Text::Custom(design::faint_text))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
@@ -527,6 +546,7 @@ pub(super) fn row<'a>(
     let retry_offered = problem
         .as_ref()
         .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
+    let check_said = retry_offered || problem.as_ref().is_some_and(|problem| problem.busy);
     let dim = stale(account, now);
     let forecast = state.forecasts.accounts.get(&account.id);
     let pools = model_pools_of(account);
@@ -733,7 +753,7 @@ pub(super) fn row<'a>(
     }
     // A missing CLI is explained once, for the whole group.
     if state.installed.get(&account.account.provider) != Some(&false)
-        && let Some(caption) = failure_caption(account, now)
+        && let Some(caption) = failure_caption(account, now, check_said)
     {
         let failure = account.usage().failure.clone().unwrap_or_default();
         let caption = crate::interaction::tooltip(
@@ -770,8 +790,16 @@ pub(super) fn row<'a>(
 /// line: what failed, whether the figures shown are the last ones, and
 /// while a check runs, that it does. Try again, in the figures' place or
 /// beside this line, is the way to ask again, so the line does not name it.
-pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
+///
+/// Where the figures' place has `said` that the check failed, or that one is
+/// running, the line adds only the cause, if the provider gave one.
+pub(super) fn failure_caption(account: &AccountState, now: Millis, said: bool) -> Option<String> {
     let failure = account.usage().failure.as_ref()?;
+    let unexplained = [account::claude::USAGE_UNREAD, account::codex::USAGE_UNREAD]
+        .contains(&failure.trim_end().trim_end_matches('.'));
+    if said && unexplained {
+        return None;
+    }
     // Remote transport diagnostics can be longer than the probe's own fixed
     // summaries. Bound the always-visible line to one a reader takes in at a
     // glance; its tooltip carries the diagnostic in full.
@@ -787,11 +815,9 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
         detail.push('…');
     }
     let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-    let snapshot = figures(account);
-    let has_figures = snapshot.is_some();
-    // Where the figures' place already says "Couldn't check usage", the
-    // line beneath gives only the reason.
-    let mut parts = vec![if has_figures || refreshing {
+    let mut parts = vec![if unexplained {
+        "Couldn't check usage".to_owned()
+    } else if !said || refreshing {
         format!("Check failed: {detail}")
     } else {
         let mut first = detail.chars();
@@ -800,7 +826,7 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
             .map(|c| c.to_uppercase().chain(first).collect())
             .unwrap_or_default()
     }];
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = figures(account) {
         parts.push(
             match crate::ui_controls::recorded_ms(snapshot.observed_at) {
                 Some(observed) => {
@@ -814,7 +840,7 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
             },
         );
     }
-    if refreshing {
+    if refreshing && !said {
         parts.push("checking again…".to_owned());
     }
     Some(parts.join(" · "))
