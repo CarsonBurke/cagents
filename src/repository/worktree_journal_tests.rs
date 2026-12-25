@@ -813,6 +813,50 @@ fn replacing_a_missing_worktree_saves_commits_it_moved_away_from() {
     );
 }
 
+/// Its kind says whether Git ended by itself, and what is said of a hook that
+/// was cut short must not take the place of the snapshot's name.
+#[test]
+fn a_stopped_replacement_names_the_snapshot_apart_from_its_failure() {
+    for cancelled in [true, false] {
+        let mut fixture = Fixture::new();
+        let (destination, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+            fixture.git(&["-C", worktree, "checkout", "--detach"]);
+            fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", "left"]);
+            fixture.git(&["-C", worktree, "checkout", "foo"]);
+        });
+        fixture.resolve(input_at(&fixture, "foo", &destination));
+        let report = if cancelled {
+            run_cancelled_in_its_checkout_hook(&fixture)
+        } else {
+            fixture.add_hook("post-checkout", "exit 1");
+            fixture.run(&CancellationToken::new())
+        };
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        let snapshot = fixture.git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/cagents/snapshots/",
+        ]);
+        assert!(!snapshot.is_empty());
+        let mut journal = fixture.journal(fixture.request.operation_id);
+        let [named, failure] = journal.warnings.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert!(named.message.ends_with(&snapshot), "{report:?}");
+        assert_eq!(named.kind, ProcessFailureKind::Io);
+        let kind = if cancelled {
+            ProcessFailureKind::Cancelled
+        } else {
+            ProcessFailureKind::Exit
+        };
+        assert_eq!(failure.kind, kind);
+        // As it is while the creation is still to be settled.
+        journal.state = WorktreeOperationState::ReconcileRequired;
+        assert!(!journal.checkout_completed);
+        assert_eq!(super::worktree_journal::git_is_over(&journal), !cancelled);
+    }
+}
+
 #[test]
 fn a_creation_replaces_no_missing_worktree_whose_commits_are_on_no_branch() {
     let mut fixture = Fixture::new();
@@ -2901,10 +2945,10 @@ fn concurrent_store_connections_only_accept_one_identity_lease() {
     assert!(!fixture.request.managed_root.exists());
 }
 
-#[test]
-fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
+/// Runs the creation and cancels it once Git is in its checkout hook, when the
+/// files are there.
+fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationReport {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let fixture = Fixture::new();
     let marker = fixture.directory.path().join("hook-running");
     let name = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: name is NUL-terminated and belongs to this isolated test fixture.
@@ -2945,6 +2989,13 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
     let report = fixture.run(&cancellation);
     waiter.join().unwrap();
     assert!(cancellation.is_cancelled());
+    report
+}
+
+#[test]
+fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
+    let fixture = Fixture::new();
+    let report = run_cancelled_in_its_checkout_hook(&fixture);
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
     assert!(
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })

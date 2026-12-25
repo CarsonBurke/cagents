@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree_content::SNAPSHOT_REFS;
 
 /// What a creation's journal says until Git's work is looked at.
 const GIT_FINISHED: &str = "Git finished";
@@ -305,7 +306,7 @@ pub(super) fn lock_worktree_lease(
 /// or, as when a hook of it fails, reported a failure. Only the last warning
 /// of an attempt that is recorded as over tells the latter, as earlier ones
 /// may come from the remote.
-fn git_is_over(journal: &WorktreeJournal) -> bool {
+pub(super) fn git_is_over(journal: &WorktreeJournal) -> bool {
     journal.checkout_completed
         || match journal.state {
             WorktreeOperationState::Created => true,
@@ -1130,14 +1131,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 let detail = replaced
                     .as_ref()
                     .map_or_else(|| reason.clone(), |kept| kept.after_failure(reason.clone()));
-                let mut failure = repository_warning(&self.git, error);
                 if detail != reason {
-                    // It also names a snapshot that stays. Its kind still says
-                    // whether Git ended by itself.
-                    failure.message.clone_from(&detail);
-                    failure.stderr.clear();
+                    // It also names a snapshot that stays. The failure itself
+                    // stays last, since its kind says whether Git ended by
+                    // itself and settling may reword it.
+                    journal.warnings.push(process_failure(
+                        &CommandSpec::new(&self.git),
+                        ProcessFailureKind::Io,
+                        &detail,
+                        true,
+                    ));
                 }
-                journal.warnings.push(failure);
+                journal.warnings.push(repository_warning(&self.git, error));
                 detail
             }
         };
@@ -1694,13 +1699,20 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
 /// Why a creation stopped, to go after what it left. It comes from the
 /// warnings, which every settlement of the journal finds unchanged.
 fn failure_reason(journal: &WorktreeJournal) -> String {
-    journal
+    let mut warnings = journal
         .warnings
         .iter()
         .skip(journal.request.resolution_warnings.len())
-        .next_back()
-        .map(|failure| format!(" ({})", failure.reported_detail()))
-        .unwrap_or_default()
+        .rev();
+    let Some(failure) = warnings.next() else {
+        return String::new();
+    };
+    // The one before it says the same if it also names a snapshot that stays.
+    let told = warnings
+        .next()
+        .filter(|warning| warning.message.contains(SNAPSHOT_REFS))
+        .map_or_else(|| failure.reported_detail(), |warning| warning.message.clone());
+    format!(" ({told})")
 }
 
 /// What a creation that stopped partway left, and the way on from it. The

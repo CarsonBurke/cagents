@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     model::TerminalId,
-    terminal_ipc::capabilities::Capability,
+    terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_cleanup::RemovedWorktree,
     worktree_content::{Blocker, Inspection, Snapshot, Verdict},
 };
@@ -83,8 +83,9 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
-    /// The same, but the folder may be on a disk that isn't connected. An app
-    /// from before this can't read it, so it comes last.
+    /// The same, but the folder may be on a disk that isn't connected. Only for
+    /// a client that offered [`Capability::WorktreeDisconnected`]; see
+    /// [`Review::readable_by`].
     Disconnected {
         branch: Option<String>,
         token: String,
@@ -92,6 +93,17 @@ pub enum Content {
 }
 
 impl Review {
+    /// As a client that offered `capabilities` can read it. What an older one
+    /// says of [`Content::Missing`] also asks about the disk.
+    pub fn readable_by(mut self, capabilities: Capabilities) -> Self {
+        if !capabilities.contains(Capability::WorktreeDisconnected)
+            && let Content::Disconnected { branch, token } = self.content
+        {
+            self.content = Content::Missing { branch, token };
+        }
+        self
+    }
+
     /// Binds a confirmation to this review; `None` while nothing may be
     /// deleted.
     pub fn token(&self) -> Option<&str> {

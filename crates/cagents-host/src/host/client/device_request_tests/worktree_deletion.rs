@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     host::work::removal::deletion::{delete, review},
+    terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_content::Verdict,
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Request, Review, SessionKind},
 };
@@ -50,6 +51,51 @@ fn isolated(test: impl FnOnce(Fixture)) {
 impl Fixture {
     fn review(&self) -> Review {
         review(&self.host, USER, &self.root, &self.worktree).unwrap()
+    }
+
+    /// The review that a client gets which offered `capabilities`.
+    fn review_offering(&self, capabilities: Capabilities) -> Review {
+        use crate::terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            named::{Frame, NamedEnvelope, Operation},
+            read_frame, write_frame,
+        };
+        let proof = self.host.lock().unwrap().proof().clone();
+        let (mut stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(super::super::HANDSHAKE_TIMEOUT))
+            .unwrap();
+        let host = Arc::clone(&self.host);
+        let server = std::thread::spawn(move || super::super::serve_fixture_user(peer, 3, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        write_frame(&mut stream, &capabilities.with_frame(connect)).unwrap();
+        read_frame::<ServerEnvelope>(&mut stream).unwrap().unwrap();
+        let ask = Request::Review {
+            repository: self.root.clone(),
+            path: self.worktree.clone(),
+        };
+        let ask = NamedEnvelope::new(PROTOCOL_VERSION, 2, proof, Request::CAPABILITY, ask).unwrap();
+        write_frame(&mut stream, &ask.wire()).unwrap();
+        let answer = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
+            .unwrap();
+        let Some(Frame::Named(answer)) = answer else {
+            panic!("expected a review");
+        };
+        let Reply::Reviewed(review) = answer.decode_payload().unwrap() else {
+            panic!("expected a review");
+        };
+        drop(stream);
+        server.join().unwrap();
+        *review
     }
 
     fn confirm(&self, review: &Review) -> Confirmed {
@@ -613,11 +659,19 @@ fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
         let folder = std::fs::File::open(fixture.worktree.parent().unwrap()).unwrap();
         folder.set_modified(std::time::UNIX_EPOCH).unwrap();
         let review = fixture.review();
-        assert!(
-            matches!(review.content, Content::Disconnected { .. }),
-            "{review:?}"
-        );
-        fixture.deleted(&fixture.confirm(&review));
+        let Content::Disconnected { branch, token } = review.content.clone() else {
+            panic!("{review:?}");
+        };
+        let all = Capabilities::supported();
+        assert_eq!(fixture.review_offering(all), review);
+        // An app from before it can't read it, and deletes what it is shown.
+        let older = fixture.review_offering(all.without(Capability::WorktreeDisconnected));
+        let expected = Review {
+            content: Content::Missing { branch, token },
+            ..review
+        };
+        assert_eq!(older, expected);
+        fixture.deleted(&fixture.confirm(&older));
         assert!(!fixture.registered());
     });
 }
