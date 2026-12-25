@@ -19,7 +19,7 @@ use std::time::Duration;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// The version of the tables and of what a saved scan means, stored in SQLite
 /// `PRAGMA user_version`. A catalog of another version is read again.
-pub(super) const SQLITE_FORMAT: i32 = 5;
+pub(super) const SQLITE_FORMAT: i32 = 6;
 
 /// How long a catalog connection waits for another's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -174,7 +174,6 @@ fn init_schema(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
              path BLOB PRIMARY KEY,
-             device INTEGER NOT NULL,
              inode INTEGER NOT NULL,
              len INTEGER NOT NULL,
              mtime_sec INTEGER NOT NULL,
@@ -205,7 +204,7 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
     }
     let mut statement = conn
         .prepare(
-            "SELECT path, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
+            "SELECT path, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
              FROM entries
              ORDER BY mtime_sec DESC, mtime_nsec DESC, path ASC
              LIMIT ?1",
@@ -214,33 +213,22 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
     let rows = statement
         .query_map(params![CACHE_LIMIT as i64], |row| {
             let path_bytes: Vec<u8> = row.get(0)?;
-            let device: i64 = row.get(1)?;
-            let inode: i64 = row.get(2)?;
-            let len: i64 = row.get(3)?;
-            let mtime_sec: i64 = row.get(4)?;
-            let mtime_nsec: i64 = row.get(5)?;
-            let ctime_sec: i64 = row.get(6)?;
-            let ctime_nsec: i64 = row.get(7)?;
-            let scan_bytes: Vec<u8> = row.get(8)?;
+            let inode: i64 = row.get(1)?;
+            let len: i64 = row.get(2)?;
+            let mtime_sec: i64 = row.get(3)?;
+            let mtime_nsec: i64 = row.get(4)?;
+            let ctime_sec: i64 = row.get(5)?;
+            let ctime_nsec: i64 = row.get(6)?;
+            let scan_bytes: Vec<u8> = row.get(7)?;
             Ok((
-                path_bytes, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec,
-                scan_bytes,
+                path_bytes, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan_bytes,
             ))
         })
         .map_err(map_sql)?;
     let mut entries = Vec::new();
     for row in rows {
-        let Ok((
-            path_bytes,
-            device,
-            inode,
-            len,
-            mtime_sec,
-            mtime_nsec,
-            ctime_sec,
-            ctime_nsec,
-            scan_bytes,
-        )) = row
+        let Ok((path_bytes, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan_bytes)) =
+            row
         else {
             continue;
         };
@@ -251,7 +239,6 @@ fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
             PathBuf::from(OsString::from_vec(path_bytes)),
             Entry {
                 version: FileVersion {
-                    device: device as u64,
                     inode: inode as u64,
                     len: len.max(0) as u64,
                     modified: (mtime_sec, mtime_nsec),
@@ -281,10 +268,9 @@ pub(super) fn load(path: &Path) -> LoadOutcome {
 }
 
 const UPSERT_SQL: &str = "INSERT INTO entries (
-    path, device, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    path, inode, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, scan
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 ON CONFLICT(path) DO UPDATE SET
-    device = excluded.device,
     inode = excluded.inode,
     len = excluded.len,
     mtime_sec = excluded.mtime_sec,
@@ -299,7 +285,7 @@ WHERE
         excluded.ctime_sec > entries.ctime_sec
         OR (excluded.ctime_sec = entries.ctime_sec AND excluded.ctime_nsec > entries.ctime_nsec)
         OR (excluded.ctime_sec = entries.ctime_sec AND excluded.ctime_nsec = entries.ctime_nsec
-            AND excluded.device = entries.device AND excluded.inode = entries.inode
+            AND excluded.inode = entries.inode
             AND excluded.len > entries.len)
     ))";
 
@@ -313,7 +299,6 @@ fn upsert_entry(
     statement
         .execute(params![
             path_bytes,
-            entry.version.device as i64,
             entry.version.inode as i64,
             entry.version.len.min(i64::MAX as u64) as i64,
             entry.version.modified.0,
