@@ -1529,6 +1529,21 @@ impl ClientHandle {
         self.inner.alive.store(false, Ordering::Release);
     }
 
+    /// [`Self::disconnect_for_test`], after the daemon said that it leaves.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn leave_for_test(&self) {
+        self.inner.left.store(true, Ordering::Release);
+        self.disconnect_for_test();
+    }
+
+    /// Has a fixture nobody shares yet be connected to `turn` of its daemon.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_turn_for_test(&mut self, turn: crate::model::DaemonTurn) {
+        Arc::get_mut(&mut self.inner).unwrap().turn = Some(turn);
+    }
+
     /// Deliver a full snapshot the way the reader thread takes a daemon's
     /// `ChatSnapshot` reply, sharing unchanged items with a kept body.
     #[cfg(any(test, feature = "test-support"))]

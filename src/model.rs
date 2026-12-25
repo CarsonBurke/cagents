@@ -898,6 +898,11 @@ pub struct SavedQueue {
     /// conversation last connected through that daemon can have lost them
     /// with it; a queue an older build left behind names an earlier one.
     pub host: Option<HostSessionProof>,
+    /// Which run of that daemon it was, where it said: the next one goes on
+    /// under the same proof, and a provider that ran inside the daemon ended
+    /// with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
     pub messages: Vec<crate::chat::QueuedMessage>,
     /// Whether closing a card stopped the provider that held `messages`, so
     /// that none holds them now, whichever daemon the conversation's

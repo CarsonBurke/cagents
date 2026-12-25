@@ -164,6 +164,37 @@ fn command_undone(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// What is said of a `command` nothing took, as its chat lost its connection
+/// and isn't back in time. `None` for one the app sends by itself.
+pub(super) fn not_taken(command: &Command) -> Option<String> {
+    if matches!(command, Command::Prompt { .. } | Command::Slash { .. }) {
+        return Some(draft_start::NOT_CONNECTED_NOT_SENT.to_owned());
+    }
+    let undone = command_undone(command)?;
+    Some(Refusal::new("This chat lost its connection", "Try again once it's back.").note(undone))
+}
+
+/// What is said of a `command` that went over a connection since lost and may
+/// have been carried out.
+pub(super) fn untold(command: &Command) -> String {
+    let done = match command {
+        Command::Prompt { .. } | Command::Slash { .. } => "your message arrived",
+        Command::Interrupt => "the turn was stopped",
+        Command::Answer { .. } | Command::RevisePlan { .. } => "your answer arrived",
+        Command::Compact => "the chat was compacted",
+        Command::Branch { .. } => "the chat was forked",
+        Command::StartQueued { .. } | Command::SendQueuedNow => "the waiting messages were sent",
+        Command::SetModel { .. } => "the model changed",
+        Command::SetPermissionMode { .. } | Command::UpdatePermissionSettings { .. } => {
+            "the permissions changed"
+        }
+        _ => "what you asked for was done",
+    };
+    format!(
+        "This chat lost its connection, so nobody can say whether {done}. Check before you try again."
+    )
+}
+
 impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
     fn undone(&self) -> Option<&'static str> {

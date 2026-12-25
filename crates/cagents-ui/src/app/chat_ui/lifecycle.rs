@@ -1802,6 +1802,7 @@ impl Cagents {
             let listed = runtime.waiting_messages();
             if saved.messages.is_empty() && !listed.is_empty() {
                 saved.host = runtime.session.proof.clone();
+                saved.turn = runtime.handle().and_then(|handle| handle.run().turn);
             }
             for message in listed {
                 if !saved.messages.iter().any(|kept| kept.id == message.id) {

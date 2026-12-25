@@ -3188,9 +3188,8 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
             host_incarnation: "1".into(),
         }),
         messages: vec![message],
-        stopped: false,
         returning: vec!["asked back".into()],
-        restored: None,
+        ..Default::default()
     };
     workspace.chat_waiting_messages.insert(chat, queue.clone());
     // A card this workspace no longer holds keeps nothing.

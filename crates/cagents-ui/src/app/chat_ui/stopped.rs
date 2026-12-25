@@ -623,8 +623,10 @@ impl Runtime {
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
             && self.followups.is_empty()
-            // Reading further back in the saved conversation holds up nothing.
-            && self.commands.only_reads_history()
+            // Reading further back in the saved conversation holds up nothing,
+            // and what was put off goes ahead of the message.
+            && (self.commands.only_reads_history()
+                || (self.rejoin == reattach::Rejoin::Quiet && !self.commands.awaits_outcome()))
     }
 
     /// Whether sending resumes this saved chat first, as its Resume chat does,

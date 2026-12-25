@@ -1,0 +1,641 @@
+use super::super::super::reattach::tests::{attempt, end_the_silence, make_attempt, test_app};
+use super::super::super::tests::{
+    KNOWN_THREAD, answer_start, attach_start, chat_runtime, chat_runtime_mut,
+    fixture_handle_continuing, provider_message, republish, settle, starting_chat_in, submit,
+    visible_text, write,
+};
+use super::super::super::unsent_answers::tests::submit_answer;
+use super::*;
+use crate::model::DaemonTurn;
+use chat::NativeContinuity;
+
+const RETAINED: NativeContinuity = NativeContinuity::RetainedClaudeActor {
+    protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+};
+
+/// The two ways a command can be caught.
+const CAUGHT: [Fate; 2] = [Fate::NotTaken, Fate::Unknown];
+
+fn user_text(id: &str, text: &str) -> Arc<chat::Item> {
+    Arc::new(chat::Item {
+        id: id.into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    })
+}
+
+/// A Claude chat on screen, and the service that hosts it.
+struct Chat {
+    app: Cagents,
+    card: CardId,
+    turn: DaemonTurn,
+    continuity: NativeContinuity,
+}
+
+impl Chat {
+    /// Connected and idle, its provider in a process of its own.
+    fn open() -> Self {
+        Self::with(RETAINED)
+    }
+
+    fn with(continuity: NativeContinuity) -> Self {
+        let mut chat = Self::starting(continuity);
+        settle(&mut chat.app, chat.card, Ok(()));
+        chat.publish(|_| {});
+        assert!(chat.runtime().commands.is_idle());
+        chat
+    }
+
+    /// As it has just started, with its first message on its way.
+    fn starting(continuity: NativeContinuity) -> Self {
+        let mut app = test_app();
+        let (card, _) = starting_chat_in(&mut app, Provider::Claude, Path::new("/workspace"));
+        let _ = app.workspace.resize_viewport(1200.0);
+        let mut chat = Self {
+            app,
+            card,
+            turn: DaemonTurn::FIRST,
+            continuity,
+        };
+        chat.connects(|_| {});
+        assert!(chat.runtime().queued.is_some());
+        chat
+    }
+
+    fn runtime(&self) -> &Runtime {
+        chat_runtime(&self.app, self.card)
+    }
+
+    fn target(&self) -> Target {
+        self.runtime().target
+    }
+
+    fn update(&mut self, action: Action) {
+        drop(self.app.update(Message::ChatUi(action)));
+    }
+
+    /// Answers the start that is out, with a chat that shows what it did but
+    /// for `change`.
+    fn connects(&mut self, change: impl FnOnce(&mut Snapshot)) {
+        let target = attempt(&self.app, self.card).expect("a start is out");
+        let mut handle = fixture_handle_continuing(
+            &self.app,
+            self.card,
+            Some(KNOWN_THREAD),
+            Some(self.continuity.clone()),
+        );
+        Arc::get_mut(&mut handle)
+            .unwrap()
+            .set_turn_for_test(self.turn);
+        let shown = self.runtime().snapshot.clone();
+        republish(&handle, |snapshot| {
+            *snapshot = Snapshot {
+                session_id: snapshot.session_id.clone(),
+                generation: shown.generation + 1,
+                ready: true,
+                ..(*shown).clone()
+            };
+            change(snapshot);
+        });
+        answer_start(&mut self.app, target, Ok(handle));
+        self.draws();
+    }
+
+    fn draws(&mut self) {
+        preparation::drain_fixture(chat_runtime_mut(&mut self.app, self.card));
+    }
+
+    /// The provider's next report.
+    fn publish(&mut self, change: impl FnOnce(&mut Snapshot)) {
+        let target = self.target();
+        chat_runtime_mut(&mut self.app, self.card).show(true);
+        republish(self.runtime().handle().unwrap(), change);
+        self.update(Action::Wake(target, Wake::Changed));
+        self.draws();
+    }
+
+    /// The agent starts on its next turn.
+    fn begins_a_turn(&mut self) {
+        self.publish(|snapshot| {
+            snapshot.turn_generation += 1;
+            snapshot.busy = true;
+        });
+    }
+
+    fn say(&mut self, text: &str) {
+        write(&mut self.app, self.card, text);
+        submit(&mut self.app, self.card);
+    }
+
+    fn give(&mut self, command: Command) {
+        let target = self.target();
+        drop(self.app.chat_send(target, command, false));
+        assert!(!self.runtime().commands.is_idle());
+    }
+
+    /// What is on its way to the provider, a message with its key.
+    fn going(&self) -> Vec<(Command, Option<chat::DeliveryKey>)> {
+        self.runtime()
+            .commands
+            .sent()
+            .filter(|pending| !pending.is_put_off())
+            .map(|pending| (pending.went.clone().unwrap(), pending.delivery()))
+            .collect()
+    }
+
+    fn goes(&self, command: &Command) -> bool {
+        matches!(&self.going()[..], [(going, _)] if going == command)
+    }
+
+    /// The service leaves, and `fate` is what is known of all it was sent.
+    /// The window hears of the connection's end `before` it hears of that, or
+    /// after.
+    fn service_goes(&mut self, fate: Fate, before: bool) {
+        let target = self.target();
+        self.runtime().handle().unwrap().disconnect_for_test();
+        if before {
+            self.connection_ends();
+        }
+        for (id, command) in self
+            .runtime()
+            .commands
+            .sent()
+            .map(|pending| (pending.id, pending.went.clone().unwrap()))
+            .collect::<Vec<_>>()
+        {
+            let failure = match (fate, command) {
+                (Fate::Unknown, Command::Prompt { .. }) => {
+                    chat::failure::delivery::LOST_DELIVERY_OUTCOME
+                }
+                _ => "fixture: failed to fill whole buffer",
+            };
+            self.update(Action::CommandFinished(
+                target,
+                id,
+                Err(CommandFailure {
+                    failure: failure.into(),
+                    fate,
+                }),
+            ));
+        }
+        if !before {
+            self.connection_ends();
+        }
+        assert!(self.runtime().reconnects_quietly());
+        assert!(self.going().is_empty());
+    }
+
+    fn connection_ends(&mut self) {
+        let target = self.target();
+        let lost = Wake::Disconnected("fixture: failed to fill whole buffer".into());
+        self.update(Action::Wake(target, lost));
+    }
+
+    /// The next service has the chat, which shows what it did but for
+    /// `change`.
+    fn is_back(&mut self, change: impl FnOnce(&mut Snapshot)) {
+        self.turn = self.turn.next();
+        make_attempt(&mut self.app, self.card);
+        self.connects(change);
+    }
+
+    /// Nothing tells the reader that anything happened.
+    fn says_nothing(&self) {
+        let runtime = self.runtime();
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.failures.is_empty());
+        assert_eq!(runtime.composer.text().trim(), "");
+        assert!(runtime.commands.unconfirmed().is_empty());
+        if !runtime.disconnected {
+            assert_eq!(runtime.error, None);
+        }
+    }
+}
+
+/// A message caught between two services goes again once, under the key by
+/// which a service knows one that was delivered, and its row stays as it was.
+#[test]
+fn a_message_goes_again_once_under_its_key() {
+    for (fate, before) in CAUGHT
+        .into_iter()
+        .flat_map(|fate| [(fate, true), (fate, false)])
+    {
+        let mut chat = Chat::open();
+        chat.say("Run the tests");
+        chat.draws();
+        let sent = chat.going();
+        let shown = visible_text(&chat.app, chat.card);
+        assert!(sent.len() == 1 && shown.iter().any(|line| line == "Run the tests"));
+
+        chat.service_goes(fate, before);
+        assert_eq!(
+            visible_text(&chat.app, chat.card),
+            shown,
+            "{fate:?} {before}"
+        );
+        chat.says_nothing();
+        // The window can go too before the chat is back.
+        let saved = chat.app.persistent_workspace();
+        let [saved] = &saved.chat_unconfirmed[&chat.card][..] else {
+            panic!("{fate:?}: {:?}", saved.chat_unconfirmed);
+        };
+        assert_eq!(
+            (&*saved.text, Some(saved.sending.key)),
+            ("Run the tests", sent[0].1)
+        );
+
+        chat.is_back(|_| {});
+        assert_eq!(chat.going(), sent, "{fate:?} {before}");
+        assert_eq!(
+            visible_text(&chat.app, chat.card),
+            shown,
+            "{fate:?} {before}"
+        );
+        chat.says_nothing();
+        settle(&mut chat.app, chat.card, Ok(()));
+        assert!(chat.going().is_empty(), "{fate:?} {before}");
+        chat.says_nothing();
+    }
+}
+
+/// A message the conversation shows once it is back had arrived. One that a
+/// service said it hadn't taken is another that reads the same.
+#[test]
+fn a_message_the_chat_already_has_does_not_go_again() {
+    for fate in CAUGHT {
+        let mut chat = Chat::open();
+        chat.say("Run the tests");
+        chat.service_goes(fate, false);
+        chat.is_back(|snapshot| {
+            snapshot.turn_generation += 1;
+            snapshot.busy = true;
+            snapshot.items.push(user_text("u-1", "Run the tests"));
+        });
+        assert_eq!(chat.going().is_empty(), fate == Fate::Unknown);
+        let shown = visible_text(&chat.app, chat.card);
+        let rows = shown.iter().filter(|line| *line == "Run the tests");
+        assert_eq!(rows.count(), 1 + usize::from(fate == Fate::NotTaken));
+        chat.says_nothing();
+    }
+}
+
+/// What was caught goes ahead of what was given while the chat was away, and
+/// one at a time.
+#[test]
+fn what_was_caught_goes_first() {
+    let mut chat = Chat::open();
+    let model = Command::SetModel {
+        model: "opus".into(),
+        reasoning: None,
+    };
+    let compact = Command::Compact;
+    chat.give(model.clone());
+    chat.give(compact.clone());
+    chat.service_goes(Fate::Unknown, true);
+    chat.say("And then this");
+    assert!(chat.runtime().idle_resume.is_some());
+
+    // Its provider has yet to say that it takes anything.
+    chat.is_back(|snapshot| snapshot.ready = false);
+    assert!(chat.going().is_empty());
+    chat.publish(|snapshot| snapshot.ready = true);
+    assert!(chat.goes(&model));
+    settle(&mut chat.app, chat.card, Ok(()));
+    assert!(chat.goes(&compact));
+    settle(&mut chat.app, chat.card, Ok(()));
+    assert!(matches!(
+        &chat.going()[..],
+        [(Command::Prompt { text, .. }, Some(_))] if text == "And then this"
+    ));
+    chat.says_nothing();
+}
+
+/// An answer goes again while the very question it was given to waits. One to
+/// a question that is gone has arrived, or answers nothing.
+#[test]
+fn an_answer_goes_again_while_its_question_waits() {
+    let question = |title: &str| chat::Request {
+        kind: Default::default(),
+        id: "1".into(),
+        title: title.into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: vec![chat::Choice {
+            id: "submit".into(),
+            label: "Submit".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    for fate in CAUGHT {
+        for (asked, goes) in [
+            (Some("Delete it?"), true),
+            (Some("Another question"), false),
+            (None, false),
+        ] {
+            let mut chat = Chat::open();
+            chat.publish(|snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                snapshot.requests = vec![question("Delete it?")];
+            });
+            submit_answer(&mut chat.app, chat.card);
+            let answer = chat.going();
+            chat.service_goes(fate, true);
+            assert!(chat.runtime().commands.answering("1"));
+            chat.says_nothing();
+
+            chat.is_back(|snapshot| {
+                snapshot.requests = asked.map(question).into_iter().collect();
+            });
+            let expected = if goes { answer } else { Vec::new() };
+            assert_eq!(chat.going(), expected, "{fate:?} {asked:?}");
+            assert_eq!(chat.runtime().commands.answering("1"), goes);
+            chat.says_nothing();
+        }
+    }
+}
+
+/// Stop goes again for the turn it was pressed for, and names what the chat
+/// shows now. It never stops a later one.
+#[test]
+fn stop_goes_again_only_for_its_turn() {
+    for fate in CAUGHT {
+        for (busy, begun, goes) in [
+            (true, 0, true),
+            (false, 0, false),
+            (true, 1, false),
+            (false, 1, false),
+        ] {
+            let mut chat = Chat::open();
+            chat.begins_a_turn();
+            let target = chat.target();
+            chat.update(Action::Interrupt(target));
+            assert!(chat.goes(&Command::Interrupt));
+            chat.service_goes(fate, true);
+            assert!(chat.runtime().commands.stopping(), "it still says so");
+            chat.says_nothing();
+
+            chat.is_back(|snapshot| {
+                snapshot.busy = busy;
+                snapshot.turn_generation += begun;
+            });
+            let case = format!("{fate:?} {busy} {begun}");
+            assert_eq!(chat.goes(&Command::Interrupt), goes, "{case}");
+            assert_eq!(chat.runtime().commands.stopping(), goes, "{case}");
+            let shown = chat.runtime().snapshot.generation;
+            let saw = chat.runtime().commands.sent().find_map(|stop| stop.saw);
+            assert_eq!(saw, goes.then_some(shown), "{case}");
+            // The first one can have stopped it.
+            if goes {
+                let id = chat.runtime().commands.sent().next().unwrap().id;
+                let target = chat.target();
+                chat.update(Action::StopCameLate(target, id));
+                assert!(!chat.runtime().commands.stopping());
+            }
+            chat.says_nothing();
+        }
+    }
+}
+
+/// A turn that ended with its provider has nothing left to stop.
+#[test]
+fn stop_does_not_go_to_a_provider_started_in_place_of_its_own() {
+    let mut chat = Chat::with(NativeContinuity::ReconnectOnly);
+    chat.begins_a_turn();
+    let target = chat.target();
+    chat.update(Action::Interrupt(target));
+    chat.service_goes(Fate::NotTaken, true);
+    chat.is_back(|_| {});
+    assert!(chat.going().is_empty());
+    chat.says_nothing();
+}
+
+/// Nothing tells whether these ran, and they would run twice. One that wasn't
+/// taken goes again all the same.
+#[test]
+fn what_nobody_can_tell_of_is_said_once_and_not_repeated() {
+    for command in [
+        Command::Compact,
+        Command::StartQueued { id: "q-1".into() },
+        Command::Branch { id: None },
+    ] {
+        for fate in CAUGHT {
+            let mut chat = Chat::open();
+            chat.publish(|snapshot| {
+                snapshot.queued_messages = vec![provider_message("q-1", "And the docs")];
+            });
+            chat.give(command.clone());
+            chat.service_goes(fate, true);
+            chat.says_nothing();
+            chat.is_back(|_| {});
+            assert_eq!(chat.goes(&command), fate == Fate::NotTaken, "{command:?}");
+            if fate == Fate::NotTaken {
+                chat.says_nothing();
+                continue;
+            }
+            let runtime = chat.runtime();
+            let said = refused::untold(&command);
+            assert_eq!(runtime.composer_note(), Some(&*said));
+            assert_eq!(runtime.error, None);
+            assert!(runtime.commands.is_idle());
+        }
+    }
+}
+
+/// A chat that isn't back in time ends what waited for it as any command that
+/// fails: a message nobody took is the reader's again, one that may have
+/// arrived reads as not confirmed, and the rest is said.
+#[test]
+fn a_chat_that_stays_away_gives_up_what_waited() {
+    for fate in CAUGHT {
+        let mut chat = Chat::open();
+        chat.say("Run the tests");
+        chat.service_goes(fate, true);
+        end_the_silence(&mut chat.app);
+        let runtime = chat.runtime();
+        assert!(runtime.commands.is_idle(), "{fate:?}");
+        let (draft, unconfirmed) = match fate {
+            Fate::NotTaken => ("Run the tests", 0),
+            _ => ("", 1),
+        };
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(runtime.commands.unconfirmed().len(), unconfirmed);
+
+        let mut chat = Chat::open();
+        chat.give(Command::Compact);
+        chat.service_goes(fate, true);
+        end_the_silence(&mut chat.app);
+        let said = match fate {
+            Fate::NotTaken => refused::not_taken(&Command::Compact).unwrap(),
+            _ => refused::untold(&Command::Compact),
+        };
+        let runtime = chat.runtime();
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.error.as_deref(), Some(&*said));
+        end_the_silence(&mut chat.app);
+        assert_eq!(chat.runtime().failures.len(), 1, "it is said once");
+    }
+}
+
+/// A chat still connected can turn a command away for a moment. It goes again
+/// by itself, for as long as a service may take to replace.
+#[test]
+fn a_command_turned_away_goes_again() {
+    let mut chat = Chat::open();
+    chat.say("Run the tests");
+    let sent = chat.going();
+    let target = chat.target();
+    let id = chat.runtime().commands.in_flight().unwrap().id;
+    let refusal = "fixture: the chat moves to another service";
+    let turned_away = CommandFailure {
+        failure: refusal.into(),
+        fate: Fate::NotTaken,
+    };
+    for _ in 0..2 {
+        chat.update(Action::CommandFinished(
+            target,
+            id,
+            Err(turned_away.clone()),
+        ));
+        assert!(chat.going().is_empty());
+        chat.says_nothing();
+        chat.update(Action::CommandsDue(target));
+        assert_eq!(chat.going(), sent);
+    }
+
+    let sent = &mut chat_runtime_mut(&mut chat.app, chat.card)
+        .commands
+        .in_flight;
+    sent.as_mut().unwrap().attempts.turned_away = Instant::now().checked_sub(TAKEOVER);
+    chat.update(Action::CommandFinished(target, id, Err(turned_away)));
+    let runtime = chat.runtime();
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text().trim(), "Run the tests");
+    assert_eq!(runtime.error.as_deref(), Some(refusal));
+}
+
+/// The message that started a chat is one like any other. Its draft is back
+/// only if the chat isn't in time.
+#[test]
+fn a_first_message_goes_again_before_its_draft_is_back() {
+    for comes_back in [true, false] {
+        let mut chat = Chat::starting(RETAINED);
+        let sent = chat.going();
+        assert_eq!(sent.len(), 1);
+        chat.service_goes(Fate::NotTaken, true);
+        assert!(chat.runtime().queued.is_some());
+        chat.says_nothing();
+        if comes_back {
+            chat.is_back(|_| {});
+            assert_eq!(chat.going(), sent);
+            settle(&mut chat.app, chat.card, Ok(()));
+            assert!(chat.runtime().queued.is_none());
+            chat.says_nothing();
+        } else {
+            // An attempt that is out decides whether there is a chat.
+            end_the_silence(&mut chat.app);
+            assert!(attempt(&chat.app, chat.card).is_some());
+            assert!(chat.runtime().queued.is_some());
+            let target = attempt(&chat.app, chat.card).unwrap();
+            let refusal = chat::StartFailure {
+                message: "fixture: nobody there".into(),
+                recovery: chat::Recovery::Unreached,
+            };
+            answer_start(&mut chat.app, target, Err(refusal));
+            let runtime = chat.runtime();
+            assert!(runtime.queued.is_none());
+            assert_eq!(runtime.composer.text().trim(), "hello");
+        }
+    }
+}
+
+/// Another device's service is waited for in silence once it said that it
+/// gives way to the next.
+#[test]
+fn a_remote_service_that_leaves_is_waited_for() {
+    for leaves in [true, false] {
+        let mut chat = Chat::open();
+        crate::app::device_keys::place_card_on(
+            &mut chat.app,
+            chat.card,
+            crate::app::device_keys::away(),
+        );
+        let handle = chat.runtime().handle().unwrap();
+        if leaves {
+            handle.leave_for_test();
+        } else {
+            handle.disconnect_for_test();
+        }
+        chat.connection_ends();
+        assert_eq!(chat.runtime().reconnects_quietly(), leaves);
+    }
+}
+
+/// A provider that ran in its service took its queue with it, though the next
+/// one goes by the same proof: what it held is the reader's again. One in a
+/// process of its own still has it.
+#[test]
+fn a_queue_comes_back_only_from_a_provider_that_ended() {
+    for (continuity, listed, back) in [
+        (NativeContinuity::ReconnectOnly, false, true),
+        (RETAINED, true, false),
+        (RETAINED, false, false),
+    ] {
+        let mut chat = Chat::with(continuity);
+        let queued = vec![provider_message("q-1", "And the docs")];
+        chat.publish(|snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.queued_messages = queued.clone();
+        });
+        let saved = chat.app.chat_waiting_to_save(chat.card);
+        assert_eq!(saved.turn, Some(DaemonTurn::FIRST));
+        chat.service_goes(Fate::NotTaken, true);
+        chat.is_back(|snapshot| {
+            if !listed {
+                snapshot.busy = false;
+                snapshot.queued_messages.clear();
+            }
+        });
+        let runtime = chat.runtime();
+        let draft = if back { "And the docs" } else { "" };
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(runtime.restored_waiting.is_some(), back);
+        assert_eq!(!runtime.snapshot.queued_messages.is_empty(), listed);
+        assert!(runtime.commands.is_idle());
+    }
+}
+
+/// The same for a queue an earlier window saved.
+#[test]
+fn a_saved_queue_comes_back_when_its_service_was_replaced() {
+    for (turns, continuity, back) in [
+        (1, NativeContinuity::ReconnectOnly, true),
+        (0, NativeContinuity::ReconnectOnly, false),
+        (1, RETAINED, false),
+    ] {
+        let mut chat = Chat::with(continuity);
+        chat.publish(|snapshot| {
+            snapshot.queued_messages = vec![provider_message("q-1", "And the docs")];
+        });
+        let saved = chat.app.chat_waiting_to_save(chat.card);
+        chat.publish(|snapshot| snapshot.queued_messages.clear());
+        chat.service_goes(Fate::NotTaken, true);
+        // Another window's provider listed it to that one alone.
+        chat.app.chat_ui.waiting.insert(chat.card, saved);
+        make_attempt(&mut chat.app, chat.card);
+        for _ in 0..turns {
+            chat.turn = chat.turn.next();
+        }
+        chat.connects(|_| {});
+        let draft = if back { "And the docs" } else { "" };
+        assert_eq!(chat.runtime().composer.text().trim(), draft);
+    }
+}

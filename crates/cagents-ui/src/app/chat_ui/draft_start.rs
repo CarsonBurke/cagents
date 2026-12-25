@@ -3415,6 +3415,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Nothing goes to a chat that is on its way back.
+        if runtime.commands.awaits_chat()
+            || (runtime.reconnects_quietly() && !runtime.commands.only_reads_history())
+        {
+            return Task::none();
+        }
         // What the daemon last said is open, which may not be shown yet.
         let open = runtime
             .handle()
@@ -3571,8 +3577,8 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon what became of `target`'s messages that it has yet to
-    /// be asked about, instead of ever sending one again by itself.
+    /// Asks the daemon what became of `target`'s messages not confirmed that
+    /// it has yet to be asked about, none of which goes again by itself.
     pub(super) fn ask_unconfirmed(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
