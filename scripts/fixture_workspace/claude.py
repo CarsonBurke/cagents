@@ -253,18 +253,19 @@ def write(home, spec, stream):
     if spec.get("reply"):
         (prompt,) = spec["prompts"]
         conversation.answered(prompt, spec["reply"])
-    for index, prompt in enumerate([] if spec.get("reply") else spec["prompts"]):
-        conversation.turn(prompt, long=index in spec["long_turns"], subagent=index in spec["subagent_turns"])
-        if edge == "sidechain" and index == 0:
-            # A branch the main chain does not continue from.
-            parent = conversation.parent
-            conversation.sidechain = True
-            conversation.user_text("Warm up the cache before the real request.")
-            conversation.assistant({"type": "text", "text": "Ready."}, "msg_" + stream.token(24))
-            conversation.sidechain = False
-            conversation.parent = parent
-        if edge == "large-record" and index == 0:
-            details["record"] = conversation.large_output(spec["large_mib"])
+    else:
+        for index, prompt in enumerate(spec["prompts"]):
+            conversation.turn(prompt, long=index in spec["long_turns"], subagent=index in spec["subagent_turns"])
+            if edge == "sidechain" and index == 0:
+                # A branch the main chain does not continue from.
+                parent = conversation.parent
+                conversation.sidechain = True
+                conversation.user_text("Warm up the cache before the real request.")
+                conversation.assistant({"type": "text", "text": "Ready."}, "msg_" + stream.token(24))
+                conversation.sidechain = False
+                conversation.parent = parent
+            if edge == "large-record" and index == 0:
+                details["record"] = conversation.large_output(spec["large_mib"])
     if spec.get("pad_mib"):
         conversation.pad(spec["pad_mib"])
     if spec.get("title"):

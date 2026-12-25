@@ -57,7 +57,10 @@ class Channel:
     # main checkout would put `main` on the Work board.
     branch: str | None = None
     chats: tuple = ()
-    terminals: tuple = ()  # Commands; "" for a plain shell.
+    # Commands that show only the worktree. They run on the computer taking the
+    # pictures, so a process list, or a plain shell, whose prompt names the
+    # person and the computer, would be published with them.
+    terminals: tuple = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,7 +115,7 @@ WEBSITE = {
             one_chat("Add facets to order search", "feat-search-facets", "codex",
                      "Search now returns counts by status and owner beside the results. Both come from one query, so "
                      "the page still loads in under 100 ms on the staging data.\n\n"
-                     "#139 is a draft until the empty search has a test.", terminals=("",)),
+                     "#139 is a draft until the empty search has a test."),
         ),
         past=(
             Past("Page the customer list by cursor", "claude", 4,
@@ -171,7 +174,7 @@ WEBSITE = {
             one_chat("Speed up the tokenizer", "perf-tokenizer", "codex",
                      "Shards are tokenized once and cached by the hash of the file and the vocabulary. The second "
                      "run's preprocessing takes 40 seconds instead of 11 minutes.", unread=True,
-                     terminals=("htop",)),
+                     terminals=("git log --oneline",)),
         ),
         past=(
             Past("Why did last night's run diverge?", "claude", 5,

@@ -11,12 +11,11 @@
 # scripts/native-evidence task (see "Native evidence" in docs/development.md):
 #
 #   scripts/native-evidence build after .
-#   tests/fixtures/website-scene.sh prepare     # once, with no session
+#   tests/fixtures/website-scene.sh prepare     # on the day, with no session
 #   scripts/native-evidence start after --width 3000 --height 1900 \
 #       --acp --codex tool-rows
 #   scripts/native-evidence nested niri msg output winit scale 2
 #   tests/fixtures/website-scene.sh live        # each session
-#   tests/fixtures/website-scene.sh board       # or this, for the Work board
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
 #   tests/fixtures/website-scene.sh cli         # after live, for the CLI frames
 #   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
@@ -25,22 +24,25 @@
 #   tests/fixtures/website-scene.sh hero        # this instead of live
 #
 # `prepare` seeds the website profile, writes the provider homes, saves the
-# device build-server with projects and histories of its own and switches the offline forge on, so the app finds
-# avatars as it starts, then saves the seed. `live` writes the homes again, so
-# reset times count from now, dates the worktrees for the Work board
-# (website-scene.py board), links the two extra Claude Code accounts, names
-# them Work and Side project, Claude Code's own login Personal and Codex's
-# ChatGPT, and starts the channel's two chats, and a chat on the work account
-# in acme-api's feat-webhook-retries worktree. Those finish their first turn
-# within seconds and stay idle, so the dark and light frames of a scene, taken
-# one after the other from the same window, show the same content. Then it
-# starts agents for the board: Work's Claude Code and Codex stay busy for 50
-# minutes, on acme-api's audit export and billing-service's invoice PDFs, and
-# Side project's waits for its plan's approval in web-dashboard. It prints the
-# channel's id. docs/fixtures.md ("The website
-# scene") explains how to switch theme between them. `board` only dates the
-# worktrees, for a session of the Work board alone: without live's chats, no
-# card's age is counted in minutes, so it reads the same in both frames. `cli`
+# device build-server with projects and histories of its own and switches the
+# offline forge on, so the app finds avatars as it starts, then saves the
+# seed. The seeded chats date from then, so run it on the day of the pictures.
+#
+# `live` writes the homes again, so reset times count from now, dates the
+# worktrees for the Work board (website-scene.py board), links the two extra
+# Claude Code accounts, names them Work and Side project, Claude Code's own
+# login Personal and Codex's ChatGPT, and starts the channel's two chats, and
+# a chat on the work account in acme-api's feat-webhook-retries worktree.
+# Those finish their first turn within seconds and stay idle, so the dark and
+# light frames of a scene, taken one after the other from the same window,
+# show the same content. Then it starts agents for the board: Work's Claude
+# Code and Codex stay busy for 50 minutes, on acme-api's audit export and
+# billing-service's invoice PDFs, and Side project's waits for its plan's
+# approval in web-dashboard. It prints the channel's id. docs/fixtures.md
+# ("The website scene") explains how to switch theme between frames.
+#
+# Photograph the Work board after `live`. `board` is live's step that dates
+# the worktrees, by itself: it starts no agents, so no picture needs it. `cli`
 # reads every Claude Code account's usage afresh, just before the CLI frames,
 # so `cagents ls` shows what each has left. `automations` saves and enables
 # two automations in acme-api for the Automations dialog; run it after `live`,
@@ -148,7 +150,7 @@ live)
     # Once those have finished, agents that stay at work through the session
     # and one that waits for its plan's approval.
     evidence cli agent wait "$fixer" "$tester" "$reviewer" --timeout 60 >/dev/null || {
-        printf 'website-scene: the first chats have not finished; start the session again\n' >&2
+        printf 'website-scene: the first chats have not finished; stop the session and start it again\n' >&2
         exit 1
     }
     python3 -I "$scene" busy "$fixture"

@@ -602,6 +602,14 @@ class Scenes(unittest.TestCase):
         self.assertLessEqual(live | opened, described)
         self.assertFalse(live & opened)
 
+    def test_terminals_show_nothing_of_the_computer_they_run_on(self):
+        # The pictures are published. A shell's prompt or a process list names
+        # the person and the computer that took them.
+        for name in ("website", "build-server"):
+            for card in self.plan(name).cards:
+                if card["kind"]["type"] == "terminal":
+                    self.assertIn(card["kind"]["arguments"], [["-lc", "git log --oneline"]])
+
     def test_the_board_has_cards_in_every_column(self):
         columns = Counter()
         numbers = []

@@ -646,8 +646,8 @@ class Planner:
                                             "cards": [card["id"]]})
                 for command in planned.terminals:
                     card = self.new_card(stream, "terminal", project, worktree["path"])
-                    card["title"] = command or "bash"
-                    card["kind"]["arguments"] = ["-lc", command] if command else ["-l"]
+                    card["title"] = command
+                    card["kind"]["arguments"] = ["-lc", command]
                     channel["cards"].append(card["id"])
                 channel["focused"] = next(iter(channel["cards"]), None)
                 self.views.append({"scope": {"channel": channel["id"]}, "project": project, "channel": channel,

@@ -349,6 +349,9 @@ web-dashboard that waits for its plan's approval, so Active shows agents at
 work and one that needs an answer. Every agent has a worktree of its own: one
 in a project's main checkout would put a card named `main` on the board.
 
+Run `prepare` on the day you take the pictures. The seeded chats date from it,
+while `live` dates the board's cards from the moment it runs.
+
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
 scripts/native-evidence build after .
@@ -400,7 +403,7 @@ WebP dimensions and update the origin if the pane moves.
 | Accounts | Open Accounts beside the conversation after seeding [usage history](../tests/fixtures/account-history.py). Open the account picker in a new chat for the detail. |
 | Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
 | Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
-| Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
+| Worktrees | Open the Worktrees pane beside that chat. For the Work board, see below. |
 | CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. |
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
@@ -430,14 +433,12 @@ beside them. A few things only settle after a step of their own:
 - Reset times count down, so read each account again with
   `scripts/native-evidence cli account info --account ID --refresh` just
   before each accounts shot.
-- Take the Work board in a session of its own, running
-  `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
-  no card's age is counted in minutes, so it reads the same in both frames.
-  Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
-  three hours old and leaves Active. Open the board from the title bar's Work
-  button, wait for the pull requests to load, focus the board and press
-  <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
-  show.
+- Take the Work board after `live`, with its agents at work. Open the board
+  from the title bar's Work button, wait for the pull requests to load, focus
+  the board and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so
+  all five lanes show. Ages there count in minutes, so take the dark and light
+  frames close together. `tests/fixtures/website-scene.sh board` only dates the
+  worktrees, which `live` does too; it starts no agents, so no picture needs it.
 
 To verify that a Claude Code pane keeps its conversation when switched to
 the terminal and back, compare the two revisions with the
