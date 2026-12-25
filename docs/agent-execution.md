@@ -533,8 +533,9 @@ with Full permission, whoever controls it.
 A hosted session can move a pane it controls into another channel, of any
 open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
-Full permission; a browser pane moves only while its lineage controls it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. A
+Full permission; a browser pane moves only while its lineage controls it. It
+can also create the channel with `--new TITLE`, adding `--project PATH` to
+make it in another project. A
 terminal started with `cagents terminal spawn` has no saved pane until it is
 moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel

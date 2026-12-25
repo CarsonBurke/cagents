@@ -712,6 +712,17 @@ fn a_full_agent_answers_a_persons_chat_and_closes_any_session_and_channel() {
     };
     process(&host, limited.clone(), Operation::Requests(named)).unwrap_err();
     answer(&limited).unwrap_err();
+    // In the conversation itself it would be the person's answer.
+    let raw = ClientRequest::ChatCommand {
+        chat_id: session.id,
+        command: Command::Answer {
+            request_id: asked[0].id.clone(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    };
+    let message = refusal(super::terminals::admit(&host, FULL, &raw));
+    assert!(message.contains("`cagents agent answer`"), "{message}");
     answer(&lead).unwrap();
     eventually(|| handle.is_idle(), "the answered turn never ended");
     assert_eq!(

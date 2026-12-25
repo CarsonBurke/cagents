@@ -74,9 +74,12 @@ enum Access<'a> {
 /// well-behaved one from taking the person's decision, or voice, by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::host) enum Guardrail {
-    /// Answering permission requests, and changing what a conversation may
-    /// do without asking: its permission mode, settings and reviewer.
+    /// Answering a conversation's request in its pane, which hands the
+    /// provider the answer, and any words with it, as the person's.
     Permissions,
+    /// Changing what a conversation may do without asking: its permission
+    /// mode, settings and reviewer.
+    Modes,
     /// Signing in, choosing, changing or recovering with provider accounts.
     Accounts,
     /// Linking another computer, which gives it authority here.
@@ -117,8 +120,12 @@ impl Guardrail {
     pub(in crate::host) fn refusal(self) -> String {
         let (what, instead) = match self {
             Self::Permissions => (
-                "Only the person answers permission requests and changes what a conversation may do without asking",
-                "Ask the person to answer it in cagents.",
+                "Only the person answers a request in its conversation, which records the answer as theirs",
+                "Answer an agent's with `cagents agent answer`, which records this agent.",
+            ),
+            Self::Modes => (
+                "Only the person changes what a conversation may do without asking",
+                "Ask the person to change it in cagents.",
             ),
             Self::Accounts => (
                 "Only the person signs in to, chooses or changes provider accounts",
@@ -290,7 +297,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
         // Retired: the automations that answer prompts are managed as
         // automations.
-        R::RetiredPermissionReviewer => Access::Person(G::Permissions),
+        R::RetiredPermissionReviewer => Access::Person(G::Modes),
         R::WatchNotifications { .. }
         | R::SendTestNotification
         | R::SendTestMobileNotification
@@ -480,11 +487,10 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
 fn chat_command(command: &crate::chat::Command) -> Access<'static> {
     use crate::chat::Command as C;
     match command {
-        C::Answer { .. }
-        | C::RevisePlan { .. }
-        | C::SetPermissionMode { .. }
+        C::Answer { .. } | C::RevisePlan { .. } => Access::Person(Guardrail::Permissions),
+        C::SetPermissionMode { .. }
         | C::UpdatePermissionSettings { .. }
-        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Permissions),
+        | C::DismissPermissionDenial { .. } => Access::Person(Guardrail::Modes),
         // A provider's slash commands include its own permission and login
         // commands, so a slash command is the person's as a whole.
         // Sending the person's queued message, or choosing when it goes, is
