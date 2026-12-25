@@ -126,7 +126,7 @@ impl Guardrail {
             ),
             Self::Voice => (
                 "Only the person speaks in their own name in a conversation: it would record this as theirs",
-                "Use `cagents send` or `cagents agent message`, which say it came from this agent.",
+                "Use `cagents send`, or `cagents agent send` for an agent of yours, which say it came from this agent.",
             ),
             Self::WindowSessions => (
                 "A window writes what its panes show, and starts, resumes and hands over the person's own conversations and terminals, which records them as the person's",
@@ -1570,7 +1570,7 @@ fn typing_into(
             let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
             let surface = if console { "console" } else { "session" };
             format!(
-                "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
+                "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent send` instead."
             )
         })
         .map(|()| AdmissionOutcome::Admitted),

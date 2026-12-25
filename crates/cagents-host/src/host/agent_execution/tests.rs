@@ -538,6 +538,12 @@ while IFS= read -r frame; do
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           continue
           ;;
+        # Also offers a rule that lasts as long as the conversation.
+        *ASK_LASTING_PERMISSION*)
+          held=1
+          printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"true"}],"behavior":"allow","destination":"localSettings"}]}}\n' "$n" "$n"
+          continue
+          ;;
         *ASK_PLAN*)
           held=1
           printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
@@ -9247,7 +9253,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         assert!(
             error.message.ends_with(
-                "'s session because its approvals are limited. Use `cagents agent message` instead."
+                "'s session because its approvals are limited. Use `cagents agent send` instead."
             ),
             "{}",
             error.message
