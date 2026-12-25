@@ -111,9 +111,8 @@ impl Adapter for Codex {
             .filter(|execution| execution.run == run)
             .ok_or(inactive)?;
         let mut step = Step::default();
-        if let Some(turn) = execution.turn.as_deref() {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(&mut step, "turn/interrupt", params, Pending::Other)?;
+        if let Some(turn) = execution.turn.clone() {
+            self.send_interrupt(turn, &mut step)?;
         } else if self.starting_turn() {
             self.held_stop = HeldStop::Waiting;
         } else {
@@ -412,7 +411,7 @@ impl Adapter for Codex {
             Command::Interrupt => {
                 self.goals.keep_turn();
                 match self.turn().map(str::to_owned) {
-                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
+                    Some(turn) => self.send_interrupt(turn, &mut step)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
                     // The turn has stopped, and what was written since is
                     // about to start the next.
@@ -582,6 +581,13 @@ impl Adapter for Codex {
 
     fn held_stop(&self) -> HeldStop {
         self.held_stop
+    }
+    fn unstopped_turn_runs(&self) -> bool {
+        // A held stop goes by itself once its turn is named.
+        self.held_stop != HeldStop::Waiting
+            && self
+                .turn()
+                .is_some_and(|turn| self.interrupted_turn.as_deref() != Some(turn))
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();

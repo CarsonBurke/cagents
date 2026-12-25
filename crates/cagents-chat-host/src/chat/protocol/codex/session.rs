@@ -55,6 +55,18 @@ impl Codex {
         }
     }
 
+    /// Has Codex end `turn` of this thread.
+    pub(super) fn send_interrupt(&mut self, turn: String, step: &mut Step) -> Result<(), String> {
+        self.call(
+            step,
+            "turn/interrupt",
+            json!({"threadId":self.thread,"turnId":turn}),
+            Pending::Interrupt(turn.clone()),
+        )?;
+        self.interrupted_turn = Some(turn);
+        Ok(())
+    }
+
     pub(super) fn confirmed_turn(&self) -> Option<&str> {
         self.turn_boundary
             .current()

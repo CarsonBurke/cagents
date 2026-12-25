@@ -988,6 +988,12 @@ pub trait Adapter: Send {
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
     }
+    /// Whether a turn is under way that no interrupt was sent for. A provider
+    /// that starts turns by itself can start one as the turn that closing
+    /// interrupted ends, and closing then interrupts that one too.
+    fn unstopped_turn_runs(&self) -> bool {
+        false
+    }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.

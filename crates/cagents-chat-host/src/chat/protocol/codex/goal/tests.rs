@@ -568,6 +568,89 @@ fn a_stop_while_the_goals_model_is_set_keeps_the_goal_from_codex() {
     }
 }
 
+/// A chat in turn "one" of its goal.
+fn in_a_goals_turn() -> Codex {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex
+}
+
+/// Turn "one" ends by itself, and Codex starts "two" for the goal.
+fn goes_on_to_the_next_turn(codex: &mut Codex) {
+    for frame in [
+        turn("turn/completed", "one", "completed"),
+        turn("turn/started", "two", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+}
+
+#[test]
+fn closing_interrupts_the_turn_a_goal_goes_on_to_once() {
+    let mut codex = in_a_goals_turn();
+    assert!(codex.unstopped_turn_runs());
+    let first = codex.command(Command::Interrupt).unwrap();
+    assert_eq!(first.writes[0]["params"]["turnId"], "one");
+    assert!(!codex.unstopped_turn_runs());
+
+    goes_on_to_the_next_turn(&mut codex);
+    assert!(codex.unstopped_turn_runs());
+    // Codex had ended the first turn, which is no error to show.
+    let refused = codex
+        .receive(json!({"id":first.writes[0]["id"],
+            "error":{"code":-32600,"message":"no active turn to interrupt"}}))
+        .unwrap();
+    assert!(refused.events.is_empty() && refused.writes.is_empty());
+
+    let second = codex.command(Command::Interrupt).unwrap();
+    assert_eq!(methods(&second), ["turn/interrupt"]);
+    assert_eq!(second.writes[0]["params"]["turnId"], "two");
+    assert!(!codex.unstopped_turn_runs());
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    assert!(!codex.unstopped_turn_runs());
+    assert!(
+        codex.goals.goes_on(),
+        "the goal is left for a reopened chat"
+    );
+}
+
+#[test]
+fn closing_after_a_stop_interrupts_the_goals_next_turn_once() {
+    let mut codex = in_a_goals_turn();
+    let stop = codex.interrupt_by_reader().unwrap();
+    codex.command(Command::Interrupt).unwrap();
+    goes_on_to_the_next_turn(&mut codex);
+    let closing = codex.command(Command::Interrupt).unwrap();
+    assert_eq!(closing.writes[0]["params"]["turnId"], "two");
+    codex
+        .receive(json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}}))
+        .unwrap();
+    // The stop would end this turn too, now that it shows as the goal's.
+    assert!(codex.receive(works("two")).unwrap().writes.is_empty());
+}
+
+#[test]
+fn an_interrupt_refused_while_its_turn_runs_is_said() {
+    let mut codex = in_a_goals_turn();
+    let step = codex.command(Command::Interrupt).unwrap();
+    let refused = codex
+        .receive(json!({"id":step.writes[0]["id"],
+            "error":{"code":-32600,"message":"not now"}}))
+        .unwrap();
+    assert!(
+        refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
 #[test]
 fn an_interrupted_run_and_an_update_pause_the_goal() {
     let run = crate::model::RunId::new();

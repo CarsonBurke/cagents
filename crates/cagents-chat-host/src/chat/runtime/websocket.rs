@@ -501,7 +501,9 @@ impl Actor {
                 && self.pending.is_empty()
                 && !flushing
             {
-                if busy && !interrupt_sent {
+                // Another turn can start while what followed the end of the
+                // interrupted one is sent, and needs its own interrupt.
+                if busy && (!interrupt_sent || self.adapter.unstopped_turn_runs()) {
                     match self.adapter.command(Command::Interrupt) {
                         Ok(step) => {
                             self.step(step)?;
