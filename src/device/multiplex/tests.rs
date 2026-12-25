@@ -1810,6 +1810,15 @@ fn typed(keys: &[u8]) -> Frame {
     }
 }
 
+/// The other side has written that many bytes to its socket.
+fn written(bytes: u32) -> Frame {
+    Frame {
+        kind: Kind::Credit,
+        stream: 7,
+        payload: bytes.to_be_bytes().to_vec(),
+    }
+}
+
 /// A service that is replaced says so and closes its connections. Keys typed
 /// at that moment no longer reach it, and must not cost the window its last
 /// words: from them it knows that the keys can be sent again.
@@ -1831,14 +1840,14 @@ fn what_a_service_said_last_arrives_though_the_window_was_still_writing() {
         // And some came too late.
         assert!(!relay.apply(&typed(b"more"), 7, &mut outbound).unwrap());
         assert!(!relay.apply(&typed(b"keys"), 7, &mut outbound).unwrap());
-        loop {
+        while !(relay.read_done && relay.write_done) {
             let mut descriptors = [relay.pollfd(&outbound)];
             poll(&mut descriptors, Some(Duration::from_secs(5))).unwrap();
             assert_ne!(descriptors[0].revents, 0, "the stream never ends");
-            if let Pumped::Ended = relay.pump(7, descriptors[0].revents, &mut outbound) {
-                break;
-            }
+            let pumped = relay.pump(7, descriptors[0].revents, &mut outbound);
+            assert!(matches!(pumped, Pumped::Open));
         }
+        assert!(relay.apply(&written(7), 7, &mut outbound).unwrap());
         assert_eq!(
             told(&outbound),
             [
@@ -1848,6 +1857,36 @@ fn what_a_service_said_last_arrives_though_the_window_was_still_writing() {
             ]
         );
     }
+}
+
+/// The service gets everything a window wrote before it was closed, and until
+/// it has, somebody takes what it says itself: else each could wait for the
+/// other.
+#[test]
+fn a_closed_window_leaves_once_all_it_wrote_has_arrived() {
+    let (ours, mut window) = UnixStream::pair().unwrap();
+    let mut relay = Relay::new(ours).unwrap();
+    let mut outbound = Outbound::default();
+    window.write_all(b"keys").unwrap();
+    drop(window);
+    let closed = libc::POLLIN | libc::POLLHUP;
+    for _ in 0..2 {
+        let pumped = relay.pump(7, closed, &mut outbound);
+        assert!(matches!(pumped, Pumped::Open));
+    }
+    let typed_keys = [(Kind::Data, b"keys".to_vec()), (Kind::Eof, Vec::new())];
+    assert_eq!(told(&outbound), typed_keys);
+    // It waits for the other side alone, or its loop would never rest.
+    assert_eq!(relay.pollfd(&outbound).fd, -1);
+    outbound = Outbound::default();
+    for _ in 0..8 {
+        let much = typed(&[7; WINDOW / 4]);
+        assert!(!relay.apply(&much, 7, &mut outbound).unwrap());
+    }
+    assert!(!relay.apply(&written(3), 7, &mut outbound).unwrap());
+    assert!(told(&outbound).is_empty());
+    assert!(relay.apply(&written(1), 7, &mut outbound).unwrap());
+    assert_eq!(told(&outbound), [(Kind::Close, vec![0])]);
 }
 
 /// Once all that a service said is passed on, and it is gone, what the

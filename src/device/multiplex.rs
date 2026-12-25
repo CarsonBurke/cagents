@@ -377,10 +377,11 @@ impl Relay {
     /// What to poll for this stream. `poll` reports a hang-up whatever is
     /// asked, so a socket wanting nothing is left out until it does, except
     /// once its read side has ended, when a hang-up is how the far end
-    /// closing it entirely is seen.
+    /// closing it entirely is seen. After that the other side's frames are
+    /// all there is to wait for.
     fn pollfd(&self, outbound: &Outbound) -> libc::pollfd {
         let events = self.events(outbound);
-        let watched = events != 0 || self.read_done;
+        let watched = events != 0 || self.read_done && !self.write_done;
         pollfd(if watched { self.socket.as_raw_fd() } else { -1 }, events)
     }
 
@@ -445,20 +446,21 @@ impl Relay {
                 Err(error) => return Err(error),
             }
         }
-        self.write_ready(stream, outbound)?;
-        if self.read_done && !self.write_done && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            // Closed entirely at this end: nothing more can be written to it,
-            // so the other side's half ends too.
-            outbound.push(Kind::Close, stream, &[0]);
-            return Ok(true);
+        if self.read_done && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            // Closed entirely at this end: nothing more can be written to it.
+            self.write_done = true;
         }
+        self.write_ready(stream, outbound)?;
         Ok(self.over(stream, outbound))
     }
 
     /// Whether the stream is over. The other side hears of it if it could
-    /// still take it for open.
+    /// still take it for open, but only once it has written all it was sent:
+    /// from then on it reads nothing more there, and a service that can't get
+    /// rid of what it says may never read the rest.
     fn over(&self, stream: u32, outbound: &mut Outbound) -> bool {
-        let over = self.read_done && self.write_done;
+        let written = self.credit == WINDOW;
+        let over = self.read_done && self.write_done && (self.peer_done || written);
         if over && !self.peer_done {
             outbound.push(Kind::Close, stream, &[0]);
         }
@@ -466,7 +468,7 @@ impl Relay {
     }
 
     fn write_ready(&mut self, stream: u32, outbound: &mut Outbound) -> io::Result<()> {
-        while !self.inbound.is_empty() {
+        while !self.inbound.is_empty() && !self.write_done {
             let (front, _) = self.inbound.as_slices();
             match (&self.socket).write(front) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -476,23 +478,27 @@ impl Relay {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                // Its end was closed, so nobody takes this any more. What was
-                // written there before is still read, and only then is the
-                // stream over: a service that is replaced says so last. What
-                // is dropped counts as taken, or the other side could wait
-                // for room before it takes the rest.
+                // Its end was closed. What was written there before is still
+                // read, and only then is the stream over: a service that is
+                // replaced says so last.
                 Err(error)
                     if matches!(
                         error.kind(),
-                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
                     ) =>
                 {
-                    self.consumed += self.inbound.len();
-                    self.inbound.clear();
                     self.write_done = true;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if self.write_done {
+            // Nobody takes this any more. It counts as taken, or the other
+            // side could wait for room before it takes the rest.
+            self.consumed += self.inbound.len();
+            self.inbound.clear();
         }
         if self.consumed >= WINDOW / 4 || (self.inbound.is_empty() && self.consumed > 0) {
             outbound.push(Kind::Credit, stream, &(self.consumed as u32).to_be_bytes());
