@@ -34,6 +34,9 @@ pub enum NativeExit {
     Unobservable,
     /// Recheck the whole ownership proof when this exact live process exits.
     Waiting(crate::daemon::PinnedProcess),
+    /// The provider's server ended. This holder of it has not, and stays until
+    /// it is released.
+    HolderLeft(crate::daemon::PinnedProcess),
     /// Cleanup is unproved and has no process descriptor to watch yet.
     Pending,
     /// The exact owner and its process groups have stopped executing.

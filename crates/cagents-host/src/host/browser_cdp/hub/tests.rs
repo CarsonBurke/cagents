@@ -235,7 +235,9 @@ impl World {
     }
 
     fn send(&mut self, agent: &Agent, message: Value) -> Option<Work> {
-        self.hub.client_message(agent.key, &message.to_string())
+        let text = message.to_string();
+        let fault = path_fault(&text, None);
+        self.hub.client_message(agent.key, &text, fault)
     }
 
     /// Attaches `agent` to its page, as the browser would answer.
@@ -663,6 +665,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         hub.client_message(
             agent.key,
             &json!({"id": id, "method": "Target.getTargets"}).to_string(),
+            None,
         );
         target_ids(&answer(&received(&agent), id))
     };
@@ -727,6 +730,51 @@ fn creating_a_target_opens_a_pane_beside_the_agents_session() {
     assert_eq!(world.hub.target_of(agent.key, world.other_pane), None);
 }
 
+/// A mount whose server is gone never answers, so a check made in here would
+/// hold up every other agent and the person's Take over.
+#[test]
+fn the_hub_leaves_the_disk_to_the_connection_that_named_a_path() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    for (method, params) in [
+        ("DOM.setFileInputFiles", json!({"files": [missing]})),
+        (
+            "Page.setDownloadBehavior",
+            json!({"behavior": "allow", "downloadPath": missing}),
+        ),
+        (
+            "Browser.setDownloadBehavior",
+            json!({"behavior": "allow", "downloadPath": missing}),
+        ),
+    ] {
+        let command = json!({"id": 2, "sessionId": "S1", "method": method, "params": params});
+        // The connection finds the path missing, and the command is refused.
+        world.send(&agent, command.clone());
+        assert!(world.calls().is_empty(), "{method}");
+        let refused = received(&agent);
+        assert!(
+            error_message(&answer(&refused, 2)).starts_with(missing.to_str().unwrap()),
+            "{method}"
+        );
+        // Told nothing of the path, the hub doesn't look for itself.
+        world
+            .hub
+            .client_message(agent.key, &command.to_string(), None);
+        assert!(!world.calls().is_empty(), "{method}");
+        received(&agent);
+    }
+    world.send(
+        &agent,
+        json!({"id": 3, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "allow", "downloadPath": missing,
+        }}),
+    );
+    assert!(error_message(&answer(&received(&agent), 3)).starts_with(missing.to_str().unwrap()));
+}
+
 #[test]
 fn params_the_hub_cannot_read_are_refused_not_forwarded() {
     let mut world = World::new();
@@ -736,13 +784,14 @@ fn params_the_hub_cannot_read_are_refused_not_forwarded() {
     let message = format!(
         r#"{{"id":2,"sessionId":"S1","method":"DOM.setFileInputFiles","params":{{"backendNodeId":1,"files":["/etc/passwd"],"pad":{deep}}}}}"#
     );
-    world.hub.client_message(agent.key, &message);
+    world.hub.client_message(agent.key, &message, None);
     assert!(world.calls().is_empty());
     assert!(answer(&received(&agent), 2).get("error").is_some());
     // A key given twice reaches the browser once, as the policy read it.
     world.hub.client_message(
         agent.key,
         r#"{"id":3,"sessionId":"S1","method":"Input.dispatchKeyEvent","params":{"type":"keyDown","commands":["copy"],"commands":[]}}"#,
+        None,
     );
     let calls = world.calls();
     assert_eq!(calls.len(), 1);

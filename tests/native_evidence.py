@@ -2818,10 +2818,14 @@ class Evidence(EvidenceFixture):
         refused = self.run_tool("seed-device", "../x", "--profile", "small", check=False)
         self.assertEqual(refused.returncode, 2)
 
-        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3")
+        refused = self.run_tool("seed-device", "fixture-device", "--profile", "small", "--epoch", "now", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3", "--epoch", "1790000000")
         device = fixture / "devices" / "fixture-device"
         self.assertEqual((self.logs / "fixture-workspace").read_text().split(),
-                         ["generate", "--profile", "website", "--seed", "3", "--root", str(device)])
+                         ["generate", "--profile", "website", "--seed", "3", "--epoch", "1790000000",
+                          "--root", str(device)])
         self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
         self.assertFalse((device / "home" / "stale").exists())
         self.assertTrue((fixture / "home" / "kept").exists())
@@ -5083,6 +5087,28 @@ class RemoteEvidence(unittest.TestCase):
         self.assertFalse((self.remote_repository / ".worktrees/cev-mytask-tool").exists())
         self.assertEqual(self.git(self.remote_repository, "for-each-ref", "refs/native-evidence/"), "")
         self.assertTrue((self.task / "shots" / "after-home.webp").exists())
+
+    def test_only_the_tasks_own_records_of_missing_checkouts_are_dropped(self) -> None:
+        repository = self.remote_repository
+        # Somebody's worktree whose folder is gone, with staged work: its
+        # record holds the only trace of it.
+        folder = repository / ".worktrees/theirs"
+        self.git(repository, "worktree", "add", "-q", "--detach", str(folder))
+        (folder / "staged").touch()
+        self.git(folder, "add", "staged")
+        shutil.rmtree(folder)
+        theirs = repository / ".git/worktrees/theirs/index"
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        ours = repository / ".worktrees/cev-mytask-after"
+        shutil.rmtree(ours)
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((ours / "src.rs").exists())
+        self.assertTrue(theirs.exists())
+        shutil.rmtree(ours)
+        self.run_tool("clean")
+        self.assertNotIn("cev-mytask", self.git(repository, "worktree", "list"))
+        self.assertTrue(theirs.exists())
 
     def test_clean_if_idle_leaves_a_running_session_and_cleans_once_it_stops(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})

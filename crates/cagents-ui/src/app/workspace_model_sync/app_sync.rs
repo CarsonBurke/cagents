@@ -1,5 +1,15 @@
 use super::*;
 
+/// What this computer's background service left word of, when it replaced a
+/// damaged registry.
+fn registry_report() -> Option<crate::damaged_database::Report> {
+    if cfg!(test) || crate::device::selected().is_some() {
+        return None;
+    }
+    let data = crate::instance::project_dirs()?;
+    crate::damaged_database::take_report(&data.data_dir().join("workspace-model.sqlite3"))
+}
+
 impl Cagents {
     pub(super) fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
         self.chrome_ui.agent_labels.remove(&id);
@@ -1329,11 +1339,21 @@ impl Cagents {
                     return Task::none();
                 }
                 tracing::warn!(?scope, %error, "the registry refused a view seed");
-                self.reconcile_shared_views()
+                let returning = match scope {
+                    crate::workspace_model::views::Scope::Channel(channel) => {
+                        self.take_refused_strip_move(channel, None)
+                    }
+                    crate::workspace_model::views::Scope::Worktree { .. } => None,
+                };
+                let projected = self.reconcile_shared_views();
+                match returning {
+                    Some(panes) => Task::batch([projected, self.return_strip_panes(panes, error)]),
+                    None => projected,
+                }
             }
             ModelUpdate::ChannelCreationRefused { channel, error } => {
-                self.reject_move_back_channel(channel, error);
-                Task::none()
+                self.reject_move_back_channel(channel, error.clone());
+                self.refuse_strip_move_channel(channel, error)
             }
             ModelUpdate::StripChannelAnswered { request, channel } => {
                 self.note_strip_channel_answer(request, channel);
@@ -1342,7 +1362,7 @@ impl Cagents {
             ModelUpdate::SavedCheckoutRefused {
                 channel,
                 attempt,
-                error,
+                refusal,
             } => {
                 let scope = crate::workspace_model::views::Scope::Channel(channel);
                 let Some(SavedCheckoutWait::Publication {
@@ -1360,15 +1380,9 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.awaiting_saved_checkouts.remove(&scope);
-                tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
-                self.shared_views.refuse_saved_checkout(
-                    scope,
-                    retry,
-                    CheckoutRefusal::Failed {
-                        error,
-                        present: false,
-                    },
-                );
+                tracing::debug!(%channel, ?refusal, "Deferred publication of a saved channel");
+                self.shared_views
+                    .refuse_saved_checkout(scope, retry, refusal);
                 self.reconcile_shared_views()
             }
             ModelUpdate::ViewRefused {
@@ -1396,7 +1410,20 @@ impl Cagents {
                     let fresh = self
                         .is_pending_fresh_chat_edit(change.pane_id(), operation)
                         .then(|| change.pane_id());
+                    let inserted = match (&scope, change) {
+                        (
+                            crate::workspace_model::views::Scope::Channel(channel),
+                            Change::Insert { pane, .. },
+                        ) => Some((*channel, pane.id)),
+                        _ => None,
+                    };
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
+                    if let Some((channel, card)) = inserted
+                        && let Some(panes) = self.take_refused_strip_move(channel, Some(card))
+                    {
+                        let projected = self.reconcile_shared_views();
+                        return Task::batch([projected, self.return_strip_panes(panes, error)]);
+                    }
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
                     // what happened to the pane. A new terminal's own pane
@@ -1419,10 +1446,18 @@ impl Cagents {
                         return projected;
                     }
                     let Some(card) = closed else {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Background,
-                            super::shared_views::PANE_CHANGE_NOT_SAVED,
-                        ));
+                        // A refused chat stays, and says so in its pane.
+                        let added = inserted
+                            .filter(|(_, card)| !self.is_chat_card(*card))
+                            .and_then(|(_, card)| self.notice_pane_name(card));
+                        let message = added.map_or_else(
+                            || super::shared_views::PANE_CHANGE_NOT_SAVED.to_owned(),
+                            |pane| {
+                                let channel = self.seed_scope_name(&scope);
+                                format!("{pane} couldn't be added to “{channel}”. Try it again.")
+                            },
+                        );
+                        self.status = Some(TransientNotice::warning(Raised::Background, message));
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
@@ -1560,6 +1595,12 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
+        if old_seed_refusals.is_some()
+            && let Some(report) = registry_report()
+        {
+            self.notices
+                .record(super::notices::damaged_registry_notice(&report));
+        }
         if !self.workspace_write_held() {
             // Transient seed failures (such as a connection drop during a
             // daemon swap) should retry automatically once reconnected and
@@ -2297,9 +2338,22 @@ impl Cagents {
         self.reconcile_workspace_model_in(Some(&[repository]), None, HashSet::new())
     }
 
-    pub(in crate::app) fn retry_saved_checkout_sharing(&mut self, id: ChannelId) -> Task<Message> {
+    /// Asks again to share held channel `id`, or says why it can't be asked
+    /// now. A channel no longer held has nothing left to ask.
+    pub(in crate::app) fn retry_saved_checkout_sharing(
+        &mut self,
+        id: ChannelId,
+    ) -> Result<Task<Message>, &'static str> {
         if !self.checkout_sharing_refused(id) {
-            return Task::none();
+            return Ok(Task::none());
+        }
+        if self.workspace_model.identity == NO_REGISTRY {
+            return Err(
+                "Can't reach the background service. Retry sharing once it's connected again.",
+            );
+        }
+        if let Some(reason) = self.workspace_write_hold_reason() {
+            return Err(reason);
         }
         let Some(project) = self
             .durable
@@ -2308,10 +2362,13 @@ impl Cagents {
             .find(|channel| channel.id == id)
             .and_then(|channel| self.sidebar_model.project(channel.project_id))
         else {
-            return Task::none();
+            return Err(super::chat_ui::WAITING_FOR_WORKSPACE);
         };
         let repository = project.repository.clone();
-        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new())
+        if self.project_ui.closed.contains(&repository) {
+            return Err("This channel's project is closed. Open it, then retry sharing.");
+        }
+        Ok(self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new()))
     }
 
     /// Defers a background repository load's reconciliation, so a run of
@@ -3696,10 +3753,6 @@ impl Cagents {
         }
         let saved_checkout_attempt = checkout.is_some().then(uuid::Uuid::new_v4);
         let checkout = if let Some(checkout) = checkout {
-            // A missing worktree validates, so what fails at its path is
-            // something else in its place, unless it still claims to be this
-            // worktree. A repository or a path that cannot be read is
-            // explained by its error instead.
             let validated = canonical_repository(&repository)
                 .map_err(|error| CheckoutRefusal::Failed {
                     error,
@@ -3707,14 +3760,7 @@ impl Cagents {
                 })
                 .and_then(|repository| {
                     crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
-                        .map_err(|error| {
-                            let present = std::fs::symlink_metadata(&checkout).is_ok();
-                            if present && !claims_worktree(&repository, &checkout) {
-                                CheckoutRefusal::Occupied
-                            } else {
-                                CheckoutRefusal::Failed { error, present }
-                            }
-                        })
+                        .map_err(|error| checkout_refusal(&repository, Some(&checkout), error))
                 });
             match validated {
                 Ok(checkout) => checkout,
@@ -4044,8 +4090,9 @@ impl Cagents {
     pub(super) fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> bool {
+        request.unsent = self.unsent_change(&request.edit);
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

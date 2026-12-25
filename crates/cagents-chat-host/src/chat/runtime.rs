@@ -72,7 +72,8 @@ pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
-pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
+pub(super) use retained_actor::execution_exit::native_holder_exit;
+pub(super) use retained_actor::execution_exit::wait_for_exact_exit;
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::journal::ContinuityLoss;
 pub use retained_actor::journal::OutboxEntry;
@@ -81,8 +82,8 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, VerifiedRetirement, requires_uuid_session_id,
-    retained_continuity, supports_retained_json_lines,
+    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
+    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -775,6 +776,7 @@ struct Inner {
     antigravity_transcript_home: Option<super::protocol::AntigravityTranscriptHome>,
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
+    /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
     /// Whether the courier may steer messages into the running turn, as the
     /// actor last published it; see [`Actor::publish_activity`].
@@ -788,6 +790,15 @@ struct Inner {
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
+    /// stopped.
+    unanswered_mode: Arc<Mutex<Option<String>>>,
+    /// [`super::protocol::Adapter::may_begin_by_itself`] as the provider
+    /// stopped, or as far as it is known since.
+    may_begin: Arc<AtomicBool>,
+    /// Whether nothing is left of a server that ended by itself, or that lost
+    /// its connection: neither it nor its holder.
+    server_gone: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -812,6 +823,9 @@ struct Inner {
     native_installed: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     native_exit_pending: Arc<AtomicBool>,
+    /// How often the holder a lost server left was asked to end.
+    #[cfg(target_os = "linux")]
+    holder_releases: std::sync::atomic::AtomicU8,
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
     /// The running process's launch policy. A restart in a new permission
@@ -1512,13 +1526,23 @@ fn accepts_prompt(state: &Snapshot) -> bool {
 /// conversation asks for a turn of its own. When another turn began before it
 /// arrived, by itself or for another window, it waits for the next one. A
 /// slash command may only mean something between turns, so it is refused.
-fn meets_turn(state: &Snapshot, command: Command) -> Command {
+/// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
+/// turn being stopped waits too.
+fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
     match command {
         Command::Prompt {
             text,
             attachments,
-            mode: super::PromptMode::Send,
-        } if state.busy && state.capabilities.queue && !text.trim_start().starts_with('/') => {
+            mode,
+        } if state.capabilities.queue
+            && match mode {
+                super::PromptMode::Send => {
+                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                }
+                super::PromptMode::Steer => stopping,
+                super::PromptMode::Queue => false,
+            } =>
+        {
             Command::Prompt {
                 text,
                 attachments,

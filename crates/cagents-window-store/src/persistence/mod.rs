@@ -1,5 +1,7 @@
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
+#[cfg(feature = "ui")]
+mod damaged;
 mod held_queue;
 mod project_owners;
 #[cfg(feature = "ui")]
