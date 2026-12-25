@@ -436,9 +436,10 @@ impl Limited {
             // A run is held before the turn that ran out settles, and until
             // then a pass finds no stop to follow.
             let waits = with_registry(&self.host, |registry| registry.limit_waits()).unwrap();
-            if held_runs(&self.host)
-                .unwrap()
+            let (held, unattached) = held_runs(&self.host).unwrap();
+            if held
                 .values()
+                .chain(&unattached)
                 .any(|held| !waits.iter().any(|wait| wait.run == Some(held.run)))
             {
                 return false;
@@ -3782,11 +3783,18 @@ fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     eventually("its turn settling", || {
         handle.finished_at().is_some() && handle.takes_courier()
     });
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let stopped = held[&chat].stopped_ms;
     let look = |at| {
         let (mut held, limits) = (held.clone(), BTreeMap::new());
-        Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &limits, at)
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held,
+            &unattached,
+            &[],
+            &limits,
+            at,
+        )
     };
     let until = after(stopped, FOLLOW_UP_FIRST);
     assert_eq!(look(after(stopped, RETRY)), Some(until));
@@ -8762,12 +8770,13 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     }
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let since = held[&agent.chat.chat.id].stopped_ms;
     let look = |at| {
         Continuations::default().settle_held(
             &agent.chat.host,
             &mut held.clone(),
+            &unattached,
             &[],
             &BTreeMap::new(),
             at,
@@ -8804,15 +8813,16 @@ fn a_held_run_ends_once_its_conversation_has_another_process() {
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
     let chat = agent.chat.chat.id;
-    let mut held = held_runs(&agent.chat.host).unwrap();
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
     let waiting = held.get_mut(&chat).unwrap();
     // The one there now is idle and shows no limit, which is what lets a run
     // go on in the process it stopped in.
-    waiting.session = TerminalId::new();
+    waiting.session = Some(TerminalId::new());
     let sure = after(waiting.stopped_ms, RETRY);
     let due = Continuations::default().settle_held(
         &agent.chat.host,
         &mut held,
+        &unattached,
         &[],
         &BTreeMap::new(),
         sure,
@@ -8893,7 +8903,7 @@ fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
     }
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let limits = BTreeMap::from([(
         agent.chat.chat.id,
         UsageLimit {
@@ -8903,7 +8913,14 @@ fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
         },
     )]);
     let look = |at| {
-        Continuations::default().settle_held(&agent.chat.host, &mut held.clone(), &[], &limits, at)
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &limits,
+            at,
+        )
     };
     let last = after(held[&agent.chat.chat.id].stopped_ms, RECENT);
     assert_eq!(look(last), Some(last + 1));
@@ -12820,7 +12837,23 @@ fn a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recov
     eventually("login recovery clearing the failure", || {
         handle.failure().is_none()
     });
-    agent.chat.scan();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let stopped = held[&agent.chat.chat.id].stopped_ms;
+    let sure = after(stopped, RETRY);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &BTreeMap::new(),
+            at,
+        )
+    };
+    assert_eq!(look(stopped), Some(sure));
+    assert!(agent.is_held(first));
+    assert_eq!(look(sure), None);
+    assert!(!agent.is_held(first));
 
     assert_eq!(
         run_ended(&agent.chat.host, first).state,
@@ -12889,9 +12922,26 @@ fn a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored
         "{diagnostic}"
     );
 
-    // Restoring the CLI lets the courier release Run 1 and then Run 2, once each.
+    // Restoring the CLI respects the initial backoff, then releases Run 1 and
+    // Run 2 once each.
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    agent.chat.scan();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let stopped = held[&id].stopped_ms;
+    let backoff = after(stopped, RETRY);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &BTreeMap::new(),
+            at,
+        )
+    };
+    assert_eq!(look(stopped), Some(backoff));
+    assert!(agent.is_held(first));
+    assert_eq!(look(backoff), None);
+    assert!(!agent.is_held(first));
 
     assert_eq!(
         run_ended(&agent.chat.host, first).state,
@@ -12914,4 +12964,38 @@ fn a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored
         1,
         "{prompts:?}"
     );
+}
+
+/// A freshly held non-Claude/Codex `Usage` run whose live handle still carries
+/// the usage limit MUST stay held even when the passed `limits` map does not
+/// yet contain the chat.
+#[test]
+fn a_freshly_held_other_provider_usage_run_stays_held_when_limits_map_is_empty() {
+    if isolated("host::agent_execution::continuation::tests::a_freshly_held_other_provider_usage_run_stays_held_when_limits_map_is_empty").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let chat = agent.chat.chat.id;
+    let handle = agent.chat.handle(chat);
+    eventually("its usage failure settling on the handle", || {
+        handle.failure().is_some() && handle.finished_at().is_some()
+    });
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let waiting = held.get_mut(&chat).unwrap();
+    waiting.agent.spec.provider = Provider::Omp;
+    let at = after(waiting.stopped_ms, RETRY);
+    let _ = Continuations::default().settle_held(
+        &agent.chat.host,
+        &mut held,
+        &unattached,
+        &[],
+        &BTreeMap::new(),
+        at,
+    );
+    assert!(
+        held.contains_key(&chat),
+        "must remain held when handle.failure() still reports a usage limit"
+    );
+    assert!(agent.is_held(run));
 }

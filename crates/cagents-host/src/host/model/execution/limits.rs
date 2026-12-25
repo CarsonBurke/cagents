@@ -177,8 +177,8 @@ impl Cause {
     /// How many such stops close together are carried on.
     fn most_stops(self) -> u32 {
         match self {
-            Self::Usage | Self::SignIn | Self::Start => MOST_STOPS,
-            Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
+            Self::Usage | Self::SignIn => MOST_STOPS,
+            Self::Start | Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
         }
     }
 }
@@ -1477,11 +1477,14 @@ impl Registry {
 
     /// Why `run` is waiting, when `run` is `Accepted` and either `run` itself
     /// or an earlier run of the same agent is held in `agent_run_limits`.
+    /// Returns `None` when the run itself is marked `WAITS_FOR_NEWER` (already
+    /// reported by `note_cut`), and never claims automatic continuation behind
+    /// a held run that waits for a newer cagents version.
     pub(in crate::host) fn agent_run_wait_diagnostic(
         &self,
         run: &Run,
     ) -> Result<Option<String>, String> {
-        if run.state != State::Accepted {
+        if run.state != State::Accepted || holds::waits_for_newer(&self.db, run.id)? {
             return Ok(None);
         }
         let held: Option<String> = self
@@ -1503,6 +1506,14 @@ impl Registry {
             return Ok(None);
         };
         let held_id: RunId = held_id.parse().map_err(|_| "Invalid stored run ID")?;
+        if holds::waits_for_newer(&self.db, held_id)? {
+            return Ok((held_id != run.id).then(|| {
+                format!(
+                    "Queued behind an earlier run: {}",
+                    crate::agent_execution::WAITS_FOR_NEWER
+                )
+            }));
+        }
         let Some(stopped) = stopped(&self.db, held_id)? else {
             return Ok(None);
         };

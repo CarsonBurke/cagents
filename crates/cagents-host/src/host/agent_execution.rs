@@ -4051,6 +4051,14 @@ fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
 /// Tells whoever reads an accepted `run` why it (or the held run ahead of it)
 /// is waiting.
 fn note_wait(registry: &Registry, run: &mut Run) -> Result<(), String> {
+    if run
+        .result
+        .diagnostic
+        .as_deref()
+        .is_some_and(|said| said.contains(WAITS_FOR_NEWER))
+    {
+        return Ok(());
+    }
     if let Some(said) = registry.agent_run_wait_diagnostic(run)? {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),

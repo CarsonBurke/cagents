@@ -2627,3 +2627,40 @@ fn omp_refused_before_turn_holds_unsent_while_started_run_never_double_sends() {
             .is_some()
     );
 }
+
+/// A held run marked `WAITS_FOR_NEWER` must never have `agent_run_wait_diagnostic`
+/// contradict it by claiming it goes on by itself once usage/sign-in returns.
+#[test]
+fn wait_diagnostic_respects_waits_for_newer_holds() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    registry
+        .db
+        .execute(
+            "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+            [head.run.id.to_string()],
+        )
+        .unwrap();
+
+    let held_run = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(
+        registry.agent_run_wait_diagnostic(&held_run).unwrap(),
+        None,
+        "note_cut already reports WAITS_FOR_NEWER for the held run itself"
+    );
+
+    let standing = registry.standing_agent_run(head.agent.id).unwrap();
+    assert_eq!(standing.id, queued);
+    let queued_wait = registry
+        .agent_run_wait_diagnostic(&standing)
+        .unwrap()
+        .expect("queued run behind newer-held head says why");
+    assert!(
+        queued_wait.contains(crate::agent_execution::WAITS_FOR_NEWER),
+        "{queued_wait}"
+    );
+    assert!(
+        !queued_wait.contains("once usage is back"),
+        "must not claim automatic continuation on this version: {queued_wait}"
+    );
+}

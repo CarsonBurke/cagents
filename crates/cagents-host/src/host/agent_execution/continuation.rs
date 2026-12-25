@@ -1011,8 +1011,9 @@ impl Continuations {
     /// Decides a non-automation held `Cause::SignIn` run across all providers.
     /// Keeps the run held while signed out instead of timing out after
     /// `RECENT`, and resumes once `Event::LoginRecovered` clears the chat
-    /// failure or the managed account signs in again. Returns `true` while it
-    /// remains held.
+    /// failure (past `RETRY` so a pre-failure `finished_at` never spuriously
+    /// releases a freshly held run) or the managed account signs in again.
+    /// Returns `true` while it remains held.
     fn settle_held_sign_in(
         &self,
         host: &SharedHost,
@@ -1035,9 +1036,17 @@ impl Continuations {
             .chat_presentation()
             .handle(chat)
             .filter(|handle| !handle.is_completed());
-        let live_recovered = handle
-            .as_ref()
-            .is_some_and(|handle| handle.failure().is_none() && handle.finished_at().is_some());
+        if handle.is_some() && held.session != Some(chat) {
+            // Reopened in another process, which may carry different settings.
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
+            }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let sure = after(held.stopped_ms, RETRY);
         let account_recovered = matches!(
             provider,
             Provider::Claude | Provider::Codex | Provider::Antigravity
@@ -1046,6 +1055,16 @@ impl Continuations {
             Some(HostedSession::Chat(session))
                 if account_signed_in_since(host, session, held.stopped_ms)
         );
+        let live_recovered = match &handle {
+            Some(handle) if handle.failure().is_none() => {
+                if now < sure && !account_recovered {
+                    *due = sooner(*due, sure);
+                    return true;
+                }
+                now >= sure && handle.finished_at().is_some()
+            }
+            _ => false,
+        };
         if !live_recovered && !account_recovered {
             if matches!(
                 provider,
@@ -1105,16 +1124,31 @@ impl Continuations {
             .chat_presentation()
             .handle(chat)
             .filter(|handle| !handle.is_completed());
-        if held.no_allowance {
-            let recovered = handle
-                .as_ref()
-                .is_some_and(|handle| handle.failure().is_none() && handle.finished_at().is_some());
-            if !recovered {
-                return true;
+        if handle.is_some() && held.session != Some(chat) {
+            // Reopened in another process, which may carry different settings.
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
             }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let sure = after(held.stopped_ms, RETRY);
+        if held.no_allowance {
             let Some(handle) = handle else {
                 return true;
             };
+            if handle.failure().is_some() {
+                return true;
+            }
+            if now < sure {
+                *due = sooner(*due, sure);
+                return true;
+            }
+            if handle.finished_at().is_none() {
+                return true;
+            }
             if let Some(at) = self.run_gives_way(host, chat, held.stopped_ms, now) {
                 *due = sooner(*due, at);
                 return true;
@@ -1132,17 +1166,33 @@ impl Continuations {
             if limits.contains_key(&chat) {
                 return true;
             }
-            let sure = after(held.stopped_ms, RETRY);
             let handle_has_usage_failure = handle
                 .failure()
                 .as_deref()
                 .is_some_and(|failure| Cause::of_failure(provider, failure) == Some(Cause::Usage));
-            let cleared = handle_has_usage_failure
-                || (handle.failure().is_none() && handle.finished_at().is_some());
-            if !cleared {
-                if now < sure {
-                    *due = sooner(*due, sure);
+            if handle_has_usage_failure {
+                // Re-check the live handle at `now` so a stale or empty
+                // `limits` snapshot never releases a run whose usage limit
+                // still holds, while a reset or newer account reading that
+                // genuinely lifted the limit still releases it.
+                if let Some(limit) = super::directory::chat_limit(
+                    provider,
+                    &handle,
+                    || {
+                        super::account_info::Accounts::load(host, now)
+                            .and_then(|accounts| accounts.of(provider, &handle))
+                    },
+                    now,
+                ) {
+                    if let Some(at) = limit.resets_at.filter(|at| *at >= 0) {
+                        *due = sooner(*due, (at as u64).saturating_mul(1000));
+                    }
+                    return true;
                 }
+            } else if now < sure {
+                *due = sooner(*due, sure);
+                return true;
+            } else if handle.failure().is_some() || handle.finished_at().is_none() {
                 return true;
             }
             if let Some(at) = self.run_gives_way(host, chat, held.stopped_ms, now) {
@@ -1166,8 +1216,21 @@ impl Continuations {
                 .ok()
                 .and_then(|accounts| accounts.bound(&session.launch))
                 .and_then(|account| {
-                    super::account_info::Accounts::load(host, now)
-                        .map(|info| info.of_account(&account))
+                    super::account_info::Accounts::load(host, now).map(|info| {
+                        let account = info.of_account(&account);
+                        if provider == Provider::Antigravity {
+                            let model = held.agent.spec.model.as_deref().or_else(|| {
+                                session
+                                    .launch
+                                    .draft_model
+                                    .as_deref()
+                                    .and_then(|draft| draft.model.as_deref())
+                            });
+                            super::directory::on_antigravity_pool(account, model)
+                        } else {
+                            account
+                        }
+                    })
                 }),
             _ => None,
         };
@@ -4181,15 +4244,14 @@ fn settle_held_start(host: &SharedHost, held: &HeldRun, now: u64, due: &mut Opti
         *due = sooner(*due, after(now, RETRY));
         return true;
     }
-    // Space out repeated attempts if an executable binary still fails to start
-    // (e.g. bad interpreter or exec format error).
-    if held.stops > 1 {
-        let wait = RETRY * (1u32 << (held.stops - 2).min(4));
-        let backoff = after(held.stopped_ms, wait.min(LONGEST_RETRY));
-        if now < backoff {
-            *due = sooner(*due, backoff);
-            return true;
-        }
+    // Space out retries whenever the binary already looks executable (e.g.
+    // `Exec format error` or bad interpreter) so an unchanged broken binary
+    // never burns through retry attempts in seconds.
+    let wait = RETRY * (1u32 << held.stops.saturating_sub(1).min(5));
+    let backoff = after(held.stopped_ms, wait.min(LONGEST_RETRY));
+    if now < backoff {
+        *due = sooner(*due, backoff);
+        return true;
     }
     if !release_held(host, held.run, "") {
         *due = sooner(*due, after(now, RETRY));
@@ -4199,25 +4261,26 @@ fn settle_held_start(host: &SharedHost, held: &HeldRun, now: u64, due: &mut Opti
 }
 
 fn is_executable_path(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    path.is_file()
+        && std::ffi::CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
 }
 
 /// Whether `agent`'s provider executable is present and executable again,
-/// honoring an explicit path in the session recipe before falling back to
-/// `PATH` lookup.
+/// honoring an explicit path or recorded `PATH` in the session recipe before
+/// falling back to `PATH` lookup when no session recipe exists.
 fn cli_is_ready(agent: &Agent) -> bool {
     if let Some(HostedSession::Chat(session)) = &agent.session {
-        let program = &session.launch.recipe.program;
+        let recipe = &session.launch.recipe;
+        let program = &recipe.program;
         if program.contains('/') {
-            return is_executable_path(std::path::Path::new(program));
+            return is_executable_path(&recipe.working_directory.join(program));
         }
-        if let Some(path) = session.launch.recipe.environment.get("PATH")
-            && crate::account::probe::find_executable(program, Some(std::ffi::OsStr::new(path)))
-                .is_some()
-        {
-            return true;
+        if let Some(path) = recipe.environment.get("PATH") {
+            return std::env::split_paths(path)
+                .map(|directory| recipe.working_directory.join(directory).join(program))
+                .any(|candidate| is_executable_path(&candidate));
         }
     }
     crate::account::probe::finds_cli(agent.spec.provider)
