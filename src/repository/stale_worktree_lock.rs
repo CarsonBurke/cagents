@@ -318,7 +318,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Moving the branch forward in one of two would leave the other
         // showing the difference as its own changes.
         let reference = lock.journal.request.branch.full_ref();
-        let listed = self.list_worktrees(repository, cancellation)?;
+        let listed = self.list_checkouts(repository, cancellation)?;
         if let Some(other) = listed
             .iter()
             .find(|other| other.path != path && other.branch.as_deref() == Some(reference.as_str()))

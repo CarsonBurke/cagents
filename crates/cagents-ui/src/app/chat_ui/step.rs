@@ -425,6 +425,111 @@ const ENTER_PLAN_MODE: &str = "EnterPlanMode";
 pub(super) const ENTERED_PLAN_MODE: &str =
     "Claude explores and designs without changing files, then asks you to review its plan.";
 
+/// Whether `content` is the call that entered plan mode.
+fn entered_plan_mode(content: &ItemContent) -> bool {
+    matches!(content, ItemContent::Tool { name, .. } if name == ENTER_PLAN_MODE)
+        && content.status() == Some(ToolStatus::Succeeded)
+}
+
+/// What of a command's or a tool call's own text its opened detail draws. A
+/// selection takes exactly this, and Find goes to a match only in this, so
+/// neither lands in text the person can't see.
+pub(super) struct DrawnCall {
+    pub(super) input: bool,
+    pub(super) output: DrawnOutput,
+}
+
+/// What an opened detail shows for what its call returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrawnOutput {
+    /// The output itself.
+    Text,
+    /// That there was none.
+    Nothing,
+    /// Only a way to copy it: the provider's map of its agents' states.
+    AgentStates,
+    /// Nothing, as the detail already says it another way.
+    Elsewhere,
+}
+
+pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCall {
+    let returned = |output: &str| {
+        if output.is_empty() {
+            DrawnOutput::Nothing
+        } else {
+            DrawnOutput::Text
+        }
+    };
+    let elsewhere = DrawnCall {
+        input: false,
+        output: DrawnOutput::Elsewhere,
+    };
+    match content {
+        // A command not yet known, as while the model writes it, has nothing
+        // to show in its box.
+        ItemContent::Command {
+            command, output, ..
+        } => DrawnCall {
+            input: !command.trim().is_empty(),
+            output: returned(output),
+        },
+        // Entering plan mode is said by the row; its result is the model's
+        // instructions for planning, which say nothing the person needs
+        // beyond what plan mode is.
+        ItemContent::Tool { .. } if entered_plan_mode(content) => elsewhere,
+        ItemContent::Tool {
+            name,
+            input,
+            output,
+            ..
+        } => {
+            // A plan's detail is the plan and how it was answered; its call
+            // carries the same plan as JSON, and its result, until answered,
+            // only Claude's words for a failure.
+            let plan = cached
+                .coordination
+                .as_deref()
+                .and_then(Coordinated::only)
+                .and_then(|step| match &step.reading.kind {
+                    chat::coordination::Kind::Plan(plan) => Some(plan),
+                    _ => None,
+                });
+            if let Some(plan) = plan {
+                let failed = plan.answer.is_none()
+                    && content.status() != Some(ToolStatus::Succeeded)
+                    && !output.is_empty();
+                return DrawnCall {
+                    output: if failed {
+                        DrawnOutput::Text
+                    } else {
+                        DrawnOutput::Elsewhere
+                    },
+                    ..elsewhere
+                };
+            }
+            // A question's record already says what it asked; a status alone,
+            // as a skipped one may have, leaves that to the input.
+            let repeated = super::tool_title::asks_the_reader(name)
+                && super::tool_title::output_repeats_questions(input, output);
+            // The agents' own rows say how each one is, so the provider's map
+            // of their states isn't drawn.
+            let agent_states = cached
+                .coordination
+                .as_deref()
+                .is_some_and(Coordinated::output_is_agent_states);
+            DrawnCall {
+                input: !chat::readable::is_empty(input) && !repeated,
+                output: if agent_states {
+                    DrawnOutput::AgentStates
+                } else {
+                    returned(output)
+                },
+            }
+        }
+        _ => elsewhere,
+    }
+}
+
 impl Runtime {
     /// Group indices refer to the selected transcript, including child streams.
     pub(super) fn step_items(&self) -> &[Arc<chat::Item>] {
@@ -1638,38 +1743,11 @@ impl Runtime {
     pub(super) fn has_raw_detail(&self, item: &chat::Item, cached: &CachedItem) -> bool {
         match &item.content {
             ItemContent::Command { .. } => true,
-            ItemContent::Tool {
-                name,
-                input,
-                output,
-                ..
-            } => {
-                let entered =
-                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
-                if entered {
-                    return true;
-                }
-                let plan = cached
-                    .coordination
-                    .as_deref()
-                    .and_then(Coordinated::only)
-                    .and_then(|step| match &step.reading.kind {
-                        chat::coordination::Kind::Plan(plan) => Some(plan),
-                        _ => None,
-                    });
-                if let Some(plan) = plan {
-                    return plan.answer.is_none()
-                        && item.content.status() != Some(ToolStatus::Succeeded)
-                        && !output.is_empty();
-                }
-                let repeated = super::tool_title::asks_the_reader(name)
-                    && super::tool_title::output_repeats_questions(input, output);
-                let has_input = !chat::readable::is_empty(input) && !repeated;
-                let has_output = !cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(Coordinated::output_is_agent_states);
-                has_input || has_output
+            ItemContent::Tool { .. } => {
+                let drawn = drawn_call(&item.content, cached);
+                drawn.input
+                    || matches!(drawn.output, DrawnOutput::Text | DrawnOutput::Nothing)
+                    || entered_plan_mode(&item.content)
             }
             _ => false,
         }
@@ -1685,6 +1763,7 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
+        let drawn = drawn_call(&item.content, cached);
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -1709,7 +1788,6 @@ impl Runtime {
                 working_directory,
                 label,
                 command,
-                output,
                 status,
                 action,
                 ..
@@ -1723,9 +1801,7 @@ impl Runtime {
                             .into(),
                     );
                 }
-                // A command not yet known, as while the model writes it, has
-                // nothing to show in its box.
-                if !command.trim().is_empty() {
+                if drawn.input {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -1741,7 +1817,8 @@ impl Runtime {
                 let unwritten = *status == ToolStatus::Running
                     && command.trim().is_empty()
                     && label.trim().is_empty();
-                if unwritten && output.is_empty() {
+                let printed = drawn.output == DrawnOutput::Text;
+                if unwritten && !printed {
                     rows.push(
                         design::caption(match action {
                             chat::CommandAction::Run => "Waiting for the command.",
@@ -1752,7 +1829,7 @@ impl Runtime {
                         })
                         .into(),
                     );
-                } else if output.is_empty() {
+                } else if !printed {
                     rows.push(design::caption("No output.").into());
                 } else {
                     rows.push(self.tool_code_surface(
@@ -1771,48 +1848,11 @@ impl Runtime {
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
             }
-            ItemContent::Tool {
-                name,
-                input,
-                output,
-                ..
-            } => {
-                // A question's record already says what it asked; a status
-                // alone, as a skipped one may have, leaves that to the input.
-                let repeated = super::tool_title::asks_the_reader(name)
-                    && super::tool_title::output_repeats_questions(input, output);
-                // A plan's detail is the plan and how it was answered; its
-                // call carries the same plan as JSON, and its result, until
-                // answered, only Claude's words for a failure.
-                let plan = cached
-                    .coordination
-                    .as_deref()
-                    .and_then(Coordinated::only)
-                    .and_then(|step| match &step.reading.kind {
-                        chat::coordination::Kind::Plan(plan) => Some(plan),
-                        _ => None,
-                    });
-                // Entering plan mode is said by the row; its result is the
-                // model's instructions for planning, which say nothing the
-                // person needs beyond what plan mode is.
-                let entered =
-                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
-                if entered {
+            ItemContent::Tool { output, .. } => {
+                if entered_plan_mode(&item.content) {
                     rows.push(design::body(ENTERED_PLAN_MODE).into());
-                } else if let Some(plan) = plan {
-                    if plan.answer.is_none()
-                        && item.content.status() != Some(ToolStatus::Succeeded)
-                        && !output.is_empty()
-                    {
-                        rows.push(self.tool_code_surface(
-                            item,
-                            cached,
-                            CopyPart::Output,
-                            "Output",
-                            Some(Self::OUTPUT_HEIGHT),
-                        ));
-                    }
-                } else if !chat::readable::is_empty(input) && !repeated {
+                }
+                if drawn.input {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -1822,38 +1862,30 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                let agent_states = cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(Coordinated::output_is_agent_states);
-                if entered || plan.is_some() {
-                    // What the plan's own card says stands for the result.
-                } else if agent_states {
-                    // The agents' own rows say how each one is, so the
-                    // provider's map of their states isn't drawn. It can hold
-                    // a last message no row has, for an agent whose
-                    // transcript never arrived, so it stays a click away.
-                    if !output.is_empty() {
-                        rows.push(
-                            self.copy_json(
-                                item,
-                                CopyPart::Received,
-                                "Copy the agents' states exactly as the agent sent them",
-                            )
-                            .0,
-                        );
+                match drawn.output {
+                    DrawnOutput::Text => {
+                        rows.push(self.tool_code_surface(
+                            item,
+                            cached,
+                            CopyPart::Output,
+                            "Output",
+                            Some(Self::OUTPUT_HEIGHT),
+                        ));
+                        rows.extend(self.excerpt_note(item, CopyPart::Output));
                     }
-                } else if output.is_empty() {
-                    rows.push(design::caption("No output.").into());
-                } else {
-                    rows.push(self.tool_code_surface(
-                        item,
-                        cached,
-                        CopyPart::Output,
-                        "Output",
-                        Some(Self::OUTPUT_HEIGHT),
-                    ));
-                    rows.extend(self.excerpt_note(item, CopyPart::Output));
+                    DrawnOutput::Nothing => rows.push(design::caption("No output.").into()),
+                    // The map can hold a last message no row has, for an
+                    // agent whose transcript never arrived, so it stays a
+                    // click away.
+                    DrawnOutput::AgentStates if !output.is_empty() => rows.push(
+                        self.copy_json(
+                            item,
+                            CopyPart::Received,
+                            "Copy the agents' states exactly as the agent sent them",
+                        )
+                        .0,
+                    ),
+                    DrawnOutput::AgentStates | DrawnOutput::Elsewhere => {}
                 }
             }
             ItemContent::Image { path, .. } => {

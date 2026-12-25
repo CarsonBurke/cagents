@@ -853,10 +853,23 @@ impl Cagents {
         task
     }
 
-    /// Records that `candidate` became the pull request at `url`.
-    pub(super) fn promote_candidate(&mut self, id: CandidateId, url: String) -> Task<Message> {
+    /// Records that candidate `id` became the pull request at `url`: always,
+    /// or only if it was filed from the branch `only_from`.
+    pub(super) fn promote_candidate(
+        &mut self,
+        id: CandidateId,
+        url: String,
+        only_from: Option<String>,
+    ) -> Task<Message> {
         candidates_change(
             move |client, authority| {
+                if let Some(branch) = only_from {
+                    let show = Request::Show { id };
+                    let filed = candidate(client.candidates(authority.clone(), show)?)?;
+                    if filed.branch != branch {
+                        return Ok(filed);
+                    }
+                }
                 candidate(client.candidates(
                     authority,
                     Request::Promote {

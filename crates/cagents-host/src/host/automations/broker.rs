@@ -1417,11 +1417,13 @@ impl Handle {
         if let Err((error, problem)) =
             service::target_to_start(host, &automation.definition, &identity)
         {
+            // As in `launch`, one answering prompts tries again later.
+            let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
             self.0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, Some(problem))?;
+                .fail_automation_start(firing.id, error, now, pause)?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;
@@ -1714,11 +1716,14 @@ impl Handle {
                 Ok(true)
             }
             Err(error) => {
-                registry.block_automation_release(
+                let news = registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
+                    "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again.".into(),
                     now,
                 )?;
+                if news {
+                    tracing::warn!(run = %run.id, %error, "cannot let go of an automation's chat");
+                }
                 Ok(false)
             }
         }
@@ -1762,7 +1767,7 @@ impl Handle {
                 }
             }
             Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {}
-            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer clears this".into(), now)?,
+            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this".into(), now)?,
             Err(error) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, format!("Cannot verify precheck cleanup: {error}"), now)?,
         }
         Ok(false)
