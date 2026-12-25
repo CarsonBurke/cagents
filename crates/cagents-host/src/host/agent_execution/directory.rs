@@ -1207,6 +1207,29 @@ fn lineage_channel(
     })
 }
 
+/// The channel `lineage` last belonged to, which `agent spawn` starts agents
+/// in where the caller's own view is missing or ambiguous.
+pub(in crate::host) fn lineage_home(
+    host: &SharedHost,
+    lineage: Lineage,
+) -> Result<Option<crate::agent_execution::directory::ChannelHome>, String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    registry.with_session_directory(|model| {
+        let succession = registry.lineage_succession(lineage)?;
+        let history = registry.session_channels(&succession)?;
+        let agents = registry.agents_hosting(succession.iter().copied())?;
+        let scopes = session_scopes(&model);
+        Ok(lineage_channel(
+            &model,
+            &agents,
+            &scopes,
+            &succession,
+            &history,
+        ))
+    })
+}
+
 /// Only exact live pane membership supplies a view. Multiple distinct views
 /// are ambiguous; neither cwd nor window focus chooses one of them.
 fn session_scopes(

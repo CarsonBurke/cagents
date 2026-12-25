@@ -905,7 +905,7 @@ fn a_resume_message_held_while_reopening_is_kept_as_its_draft() {
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
     assert!(app.chat_start_began(card));
-    assert!(!app.cards.contains_key(&card), "nothing has attached yet");
+    assert!(app.chat_start_pending(card), "nothing has attached yet");
 
     assert!(
         app.resume_lost_work(card, "Carry on".into(), None)
@@ -1752,7 +1752,10 @@ fn reopening_a_stopped_panes_draft_does_not_focus_a_detached_reader() {
         let reopened = app.workspace.focused().unwrap();
         assert_ne!(reopened, original);
         assert_ne!(reopened, history);
-        assert_eq!(app.held_chat_draft(reopened).map(str::trim), Some(draft));
+        assert_eq!(
+            app.chat_composer_text(reopened).as_deref().map(str::trim),
+            Some(draft)
+        );
         assert_eq!(saved_chat(&app, history), Some(reader));
         assert!(app.held_chat_draft(history).is_none());
         assert!(app.kept_chat_entry(original).is_none());
@@ -1833,7 +1836,10 @@ fn a_conversation_that_ended_in_a_terminal_resumes_in_its_place() {
     };
     assert!(same_conversation(session, &entry.session));
     assert!(app.chat_start_began(chat));
-    assert_eq!(app.held_chat_draft(chat), Some("unsent"));
+    assert_eq!(
+        app.chat_composer_text(chat).as_deref().map(str::trim_end),
+        Some("unsent")
+    );
     assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
 }
 
@@ -2209,7 +2215,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
     for _ in 0..40 {
         press(&mut app, keyboard::key::Named::PageDown);
     }
-    let selected = app.resume_ui.selected_index();
+    let selected = app.resume_ui.selected_index().unwrap();
     assert_eq!(selected, 40 * view::ROWS.page(viewport));
     let scroll = app.resume_ui.results.offset();
     let top = view::ROWS.top(selected);
@@ -2369,7 +2375,12 @@ fn a_pane_closed_while_reopening_takes_nothing_from_a_late_answer() {
         attempt,
         Ok(Some(Box::new(successor(&entry.session)))),
     )));
-    assert_eq!(app.held_chat_draft(reopened), Some("Unsent question"));
+    assert_eq!(
+        app.chat_composer_text(reopened)
+            .as_deref()
+            .map(str::trim_end),
+        Some("Unsent question")
+    );
 }
 
 #[test]
@@ -3444,7 +3455,7 @@ fn the_selection_follows_the_reader_not_the_arrivals() {
     assert_eq!(selected(&app), older.card);
     assert_eq!(
         app.resume_ui.selected_index(),
-        102,
+        Some(102),
         "it moves down past the hundred newer rows"
     );
 }
@@ -3482,27 +3493,31 @@ fn the_keyboard_reaches_every_row() {
     for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 10 * page);
-    while app.resume_ui.selected_index() < 110 {
+    assert_eq!(app.resume_ui.selected_index(), Some(10 * page));
+    while app.resume_ui.selected_index().is_some_and(|at| at < 110) {
         press(&mut app, Named::ArrowDown);
     }
     for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        Some(119),
+        "and stops at the last"
+    );
     press(&mut app, Named::PageUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    assert_eq!(app.resume_ui.selected_index(), Some(119 - page));
     press(&mut app, Named::ArrowDown);
     press(&mut app, Named::ArrowUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    assert_eq!(app.resume_ui.selected_index(), Some(119 - page));
     // With nothing typed, Home and End are the list's; with text, the field's.
     press(&mut app, Named::Home);
-    assert_eq!(app.resume_ui.selected_index(), 0);
+    assert_eq!(app.resume_ui.selected_index(), Some(0));
     press(&mut app, Named::End);
-    assert_eq!(app.resume_ui.selected_index(), 119);
+    assert_eq!(app.resume_ui.selected_index(), Some(119));
     app.resume_ui.query = "typed".into();
     press(&mut app, Named::Home);
-    assert_eq!(app.resume_ui.selected_index(), 119);
+    assert_eq!(app.resume_ui.selected_index(), Some(119));
 }
 
 /// Focus stays in the search while the keys move the selection, so the
@@ -3558,7 +3573,7 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
                 .expect("the node is in the tree")
         };
         let row = |card| NodeId::from(A11yId::from(view::row_id(card)));
-        let index = app.resume_ui.selected_index();
+        let index = app.resume_ui.selected_index().unwrap();
         let chosen = app.resume_ui.selected_row().unwrap().card;
         let field = nodes
             .iter()
@@ -3595,7 +3610,7 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
     press(&mut app, Named::ArrowDown);
     assert_eq!(
         app.resume_ui.selected_index(),
-        2 * view::ROWS.page(400.0) + 1
+        Some(2 * view::ROWS.page(400.0) + 1)
     );
     check(&app);
 }
@@ -4487,6 +4502,409 @@ fn the_chat_highlighted_before_waits_until_it_is_found() {
     );
 }
 
+/// While the reopened picker is still waiting for the conversation that was
+/// highlighted in the window's last process, no other match is highlighted and
+/// Enter resumes nothing; once that conversation arrives, it is highlighted
+/// and Enter resumes it.
+#[test]
+fn awaiting_the_returning_chat_highlights_nothing_and_ignores_enter_until_it_arrives() {
+    let directory = tempfile::tempdir().unwrap();
+    let seed = antigravity_seed(directory.path());
+    let saved_chat = SavedConversation {
+        title: "Saved Claude chat".into(),
+        updated_at_unix_ms: 30,
+        ..saved(directory.path())
+    };
+    let newest = conversation(OUTSIDE, directory.path(), "Newest", 40);
+    let target = conversation(ANOTHER, directory.path(), "Earlier", 20);
+
+    let mut previous = crate::app::tests::context_inspector_test_app(false);
+    previous.account_ui.registry_ready = true;
+    let generation = reopen(&mut previous);
+    let _ = previous.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![saved_chat.clone()], vec![seed.clone()]),
+    ));
+    listened(
+        &mut previous,
+        Some(vec![newest.clone(), target.clone()]),
+        &[],
+    );
+    let _ = previous.update_resume(Action::Indexed(generation, Progress::Finished));
+    press(&mut previous, keyboard::key::Named::ArrowDown);
+    press(&mut previous, keyboard::key::Named::ArrowDown);
+    assert_eq!(previous.resume_ui.selected_row().unwrap().title, "Earlier");
+    let kept = previous.kept_resume().unwrap();
+
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.account_ui.registry_ready = true;
+    drop(next.reopen_resume(kept));
+    let generation = next.resume_ui.generation;
+
+    // A saved chat arrives while indexing and the agent listing are still in
+    // flight. It must neither be highlighted nor resumed by Enter.
+    let _ = next.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![saved_chat], vec![seed]),
+    ));
+    assert_eq!(next.resume_ui.visible.len(), 1);
+    assert!(next.resume_ui.awaits_returning());
+    assert_eq!(next.resume_ui.selected_index(), None);
+    assert!(next.resume_ui.selected_row().is_none());
+    assert_eq!(next.update_resume(Action::Submit).units(), 0);
+    assert!(next.resume_ui.open);
+    assert!(next.workspace.focused().is_none());
+
+    // Local indexing finishes, but the agent has not answered yet.
+    let _ = next.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert!(next.resume_ui.awaits_returning());
+    assert_eq!(next.resume_ui.selected_index(), None);
+    assert!(next.resume_ui.selected_row().is_none());
+    assert_eq!(next.update_resume(Action::Submit).units(), 0);
+    assert!(next.resume_ui.open);
+
+    // Once the returning conversation arrives, it is highlighted and Enter
+    // resumes it.
+    listened(&mut next, Some(vec![newest, target]), &[]);
+    assert!(!next.resume_ui.awaits_returning());
+    assert!(next.resume_ui.returning.is_none());
+    assert_eq!(next.resume_ui.selected_index(), Some(2));
+    assert_eq!(next.resume_ui.selected_row().unwrap().title, "Earlier");
+    let _ = next.update_resume(Action::Submit);
+    assert!(!next.resume_ui.open);
+    let opened = next.card_state(next.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &opened.kind else {
+        panic!("submitting opens a conversation");
+    };
+    assert_eq!(session.launch.provider, Provider::Antigravity);
+    assert_eq!(session.launch.session_id.as_deref(), Some(ANOTHER));
+}
+
+/// If listing finishes without the conversation that was highlighted before,
+/// the picker falls back to the best match and Enter resumes it normally.
+#[test]
+fn when_listing_finishes_without_the_returning_chat_the_best_match_is_highlighted() {
+    let directory = tempfile::tempdir().unwrap();
+    let seed = antigravity_seed(directory.path());
+    let saved_chat = SavedConversation {
+        title: "Saved Claude chat".into(),
+        updated_at_unix_ms: 30,
+        ..saved(directory.path())
+    };
+    let newest = conversation(OUTSIDE, directory.path(), "Newest", 40);
+    let gone = conversation(ANOTHER, directory.path(), "Gone", 20);
+
+    let mut previous = crate::app::tests::context_inspector_test_app(false);
+    previous.account_ui.registry_ready = true;
+    let generation = reopen(&mut previous);
+    let _ = previous.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![saved_chat.clone()], vec![seed.clone()]),
+    ));
+    listened(&mut previous, Some(vec![newest.clone(), gone]), &[]);
+    let _ = previous.update_resume(Action::Indexed(generation, Progress::Finished));
+    press(&mut previous, keyboard::key::Named::ArrowDown);
+    press(&mut previous, keyboard::key::Named::ArrowDown);
+    assert_eq!(previous.resume_ui.selected_row().unwrap().title, "Gone");
+    let kept = previous.kept_resume().unwrap();
+
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.account_ui.registry_ready = true;
+    drop(next.reopen_resume(kept));
+    let generation = next.resume_ui.generation;
+    let _ = next.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![saved_chat], vec![seed]),
+    ));
+    assert_eq!(next.resume_ui.selected_index(), None);
+    assert_eq!(next.update_resume(Action::Submit).units(), 0);
+    assert!(next.resume_ui.open);
+
+    // Indexing and agent listing both finish without the returning chat.
+    let _ = next.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert_eq!(next.resume_ui.selected_index(), None);
+    listened(&mut next, Some(vec![newest]), &[]);
+    assert!(!next.resume_ui.awaits_returning());
+    assert!(next.resume_ui.returning.is_none());
+    assert_eq!(next.resume_ui.selected_index(), Some(0));
+    assert_eq!(next.resume_ui.selected_row().unwrap().title, "Newest");
+    let _ = next.update_resume(Action::Submit);
+    assert!(!next.resume_ui.open);
+    let opened = next.card_state(next.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &opened.kind else {
+        panic!("submitting opens a conversation");
+    };
+    assert_eq!(session.launch.session_id.as_deref(), Some(OUTSIDE));
+
+    // A reopened search also waits for the daemon's message search before
+    // falling back to the best match.
+    let mut searched = searching(directory.path(), &["Migration notes"]);
+    let _ = searched.update_resume(Action::Query("migration".into()));
+    searched.resume_ui.returning =
+        Some(serde_json::from_value(serde_json::json!({ "conversation": ANOTHER })).unwrap());
+    assert!(searched.resume_ui.awaits_returning());
+    assert_eq!(searched.resume_ui.selected_index(), None);
+    assert!(searched.resume_ui.selected_row().is_none());
+    hears(&mut searched, Vec::new(), false);
+    assert!(!searched.resume_ui.awaits_returning());
+    assert!(searched.resume_ui.returning.is_none());
+    assert_eq!(searched.resume_ui.selected_index(), Some(0));
+    assert_eq!(
+        searched.resume_ui.selected_row().unwrap().title,
+        "Migration notes"
+    );
+}
+
+/// Moving with the keyboard, hovering a row, editing the query, or changing
+/// reach immediately stops waiting for the returning conversation and restores
+/// normal highlight and Enter behavior.
+#[test]
+fn user_actions_cancel_waiting_for_the_returning_chat() {
+    use keyboard::key::Named::{ArrowDown, ArrowUp};
+
+    let directory = tempfile::tempdir().unwrap();
+    let first = SavedConversation {
+        title: "First chat".into(),
+        updated_at_unix_ms: 40,
+        ..saved(directory.path())
+    };
+    let mut second = saved(directory.path());
+    second.title = "Second chat".into();
+    second.updated_at_unix_ms = 20;
+    second.session.launch.session_id = Some(KNOWN.into());
+
+    let awaiting = |scope: Option<Scope>| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.registry_ready = true;
+        let kept: kept::KeptResume = serde_json::from_value(serde_json::json!({
+            "scope": scope,
+            "chosen": { "conversation": ANOTHER },
+        }))
+        .unwrap();
+        drop(app.reopen_resume(kept));
+        let generation = app.resume_ui.generation;
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::saved(vec![first.clone(), second.clone()], Vec::new()),
+        ));
+        assert!(app.resume_ui.awaits_returning());
+        assert_eq!(app.resume_ui.selected_index(), None);
+        assert!(app.resume_ui.selected_row().is_none());
+        app
+    };
+
+    // ArrowDown highlights the first row rather than skipping it.
+    let mut app = awaiting(None);
+    press(&mut app, ArrowDown);
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(0));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, first.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+    assert_eq!(
+        match &app
+            .card_state(app.workspace.focused().unwrap())
+            .unwrap()
+            .kind
+        {
+            CardKind::Chat(session) => session.launch.session_id.as_deref(),
+            _ => None,
+        },
+        first.session.launch.session_id.as_deref()
+    );
+
+    // ArrowUp starts from the last row.
+    let mut app = awaiting(None);
+    press(&mut app, ArrowUp);
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(1));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, second.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+    assert_eq!(
+        match &app
+            .card_state(app.workspace.focused().unwrap())
+            .unwrap()
+            .kind
+        {
+            CardKind::Chat(session) => session.launch.session_id.as_deref(),
+            _ => None,
+        },
+        Some(KNOWN)
+    );
+
+    // Pointing at a row highlights it immediately.
+    let mut app = awaiting(None);
+    let _ = app.update_resume(Action::Point(1, second.card));
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(1));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, second.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+
+    // Editing the query restores best-match highlighting immediately.
+    let mut app = awaiting(None);
+    let _ = app.update_resume(Action::Query("second".into()));
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(0));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, second.card);
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+
+    // Changing reach restores best-match highlighting immediately.
+    let scope = Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: vec![directory.path().to_path_buf()],
+        worktree: None,
+    };
+    let mut app = awaiting(Some(scope));
+    let _ = app.update_resume(Action::Reach(Reach::Everywhere));
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(0));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, first.card);
+}
+
+/// When the daemon's message search fails on a reopened query, the picker
+/// stops waiting for the carried selection and falls back to the best local
+/// match so Enter works instead of stranding the user.
+#[test]
+fn failed_message_search_falls_back_to_the_best_local_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = SavedConversation {
+        title: "Migration notes".into(),
+        updated_at_unix_ms: 40,
+        ..saved(directory.path())
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.registry_ready = true;
+    let kept: kept::KeptResume = serde_json::from_value(serde_json::json!({
+        "query": "migration",
+        "chosen": { "conversation": ANOTHER },
+    }))
+    .unwrap();
+    drop(app.reopen_resume(kept));
+    let generation = app.resume_ui.generation;
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![local.clone()], Vec::new()),
+    ));
+    let _ = app.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert!(app.resume_ui.awaits_returning());
+    assert_eq!(app.resume_ui.selected_index(), None);
+    assert_eq!(app.update_resume(Action::Submit).units(), 0);
+    assert!(app.resume_ui.open);
+
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
+    assert!(app.resume_ui.listening.pending());
+    assert!(!app.resume_ui.listening.searching());
+    assert!(!app.resume_ui.awaits_returning());
+    assert!(app.resume_ui.returning.is_none());
+    assert_eq!(app.resume_ui.selected_index(), Some(0));
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, local.card);
+
+    let _ = app.update_resume(Action::Submit);
+    assert!(!app.resume_ui.open);
+    let opened = app.card_state(app.workspace.focused().unwrap()).unwrap();
+    let CardKind::Chat(session) = &opened.kind else {
+        panic!("submitting opens a conversation");
+    };
+    assert_eq!(session.launch.session_id, local.session.launch.session_id);
+}
+
+/// Opening the picker when startup account discovery is idle, or having that
+/// discovery fail without setting `registry_ready`, does not strand
+/// `accounts_unread` or prevent falling back to the best match.
+#[test]
+fn failed_or_idle_account_discovery_does_not_strand_the_returning_highlight() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = SavedConversation {
+        title: "Saved chat".into(),
+        updated_at_unix_ms: 40,
+        ..saved(directory.path())
+    };
+    let kept = || -> kept::KeptResume {
+        serde_json::from_value(serde_json::json!({
+            "chosen": { "conversation": ANOTHER },
+        }))
+        .unwrap()
+    };
+
+    // Idle discovery (`!registry_ready && !discovery_running`): does not wait
+    // for accounts that aren't being read.
+    let mut idle = crate::app::tests::context_inspector_test_app(false);
+    assert!(!idle.account_ui.registry_ready);
+    assert!(!idle.account_ui.looking_for_test());
+    drop(idle.reopen_resume(kept()));
+    assert!(!idle.resume_ui.accounts_unread);
+    let generation = idle.resume_ui.generation;
+    let _ = idle.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![local.clone()], Vec::new()),
+    ));
+    let _ = idle.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert!(!idle.resume_ui.awaits_returning());
+    assert_eq!(idle.resume_ui.selected_index(), Some(0));
+    assert_eq!(idle.resume_ui.selected_row().unwrap().card, local.card);
+
+    // Local startup discovery failing (`Loaded { registry: Err(_), provisional: true }`)
+    // clears `accounts_unread` immediately even when PATH follow-up runs.
+    let mut failed_local = crate::app::tests::context_inspector_test_app(false);
+    drop(failed_local.load_accounts());
+    assert!(failed_local.account_ui.reading_registry());
+    drop(failed_local.reopen_resume(kept()));
+    assert!(failed_local.resume_ui.accounts_unread);
+    let generation = failed_local.resume_ui.generation;
+    let _ = failed_local.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![local.clone()], Vec::new()),
+    ));
+    let _ = failed_local.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert!(failed_local.resume_ui.awaits_returning());
+    assert_eq!(failed_local.resume_ui.selected_index(), None);
+    assert_eq!(failed_local.update_resume(Action::Submit).units(), 0);
+
+    failed_local.fail_startup_registry_read_for_test(true);
+    assert!(!failed_local.account_ui.registry_ready);
+    assert!(!failed_local.resume_ui.accounts_unread);
+    assert!(!failed_local.resume_ui.awaits_returning());
+    assert!(failed_local.resume_ui.returning.is_none());
+    assert_eq!(failed_local.resume_ui.selected_index(), Some(0));
+    assert_eq!(
+        failed_local.resume_ui.selected_row().unwrap().card,
+        local.card
+    );
+    let _ = failed_local.update_resume(Action::Submit);
+    assert!(!failed_local.resume_ui.open);
+
+    // Remote startup discovery failing (`RemoteLoaded(_, Err(_))`) also clears
+    // `accounts_unread` and falls back cleanly.
+    let mut failed_remote = crate::app::tests::context_inspector_test_app(false);
+    drop(failed_remote.load_accounts());
+    drop(failed_remote.reopen_resume(kept()));
+    let generation = failed_remote.resume_ui.generation;
+    let _ = failed_remote.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![local.clone()], Vec::new()),
+    ));
+    let _ = failed_remote.update_resume(Action::Indexed(generation, Progress::Finished));
+    assert!(failed_remote.resume_ui.awaits_returning());
+    assert_eq!(failed_remote.resume_ui.selected_index(), None);
+
+    let discovery = failed_remote.account_ui.discovery_generation_for_test();
+    drop(failed_remote.update(Message::AccountUi(
+        super::super::account_ui::Action::RemoteLoaded(discovery, Err("device unavailable".into())),
+    )));
+    assert!(!failed_remote.resume_ui.accounts_unread);
+    assert!(!failed_remote.resume_ui.awaits_returning());
+    assert_eq!(failed_remote.resume_ui.selected_index(), Some(0));
+    assert_eq!(
+        failed_remote.resume_ui.selected_row().unwrap().card,
+        local.card
+    );
+}
+
 /// What was found stays listed while the daemon can't be asked.
 #[test]
 fn a_question_that_failed_keeps_what_was_heard() {
@@ -5312,7 +5730,7 @@ fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
     drop(app.update_resume(Action::Resume(entry.card)));
     let card = app.workspace.focused().unwrap();
     assert_eq!(
-        app.held_chat_draft(card).map(str::trim),
+        app.chat_composer_text(card).as_deref().map(str::trim),
         Some("Ask about the zeppelin invoice")
     );
     assert!(app.kept_chat_entry(entry.card).is_none());

@@ -606,7 +606,8 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
         delete_branch: false,
     };
     let cancellation = CancellationToken::new();
-    let remove = |meanwhile: &dyn Fn()| {
+    let decided = std::cell::Cell::new(0usize);
+    let remove = |meanwhile: &dyn Fn(), after_verify: &dyn Fn()| {
         let allows = || -> Result<_, String> {
             let found = crate::worktree_cleanup::survey(&landed)?;
             meanwhile();
@@ -614,21 +615,36 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
         };
         let care = Care::Unattended {
             allows: &allows,
-            begins: &|| Ok(()),
+            verified: &|| {
+                after_verify();
+                Ok(())
+            },
+            before_decide: &|| {
+                decided.set(decided.get() + 1);
+                Ok(())
+            },
             cancellation: &cancellation,
         };
         handle.remove_judged(&fixture.host, &subject, &removal, care)
     };
-    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
+    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap(), &|| ()).unwrap_err();
     assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(decided.get(), 0);
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    // A write after verify stops before `before_decide` runs.
+    let refusal = remove(&|| (), &|| std::fs::write(&output, "three\n").unwrap()).unwrap_err();
+    assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(decided.get(), 0);
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "three\n");
     // Nor does a discard made since go with it.
     let admin = fixture.repository.join(".git/worktrees/landed");
-    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late"))).unwrap_err();
+    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late")), &|| ()).unwrap_err();
     assert!(refusal.contains("1 discarded file, draft,"), "{refusal}");
+    assert_eq!(decided.get(), 0);
     assert!(landed.exists());
     std::fs::remove_dir_all(discards::leave(&admin, &landed, "late")).unwrap();
-    remove(&|| ()).unwrap();
+    remove(&|| (), &|| ()).unwrap();
+    assert_eq!(decided.get(), 1);
     assert!(!landed.exists());
 }
 

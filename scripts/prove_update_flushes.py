@@ -4,6 +4,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -61,6 +62,17 @@ def summary(calls, root, began, ended):
             "looks_through_processes": looks}
 
 
+def cant_trace():
+    """Why strace can't watch a process that this one didn't start, or None."""
+    if not shutil.which("strace"):
+        return "strace isn't installed"
+    try:
+        scope = int(Path("/proc/sys/kernel/yama/ptrace_scope").read_text())
+    except (OSError, ValueError):
+        return None
+    return f"strace may only watch what it started here (kernel.yama.ptrace_scope={scope})" if scope else None
+
+
 class Trace:
     """strace on some processes and all they start, as long as it is entered. It slows them."""
 
@@ -70,17 +82,22 @@ class Trace:
         self.tracer = None
 
     def __enter__(self):
-        self.tracer = subprocess.Popen(
-            ["strace", "-f", "-q", "-y", "-ttt", "-T", "-s", "0", "-e", f"trace={','.join(FLUSHES)},getdents64",
-             "-o", str(self.path), "-p", ",".join(str(pid) for pid in self.pids)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        complaints = self.path.with_name(f"{self.path.name}.err")
+        with complaints.open("w") as said:
+            self.tracer = self.attach(said)
         deadline = time.monotonic() + 20.0
         while not all(self.is_traced(pid) for pid in self.pids):
             if self.tracer.poll() is not None or time.monotonic() > deadline:
                 self.__exit__()
-                raise RuntimeError("strace didn't attach to the service")
+                raise RuntimeError(f"strace didn't attach to the service: {complaints.read_text().strip()[-300:]}")
             time.sleep(0.02)
         return self
+
+    def attach(self, complaints):
+        return subprocess.Popen(
+            ["strace", "-f", "-q", "-y", "-ttt", "-T", "-s", "0", "-e", f"trace={','.join(FLUSHES)},getdents64",
+             "-o", str(self.path), "-p", ",".join(str(pid) for pid in self.pids)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=complaints)
 
     def is_traced(self, pid):
         try:
@@ -91,7 +108,7 @@ class Trace:
     def __exit__(self, *_):
         if self.tracer.poll() is None:
             self.tracer.send_signal(signal.SIGINT)  # lets go of all of them
-            self.tracer.wait(timeout=30)
+        self.tracer.wait(timeout=30)
 
     def calls(self):
         with self.path.open(encoding="utf-8", errors="replace") as lines:

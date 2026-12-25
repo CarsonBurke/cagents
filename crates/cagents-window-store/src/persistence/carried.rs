@@ -52,6 +52,9 @@ use super::{
 };
 use crate::model::{CardId, WorkspaceId};
 
+/// The versions that can be gone back to refuse a higher number, and with it the
+/// update: raise it only once all of them read what it stands for. Until then
+/// what is new goes into tables of its own.
 const SCHEMA: u32 = 1;
 const FILE: &str = "carried.sqlite3";
 
@@ -645,6 +648,19 @@ impl CarriedBarrier {
         }
         true
     }
+
+    /// Has all of it written once more, because another program had the file
+    /// for a while: one of another version marks what it doesn't know.
+    pub fn write_again(&self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.all_again();
+            waiting.written = 0;
+            waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
+            changed.notify_all();
+        }
+    }
 }
 
 impl Drop for Carried {
@@ -1121,6 +1137,27 @@ mod tests {
 
     fn text(text: &str, missed: bool) -> Option<(String, bool)> {
         Some((text.to_owned(), missed))
+    }
+
+    /// The next program of a window can fail after it took over.
+    #[test]
+    fn what_another_version_passed_over_counts_again_for_the_one_that_goes_on() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"typed");
+        assert!(written(&carried));
+        drop(window.open_with(&["reading"]));
+        let missed = || {
+            let (_, missed) = (window.read())
+                .take::<String>(CarriedKey::Window, "draft")
+                .unwrap();
+            missed
+        };
+        assert!(missed());
+
+        carried.barrier().write_again();
+        assert!(carried.barrier().flush(Duration::from_secs(5)));
+        assert!(!missed());
     }
 
     #[test]

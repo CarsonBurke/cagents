@@ -348,10 +348,17 @@ impl Runtime {
         }
         if unresumable {
             return Stopped {
-                guidance: format!(
-                    "The saved chat did not load. {}",
-                    blocked_recovery::RETRY_OR_FRESH
-                ),
+                guidance: if snapshot.items.is_empty() {
+                    format!(
+                        "The saved chat did not load. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                } else {
+                    format!(
+                        "{provider} couldn't continue this chat. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                },
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
                 primary_labels: &[],
@@ -399,10 +406,12 @@ impl Runtime {
     }
 
     /// Whether the notice over the composer says that the window is bringing
-    /// this chat back, so its connecting isn't said again above it.
+    /// this chat back, so its connecting isn't said again above it. There is
+    /// no notice while it comes back quietly.
     pub(super) fn says_reconnecting(&self) -> bool {
         self.disconnected
             && self.rejoin.follows()
+            && !self.reconnects_quietly()
             && self.start_blocked.is_none()
             && !self.resumes_in_place()
             && !self.shows_failed_connection()
@@ -565,6 +574,20 @@ impl Runtime {
                     .into(),
             ));
         }
+        if fresh_available && self.disconnected {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                if self.snapshot.items.is_empty() {
+                    "The saved chat did not load, so it can't take messages. Start a new chat above to take your message along."
+                        .into()
+                } else {
+                    format!(
+                        "{} couldn't continue this chat, so it can't take messages. Start a new chat above to take your message along.",
+                        self.session.launch.provider.label()
+                    )
+                },
+            ));
+        }
         if self.can_send_after_idle_resume()
             || self.sends_by_reconnecting()
             || self.sends_by_resuming_saved()
@@ -622,7 +645,11 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
-            && self.followups.is_empty()
+            // Those written while it connects go with the next one.
+            && self
+                .followups
+                .iter()
+                .all(|followup| followup.until_connected)
             // Reading further back in the saved conversation holds up nothing.
             && self.commands.only_reads_history()
     }
