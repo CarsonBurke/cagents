@@ -8266,3 +8266,67 @@ fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
     keyboard.update(Message::Device(Action::StayOnDevice));
     assert_eq!(keyboard.focused(), Some(pane));
 }
+
+#[test]
+fn device_file_toolbar_keeps_one_tooltip_wrapper_and_explains_disabled_actions() {
+    fn tree_nodes(tree: &iced::advanced::widget::Tree) -> usize {
+        1 + tree.children.iter().map(tree_nodes).sum::<usize>()
+    }
+
+    let mut app = loaded_file();
+    let renderer = super::super::tests::headless_renderer();
+    let size = iced::Size::new(900.0, 600.0);
+
+    // Dirty and idle: all three toolbar buttons are enabled.
+    let view = app.device_file_viewer();
+    let mut tree = iced::advanced::widget::Tree::new(view.as_widget());
+    let enabled_nodes = tree_nodes(&tree);
+
+    // Dirty and busy: all three toolbar buttons disable with "Waiting for the
+    // device" while keeping the same widget tree shape (no nested disabled
+    // tooltip wrapper added around icon_button).
+    app.device_ui.busy = true;
+    let mut busy_view = app.device_file_viewer();
+    tree.diff(busy_view.as_widget_mut());
+    assert_eq!(
+        tree_nodes(&tree),
+        enabled_nodes,
+        "disabling toolbar icon buttons must not add nested tooltip wrappers"
+    );
+    let busy_nodes = super::super::tests::accessible_nodes(&mut busy_view, &renderer, size);
+    for label in [
+        "Discard unsaved changes",
+        "Save on device",
+        "Open in this computer's app",
+    ] {
+        let node = busy_nodes
+            .iter()
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing toolbar button {label:?}"));
+        assert!(node.is_disabled(), "{label} should be disabled while busy");
+        assert_eq!(node.description(), Some("Waiting for the device"));
+    }
+
+    // Clean and idle: Save and Discard explain "No unsaved changes"; PopOut is
+    // enabled again.
+    app.device_ui.busy = false;
+    app.device_ui.replace_content_text("original");
+    let mut clean_view = app.device_file_viewer();
+    let clean_nodes = super::super::tests::accessible_nodes(&mut clean_view, &renderer, size);
+    for label in ["Discard unsaved changes", "Save on device"] {
+        let node = clean_nodes
+            .iter()
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing toolbar button {label:?}"));
+        assert!(node.is_disabled(), "{label} should be disabled when clean");
+        assert_eq!(node.description(), Some("No unsaved changes"));
+    }
+    let pop_out = clean_nodes
+        .iter()
+        .map(|entry| entry.node())
+        .find(|entry| entry.label() == Some("Open in this computer's app"))
+        .expect("Open in this computer's app button");
+    assert!(!pop_out.is_disabled());
+}
