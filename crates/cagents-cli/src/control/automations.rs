@@ -1191,26 +1191,29 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
     }
     let invalid =
         |error: serde_json::Error| invalid_definition("automation_definition", "automation", error);
-    let bytes = definition_bytes(path, "automation_definition", "automation")?;
-    let DefinitionInput {
-        visibility,
-        mut definition,
-    } = parse_definition(&bytes, complete).map_err(invalid)?;
-    definition.visibility = visibility;
-    let mut known = serde_json::to_value(&definition).map_err(invalid)?;
-    // Left out where they say nothing, and `channel` is `placement` by its
-    // earlier name.
-    for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
-        if known.get(field).is_none() {
-            known[field] = Value::Null;
+    let read = || -> Result<Definition, AppError> {
+        let bytes = definition_bytes(path, "automation_definition", "automation")?;
+        let DefinitionInput {
+            visibility,
+            mut definition,
+        } = parse_definition(&bytes, complete).map_err(invalid)?;
+        definition.visibility = visibility;
+        let mut known = serde_json::to_value(&definition).map_err(invalid)?;
+        // Left out where they say nothing, and `channel` is `placement` by its
+        // earlier name.
+        for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+            if known.get(field).is_none() {
+                known[field] = Value::Null;
+            }
         }
-    }
-    known["agent"]["target"]["channel"] = Value::Null;
-    refuse_unknown_fields(&bytes, &known, "automation_definition")?;
-    definition
-        .validate()
-        .map_err(|e| AppError::new("automation_definition", e))?;
-    Ok(definition)
+        known["agent"]["target"]["channel"] = Value::Null;
+        refuse_unknown_fields(&bytes, &known, "automation_definition")?;
+        definition
+            .validate()
+            .map_err(|e| AppError::new("automation_definition", e))?;
+        Ok(definition)
+    };
+    read().map_err(|error| in_definition(path, error))
 }
 
 #[cfg(test)]
@@ -2046,15 +2049,14 @@ mod tests {
         assert!(
             refusal(&misspelled)
                 .unwrap()
-                .starts_with("Unknown field \"pre_check\". It takes "),
+                .contains(": Unknown field \"pre_check\". It takes "),
         );
         let mut misspelled = guide;
         misspelled["agent"]["permission-mode"] = json!("plan");
-        assert_eq!(
-            refusal(&misspelled).unwrap(),
-            "Unknown field \"permission-mode\" in agent. It takes account, model, \
+        assert!(refusal(&misspelled).unwrap().ends_with(
+            ": Unknown field \"permission-mode\" in agent. It takes account, model, \
              permission_mode, provider, reasoning_effort, surface, target"
-        );
+        ));
     }
 
     #[test]
@@ -2114,7 +2116,7 @@ mod tests {
             (target, "Unknown field \"repo\" in agent.target. It takes "),
         ] {
             let error = read(&definition).unwrap_err();
-            assert!(error.message.starts_with(refusal), "{}", error.message);
+            assert!(error.message.contains(refusal), "{}", error.message);
         }
 
         let mut whole = written;
