@@ -634,15 +634,20 @@ impl Cagents {
         ))
     }
 
-    /// Ends the copies whose pane has closed.
+    /// Ends the copies whose pane has closed. A closed pane keeps its record,
+    /// so having one doesn't mean it is still there.
     pub(super) fn cancel_stale_device_opens(&mut self) {
         let stale: Vec<_> = self
             .external_opens
             .device_file_opens
             .iter()
             .filter(|(_, open)| {
-                open.asker
-                    .is_some_and(|card| self.card_state(card).is_none() || self.is_put_away(card))
+                open.asker.is_some_and(|card| {
+                    self.is_put_away(card)
+                        || !self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                })
             })
             .map(|(id, _)| *id)
             .collect();

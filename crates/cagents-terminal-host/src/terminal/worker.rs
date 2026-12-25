@@ -2804,7 +2804,11 @@ fn encode_key_input(
         event.set_unshifted_codepoint(codepoint);
     }
 
-    encoder.set_options_from_terminal(terminal);
+    // The window has settled what a Mac's Option was: Alt here is Alt, on
+    // whichever system this device and the window run.
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_option_as_alt(true);
     let mut encoded = Vec::with_capacity(capacity);
     encoder.encode_to_vec(&event, &mut encoded)?;
     // Legacy shells cannot distinguish Ctrl+Backspace's BS from Ctrl+H.
