@@ -106,10 +106,10 @@ fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
     let (mut app, card, _, _handle) = answered();
     let request = |app: &Cagents| chat_runtime(app, card).cut_off_request().unwrap();
     told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
-    assert!(request(&app).contains("look at which still run"));
-    assert!(request(&app).contains("cagents inbox --all"));
     let shown = visible_text(&app, card).join("\n");
     assert!(!shown.contains("The computer restarted"), "{shown}");
+    assert!(request(&app).contains("look at which still run"));
+    assert!(request(&app).contains("cagents inbox --all"));
 
     let at = chat::now_ms().unwrap();
     told_since(&mut app, card, Some(CUT_OFF), Some(COMMANDS), Some(at));

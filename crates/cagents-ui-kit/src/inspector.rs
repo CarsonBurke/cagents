@@ -1171,31 +1171,6 @@ fn location_fact(card: CardId, location: &LspLocation) -> Fact {
     }
 }
 
-/// Reusable titled group used by every inspector section.
-pub struct InspectorSection<'a, Message> {
-    title: Cow<'a, str>,
-    content: Vec<Element<'a, Message>>,
-}
-
-impl<'a, Message: 'a> InspectorSection<'a, Message> {
-    pub fn new(title: impl Into<Cow<'a, str>>, content: Vec<Element<'a, Message>>) -> Self {
-        Self {
-            title: title.into(),
-            content,
-        }
-    }
-
-    pub fn view(self) -> Element<'a, Message> {
-        let mut children = Vec::with_capacity(self.content.len() + 1);
-        children.push(design::heading(self.title).into());
-        children.extend(self.content);
-        widget::column::with_children(children)
-            .spacing(space::S)
-            .width(Length::Fill)
-            .into()
-    }
-}
-
 /// One fact's row.
 ///
 /// An actionless fact keeps the caption-over-selectable-text shape the

@@ -782,25 +782,6 @@ pub fn overflow_fade_x<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(crate::design::base),
         headers: false,
-        labels: false,
-    })
-}
-
-/// As [`overflow_fade_x`], for a strip of bare labels with no surface of
-/// their own, such as quiet tabs: where an edge cuts a label, what still
-/// shows of it fades out with it, so the edge never leaves a readable tail of
-/// letters, such as the "er 1" of a "Worker 1" scrolled past. A label is the
-/// run of focusable controls laid edge to edge, as a tab and its own Stop
-/// control are.
-pub fn overflow_fade_x_labels<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    Element::new(OverflowFade {
-        content: content.into(),
-        axis: Axis::Horizontal,
-        fill: Box::new(crate::design::base),
-        headers: false,
-        labels: true,
     })
 }
 
@@ -815,7 +796,6 @@ pub fn overflow_fade_x_over<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
-        labels: false,
     })
 }
 
@@ -843,7 +823,6 @@ pub fn overflow_fade_y<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: false,
-        labels: false,
     })
 }
 
@@ -865,7 +844,6 @@ pub fn overflow_fade_y_under_headers<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: true,
-        labels: false,
     })
 }
 
