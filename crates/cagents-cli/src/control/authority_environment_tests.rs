@@ -588,6 +588,5 @@ fn plan_fixture(root: &Path) -> RemovalPlan {
             token: Some("fixture-content".into()),
         },
         merged_pull_request: None,
-        blocker: None,
     }
 }
