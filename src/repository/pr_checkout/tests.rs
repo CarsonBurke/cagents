@@ -2044,6 +2044,11 @@ fn foreign_index_lock_is_preserved_without_publishing_tracking() {
     .unwrap();
     let failure = fixture.apply(&plan).unwrap_err();
     assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+    // A person can only get on by finding and deleting it.
+    assert!(
+        failure.detail.contains(".git/index.lock") && failure.detail.contains("has to be deleted"),
+        "{failure:?}"
+    );
     assert_eq!(
         fs::read(fixture.root.join(".git/index.lock")).unwrap(),
         b"foreign lock evidence"
