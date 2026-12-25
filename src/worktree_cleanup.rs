@@ -247,8 +247,10 @@ fn retire(
 /// returns a [`survey`] from just before it read what is in there, so that a
 /// write at any time after shows. Git's locks on packed refs and config are
 /// checked after it. The folder is then taken away, and `left` is told where
-/// it is, to refuse if something still uses it. `force` removes it even with
-/// changes, which `verify` must have accounted for.
+/// it is, to refuse if something still uses it. `before_decide` runs once the
+/// folder is set aside and verified unchanged, immediately before the removal
+/// is decided on disk. `force` removes it even with changes, which `verify`
+/// must have accounted for.
 ///
 /// The caller holds the worktree's own reservation and no control admission,
 /// so a long inspection and deletion hold off no other request.
@@ -258,6 +260,7 @@ pub fn remove_fenced(
     admit: impl FnOnce() -> Result<(), String>,
     verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
     force: bool,
 ) -> Result<crate::repository::RemovedWorktree, String> {
     let launch = crate::instance::worktree_mutation_launch_fence().map_err(|_| {
@@ -289,6 +292,7 @@ pub fn remove_fenced(
         target,
         verify,
         left,
+        before_decide,
         force,
         &crate::repository::RepositoryService::system("git"),
     )
@@ -325,6 +329,7 @@ pub fn remove_confirmed(
         target,
         verify,
         left,
+        || Ok(()),
         true,
         &crate::repository::RepositoryService::system("git"),
     )
@@ -420,8 +425,9 @@ fn refuse_changed(
 
 /// Takes the worktree's folder away from `path`, where nobody can reach it any
 /// more, and has Git forget the worktree once `last` has found nothing against
-/// that in the folder. Its files go after this has returned. Whatever stops it,
-/// a kill of this process included, leaves the worktree as it was or gone.
+/// that in the folder and `before_decide` has run immediately before deciding
+/// the removal on disk. Its files go after this has returned. Whatever stops
+/// it, a kill of this process included, leaves the worktree as it was or gone.
 #[cfg(feature = "host")]
 fn take_away(
     mut removal: aside::Removal,
@@ -430,10 +436,12 @@ fn take_away(
     path: &Path,
     deadline: Option<std::time::Instant>,
     last: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     removal.set_aside()?;
     // What was in the folder already, or wrote since it was checked, shows now.
     let settled = last(&removal.aside())
+        .and_then(|()| before_decide())
         .and_then(|()| {
             removal.decide().map_err(|error| {
                 format!("What the repository keeps of the worktree couldn't be written to disk: {error}. Nothing was deleted.")
@@ -473,6 +481,7 @@ pub(crate) fn remove_clean_checkout(
         checkout.path(),
         deadline,
         |aside| refuse_changed(service, aside, admin, deadline),
+        || Ok(()),
     )
 }
 
@@ -486,6 +495,7 @@ fn remove_fenced_checkout(
     target: FencedTarget,
     verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
     force: bool,
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
 ) -> Result<RemovedWorktree, String> {
@@ -571,14 +581,22 @@ fn remove_fenced_checkout(
         refuse_changed(service, path, &target.admin, None)?;
     }
     target.ensure_directories_current()?;
-    take_away(removal, service, &target.repository, path, None, |aside| {
-        left(aside)?;
-        if aside::survey(aside)? == checked {
-            Ok(())
-        } else {
-            Err(WRITTEN_MEANWHILE.into())
-        }
-    })?;
+    take_away(
+        removal,
+        service,
+        &target.repository,
+        path,
+        None,
+        |aside| {
+            left(aside)?;
+            if aside::survey(aside)? == checked {
+                Ok(())
+            } else {
+                Err(WRITTEN_MEANWHILE.into())
+            }
+        },
+        before_decide,
+    )?;
     head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
@@ -1374,9 +1392,15 @@ mod tests {
                 }),
             );
 
-            let failure =
-                remove_fenced_checkout(target, || survey(&checkout), |_| Ok(()), true, &service)
-                    .unwrap_err();
+            let failure = remove_fenced_checkout(
+                target,
+                || survey(&checkout),
+                |_| Ok(()),
+                || Ok(()),
+                true,
+                &service,
+            )
+            .unwrap_err();
 
             assert_eq!(failure, "Worktree directory was replaced");
             assert!(checkout.with_file_name("moved").join(".git").is_file());

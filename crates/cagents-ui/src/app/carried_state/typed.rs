@@ -40,7 +40,7 @@ struct FoundOutside {
     saved: String,
 }
 
-fn digest(value: &impl serde::Serialize) -> String {
+pub(super) fn digest(value: &impl serde::Serialize) -> String {
     let json = serde_json::to_vec(value).unwrap_or_default();
     crate::digest::sha256_hex(json)
 }

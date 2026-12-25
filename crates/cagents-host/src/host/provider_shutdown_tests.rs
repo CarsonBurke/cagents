@@ -509,7 +509,7 @@ fn listener_failure_precedes_real_holder_adoption_and_preserves_the_checkpoint()
     let blocker = crate::descriptor::bind(&paths.socket).unwrap();
     let blocker_stat = fs::symlink_metadata(&paths.socket).unwrap();
     let restored = Cell::new(false);
-    let restore = || {
+    let restore = |_: &UnixListener| {
         state::restore_upgrade(&host).map_err(io::Error::other)?;
         restored.set(true);
         Ok(())

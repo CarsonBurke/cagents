@@ -2482,10 +2482,96 @@ impl Cagents {
     /// A work-bearing channel survives its final conversation, across windows.
     pub(super) fn close_emptied_channels(&mut self, retired: &[CardId]) -> Task<Message> {
         let emptied = self.channels_emptied_by(retired);
+        self.retire_closed_channels(&emptied)
+    }
+
+    /// Defer automatic retirement of channels emptied by retiring `retired`
+    /// cards during the deletion of `project`'s worktree at `worktree`,
+    /// together with any already-empty channel bound to that deleted worktree
+    /// (such as one whose unused default chat was discarded when leaving it).
+    pub(super) fn close_worktree_emptied_channels(
+        &mut self,
+        project: ProjectId,
+        worktree: &Path,
+        retired: &[CardId],
+        same_device: bool,
+    ) -> (Vec<ChannelId>, Task<Message>) {
+        let mut emptied = self.channels_emptied_by(retired);
+        if same_device
+            && !self.project_ui.closing.contains_key(&project)
+            && !self.project_ui.parked_channels.contains_key(&project)
+        {
+            for channel in &self.durable.channels {
+                if channel.project_id != project
+                    || emptied.contains(&channel.id)
+                    || self.channel_ui.is_deleting(channel.id)
+                    || self.channel_retiring(channel.id)
+                    || self.channel_ui.reopening.contains_key(&channel.id)
+                {
+                    continue;
+                }
+                let Some(checkout) = channel.checkout.as_deref() else {
+                    continue;
+                };
+                if !self.checkout_matches_worktree(checkout, worktree) {
+                    continue;
+                }
+                let has_remaining_content = channel.cards.iter().any(|&card| {
+                    !retired.contains(&card)
+                        && self.is_channel_content(card)
+                        && !self.chat_is_unused_default(card)
+                        && !self.shared_views.defaults.contains_key(&card)
+                        && self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                });
+                let has_shared_content = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|view| {
+                        view.scope == crate::workspace_model::views::Scope::Channel(channel.id)
+                    })
+                    .is_some_and(|view| {
+                        view.panes.iter().any(|pane| !retired.contains(&pane.id))
+                            || self.channel_awaits_session(channel.id, view)
+                    });
+                if !has_remaining_content && !has_shared_content {
+                    emptied.push(channel.id);
+                }
+            }
+        }
+        let task = self.retire_closed_channels(&emptied);
+        (emptied, task)
+    }
+
+    fn checkout_matches_worktree(&self, checkout: &Path, worktree: &Path) -> bool {
+        checkout == worktree
+            || self.known_worktree_roots.is_alias(checkout, worktree)
+            || self.known_worktree_roots.is_alias(worktree, checkout)
+    }
+
+    pub(super) fn channel_matches_worktree(
+        &self,
+        id: ChannelId,
+        project: ProjectId,
+        worktree: &Path,
+    ) -> bool {
+        self.durable.channels.iter().any(|channel| {
+            channel.id == id
+                && channel.project_id == project
+                && channel
+                    .checkout
+                    .as_deref()
+                    .is_some_and(|checkout| self.checkout_matches_worktree(checkout, worktree))
+        })
+    }
+
+    fn retire_closed_channels(&mut self, emptied: &[ChannelId]) -> Task<Message> {
         if emptied.is_empty() {
             return Task::none();
         }
-        self.capture_retire_candidates(&emptied, Retirement::Closed);
+        self.capture_retire_candidates(emptied, Retirement::Closed);
         // The closing card is still open here; settle after its close lands.
         // A published pane is still in its view until the registry answers
         // the removal, which keeps the channel waiting for that answer.

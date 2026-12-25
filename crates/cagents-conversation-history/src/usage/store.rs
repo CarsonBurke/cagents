@@ -16,6 +16,9 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
+/// The versions that can be gone back to refuse a higher number, and with it the
+/// update: raise it only once all of them read what it stands for. Until then
+/// what is new goes into tables of its own.
 const SCHEMA: i32 = 1;
 /// How long a row covers, in milliseconds.
 pub const SLOT_MS: i64 = 15 * 60_000;

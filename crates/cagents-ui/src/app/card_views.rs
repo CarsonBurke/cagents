@@ -124,13 +124,20 @@ impl Cagents {
         review_controls.push(file_panel_toggle().into());
         if review.shows_description() {
             main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
-        } else if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+        } else if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
             &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             self.tab_focus(),
-            [false, true].map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+            pane.runtime
+                .shows_diff()
+                .then(|| repository_widget::DiffReview {
+                    stepper: None,
+                    action: None,
+                    files: [false, true]
+                        .map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+                }),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -1063,14 +1070,14 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption(if self.waits_for_disk_space(id) {
-                            format!("{} This opens once there is space.", Self::full_disk())
-                        } else {
-                            "Preparing this pane…".to_owned()
-                        })
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                            .into(),
                     ])
+                    .push_maybe(self.waits_for_disk_space(id).then(|| {
+                        design::caption(format!(
+                            "{} This opens once there is space.",
+                            Self::full_disk()
+                        ))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
                 )

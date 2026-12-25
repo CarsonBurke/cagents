@@ -10,6 +10,10 @@ Regression tests run through `UserInterface::update` in `crates/cagents-ui/src/r
 
 `src/frame.rs` adds the frame-timing hook the vendored shell reports presented frames through; see `vendor/iced-winit/README.cagents.md`. `after_next` there runs something once after a window's next frame, on the thread that runs the windows.
 
+`window::open_in_background` keeps a program that starts on macOS from coming to the front; the shell asks `opens_in_background` as it makes its event loop.
+
+`window::hold_input`, `window::release_input`, `window::is_holding_input`, and `window::observe_held_input` let the application tell the shell to hold user interaction events while a window stands still for a hand-over rather than dispatching them against frozen application state. While held, each event notifies the registered observer; once released, the shell replays held events in order with updates and view rebuilds in between. See `vendor/iced-winit/README.cagents.md`.
+
 ## Whether the last drawing still shows the interface (#3581)
 
 `UserInterface::is_drawn` reports whether the last `draw` still shows the

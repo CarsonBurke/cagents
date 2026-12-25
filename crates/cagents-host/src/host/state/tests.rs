@@ -201,9 +201,12 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
             ServerResponse::StartupState(state) => state,
             response => panic!("unexpected startup state response: {response:?}"),
         };
-    let assert_recovery_hold = || {
+    let set_capacity = || {
         let request = ClientRequest::ChatCapacitySet { limit: 1 };
-        let refusal = crate::host::client::process_request(&host, 0, request).unwrap_err();
+        crate::host::client::process_request(&host, 0, request).map(drop)
+    };
+    let assert_recovery_hold = || {
+        let refusal = set_capacity().unwrap_err();
         assert_eq!(refusal.code, ProtocolErrorCode::StartupRecoveryHeld);
         assert!(!refusal.retryable);
     };
@@ -212,7 +215,10 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
     let custody = TerminalId::new();
     host.lock().unwrap().startup_custody.insert(custody);
     assert_eq!(inspect(), StartupState::Restoring { awaiting: 1 });
-    assert_recovery_hold();
+    // That ends by itself, so whoever asks may ask again.
+    let refusal = set_capacity().unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
 
     let detail = "Upgrade restore retained original ownership: fixture restore failed";
     host.lock().unwrap().retain_startup_recovery(detail.into());

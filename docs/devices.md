@@ -87,7 +87,8 @@ cagents --device build-host terminal spawn --cwd /home/user/projects/example
 
 `daemon status` and `daemon stop` never start the device's daemon; status
 reports a stopped one as stopped. Other commands start it unless you pass
-`--no-start`.
+`--no-start`. One that is being replaced is [waited for](daemon.md#while-the-daemon-is-away)
+either way.
 
 Choosing a device from the status-bar menu switches the current client after the
 new connection is ready; the control says **Switching to NAME…** meanwhile. Its
@@ -215,22 +216,28 @@ stable, versioned [mobile API](mobile-api.md) rather than the daemon's
 internal protocol.
 
 A window or command carries its connections to a device over one SSH session,
-and the sessions of all your windows and commands of a cagents instance ride
-one OpenSSH connection per device, so only the first pays the SSH handshake.
+and the sessions of all your windows, the background service and commands of a
+cagents instance ride one OpenSSH connection per device, so only the first pays
+the SSH handshake.
 Its control socket is in `ssh/` in cagents' private runtime directory, which
-cagents uses only while no other user can enter it. A window starts the shared
-connection when none is open, on Linux in a systemd user scope of its own so
-that it outlives the window; where no such scope can be had, and for commands
-and windows started in a cagents terminal or by an agent, cagents only joins a
-connection that is open and otherwise connects on its own. Nothing stops the
-shared connection: it ends 3 minutes after its last session, or once its
-keepalives find the device gone. When a session through it stops answering,
-or does not reach the device within 8 seconds, new sessions start a fresh
-shared connection, and the old one ends by itself. If your SSH configuration
-sets `ControlPath` for the device, as `ssh -G` resolves it, and your own shared
-connection is open there, new sessions go through that instead. They never
-start it, since closing a window would then end your own SSH sessions over it;
-while it is closed they use cagents' shared connection.
+cagents uses only while no other user can enter it. A window or the background
+service (`cagentsd`) starts the shared connection when none is open, on Linux
+in a systemd user scope of its own so that it outlives the process that started
+it; where no such scope can be had, and for commands and processes started in a
+cagents terminal or by an agent, cagents only joins a connection that is open
+and otherwise connects on its own. Nothing stops the shared connection: it ends
+3 minutes after its last session, or once its keepalives find the device gone.
+When a session through it stops answering, or does not reach the device within
+2 seconds, new sessions start a fresh shared connection using only the
+remaining connect-timeout budget so a hung shared connection never makes a
+command slower than a direct 15-second connect timeout, and the old one ends by
+itself. Each command still proves its own session in memory (never writing a
+device capability or proof to disk) and reuses its prepared daemon connection
+for the command's own request. If your SSH configuration sets `ControlPath` for
+the device, as `ssh -G` resolves it, and your own shared connection is open
+there, new sessions go through that instead. They never start it, since closing
+a window would then end your own SSH sessions over it; while it is closed they
+use cagents' shared connection.
 The shared connection carries as many sessions as the device's sshd allows
 (`MaxSessions`, 10 by default); each window holds one or two and each command
 one while it runs. A session beyond that limit is refused by the connection
@@ -256,11 +263,13 @@ and command of the instance learns it. Background reconnects then fail at once
 with SSH's reason rather than dial again, for 15 seconds, then 30, then a
 minute after further failures, or from 2 seconds doubling when the dial failed
 at once. A connection you start yourself still dials, unless it was waiting
-for a dial begun after it that found the device down. While a window starts
-the shared connection, or while a device may still be down, one dial goes at a
-time: the others wait up to 16 seconds for it to log in, or for what it finds,
-rather than dial beside it. Otherwise commands, and windows that do not start
-the shared connection, connect side by side.
+for a dial begun after it that found the device down. While a window or the
+background service starts the shared connection, or while a device may still be
+down, background probes and leading processes wait up to 16 seconds for the
+dial under way to log in or record its verdict rather than dial beside it; an
+explicit command that does not lead connects on its own right away so a hung
+dial cannot make it wait out two connect timeouts. Otherwise commands, and
+processes that do not start the shared connection, connect side by side.
 A refused login or an unknown host key is not shared, since another process
 may have the key or agent this one lacked. Nor is a network failure of a dial
 that began before another session reached the device.
@@ -390,7 +399,21 @@ They appear on the computer you are at, starting with the device's name; see
 
 ## Updating a device
 
-The desktop and the device's daemon speak an internal protocol that changes
+From 0.2.20 on, a device is updated together with this computer. Every computer
+gets a new release ready by itself. When you update one, it switches first, and
+once the new version works there, it tells the devices linked to it, which then
+switch too. A device that is off, asleep or not ready yet follows when it can. A
+device you update by itself also brings along the computers that link to it.
+Nothing is sent to a device for this: it fetches and checks the release on its
+own. A release that isn't offered to everybody yet stays on the computer where
+somebody asked for it, and an agent's update reaches only the
+[devices that agents may use](#agents-on-a-device).
+
+To keep a device on a version of its own, such as a server you share, add
+`"update_together": false` to its entry in `devices.json`.
+
+The rest of this section is for a device with an older cagents, or none. The
+desktop and the device's daemon speak an internal protocol that changes
 between versions, so after you update cagents on your desktop, a device is
 updated to match it:
 

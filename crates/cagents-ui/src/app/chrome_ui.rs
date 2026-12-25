@@ -33,6 +33,7 @@ fn status_mark(
         .filter(|mark| !(compact && marked.pages != 0 && *mark == TabMark::Spinner))
 }
 
+mod kept;
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and
@@ -653,6 +654,10 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
 
 pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
+}
+
+pub(super) fn notice_release_notes_id(id: u64) -> String {
+    format!("chrome.notices.release-notes.{id}")
 }
 
 pub(super) fn notice_show_window_id(id: u64) -> String {
@@ -3159,7 +3164,9 @@ impl Cagents {
             _ if self.first_send_held(id) => Some(busy("Waiting to send")),
             _ if self.terminal_switch_pending(id) => Some(busy("Switching to chat")),
             _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
-            _ if self.chat_start_pending(id) => Some(busy("Updating chat")),
+            _ if self.chat_start_pending(id) && !self.chat_reconnects_quietly(id) => {
+                Some(busy("Updating chat"))
+            }
             _ if self.saved_terminal_current(id).is_some() => {
                 self.saved_terminal_status(id).map(from_pair)
             }
@@ -3271,7 +3278,7 @@ impl Cagents {
         // does what the agent is up to there, which a wider tab shows after
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::attention_indicator(marked);
+        let mut trailing_attention = sidebar::pane_attention_indicator(marked);
         let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3331,7 +3338,7 @@ impl Cagents {
         .id(focus_id.clone())
         // No mark has a name of its own.
         .name(if marked.state().is_some() {
-            Cow::Owned(format!("{name}, {}", marked.description()))
+            Cow::Owned(format!("{name}, {}", marked.pane_description()))
         } else {
             name
         })
@@ -3364,14 +3371,14 @@ impl Cagents {
             tip.push_str(line);
         };
         if attention != sidebar::AttentionSummary::default() {
-            add(&attention.description());
+            add(&attention.pane_description());
             // The one mark a tab leaves out, for being in sight elsewhere.
             if attention.limited != marked.limited {
                 let limited = sidebar::AttentionSummary {
                     limited: attention.limited,
                     ..Default::default()
                 };
-                unsaid.push(Cow::Owned(limited.description()));
+                unsaid.push(Cow::Owned(limited.pane_description()));
             }
             if attention.unread != 0
                 && self.settings.notifications.message_previews

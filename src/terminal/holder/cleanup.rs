@@ -4,16 +4,21 @@
 //! disowned processes outside that terminal family. Native provider holders
 //! independently require ECHILD for their provider/tool descendants.
 //! Recipes remain in holder memory; only authenticated lineage digests persist.
-use super::{Record, Recovery};
-use crate::{
-    daemon::holder_registry::Kind,
-    model::{HostSessionProof, TerminalSession},
-};
+use super::Record;
+#[cfg(any(feature = "host", test, feature = "test-support"))]
+use super::Recovery;
+#[cfg(feature = "host")]
+use crate::model::HostSessionProof;
+use crate::{daemon::holder_registry::Kind, model::TerminalSession};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(any(feature = "host", test, feature = "test-support"))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs,
     io::Read,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -55,7 +60,14 @@ fn receipt_path(directory: &Path, record: &Record) -> PathBuf {
     ))
 }
 
+#[cfg(feature = "host")]
 pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
+    let directory = super::directory()?;
+    publish_in(&directory, record, recovery)
+}
+
+#[cfg(any(feature = "host", test, feature = "test-support"))]
+pub fn publish_in(directory: &Path, record: &Record, recovery: &Recovery) -> Result<(), String> {
     if record.root.is_current() {
         return Err("Terminal root has not been reaped".into());
     }
@@ -70,8 +82,7 @@ pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
             .collect::<Result<_, _>>()?,
         history: recovery.archived_history.clone(),
     };
-    let directory = super::directory()?;
-    let destination = receipt_path(&directory, record);
+    let destination = receipt_path(directory, record);
     let temporary = directory.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
@@ -92,6 +103,168 @@ pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
     result
 }
 
+/// Whether a verified same-boot holder cleanup receipt beside `socket` proves
+/// `source` was already released by its terminal holder.
+pub fn has_verified_closed_receipt_for_socket(
+    socket: &Path,
+    source: &TerminalSession,
+    current_boot: &crate::model::BootId,
+    allow_completed_without_proof: bool,
+) -> Result<bool, String> {
+    let Some(runtime_directory) = socket.parent() else {
+        return Ok(false);
+    };
+    let directory = crate::daemon::holder_registry::directory_in(runtime_directory, Kind::Terminal);
+    has_verified_closed_receipt_in(
+        &directory,
+        source,
+        current_boot,
+        allow_completed_without_proof,
+    )
+}
+
+/// Whether a verified same-boot `.closed` receipt in `directory` proves that
+/// `source`'s terminal holder already reaped its root, exited, and retired its
+/// discovery record.
+///
+/// When `source` carries a live proof, its exact digest must appear in the
+/// receipt's authenticated source list (or archived history) and its boot ID
+/// must equal `current_boot`. When `source` has no live proof (an already-ended
+/// descriptor), `allow_completed_without_proof` permits matching by exact
+/// terminal ID, application, supported version, same boot, exited holder,
+/// reaped root, and absent discovery record.
+pub fn has_verified_closed_receipt_in(
+    directory: &Path,
+    source: &TerminalSession,
+    current_boot: &crate::model::BootId,
+    allow_completed_without_proof: bool,
+) -> Result<bool, String> {
+    let expected_digest = match source.continuity.live_proof() {
+        Some(proof) => {
+            if !proof.is_complete() || proof.boot_id != *current_boot {
+                return Ok(false);
+            }
+            Some(digest(source)?)
+        }
+        None if allow_completed_without_proof => None,
+        None => return Ok(false),
+    };
+    crate::secure_file::reject_symlink_components(directory).map_err(|e| e.to_string())?;
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_dir()
+        || metadata.uid() != crate::daemon::current_uid()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("Unsafe terminal holder directory".into());
+    }
+    let discovery = super::socket(directory, source.id).with_extension("json");
+    match fs::symlink_metadata(&discovery) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    }
+    const MAX_MATCHING_RECEIPTS: usize = 64;
+    let prefix = format!("{}-", source.id);
+    let entries = fs::read_dir(directory).map_err(|e| e.to_string())?;
+    let mut checked = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".closed"))
+        else {
+            continue;
+        };
+        let Some((pid, start)) = rest.split_once('-') else {
+            continue;
+        };
+        if pid.parse::<i32>().is_err() || start.parse::<u64>().is_err() {
+            continue;
+        }
+        checked += 1;
+        if checked > MAX_MATCHING_RECEIPTS {
+            break;
+        }
+        let path = entry.path();
+        let file = match crate::secure_file::open_existing_private_file_readonly(&path) {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        let mut bytes = Vec::new();
+        if file.take(256 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes) else {
+            continue;
+        };
+        let released = receipt_path(directory, &receipt.record) == path
+            && receipt.record.terminal == source.id
+            && receipt.record.kind == Kind::Terminal
+            && matches!(receipt.record.version, 4 | 5)
+            && receipt.record.application == crate::instance::APPLICATION_ID
+            && receipt.record.boot == *current_boot
+            && receipt.record.holder.pid > 0
+            && receipt.record.root.pid > 0
+            && !receipt.sources.is_empty()
+            && holder_exited(&receipt.record.holder).unwrap_or(false)
+            && receipt.record.root.is_gone();
+        if !released {
+            continue;
+        }
+        let Some(expected_digest) = expected_digest else {
+            return Ok(true);
+        };
+        if receipt_matches_source(&receipt, expected_digest).unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn receipt_matches_source(receipt: &Receipt, expected_digest: [u8; 32]) -> Result<bool, String> {
+    if receipt.sources.contains(&expected_digest) {
+        return Ok(true);
+    }
+    #[cfg(feature = "host")]
+    let fallback = if receipt.history.is_none() {
+        match receipt.sources.last() {
+            Some(&owner) => {
+                crate::upgrade::handoff::Store::read_holder_lineage_binding(&receipt.record, owner)?
+                    .flatten()
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(feature = "host")]
+    let history = receipt.history.as_ref().or(fallback.as_ref());
+    #[cfg(not(feature = "host"))]
+    let history = receipt.history.as_ref();
+    let Some(history) = history else {
+        return Ok(false);
+    };
+    let Some(store) = crate::upgrade::handoff::Store::observe_existing()? else {
+        return Ok(false);
+    };
+    let (issued, _) = store.read_terminal_history(history)?;
+    for descriptor in issued {
+        if descriptor.id == receipt.record.terminal && digest(&descriptor)? == expected_digest {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "host")]
 pub fn authorize(proof: &HostSessionProof) -> Result<(), String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|e| e.to_string())?;
     if crate::daemon::lease_owner(&paths.lock, proof).map_err(|e| e.to_string())?
@@ -105,6 +278,7 @@ pub fn authorize(proof: &HostSessionProof) -> Result<(), String> {
 /// The resident worker proved the exact holder and its terminal family gone.
 /// Remove its discovery under the current lease, leaving any replacement's
 /// socket and record alone. This produces no durable close receipt.
+#[cfg(feature = "host")]
 pub fn retire_lost_discovery(expected: &Record, proof: &HostSessionProof) -> Result<(), String> {
     use crate::daemon::holder_registry as registry;
     authorize(proof)?;
@@ -148,7 +322,7 @@ pub fn retire_lost_discovery(expected: &Record, proof: &HostSessionProof) -> Res
 
 /// Absence is not a receipt. A new daemon must present an exact authenticated
 /// source alias and own this installation's current exclusive lease.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "host", any(test, feature = "test-support")))]
 pub fn confirmed(
     source: &TerminalSession,
     expected: &Record,
@@ -162,6 +336,7 @@ pub fn confirmed(
 
 /// The worker retains this exact-record capability from live authenticated
 /// adoption; public source descriptors alone cannot authorize another role.
+#[cfg(feature = "host")]
 pub fn confirmed_with_role(
     source: &TerminalSession,
     expected: &Record,
@@ -176,7 +351,7 @@ pub fn confirmed_with_role(
 
 /// Used only when another authenticated owner (the native holder) retained this
 /// exact private Record. Public terminal IDs or launch recipes are insufficient.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "host", any(test, feature = "test-support")))]
 pub fn confirmed_owner(expected: &Record, proof: &HostSessionProof) -> Result<bool, String> {
     confirmed_receipt(expected, proof, None, None)
 }
@@ -186,6 +361,7 @@ pub fn confirmed_owner(expected: &Record, proof: &HostSessionProof) -> Result<bo
 /// are absent and both the holder and original PTY root are gone, the dead
 /// holder can never publish a receipt, so retirement is settled. A present (but
 /// mismatched or obstructed) receipt or lingering discovery still refuses.
+#[cfg(feature = "host")]
 pub fn dead_holder_missing_receipt_settled(
     expected: &Record,
     proof: &HostSessionProof,
@@ -215,6 +391,7 @@ pub fn dead_holder_missing_receipt_settled(
 
 /// The parent native holder authenticated this exact paired Record. Its
 /// retained role capability remains necessary even after the terminal exits.
+#[cfg(feature = "host")]
 pub fn confirmed_owner_with_role(
     expected: &Record,
     proof: &HostSessionProof,
@@ -225,6 +402,7 @@ pub fn confirmed_owner_with_role(
 
 /// Whether this exact owner released its terminal: its receipt says so, or it
 /// was killed before it could write one and never will.
+#[cfg(feature = "host")]
 pub fn proved_released(
     expected: &Record,
     proof: &HostSessionProof,
@@ -234,6 +412,7 @@ pub fn proved_released(
         || dead_holder_missing_receipt_settled(expected, proof)?)
 }
 
+#[cfg(feature = "host")]
 fn confirmed_receipt(
     expected: &Record,
     proof: &HostSessionProof,
@@ -342,6 +521,7 @@ fn holder_exited(holder: &crate::daemon::holder_registry::Process) -> Result<boo
 mod tests {
     use super::*;
 
+    #[cfg(feature = "host")]
     #[test]
     fn proved_receipts_accept_supported_versions_and_preserve_exact_ownership_checks() {
         use crate::daemon::{HostLease, RuntimePaths, holder_registry::Process};
@@ -577,5 +757,123 @@ mod tests {
         );
         child.wait().unwrap();
         assert!(holder_exited(&holder).unwrap());
+    }
+
+    #[test]
+    fn verified_closed_receipt_enforces_boot_source_process_and_discovery_checks() {
+        use crate::daemon::holder_registry::Process;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("holders");
+        let current_boot = crate::daemon::read_boot_id().unwrap();
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("owner"),
+            boot_id: current_boot.clone(),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation-1"),
+        };
+        let source = TerminalSession {
+            id: crate::model::TerminalId::new(),
+            launch: crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        };
+        // Absent directory returns false cleanly without creating anything.
+        assert!(
+            !has_verified_closed_receipt_in(&directory, &source, &current_boot, false).unwrap()
+        );
+        assert!(!directory.exists());
+
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let live_self = Process::read(std::process::id() as i32).unwrap();
+        let exited_process = Process {
+            pid: live_self.pid,
+            start: live_self.start.wrapping_add(1),
+        };
+        let recovery = Recovery {
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: crate::terminal::TerminalSpawnOptions::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        };
+        let mut record = Record {
+            version: 5,
+            build: None,
+            kind: Kind::Terminal,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: current_boot.clone(),
+            terminal: source.id,
+            holder: live_self,
+            root: exited_process.clone(),
+        };
+        // Live holder is rejected even with a written receipt.
+        publish_in(&directory, &record, &recovery).unwrap();
+        assert!(
+            !has_verified_closed_receipt_in(&directory, &source, &current_boot, false).unwrap()
+        );
+        fs::remove_file(receipt_path(&directory, &record)).unwrap();
+
+        // Exited holder + reaped root + exact source digest is verified.
+        record.holder = exited_process;
+        publish_in(&directory, &record, &recovery).unwrap();
+        assert!(has_verified_closed_receipt_in(&directory, &source, &current_boot, false).unwrap());
+
+        // Wrong source digest is rejected.
+        let mut altered = source.clone();
+        altered.launch.arguments.push("other".into());
+        assert!(
+            !has_verified_closed_receipt_in(&directory, &altered, &current_boot, false).unwrap()
+        );
+
+        // Wrong boot is rejected.
+        let other_boot = crate::model::BootId::new("other-boot");
+        assert!(!has_verified_closed_receipt_in(&directory, &source, &other_boot, false).unwrap());
+
+        // An Exited source (no live proof) matches only when explicitly allowed.
+        let mut ended = source.clone();
+        ended.continuity = crate::model::TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        };
+        assert!(!has_verified_closed_receipt_in(&directory, &ended, &current_boot, false).unwrap());
+        assert!(has_verified_closed_receipt_in(&directory, &ended, &current_boot, true).unwrap());
+
+        // A receipt with empty sources is rejected even for an Exited source.
+        let path = receipt_path(&directory, &record);
+        let original_bytes = fs::read(&path).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        parsed["sources"] = serde_json::json!([]);
+        fs::write(&path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert!(!has_verified_closed_receipt_in(&directory, &ended, &current_boot, true).unwrap());
+        fs::write(&path, original_bytes).unwrap();
+        assert!(has_verified_closed_receipt_in(&directory, &ended, &current_boot, true).unwrap());
+
+        // Presence of a `<id>.json` discovery record invalidates the receipt.
+        record.create(&directory).unwrap();
+        assert!(
+            !has_verified_closed_receipt_in(&directory, &source, &current_boot, false).unwrap()
+        );
+        fs::remove_file(super::super::socket(&directory, source.id).with_extension("json"))
+            .unwrap();
+        assert!(has_verified_closed_receipt_in(&directory, &source, &current_boot, false).unwrap());
+
+        // Unsafe directory permissions fail closed.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(has_verified_closed_receipt_in(&directory, &source, &current_boot, false).is_err());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

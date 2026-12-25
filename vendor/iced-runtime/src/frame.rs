@@ -43,7 +43,8 @@ thread_local! {
 }
 
 /// Calls `then` once a shell that supports it has put the next frame of
-/// `window` on the screen. Both happen on the thread that runs the windows.
+/// `window` on the screen, or the system says that nobody could see one. Both
+/// happen on the thread that runs the windows.
 pub fn after_next(window: Id, then: impl FnOnce() + 'static) {
     AFTER_NEXT.with_borrow_mut(|waiting| waiting.push((window, Box::new(then))));
 }
