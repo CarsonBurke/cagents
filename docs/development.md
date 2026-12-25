@@ -5028,6 +5028,6 @@ included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
-`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+`scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 
