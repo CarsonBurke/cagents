@@ -1903,8 +1903,9 @@ pub(super) mod tests {
         source.launch.provider = Provider::Antigravity;
         source.launch.recipe.program = "agy".into();
         source.launch.session_id = Some(agy_session.clone());
-        source.native_continuity =
-            chat::NativeContinuity::retained_actor_for(Provider::Antigravity);
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         scope.provider = Provider::Antigravity;
         registry
             .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
@@ -1931,7 +1932,9 @@ pub(super) mod tests {
         let (actor, owner, mut source, _) = fixture(&home);
         source.launch.provider = Provider::Omp;
         source.launch.recipe.program = "omp".into();
-        source.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Omp);
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         let omp_err = "Omp rotates accounts without a single directory scope";
         registry
             .register_native_actor_ownership(actor, &owner, &source, Err(omp_err))
@@ -1945,7 +1948,9 @@ pub(super) mod tests {
         source.launch.provider = Provider::Muse;
         source.launch.recipe.program = "muse".into();
         source.launch.session_id = Some("muse-thread-42".into());
-        source.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Muse);
+        source.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         scope.provider = Provider::Muse;
         registry
             .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))

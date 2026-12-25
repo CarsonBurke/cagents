@@ -513,19 +513,6 @@ mod continuity_api_tests {
         assert!(!older.is_supported_retained_actor());
         assert!(older.retains_provider());
         assert_eq!(older.retained_actor_protocol(), Some(1));
-
-        for provider in [
-            crate::agent::Provider::Claude,
-            crate::agent::Provider::Omp,
-            crate::agent::Provider::Antigravity,
-            crate::agent::Provider::Muse,
-        ] {
-            assert_eq!(NativeContinuity::retained_actor_for(provider), supported);
-        }
-        assert_eq!(
-            NativeContinuity::retained_actor_for(crate::agent::Provider::Codex),
-            NativeContinuity::ReconnectOnly
-        );
     }
 
     #[test]
@@ -569,7 +556,9 @@ mod continuity_api_tests {
             Provider::Antigravity,
             Provider::Muse,
         ] {
-            let continuity = NativeContinuity::retained_actor_for(provider);
+            let continuity = NativeContinuity::RetainedClaudeActor {
+                protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            };
             let unnamed = make(provider, None, continuity.clone());
             assert!(
                 unnamed.has_valid_native_continuity(),
@@ -598,7 +587,9 @@ mod continuity_api_tests {
         let bad_omp = make(
             Provider::Omp,
             Some("not-a-uuid"),
-            NativeContinuity::retained_actor_for(Provider::Omp),
+            NativeContinuity::RetainedClaudeActor {
+                protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            },
         );
         assert!(!bad_omp.has_valid_native_continuity());
 

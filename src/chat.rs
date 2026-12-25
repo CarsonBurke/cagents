@@ -751,20 +751,6 @@ impl NativeContinuity {
     /// Current retained-actor helper protocol version.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
-    /// Returns the retained-actor continuity marker for `provider`, reusing the
-    /// frozen `RetainedClaudeActor` wire variant for all JSON-lines providers
-    /// so postcard protocol compatibility back to protocol 156 is preserved.
-    pub fn retained_actor_for(provider: Provider) -> Self {
-        match provider {
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => {
-                Self::RetainedClaudeActor {
-                    protocol: Self::RETAINED_ACTOR_PROTOCOL,
-                }
-            }
-            Provider::Codex => Self::ReconnectOnly,
-        }
-    }
-
     /// Returns the retained-actor protocol version if this continuity is
     /// backed by an out-of-process retained actor helper.
     pub fn retained_actor_protocol(&self) -> Option<u32> {

@@ -2299,7 +2299,9 @@ mod managed_display_tests {
         agent.origin = Origin::Automation {
             id: uuid::Uuid::new_v4(),
         };
-        let retained = NativeContinuity::retained_actor_for(crate::agent::Provider::Claude);
+        let retained = NativeContinuity::RetainedClaudeActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
             unreachable!()
         };
