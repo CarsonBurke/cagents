@@ -67,6 +67,10 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod second_press;
+pub use second_press::closes_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use second_press::outwait_double_click;
 mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;
@@ -280,6 +284,24 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
         kind: Kind::UnclaimedKey(Focus::Control),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// `content`, each of whose controls a screen reader describes as `words`: what
+/// a key does from there besides pressing it, which a sighted reader finds
+/// elsewhere. One that is off, or whose description names that key, keeps what
+/// it says, and any other description comes before `words`.
+/// Pass `None` rather than leave it out, which would start `content` afresh.
+pub fn describe_controls<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: Option<String>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::DescribeControls(words),
+        tip: None,
+        on_focused_key: None,
     }
     .into()
 }
@@ -1116,6 +1138,21 @@ pub fn tooltip_above<'a, Message: 'a>(
     tooltip_positioned(content, label, TipPlacement::Above)
 }
 
+/// [`tooltip_above`] for the control of a menu that opens above it too, such
+/// as a composer footer's picker. While the menu is `open` there is no tip,
+/// which would be drawn over the menu's choices.
+pub fn menu_tooltip_above<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    open: bool,
+) -> Element<'a, Message> {
+    if open {
+        tipless_tooltip(content)
+    } else {
+        tooltip_above(content, label)
+    }
+}
+
 /// Like [`tooltip_above`], but builds its body on demand while open and
 /// refreshes it only when `generation` advances. Used by live status
 /// indicators that redraw without rebuilding the window's view.
@@ -1353,9 +1390,159 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last press, if it was of such a key, and when: see
+    /// [`answer_key_pressed_last`].
+    static ANSWER_KEY_LAST: std::cell::Cell<Option<(AnswerKey, Instant)>> =
+        const { std::cell::Cell::new(None) };
+    /// Whether the last key pressed has closed or answered something: see
+    /// [`spend_answer_key`].
+    static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What does nothing for now: see [`rest_answer_key`].
+    static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
+        const { std::cell::Cell::new(None) };
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// Which presses do nothing, and until when.
+#[derive(Clone, Copy)]
+struct AnswerKeyRest {
+    /// The key pressed again, or else Enter and Escape both.
+    key: Option<AnswerKey>,
+    until: Instant,
+}
+
+/// A key that answers or closes what has the keyboard. Pressed twice, it
+/// reaches whatever has the keyboard next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerKey {
+    Enter,
+    Escape,
+    Space,
+}
+
+impl AnswerKey {
+    fn pressed(event: &cosmic::iced::keyboard::Event) -> Option<Self> {
+        use cosmic::iced::keyboard::{Event, Key, key::Named};
+        let Event::KeyPressed { key, .. } = event else {
+            return None;
+        };
+        match key {
+            Key::Named(Named::Enter) => Some(Self::Enter),
+            Key::Named(Named::Escape) => Some(Self::Escape),
+            Key::Character(character) if character.as_str() == " " => Some(Self::Space),
+            _ => None,
+        }
+    }
+}
+
+/// Notes a press for [`answer_key_pressed_last`], and ends a rest that it
+/// isn't part of. A dialog notes the keys pressed in it, which the window
+/// beneath may never see.
+fn note_answer_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        | Event::A11y(..) => {
+            ANSWER_KEY_LAST.set(None);
+            ANSWER_KEY_SPENT.set(false);
+            ANSWER_KEY_RESTS.set(None);
+        }
+        Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
+            ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
+            if !matches!(key, keyboard::Event::KeyPressed { repeat: true, .. }) {
+                ANSWER_KEY_SPENT.set(false);
+            }
+            if !answer_key_rests(key) {
+                ANSWER_KEY_RESTS.set(None);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The last press, if it was of Enter, Escape or Space, which answer or close
+/// what has the keyboard, rather than of the pointer or of another key, such
+/// as one that steps between panes. While a press is being answered, it is
+/// that one.
+pub fn answer_key_pressed_last() -> Option<AnswerKey> {
+    ANSWER_KEY_LAST.get().map(|(key, _)| key)
+}
+
+/// [`answer_key_pressed_last`], unless that press, or the last repeat of a key
+/// held down, is `age` old. What happens then may not be its doing: a dialog
+/// can close by itself long after.
+pub fn answer_key_pressed_within(age: Duration) -> Option<AnswerKey> {
+    ANSWER_KEY_LAST
+        .get()
+        .filter(|(_, at)| at.elapsed() < age)
+        .map(|(key, _)| key)
+}
+
+/// Notes that the key pressed last has closed or answered something. Held down,
+/// it is to do nothing more: see [`answer_key_spent`].
+pub fn spend_answer_key() {
+    ANSWER_KEY_SPENT.set(ANSWER_KEY_LAST.get().is_some());
+}
+
+/// Whether the key being pressed is held down since it closed or answered
+/// something. Any other press ends that, and so does a new one of that key.
+pub fn answer_key_spent() -> bool {
+    ANSWER_KEY_SPENT.get()
+}
+
+/// Makes the last press `age` older, as time does or a window that hangs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn age_answer_key_for_test(age: Duration) {
+    ANSWER_KEY_LAST.set(ANSWER_KEY_LAST.get().map(|(key, at)| {
+        (
+            key,
+            at.checked_sub(age).expect("a clock that ran for longer"),
+        )
+    }));
+}
+
+/// Has the Enter or Escape just pressed do nothing if it comes again within
+/// `second_press`, or for as long as it is held, where [`answer_key_rests`] is
+/// asked. Where no key was pressed for that long, something closed by itself,
+/// and either of them may have been on its way there: both do nothing. Any
+/// other press ends that, so what is typed there loses nothing. A Space is
+/// typing. After the pointer the next key is one of its own.
+pub fn rest_answer_key(second_press: Duration) {
+    if ANSWER_KEY_LAST.get().is_none() && pointer_pressed_last() {
+        ANSWER_KEY_RESTS.set(None);
+        return;
+    }
+    ANSWER_KEY_RESTS.set(Some(AnswerKeyRest {
+        key: answer_key_pressed_within(second_press),
+        until: Instant::now() + second_press,
+    }));
+}
+
+/// Whether `event` is a press that [`rest_answer_key`] has do nothing.
+pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard::Event;
+    let Some(key) = AnswerKey::pressed(event).filter(|key| *key != AnswerKey::Space) else {
+        return false;
+    };
+    ANSWER_KEY_RESTS.get().is_some_and(|rest| {
+        rest.key.is_none_or(|resting| resting == key)
+            && (matches!(event, Event::KeyPressed { repeat: true, .. })
+                || Instant::now() < rest.until)
+    })
+}
+
+/// Forgets which press came last and what it has rest, as for someone new at
+/// the keyboard. A test that opens one chat after another needs it: a key
+/// pressed in the last one would count as the key that opened the next.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_presses_for_test() {
+    POINTER_PRESSED_LAST.set(false);
+    ANSWER_KEY_LAST.set(None);
+    ANSWER_KEY_SPENT.set(false);
+    ANSWER_KEY_RESTS.set(None);
 }
 
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
@@ -2079,6 +2266,19 @@ pub fn is_plain_down(event: &cosmic::iced::keyboard::Event) -> bool {
         event,
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modifiers,
+            ..
+        } if modifiers.is_empty()
+    )
+}
+
+/// Whether `event` is Escape pressed alone.
+pub fn is_plain_escape(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard;
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
             modifiers,
             ..
         } if modifiers.is_empty()
@@ -3253,6 +3453,9 @@ enum Kind {
         pressed: bool,
         radio: bool,
     },
+    /// What a screen reader is told of the controls: see
+    /// [`describe_controls`].
+    DescribeControls(Option<String>),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
@@ -3489,6 +3692,7 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
+struct DescribeControlsTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -4001,6 +4205,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
+            Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
@@ -4122,6 +4327,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
     ) {
         if matches!(
             self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. } | Kind::Dialog
+        ) {
+            note_answer_key(event);
+        }
+        if matches!(
+            self.kind,
             Kind::NotesInput { .. } | Kind::WindowInput { .. }
         ) {
             match event {
@@ -4174,6 +4385,31 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 return;
             }
         }
+        // Held until the press has been passed on.
+        let _press_under_way = if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) && !shell.is_event_captured()
+        {
+            let verdict = second_press::judge(event, cursor, layout.bounds(), |question| {
+                second_press::asks(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    question,
+                )
+            });
+            match verdict {
+                second_press::Verdict::Stray => {
+                    shell.capture_event();
+                    return;
+                }
+                second_press::Verdict::Pass(under_way) => under_way,
+            }
+        } else {
+            None
+        };
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {
@@ -5092,6 +5328,29 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     Toggled::False
                 });
             }
+        }
+        if let Kind::DescribeControls(Some(words)) = &self.kind {
+            use iced_accessibility::accesskit::Action;
+            let key = words
+                .split_once(": ")
+                .map_or(words.as_str(), |(key, _)| key);
+            let describe = |node: &mut iced_accessibility::A11yNode| {
+                let control = node.node();
+                if !control.supports_action(Action::Click) || control.is_disabled() {
+                    return;
+                }
+                // What it says of itself comes first. A description that names
+                // the key says what that does from there, and libcosmic gives
+                // its buttons an empty one.
+                let described = match control.description() {
+                    None | Some("") => words.clone(),
+                    Some(said) if said.lines().any(|line| line.starts_with(key)) => return,
+                    Some(said) => format!("{said}\n{words}"),
+                };
+                node.node_mut().set_description(described);
+            };
+            accessible.root_mut().iter_mut().for_each(describe);
+            accessible.children_mut().iter_mut().for_each(describe);
         }
         if matches!(self.kind, Kind::Dialog) {
             use iced_accessibility::accesskit::{Live, Node, Rect, Role};

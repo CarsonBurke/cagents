@@ -1419,9 +1419,9 @@ choose for the agent, as the desktop's new conversation offers it:
 
 | Field | Meaning |
 | --- | --- |
-| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
+| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. Where accounts are chosen automatically, it also has the models only another account lists, while that one is known to have usage left and the start would go to it; not for Antigravity. |
 | `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
-| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
+| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, or that a `limited` account waits for, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
 
@@ -1456,10 +1456,19 @@ worktree does, in the project's managed worktree folder (`.worktrees` in its
 main checkout) under the branch's name with each `/` as `-`. The branch
 can't start with `-`, and its folder name is at most 80 letters, digits,
 dots, hyphens and underscores. If the project already has a worktree on
-that branch, it answers with that one, so repeating a request whose answer
-was lost is safe. Git may still refuse a name, or a branch that already
+that branch, with its files written, it answers with that one, so repeating a
+request whose answer was lost is safe. It first waits for a request that is
+still making or setting up a worktree there. A branch without a worktree that
+stands at the main checkout's commit, as one that was stopped leaves, is used
+as it is. Git may still refuse a name, or any other branch that already
 exists, with `bad_request`. A repository with no main checkout, such as a
 bare one, can't have one made from the phone.
+
+The files that the project's [worktree setup](worktree-setup.md) copies are
+copied before the answer, even if a hook of the repository failed or was
+stopped. Its commands are not run, as they need a terminal, and the answer
+doesn't say so. A copy that fails or takes too long leaves the worktree
+without those files and isn't an error.
 
 `channel.create` adds a channel whose `channel` ID the phone chooses, a
 random UUID: repeating the request with the same ID and `worktree` changes
@@ -1650,7 +1659,7 @@ sign-ins aren't listed. Each account has:
 | `detail` | Why it is `unavailable`, or `limited` without a limit of its own, to show the person. |
 | `back_at` | When a `limited` account can take work again, when known. |
 | `observed_at` | When it was last read. |
-| `stale` | That is too long ago to take the figures as how things are now. |
+| `stale` | The figures of the limit nearest to stopping it are too old to take as how things are now. A running chat can have reported them since `observed_at`. |
 | `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
 | `extra` | Paid use beyond the plan, in words. |
 

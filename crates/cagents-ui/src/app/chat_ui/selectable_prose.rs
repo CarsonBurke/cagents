@@ -1984,6 +1984,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 state.link = None;
             }
         }
+        if state.spans.is_some() && !same_logical {
+            // Nor is what was selected in it, even where the texts begin
+            // alike. The transcript's selection highlights this one's own.
+            state.anchor = 0;
+            state.end = 0;
+            state.dragging = false;
+        }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
             state.flow_waiting = None;
@@ -2190,10 +2197,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             // A link of text that shows nothing yet keeps its place.
             let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },
