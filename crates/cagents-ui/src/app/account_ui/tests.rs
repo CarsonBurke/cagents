@@ -467,7 +467,7 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
     )))));
     assert!(!app.account_ui.registry_ready);
     drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
-        Registry::default(),
+        Box::default(),
     )))));
     assert_eq!(app.account_ui.accounts.len(), count);
     assert!(app.account_ui.registry_ready);

@@ -2110,7 +2110,9 @@ fn a_login_change_is_confirmed_against_the_registry_on_disk() {
     );
     let mut adopted = app.account_ui.registry.clone();
     adopted.adopt_identity(key, &changed);
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(adopted))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        adopted,
+    )))));
     assert_eq!(login_changes_noticed(&app), 0);
     let state = app.account_ui.account(&id).unwrap();
     assert_eq!(app.account_ui.login_conflict(state), None);
@@ -2124,7 +2126,9 @@ fn a_login_change_is_confirmed_against_the_registry_on_disk() {
     let _ = app.update(reply);
     assert_eq!(app.account_ui.login_changes_unconfirmed.len(), 1);
     let on_disk = app.account_ui.registry.clone();
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(on_disk))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        on_disk,
+    )))));
     assert_eq!(login_changes_noticed(&app), 1);
     let reply = signed_in_as(&mut app, &id, "other@example.com");
     let _ = app.update(reply);
@@ -7521,7 +7525,11 @@ fn an_accounts_pane_coming_back_into_view_reads_what_a_return_would() {
     app.settings.show_status_bar = false;
     app.active_workspace = Some("/repo".into());
     let registry = app.account_ui.registry.clone();
-    drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+    drop(
+        app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+            registry,
+        ))))),
+    );
     app.refresh_ui.focused = true;
     let installed = BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]);
     let _ = app.update(Message::AccountUi(Action::OpenPane));
@@ -7770,7 +7778,11 @@ fn opening_and_returning_to_accounts_rediscovers_without_starting_a_probe_first(
     // Startup's authoritative registry read admits automatic probes
     // before the window is focused.
     let registry = app.account_ui.registry.clone();
-    drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+    drop(
+        app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+            registry,
+        ))))),
+    );
     assert!(app.account_ui.registry_ready);
     app.refresh_ui.focused = true;
     let before = app.account_ui.discovery_generation;
@@ -7918,7 +7930,11 @@ fn queued_check_now_starts_when_the_running_account_is_forgotten() {
                 result: Ok(Box::new((registry, None))),
             })));
         } else {
-            drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+            drop(
+                app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+                    registry,
+                ))))),
+            );
             if another_refresh {
                 let claude = Account::system(Provider::Claude).id();
                 drop(app.update(Message::AccountUi(Action::Refresh(claude.clone()))));
@@ -8227,7 +8243,9 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
     changed
         .link(Provider::Codex, key, replacement, None, None, 2)
         .unwrap();
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(changed))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        changed,
+    )))));
     assert_ne!(app.account_ui.account(&id).unwrap().owner, old_owner);
     // Equal generation cannot override the complete captured account/home owner vector.
     let _ = app.update(Message::AccountUi(Action::Located {
@@ -8272,9 +8290,9 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         .unwrap();
     let current_registry = store.load().unwrap();
     assert!(current_registry.revision() > old_registry.revision());
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
         current_registry.clone(),
-    ))));
+    )))));
     let current_owner = app.account_ui.account(&id).unwrap().owner;
     let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
         generation: old_generation,
@@ -8774,7 +8792,9 @@ fn a_manual_refresh_survives_account_changes_during_its_discovery() {
     // Another account's removal lands before this discovery answers.
     let mut changed = app.account_ui.registry.clone();
     changed.unregister(removed_key);
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(changed))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        changed,
+    )))));
     assert_ne!(owners, app.account_ui.discovery_owners());
     let _ = app.update(Message::AccountUi(Action::Located {
         generation,
