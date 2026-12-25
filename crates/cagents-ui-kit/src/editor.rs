@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
+use retained_save::interrupted;
 
 mod image_load;
 pub mod language;
@@ -476,12 +477,27 @@ pub(crate) fn read_file_at(
         Some(root) => root,
         None => std::sync::Arc::new(open_read_root(worktree)?),
     };
-    let read = validate_read_root_for_worktree(&root, worktree)
-        .and_then(|()| load_file_at_original(&root, relative, tone))
-        .and_then(|read| {
-            validate_read_root_for_worktree(&root, worktree)?;
-            Ok(read)
-        });
+    let read = || -> Result<_, FileIoError> {
+        validate_read_root_for_worktree(&root, worktree)?;
+        let read = load_file_at_original(&root, relative, tone)?;
+        validate_read_root_for_worktree(&root, worktree)?;
+        Ok(read)
+    };
+    if let Some(directory) = relative.parent() {
+        interrupted::finish(&root, directory);
+    }
+    let read = match read() {
+        Err(FileIoError::Missing(_))
+            if interrupted::bring_back(
+                &root,
+                relative,
+                unsaved::find(&worktree.join(relative)).map(|unsaved| unsaved.base),
+            ) =>
+        {
+            read()
+        }
+        read => read,
+    };
     let (result, local_revision) = match read {
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
