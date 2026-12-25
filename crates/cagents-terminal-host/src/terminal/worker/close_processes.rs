@@ -3006,6 +3006,58 @@ mod tests {
         }
     }
 
+    /// Freezes a child that may still be in the `exec` it was started with.
+    #[cfg(target_os = "linux")]
+    fn freeze_just_started(root: &RootIdentity) -> FrozenFamily {
+        FrozenFamily::freeze_root(root, Instant::now() + Duration::from_secs(2)).unwrap()
+    }
+
+    /// Freezes a child that may still be in the `exec` it was started with.
+    /// `exec` gives a Mac process a new task, and whether a stop that arrives
+    /// meanwhile holds that one is the kernel's to show: a failure tells what
+    /// it reported throughout, and whether a second freeze succeeds.
+    #[cfg(target_os = "macos")]
+    fn freeze_just_started(root: &RootIdentity) -> FrozenFamily {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pid = root.process.pid;
+        let kernel = || {
+            format!(
+                "{:?}, suspensions {:?}, stopped {:?}",
+                crate::process::table::record(pid)
+                    .map(|record| (record.name(), record.bsd.pbsi_status)),
+                crate::process::table::suspensions(pid),
+                crate::process::table::task_stopped(pid),
+            )
+        };
+        let freeze = || FrozenFamily::freeze_root(root, Instant::now() + Duration::from_secs(2));
+        let started = Instant::now();
+        let finished = AtomicBool::new(false);
+        let (frozen, reported) = std::thread::scope(|scope| {
+            let reports = scope.spawn(|| {
+                let mut reports: Vec<(Duration, String)> = Vec::new();
+                while !finished.load(Ordering::Acquire) {
+                    let report = kernel();
+                    if reports.last().is_none_or(|(_, last)| *last != report) {
+                        reports.push((started.elapsed(), report));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                reports
+            });
+            let frozen = freeze();
+            finished.store(true, Ordering::Release);
+            (frozen, reports.join().unwrap())
+        });
+        frozen.unwrap_or_else(|error| {
+            let released = kernel();
+            let second = freeze().map(drop);
+            panic!(
+                "{error}; the kernel reported {reported:#?}, once released {released}; \
+                 a second freeze: {second:?}"
+            )
+        })
+    }
+
     // These fixtures only exercise stops and receipts for one known child.
     // Discovery and confirmation use separate tests so host-wide process
     // churn cannot determine whether a local signal assertion runs.
@@ -3013,8 +3065,7 @@ mod tests {
     fn dropping_frozen_family_releases_its_stops_but_preserves_existing_stopped_jobs() {
         let running = isolated_child("exec sleep 60");
         let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
-        let family =
-            FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+        let family = freeze_just_started(&root);
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
         drop(family);
         wait_child_state(&running, libc::WCONTINUED | libc::WNOHANG);

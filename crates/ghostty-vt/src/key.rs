@@ -31,6 +31,27 @@ impl Encoder {
         self
     }
 
+    /// Whether an event's Alt is Alt in a library built for macOS, which
+    /// otherwise takes it for an Option that went into the text. Elsewhere it
+    /// always is. Taking the options from a terminal resets this to false.
+    pub fn set_option_as_alt(&mut self, is_alt: bool) -> &mut Self {
+        let value = if is_alt {
+            ffi::OptionAsAlt::TRUE
+        } else {
+            ffi::OptionAsAlt::FALSE
+        };
+        // SAFETY: the encoder is live, and the option takes an `OptionAsAlt`,
+        // which is only read during the call.
+        infallible(unsafe {
+            ffi::ghostty_key_encoder_set(
+                self.0.as_ptr(),
+                ffi::KeyEncoderOption::MACOS_OPTION_AS_ALT,
+                (&raw const value).cast(),
+            )
+        });
+        self
+    }
+
     /// Appends the event's encoding to `out`, growing it when it is short.
     pub fn encode_to_vec(&mut self, event: &Event, out: &mut Vec<u8>) -> Result<()> {
         let written = match self.encode_into(event, out.spare_capacity_mut()) {
@@ -113,6 +134,16 @@ impl Event {
     pub fn set_mods(&mut self, mods: Mods) -> &mut Self {
         // SAFETY: the event is live.
         infallible(unsafe { ffi::ghostty_key_event_set_mods(self.inner.as_ptr(), mods.bits()) });
+        self
+    }
+
+    /// The modifiers held that went into the key's text, which are then no
+    /// chord with it. A key without text ignores them.
+    pub fn set_consumed_mods(&mut self, mods: Mods) -> &mut Self {
+        // SAFETY: the event is live.
+        infallible(unsafe {
+            ffi::ghostty_key_event_set_consumed_mods(self.inner.as_ptr(), mods.bits())
+        });
         self
     }
 
