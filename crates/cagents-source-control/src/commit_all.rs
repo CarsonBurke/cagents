@@ -5,7 +5,7 @@ use cagents::repository::{
     RepositoryReply, RepositoryRequest, ShownCheckout, SnapshotOptions, SnapshotRead, StageRequest,
     UnstageRequest,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How far a "commit everything" got.
 pub enum CommitAll {
@@ -34,7 +34,7 @@ pub fn commit_all(
     selection: Vec<PathSelection>,
     shown: Option<ShownCheckout>,
     cancellation: &CancellationToken,
-    ask: impl Fn(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String>,
+    mut ask: impl FnMut(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String>,
 ) -> CommitAll {
     let read = ask(
         RepositoryRequest::Snapshot {
@@ -64,18 +64,6 @@ pub fn commit_all(
         }
         Ok(_) => {}
     }
-    let unstage = || {
-        // Cancelling stopped the commit, not this.
-        let unstaged = ask(
-            RepositoryRequest::Unstage(UnstageRequest {
-                worktree: worktree.clone(),
-                selection: selection.clone(),
-            }),
-            &CancellationToken::default(),
-        )
-        .and_then(RepositoryReply::into_mutation);
-        matches!(unstaged, Ok(MutationOutcome::Applied { .. }))
-    };
     let staged = ask(
         RepositoryRequest::Stage(StageRequest {
             worktree: worktree.clone(),
@@ -86,7 +74,7 @@ pub fn commit_all(
     .and_then(RepositoryReply::into_mutation);
     if !matches!(staged, Ok(MutationOutcome::Applied { .. })) {
         if matches!(staged, Ok(MutationOutcome::PartiallyApplied { .. })) {
-            unstage();
+            unstage(&worktree, &selection, &mut ask);
         }
         return CommitAll::NotStaged(staged);
     }
@@ -107,10 +95,28 @@ pub fn commit_all(
     // an unknown outcome instead: it may still be running, so its index must
     // be left alone.
     let made_none = matches!(committed, Ok(CommitOutcome::NotCreated { .. }) | Err(_));
-    if made_none && !unstage() {
+    if made_none && !unstage(&worktree, &selection, &mut ask) {
         return CommitAll::LeftStaged(committed);
     }
     CommitAll::Ran(committed)
+}
+
+/// Whether nothing of `selection` is staged any more. Cancelling the commit
+/// doesn't stop this.
+fn unstage(
+    worktree: &Path,
+    selection: &[PathSelection],
+    ask: &mut impl FnMut(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String>,
+) -> bool {
+    let unstaged = ask(
+        RepositoryRequest::Unstage(UnstageRequest {
+            worktree: worktree.to_owned(),
+            selection: selection.to_owned(),
+        }),
+        &CancellationToken::default(),
+    )
+    .and_then(RepositoryReply::into_mutation);
+    matches!(unstaged, Ok(MutationOutcome::Applied { .. }))
 }
 
 #[cfg(all(test, target_os = "linux"))]

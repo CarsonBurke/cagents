@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    device_service::{Unanswered, repository_change},
+    device_service::{Steps, Unanswered, repository_change},
     repository::WorktreeOperationState,
     terminal_ipc::named,
 };
@@ -14,6 +14,14 @@ const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another 
 pub(crate) const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
 
 fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
+    ask_in(&mut Steps::default(), request, cancel)
+}
+
+fn ask_in(
+    steps: &mut Steps,
+    request: &Request,
+    cancel: &CancellationToken,
+) -> Result<Reply, Unanswered> {
     let (within, cannot) = match request {
         Request::Project { .. }
         | Request::Branches { .. }
@@ -34,12 +42,7 @@ fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswere
         }
     };
     let request = request.encode().map_err(Unanswered::Refused)?;
-    let reply = crate::device_service::request_named(
-        named::WorktreeCreation(request),
-        within,
-        cancel,
-        cannot,
-    )?;
+    let reply = steps.request_named(named::WorktreeCreation(request), within, cancel, cannot)?;
     Reply::decode(&reply).map_err(Unanswered::Refused)
 }
 
@@ -244,8 +247,15 @@ pub fn create_on_device(
     cancel: &CancellationToken,
     progress: impl FnMut(WorktreeProgressStage),
 ) -> Result<WorktreeOperationReport, Unanswered> {
+    let mut steps = Steps::default();
     create_with(
-        &mut ask, request, consent, issue, generation, cancel, progress,
+        &mut |request, cancel| ask_in(&mut steps, request, cancel),
+        request,
+        consent,
+        issue,
+        generation,
+        cancel,
+        progress,
     )
 }
 
@@ -256,8 +266,9 @@ pub fn follow_on_device(
     cancel: &CancellationToken,
     progress: impl FnMut(WorktreeProgressStage),
 ) -> Result<WorktreeOperationReport, Unanswered> {
+    let mut steps = Steps::default();
     follow_with(
-        &mut ask,
+        &mut |request, cancel| ask_in(&mut steps, request, cancel),
         Progress::Running(None),
         request,
         generation,

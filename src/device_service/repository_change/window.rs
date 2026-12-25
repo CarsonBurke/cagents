@@ -5,7 +5,7 @@ use super::{Reply, Request};
 use crate::{
     agent_execution::Authority,
     control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE},
-    device_service::{self, Operation},
+    device_service::{self, Operation, Steps, steps::connect},
     process::CancellationToken,
     repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout},
     terminal_ipc::{
@@ -34,6 +34,11 @@ const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 
 /// Between attempts that didn't reach the device.
 const RETRY: Duration = Duration::from_secs(2);
+
+/// How long a change may take for the next to go on its connection. The device
+/// counts the next one's time from when this one reached it: the earliest that
+/// its window can have asked.
+const QUICK: Duration = Duration::from_secs(2);
 
 /// Whether the selected device can stop a change, as it said when a window last
 /// connected to it for one or for a step of a checkout. A window works with one
@@ -167,8 +172,12 @@ type Connect = Arc<dyn Fn() -> Result<ControlClient, String> + Send + Sync>;
 /// returns its reply as JSON. Cancelling has the device stop it, and this
 /// still waits for what became of it. A device that predates cancelling runs
 /// it to its end.
-pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Failure> {
-    change_on_device(Command(request), cancel)
+pub fn change(
+    request: String,
+    cancel: &CancellationToken,
+    steps: &mut Steps,
+) -> Result<String, Failure> {
+    change_on_device(Command(request), cancel, steps)
 }
 
 /// Has the selected device check a pull request out as `plan` was confirmed.
@@ -178,17 +187,19 @@ pub fn check_out(
     plan: &ExistingPrCheckoutPlan,
     cancel: &CancellationToken,
 ) -> Result<VerifiedPrCheckout, Failure> {
-    change_on_device(Checkout(plan.clone()), cancel)
+    change_on_device(Checkout(plan.clone()), cancel, &mut Steps::default())
 }
 
 fn change_on_device<C: Change>(
     change: C,
     cancel: &CancellationToken,
+    steps: &mut Steps,
 ) -> Result<C::Answer, Failure> {
     change_through(
         change,
         cancel,
-        connect,
+        steps,
+        || connect(device_service::reader_message),
         Arc::new(|| {
             device_service::connect_to_cancel(
                 Authority::from_environment(),
@@ -207,8 +218,13 @@ fn change_on_device<C: Change>(
 ///
 /// This gives up after two minutes. A device that is up to date hasn't begun
 /// it by then, or is done with it; an older one may make the change yet.
-pub fn change_whole(request: String) -> Result<String, Failure> {
-    whole_through(&mut connect().map_err(Failure::Failed)?, request)
+pub fn change_whole(request: String, steps: &mut Steps) -> Result<String, Failure> {
+    let mut client = steps
+        .take(|| connect(device_service::reader_message))
+        .map_err(Failure::Failed)?;
+    let reply = whole_through(&mut client, request)?;
+    steps.keep(client);
+    Ok(reply)
 }
 
 fn whole_through(client: &mut ControlClient, request: String) -> Result<String, Failure> {
@@ -219,27 +235,16 @@ fn whole_through(client: &mut ControlClient, request: String) -> Result<String, 
     }
 }
 
-/// A connection of its own for each change. The device counts how long a
-/// change has been waited for from when it last answered on that connection.
-fn connect() -> Result<ControlClient, String> {
-    device_service::connect_described(
-        Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        selected_socket,
-        device_service::ready_client,
-        device_service::reader_message,
-    )
-}
-
 fn selected_socket() -> Result<PathBuf, String> {
     crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())
 }
 
-/// Asks over the connection `connect` makes, and cancels over those of
-/// `connect_to_cancel`.
+/// Asks over the connection of `steps`, or the one `connect` makes, and cancels
+/// over those of `connect_to_cancel`.
 fn change_through<C: Change>(
     change: C,
     cancel: &CancellationToken,
+    steps: &mut Steps,
     connect: impl FnOnce() -> Result<ControlClient, String>,
     connect_to_cancel: Connect,
 ) -> Result<C::Answer, Failure> {
@@ -251,11 +256,13 @@ fn change_through<C: Change>(
         }
     };
     unless_cancelled()?;
-    let mut client = connect().map_err(Failure::Failed)?;
+    let mut client = steps.take(connect).map_err(Failure::Failed)?;
     let stops = learn(&client);
     unless_cancelled()?;
     if !stops {
-        return change.ask_older(&mut client);
+        let answer = change.ask_older(&mut client)?;
+        steps.keep(client);
+        return Ok(answer);
     }
     let operation = Uuid::new_v4();
     let request = change
@@ -273,8 +280,9 @@ fn change_through<C: Change>(
         C::ENDS_WITHIN,
     )
     .map_err(|error| Failure::Failed(format!("Couldn't start a thread: {error}")))?;
+    let asked = Instant::now();
     let answer = client
-        .request_named_until(RepositoryChange(request), Instant::now() + C::WITHIN)
+        .request_named_until(RepositoryChange(request), asked + C::WITHIN)
         .map_err(failure)
         .and_then(|reply| {
             reply
@@ -284,6 +292,10 @@ fn change_through<C: Change>(
         });
     if !matches!(answer, Err(Failure::Unknown(_))) {
         stopper.nothing_left_to_stop();
+    }
+    // Once cancelled, the stopper may yet close it.
+    if answer.is_ok() && !cancel.is_cancelled() && asked.elapsed() < QUICK {
+        steps.keep(client);
     }
     answer
 }
