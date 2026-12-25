@@ -3,8 +3,9 @@
 //! is open to explain it, so this one does, as a switch's own window would:
 //! it says why, offers **Update NAME** or **Install on NAME** when the
 //! device's cagents is the cause, and tries again, by itself once a device
-//! that was asleep or off the network can be reached. It never opens a window
-//! on this computer unless asked to.
+//! that was asleep or off the network can be reached, or once the person comes
+//! back to it after a refused login. It never opens a window on this computer
+//! unless asked to.
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
@@ -23,6 +24,14 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often the screen tries again by itself while a device it found awake
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
+
+/// How long the person has to be back before the screen tries again for them.
+/// Coming back with a press on one of its buttons, they mean the button.
+const RETURN_SETTLES: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The least time between an attempt's end and one made because the person
+/// came back.
+const RETURN_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const MIN_SIZE: iced::Size = iced::Size::new(480.0, 300.0);
 
@@ -66,6 +75,11 @@ impl Request {
 pub enum ReconnectMessage {
     Diagnosed(OpenFailure),
     Retry,
+    /// The screen has the keyboard focus, or lost it.
+    Focused(bool),
+    /// The person came back, on the visit numbered so, and stayed: whether
+    /// signing in would ask them for nothing.
+    Returned(u64, bool),
     /// Looked again, for the wait numbered so.
     Looked(u64, Look),
     Connected(Result<(), (String, Option<Reachability>)>),
@@ -167,6 +181,19 @@ struct Reconnect {
     unreached: bool,
     /// The network didn't get to the device, so it may only be asleep.
     away: bool,
+    /// No connection to the device was made, as after a refused login, which
+    /// the person may be off to set right.
+    refused: bool,
+    /// The person went elsewhere since they last came back here.
+    left: bool,
+    /// Numbers their visits, and ends with each attempt: one is made for each
+    /// return at most.
+    visit: u64,
+    /// When the last attempt was over, or a return had the screen look.
+    tried: Option<std::time::Instant>,
+    /// Why the window did not open before, which stays in view while the
+    /// screen tries again by itself.
+    before: Option<String>,
     /// How often the window was tried since the device was last away. A press
     /// starts the count again, as the first of them.
     woken: u8,
@@ -176,8 +203,9 @@ struct Reconnect {
     seen_open: bool,
     /// Why opening this computer's window failed.
     notice: Option<String>,
-    /// How often, and when last, the person tried again. A device that
-    /// refuses at once would otherwise look as though the button did nothing.
+    /// How often, and when last, the person tried again, or came back and had
+    /// it tried for them. A device that refuses at once would otherwise look
+    /// as though the button did nothing.
     retries: u32,
     last_retry: Option<std::time::SystemTime>,
     programs: Programs,
@@ -191,6 +219,7 @@ impl Reconnect {
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
         self.unreached = reachability.is_some();
+        self.refused = reachability == Some(Reachability::Unreachable);
         let asleep = crate::device::may_be_asleep(reachability, &reason);
         if asleep {
             self.woken = 0;
@@ -211,8 +240,18 @@ impl Reconnect {
         })
     }
 
+    /// Tries again without a press, and leaves in view why it is needed.
+    fn connect_unasked(&mut self) -> Task<ReconnectMessage> {
+        if let Phase::Failed(reason) = &self.phase {
+            self.before = Some(reason.clone());
+        }
+        self.notice = None;
+        self.connect()
+    }
+
     fn connect(&mut self) -> Task<ReconnectMessage> {
         self.phase = Phase::Connecting;
+        self.visit += 1;
         let Request { device, slot, .. } = self.request.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -245,13 +284,45 @@ impl Reconnect {
         })
     }
 
+    /// Whether the person coming back may be what an attempt needs.
+    fn awaits_return(&self) -> bool {
+        self.refused && self.waiting() && matches!(self.phase, Phase::Failed(_))
+    }
+
+    /// How long after coming back at `now` the person has it tried again.
+    fn return_rest(&self, now: std::time::Instant) -> std::time::Duration {
+        let since = self
+            .tried
+            .map_or(RETURN_PAUSE, |tried| now.saturating_duration_since(tried));
+        RETURN_PAUSE.saturating_sub(since).max(RETURN_SETTLES)
+    }
+
+    /// Finds out, once the person has been back for `rest`, whether signing in
+    /// would ask them for something, which only their press may do.
+    fn returned(&self, rest: std::time::Duration) -> Task<ReconnectMessage> {
+        let visit = self.visit;
+        let device = self.request.device.clone();
+        cosmic::task::future(async move {
+            tokio::time::sleep(rest).await;
+            let unasked =
+                tokio::task::spawn_blocking(move || crate::device::login_asks_nothing(&device))
+                    .await
+                    .unwrap_or(false);
+            ReconnectMessage::Returned(visit, unasked)
+        })
+    }
+
     /// Looks again in a while, leaving the screen and its buttons as they are.
     fn look_later(&mut self) -> Task<ReconnectMessage> {
+        self.look_in(LOOK_AGAIN)
+    }
+
+    fn look_in(&mut self, wait_for: std::time::Duration) -> Task<ReconnectMessage> {
         self.wait += 1;
         let (wait, away) = (self.wait, self.away);
         let Request { device, slot, .. } = self.request.clone();
         cosmic::task::future(async move {
-            tokio::time::sleep(LOOK_AGAIN).await;
+            tokio::time::sleep(wait_for).await;
             let open = tokio::task::spawn_blocking(move || {
                 crate::instance::window_running(&slot).unwrap_or(false)
             })
@@ -417,6 +488,11 @@ impl cosmic::Application for Reconnect {
             opening_here: false,
             unreached: false,
             away: false,
+            refused: false,
+            left: false,
+            visit: 0,
+            tried: None,
+            before: None,
             woken: 0,
             wait: 0,
             seen_open: false,
@@ -443,19 +519,27 @@ impl cosmic::Application for Reconnect {
 
     fn subscription(&self) -> Subscription<ReconnectMessage> {
         let launches = self.showing.as_ref().and_then(|it| it.launches.as_ref());
-        match launches {
+        let launches = match launches {
             Some((activations, _)) => Subscription::run_with(
                 UiActivationSource(activations.clone()),
                 ui_activation_stream,
             )
             .map(|activation| ReconnectMessage::Raise(activation.token)),
             None => Subscription::none(),
-        }
+        };
+        let focus = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(window::Event::Focused) => Some(ReconnectMessage::Focused(true)),
+            iced::Event::Window(window::Event::Unfocused) => Some(ReconnectMessage::Focused(false)),
+            _ => None,
+        });
+        Subscription::batch([launches, focus])
     }
 
     fn update(&mut self, message: ReconnectMessage) -> Task<ReconnectMessage> {
         match message {
             ReconnectMessage::Diagnosed(failure) => {
+                self.tried = Some(std::time::Instant::now());
+                self.before = None;
                 self.phase = match failure {
                     OpenFailure::Needs { need, blocked } => Phase::Needs {
                         need,
@@ -501,6 +585,33 @@ impl cosmic::Application for Reconnect {
                 };
                 Task::none()
             }
+            ReconnectMessage::Focused(false) => {
+                self.left = true;
+                self.visit += 1;
+                Task::none()
+            }
+            ReconnectMessage::Focused(true) => {
+                // It also gets the focus as it opens, right after an attempt.
+                if !std::mem::take(&mut self.left) || !self.awaits_return() {
+                    return Task::none();
+                }
+                self.returned(self.return_rest(std::time::Instant::now()))
+            }
+            ReconnectMessage::Returned(visit, unasked) => {
+                if visit != self.visit || !unasked || !self.awaits_return() {
+                    return Task::none();
+                }
+                if self.away {
+                    // Looking leaves the buttons in reach for as long as a
+                    // device that is still away takes.
+                    self.visit += 1;
+                    self.tried = Some(std::time::Instant::now());
+                    return self.look_in(std::time::Duration::ZERO);
+                }
+                self.retries += 1;
+                self.last_retry = Some(std::time::SystemTime::now());
+                self.connect_unasked()
+            }
             ReconnectMessage::Looked(wait, _) if wait != self.wait => Task::none(),
             // What is under way answers for itself; this only comes back to it.
             ReconnectMessage::Looked(..) if !self.waiting() => self.look_later(),
@@ -515,9 +626,8 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::Looked(_, look) => {
                 self.seen_open = false;
                 if look == Look::Reachable && matches!(self.phase, Phase::Failed(_)) {
-                    self.notice = None;
                     self.woken += 1;
-                    return self.connect();
+                    return self.connect_unasked();
                 }
                 if self.away && look == Look::Away {
                     // Out of reach again; the next time it wakes counts afresh.
@@ -690,20 +800,32 @@ impl cosmic::Application for Reconnect {
         match &self.phase {
             Phase::Checking => {
                 rows.push(waiting(format!("Checking {device}…")));
-                rows.push(
-                    design::body(if self.unreached {
-                        format!("This window couldn't reconnect to {device}.")
-                    } else {
-                        format!("{device}'s window couldn't open.")
-                    })
-                    .into(),
-                );
+                if let Some(before) = &self.before {
+                    retry = true;
+                    rows.extend(reason_rows(before));
+                } else {
+                    rows.push(
+                        design::body(if self.unreached {
+                            format!("This window couldn't reconnect to {device}.")
+                        } else {
+                            format!("{device}'s window couldn't open.")
+                        })
+                        .into(),
+                    );
+                }
             }
             Phase::Connecting => {
                 rows.push(waiting(format!("Connecting to {device}…")));
-                rows.push(
-                    design::body("This window opens as soon as the connection is ready.").into(),
-                );
+                if let Some(before) = &self.before {
+                    // The buttons keep their places, for a pointer on its way.
+                    retry = true;
+                    rows.extend(reason_rows(before));
+                } else {
+                    rows.push(
+                        design::body("This window opens as soon as the connection is ready.")
+                            .into(),
+                    );
+                }
             }
             Phase::Failed(reason) => {
                 retry = true;
@@ -966,6 +1088,11 @@ mod tests {
             opening_here: false,
             unreached: false,
             away: false,
+            refused: false,
+            left: false,
+            visit: 0,
+            tried: None,
+            before: None,
             woken: 0,
             wait: 0,
             seen_open: false,
@@ -1221,6 +1348,137 @@ mod tests {
         drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
         assert!(screen.opening_here);
         assert!(matches!(screen.phase, Phase::Failed(_)));
+    }
+
+    fn refused(reason: &str, reachability: Reachability) -> Reconnect {
+        let mut screen = screen(Phase::Checking);
+        drop(screen.diagnose(reason.into(), Some(reachability)));
+        drop(
+            screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                reason.into(),
+            ))),
+        );
+        screen
+    }
+
+    /// Goes elsewhere and comes back, answering with the visit's number.
+    fn come_back(screen: &mut Reconnect) -> u64 {
+        drop(screen.update(ReconnectMessage::Focused(false)));
+        drop(screen.update(ReconnectMessage::Focused(true)));
+        screen.visit
+    }
+
+    const LOCKED: &str = "me@build-host: Permission denied (publickey)";
+
+    /// A person who unlocked their key in a terminal finds the window opening,
+    /// and why it didn't still there to read.
+    #[test]
+    fn coming_back_after_a_refused_login_tries_once() {
+        let mut screen = refused(LOCKED, Reachability::Unreachable);
+        assert!(!screen.away);
+        let visit = come_back(&mut screen);
+        assert!(!screen.busy(), "nothing starts before they have settled");
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert!(matches!(screen.phase, Phase::Connecting));
+        assert_eq!(screen.before.as_deref(), Some(LOCKED));
+        assert_eq!(screen.retries, 1);
+
+        // Neither the same return nor another starts one beside it.
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        let during = come_back(&mut screen);
+        drop(screen.update(ReconnectMessage::Returned(during, true)));
+        assert_eq!(screen.retries, 1);
+
+        drop(screen.update(ReconnectMessage::Connected(Err((
+            LOCKED.into(),
+            Some(Reachability::Unreachable),
+        )))));
+        assert_eq!(screen.before.as_deref(), Some(LOCKED));
+        drop(
+            screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                LOCKED.into(),
+            ))),
+        );
+        assert_eq!(screen.before, None);
+        assert!(screen.tried_again().is_some());
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert!(!screen.busy(), "that return had its attempt");
+        let next = come_back(&mut screen);
+        drop(screen.update(ReconnectMessage::Returned(next, true)));
+        assert!(matches!(screen.phase, Phase::Connecting));
+        assert_eq!(screen.retries, 2);
+    }
+
+    #[test]
+    fn a_return_tries_nothing_the_person_would_have_to_answer_or_did_not_stay_for() {
+        // A security key would blink, or a passphrase be asked for.
+        let mut screen = refused(LOCKED, Reachability::Unreachable);
+        let visit = come_back(&mut screen);
+        drop(screen.update(ReconnectMessage::Returned(visit, false)));
+        assert!(matches!(&screen.phase, Phase::Failed(reason) if reason == LOCKED));
+        assert_eq!(screen.retries, 0);
+
+        // They only passed by.
+        let visit = come_back(&mut screen);
+        drop(screen.update(ReconnectMessage::Focused(false)));
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert!(!screen.busy());
+
+        // What they pressed instead stands.
+        let visit = come_back(&mut screen);
+        drop(screen.update(ReconnectMessage::OpenHere));
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert!(screen.opening_here);
+        assert!(matches!(screen.phase, Phase::Failed(_)));
+
+        // No login was refused by a device that didn't answer, or by a fault
+        // on this computer.
+        let mut screen = refused(LOCKED, Reachability::Unreachable);
+        for (reason, reachability) in [
+            ("daemon did not answer", Some(Reachability::Unresponsive)),
+            ("disk I/O error", None),
+        ] {
+            drop(screen.diagnose(reason.into(), reachability));
+            drop(
+                screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                    reason.into(),
+                ))),
+            );
+            let visit = come_back(&mut screen);
+            drop(screen.update(ReconnectMessage::Returned(visit, true)));
+            assert!(!screen.busy(), "{reason}");
+        }
+    }
+
+    #[test]
+    fn returns_are_tried_no_more_often_than_every_ten_seconds() {
+        let mut screen = refused(LOCKED, Reachability::Unreachable);
+        let tried = std::time::Instant::now();
+        screen.tried = Some(tried);
+        let after = |seconds| screen.return_rest(tried + std::time::Duration::from_secs(seconds));
+        assert_eq!(after(0), RETURN_PAUSE);
+        assert_eq!(after(4), std::time::Duration::from_secs(6));
+        assert_eq!(after(600), RETURN_SETTLES);
+    }
+
+    /// Off the network, as without a VPN, coming back only has the screen look
+    /// sooner, so that the buttons stay in reach.
+    #[test]
+    fn coming_back_looks_at_once_for_a_device_off_the_network() {
+        let mut screen = refused(
+            "connect to host build-host port 22: No route to host",
+            Reachability::Unreachable,
+        );
+        assert!(screen.away);
+        let (visit, wait) = (come_back(&mut screen), screen.wait);
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert!(!screen.busy());
+        assert_eq!(screen.wait, wait + 1, "in place of the later look");
+        drop(screen.update(ReconnectMessage::Returned(visit, true)));
+        assert_eq!(screen.wait, wait + 1);
+        drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
+        assert!(matches!(screen.phase, Phase::Connecting));
+        assert!(screen.before.is_some());
     }
 
     #[test]

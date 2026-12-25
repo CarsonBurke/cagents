@@ -56,6 +56,10 @@ use ssh_diagnostics::{network_failure, ssh_exit_diagnostics};
 #[cfg(all(feature = "test-support", feature = "ui"))]
 #[doc(hidden)]
 pub mod test_support;
+#[cfg(feature = "ui")]
+mod unasked_login;
+#[cfg(feature = "ui")]
+pub use unasked_login::login_asks_nothing;
 pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

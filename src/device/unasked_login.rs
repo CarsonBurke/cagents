@@ -1,0 +1,406 @@
+//! Whether a login on a device can be tried without anything asking the
+//! person for something, so that it may be tried without a press.
+//!
+//! `BatchMode` ends SSH's own questions, and no others. A security key still
+//! waits for a touch, an agent can ask before it signs or unlocks a key, and a
+//! jump host's or proxy's program starts without `BatchMode`. So only what is
+//! known to ask nothing counts, and any doubt leaves the login to a press.
+
+use super::saved;
+use super::shared_ssh::{self, Multiplexing};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long OpenSSH's agent has to list its keys, which it does at once.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const LIST_LIMIT: usize = 256 * 1024;
+/// More than any public key takes.
+const PUBLIC_KEY_LIMIT: u64 = 64 * 1024;
+/// The most files of `~/.ssh` looked at for the keys an agent holds.
+const MOST_FILES: usize = 1024;
+
+/// Whether signing in to saved device `name` now asks the person for nothing.
+/// It connects to nothing, and reads no private key. Call it off the UI thread.
+pub fn login_asks_nothing(name: &str) -> bool {
+    let Ok(Some(device)) = saved(name) else {
+        return false;
+    };
+    let Some(configuration) = shared_ssh::configuration_of(&device.host) else {
+        return false;
+    };
+    // The person's own open connection carries it, without a login.
+    if Multiplexing::of(Some(&configuration)).carries() {
+        return true;
+    }
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let Some(home) = set("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    Here {
+        home,
+        agent: set("SSH_AUTH_SOCK").map(PathBuf::from),
+        within_ssh: set("SSH_CONNECTION").is_some(),
+    }
+    .asks_nothing(&configuration, agents_keys)
+}
+
+/// What SSH started here finds, besides its configuration.
+struct Here {
+    home: PathBuf,
+    /// The agent of the environment.
+    agent: Option<PathBuf>,
+    /// Whether this runs in an SSH session, whose agent can be one on the
+    /// computer it came from.
+    within_ssh: bool,
+}
+
+impl Here {
+    /// By what `ssh -G` printed for the device, with `list` as
+    /// [`agents_keys`].
+    fn asks_nothing(
+        &self,
+        configuration: &str,
+        list: impl FnOnce(&Path) -> Option<String>,
+    ) -> bool {
+        let mut agent = self.agent.clone();
+        let mut identities = Vec::new();
+        for line in configuration.lines() {
+            let Some((option, value)) = line.split_once(' ') else {
+                continue;
+            };
+            match option {
+                "proxycommand" | "proxyjump" | "pkcs11provider" if value != "none" => {
+                    return false;
+                }
+                // The others ask before a key is added, or used from then on.
+                "addkeystoagent" if !matches!(value, "false" | "no" | "true" | "yes") => {
+                    return false;
+                }
+                "identityagent" => match value {
+                    "SSH_AUTH_SOCK" => {}
+                    "none" => agent = None,
+                    path => match self.path(path) {
+                        Some(path) => agent = Some(path),
+                        None => return false,
+                    },
+                },
+                "identityfile" if value != "none" => match self.path(value) {
+                    Some(path) => identities.push(path),
+                    None => return false,
+                },
+                _ => {}
+            }
+        }
+        // A key kept in a file has no question of its own: SSH passes over one
+        // that needs a passphrase.
+        if !identities.iter().all(|identity| in_software(identity)) {
+            return false;
+        }
+        agent.is_none_or(|agent| self.signs_unasked(&agent, &identities, list))
+    }
+
+    /// `value` as a path, or `None` for one only SSH can complete.
+    fn path(&self, value: &str) -> Option<PathBuf> {
+        if value.contains(['%', '$']) {
+            return None;
+        }
+        match value.strip_prefix("~/") {
+            Some(rest) => Some(self.home.join(rest)),
+            None => Path::new(value).is_absolute().then(|| value.into()),
+        }
+    }
+
+    /// Whether the agent at `socket` signs with whatever it holds and asks
+    /// nothing. OpenSSH's does, for keys that were added from files here:
+    /// others can stand for a card, or for a security key. One added with
+    /// `ssh-add -c` asks to be allowed, and nothing tells that beforehand.
+    fn signs_unasked(
+        &self,
+        socket: &Path,
+        identities: &[PathBuf],
+        list: impl FnOnce(&Path) -> Option<String>,
+    ) -> bool {
+        let socket = match socket.canonicalize() {
+            Ok(socket) => socket,
+            // No agent is there to ask.
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        };
+        if !self.is_openssh_agent(&socket) {
+            return false;
+        }
+        let Some(listed) = list(&socket) else {
+            return false;
+        };
+        let mut held = listed
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .peekable();
+        if held.peek().is_none() {
+            return true;
+        }
+        let from_files = self.keys_in_files(identities);
+        held.all(|line| {
+            key_of(line)
+                .is_some_and(|(kind, key)| !on_security_key(kind) && from_files.contains(key))
+        })
+    }
+
+    /// Whether `socket` is where OpenSSH, or the service a system starts it
+    /// as, puts its own agent's. Others, such as a desktop's keyring, a
+    /// password manager or GnuPG, have places of their own, and ask.
+    fn is_openssh_agent(&self, socket: &Path) -> bool {
+        let part = |path: Option<&Path>| {
+            path.and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (directory, name) = (part(socket.parent()), part(Some(socket)));
+        // `sshd` names the way to another computer's agent like this one's.
+        let started_here = directory.starts_with("ssh-")
+            && name.strip_prefix("agent.").is_some_and(|process| {
+                !process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            && !self.within_ssh;
+        started_here
+            // Since OpenSSH 10.1, where `sshd` has a name of its own.
+            || directory == "agent" && name.starts_with("s.") && name.contains(".agent.")
+            // Services of Linux distributions, and of macOS.
+            || matches!(&*name, "ssh-agent" | "ssh-agent.socket" | "openssh_agent")
+            || directory.starts_with("com.apple.launchd.") && name == "Listeners"
+    }
+
+    /// The public keys, as written, of private keys kept in `identities` and
+    /// in `~/.ssh`.
+    fn keys_in_files(&self, identities: &[PathBuf]) -> HashSet<String> {
+        let files = std::fs::read_dir(self.home.join(".ssh"))
+            .into_iter()
+            .flatten()
+            .take(MOST_FILES)
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension() == Some(OsStr::new("pub"))).then(|| path.with_extension(""))
+            });
+        identities
+            .iter()
+            .cloned()
+            .chain(files)
+            .filter(|private| private.is_file())
+            .flat_map(|private| [".pub", "-cert.pub"].map(|end| beside(&private, end)))
+            .filter_map(|public| {
+                let text = read_public(&public).ok()?;
+                key_of(&text).map(|(_, key)| key.to_owned())
+            })
+            .collect()
+    }
+}
+
+/// Whether using identity file `path`, if it is there, needs no security key,
+/// by the public key beside it. One without that is in doubt.
+fn in_software(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    }
+    // Settings can name a public key, for the agent that holds the other.
+    let public = if path.extension() == Some(OsStr::new("pub")) {
+        path.to_owned()
+    } else {
+        beside(path, ".pub")
+    };
+    read_public(&public)
+        .is_ok_and(|text| key_of(&text).is_some_and(|(kind, _)| !on_security_key(kind)))
+}
+
+/// `path` with `end` after its whole name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(end);
+    path.into()
+}
+
+fn read_public(path: &Path) -> io::Result<String> {
+    // Opening anything else, such as a pipe, could wait.
+    if !path.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(PUBLIC_KEY_LIMIT)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The type and the key itself of a public key as OpenSSH writes one.
+fn key_of(line: &str) -> Option<(&str, &str)> {
+    let mut words = line.split_whitespace();
+    Some((words.next()?, words.next()?))
+}
+
+/// `sk-ssh-ed25519@openssh.com` and its like.
+fn on_security_key(kind: &str) -> bool {
+    kind.contains("sk-")
+}
+
+/// The public keys the agent at `socket` holds, a line each, none when no
+/// agent answers there, or `None` where that can't be told.
+fn agents_keys(socket: &Path) -> Option<String> {
+    use crate::process::{CommandSpec, SystemProcessExecutor};
+    let output = SystemProcessExecutor
+        .execute_here(
+            &CommandSpec::new("ssh-add")
+                .arg("-L")
+                .env("SSH_AUTH_SOCK", socket)
+                .timeout(LIST_TIMEOUT)
+                .output_limits(LIST_LIMIT, LIST_LIMIT),
+        )
+        .ok()?;
+    match output.exit_code {
+        Some(0) => String::from_utf8(output.stdout).ok(),
+        // It holds none, or there is no agent.
+        Some(1 | 2) => Some(String::new()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const SOFTWARE: &str = "ssh-ed25519 AAAAsoftware me@laptop";
+    const TOUCHED: &str = "sk-ssh-ed25519@openssh.com AAAAtouched me@laptop";
+
+    /// A home with a key, `held` in an agent whose socket is at `agent`.
+    struct Fixture {
+        home: tempfile::TempDir,
+        agent: &'static str,
+        held: Option<&'static str>,
+        within_ssh: bool,
+    }
+
+    impl Fixture {
+        fn new(agent: &'static str, held: &'static str) -> Self {
+            let fixture = Self {
+                home: tempfile::tempdir().unwrap(),
+                agent,
+                held: Some(held),
+                within_ssh: false,
+            };
+            fixture.file(".ssh/id_ed25519", "private");
+            fixture.file(".ssh/id_ed25519.pub", SOFTWARE);
+            fixture.file(agent, "");
+            fixture
+        }
+
+        fn file(&self, path: &str, text: &str) {
+            let path = self.home.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn asks_nothing(&self, configuration: &str) -> bool {
+            let home = self.home.path().to_owned();
+            Here {
+                agent: Some(home.join(self.agent)),
+                home,
+                within_ssh: self.within_ssh,
+            }
+            .asks_nothing(configuration, |_| self.held.map(str::to_owned))
+        }
+    }
+
+    const AGENT: &str = "ssh-AbCdEf/agent.123";
+    /// As `ssh -G` prints it, where the second is a key nobody has.
+    const PLAIN: &str = "user me\naddkeystoagent false\nidentityfile ~/.ssh/id_ed25519\nidentityfile ~/.ssh/id_ed25519_sk\n";
+
+    #[test]
+    fn a_key_openssh_holds_or_reads_here_asks_nothing() {
+        assert!(Fixture::new(AGENT, SOFTWARE).asks_nothing(PLAIN));
+        // One that was locked, and has nothing to sign with yet.
+        assert!(Fixture::new(AGENT, "").asks_nothing(PLAIN));
+        for service in [
+            ".ssh/agent/s.AbCd.agent.EfGh",
+            "run/ssh-agent.socket",
+            "run/openssh_agent",
+            "com.apple.launchd.AbCd/Listeners",
+        ] {
+            assert!(
+                Fixture::new(service, SOFTWARE).asks_nothing(PLAIN),
+                "{service}"
+            );
+        }
+        // Without an agent, SSH reads the file or passes over it.
+        let keyring = Fixture::new("keyring/ssh", SOFTWARE);
+        assert!(keyring.asks_nothing(&format!("{PLAIN}identityagent none\n")));
+        std::fs::remove_file(keyring.home.path().join("keyring/ssh")).unwrap();
+        assert!(keyring.asks_nothing(PLAIN));
+    }
+
+    #[test]
+    fn whatever_may_ask_for_a_touch_or_a_passphrase_waits_for_a_press() {
+        // A security key, held by the agent or named in the settings.
+        assert!(!Fixture::new(AGENT, TOUCHED).asks_nothing(PLAIN));
+        let named = Fixture::new(AGENT, SOFTWARE);
+        named.file(".ssh/id_ed25519_sk", "private");
+        assert!(!named.asks_nothing(PLAIN), "its kind isn't known");
+        named.file(".ssh/id_ed25519_sk.pub", TOUCHED);
+        assert!(!named.asks_nothing(PLAIN));
+
+        // A card's key has no private key in a file.
+        let card = Fixture::new(AGENT, "ssh-rsa AAAAcard cardno:1");
+        assert!(!card.asks_nothing(PLAIN));
+        card.file(".ssh/card.pub", "ssh-rsa AAAAcard cardno:1");
+        assert!(!card.asks_nothing(PLAIN));
+
+        // Agents that ask by themselves, also behind a plain name.
+        for agent in [
+            "gcr/ssh",
+            "keyring/ssh",
+            "gnupg/S.gpg-agent.ssh",
+            ".1password/agent.sock",
+            ".ssh/agent/s.AbCd.sshd.EfGh",
+        ] {
+            assert!(
+                !Fixture::new(agent, SOFTWARE).asks_nothing(PLAIN),
+                "{agent}"
+            );
+        }
+        let mut linked = Fixture::new("gcr/ssh", SOFTWARE);
+        symlink(
+            linked.home.path().join("gcr/ssh"),
+            linked.home.path().join("ssh-agent.socket"),
+        )
+        .unwrap();
+        linked.agent = "ssh-agent.socket";
+        assert!(!linked.asks_nothing(PLAIN));
+        // One on the computer an SSH session came from.
+        let mut forwarded = Fixture::new(AGENT, SOFTWARE);
+        forwarded.within_ssh = true;
+        assert!(!forwarded.asks_nothing(PLAIN));
+        // One that can't be asked what it holds.
+        let mut silent = Fixture::new(AGENT, SOFTWARE);
+        silent.held = None;
+        assert!(!silent.asks_nothing(PLAIN));
+
+        let plain = Fixture::new(AGENT, SOFTWARE);
+        for setting in [
+            "proxyjump jump",
+            "proxycommand tunnel studio",
+            "pkcs11provider /usr/lib/card.so",
+            "addkeystoagent ask",
+            "addkeystoagent confirm",
+            "identityagent ~/.1password/%u.sock",
+            "identityfile ${KEYS}/studio",
+        ] {
+            assert!(
+                !plain.asks_nothing(&format!("{PLAIN}{setting}\n")),
+                "{setting}"
+            );
+        }
+    }
+}

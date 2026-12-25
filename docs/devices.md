@@ -612,7 +612,13 @@ its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
 connecting to it. When the window cannot reconnect, a screen says why, and
 opens the window by itself once a device that was asleep or off the network can
-be reached. It also offers **Try again**, the device's update or install when versions differ, and
+be reached. After a refused login or host key, it tries once by itself when you
+come back to it, as after unlocking the key in a terminal, but no sooner than
+ten seconds after the last try. It leaves that to **Try again** wherever signing
+in could ask you for something: with a security key or a card, a jump host or a
+proxy, or an agent other than OpenSSH's own, such as a desktop keyring or a
+password manager. A key added with `ssh-add -c` asks you to allow it then too.
+The screen also offers the device's update or install when versions differ, and
 **Open on this computer**, which opens the window here and forgets the device.
 `cagents --device local ui` opens this computer's window without changing the
 record.

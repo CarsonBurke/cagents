@@ -699,7 +699,7 @@ fn users_own_carries(host: &str) -> bool {
 
 /// What the user's own SSH configuration says of multiplexing a destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Multiplexing {
+pub(super) enum Multiplexing {
     /// It could not be read, so it is left to decide.
     Unread,
     /// It has no socket for a master, without which `ControlMaster` does
@@ -712,7 +712,7 @@ enum Multiplexing {
 
 impl Multiplexing {
     /// By what `ssh -G` printed, which has the path with its tokens replaced.
-    fn of(configuration: Option<&str>) -> Self {
+    pub(super) fn of(configuration: Option<&str>) -> Self {
         let Some(configuration) = configuration else {
             return Self::Unread;
         };
@@ -724,13 +724,19 @@ impl Multiplexing {
     }
 
     /// Whether sessions go by it now rather than share a master here.
-    fn carries(&self) -> bool {
+    pub(super) fn carries(&self) -> bool {
         match self {
             Self::Unread => true,
             Self::Off => false,
             Self::At(path) => master_listening(path),
         }
     }
+}
+
+/// The user's configuration for `host` as it is now, as `ssh -G` prints it.
+#[cfg(feature = "ui")]
+pub(super) fn configuration_of(host: &str) -> Option<String> {
+    resolved_configuration(configuration_command(host, None))
 }
 
 /// `ssh -G` for `host`, by the user's configuration or by `file`.
