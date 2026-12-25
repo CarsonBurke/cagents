@@ -450,6 +450,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: true,
                 elsewhere: true,
+                unlisted_since: None,
                 outdated_origin: None,
             });
             followed.push(self.follow_device_worktree(id));

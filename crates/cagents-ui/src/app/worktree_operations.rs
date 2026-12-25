@@ -43,6 +43,9 @@ pub(super) struct ActiveWorktreeOperation {
     /// Another window, or this one before it was reopened, started it on the
     /// device. That window opens what it makes; this one only shows it.
     elsewhere: bool,
+    /// Set once it made its worktree, until a read of the project asked for
+    /// after that lands: the generation of the latest read asked for by then.
+    unlisted_since: Option<u64>,
     /// The pull request it was for, which changed while the device was lost.
     /// Whoever asked for it is told so when it is ready.
     outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
@@ -226,16 +229,26 @@ impl Cagents {
             .map(|operation| operation.label.as_str())
     }
 
-    /// Whether the worktree at `path` is being made again, so that nobody is
-    /// offered to do that twice.
+    /// Whether the worktree at `path` is being made again, or was and is yet
+    /// to be listed, so that nobody is offered to do that twice.
     pub(super) fn recreating_worktree(&self, path: &Path) -> bool {
         self.worktree_operations.values().any(|operation| {
-            !operation.finished
-                && operation
-                    .request
-                    .as_ref()
-                    .is_some_and(|request| request.destination == path)
+            (!operation.finished || operation.unlisted_since.is_some())
+                && operation.request.as_ref().is_some_and(|request| {
+                    self.known_worktree_roots.names(path, &request.destination)
+                })
         }) || self.recreating_device_worktree(path)
+    }
+
+    /// The latest read asked for of `project_id` listed its worktrees. One
+    /// made since that read was asked for may not be among them.
+    pub(super) fn created_worktrees_listed(&mut self, project_id: ProjectId) {
+        let latest = self.repository_load.generations.get(&project_id).copied();
+        for operation in self.worktree_operations.values_mut() {
+            if operation.project == project_id && operation.unlisted_since != latest {
+                operation.unlisted_since = None;
+            }
+        }
     }
 
     pub(super) fn start_worktree_operation(
@@ -298,6 +311,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: false,
                 elsewhere: false,
+                unlisted_since: None,
                 outdated_origin: None,
             },
         );
@@ -438,6 +452,7 @@ impl Cagents {
         operation.token = None;
         operation.receiver = None;
         let project_id = operation.project;
+        let latest_read = self.repository_load.generations.get(&project_id).copied();
         let elsewhere = operation.elsewhere;
         let origin = operation
             .outdated_origin
@@ -459,6 +474,9 @@ impl Cagents {
                     }
                     _ => None,
                 };
+                if operation.created_worktree.is_some() {
+                    operation.unlisted_since = Some(latest_read.unwrap_or_default());
+                }
                 operation.state = Some(report.state);
                 operation.detail = report.detail;
                 report.outcome
@@ -471,14 +489,15 @@ impl Cagents {
         };
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
+        // The request may have named another checkout of the project than the
+        // listed one.
+        let listed = self
+            .sidebar_model
+            .project(project_id)
+            .map(|project| project.repository.clone());
         if elsewhere {
-            // Lists it, or shows that nothing was made. The request may have
-            // named another checkout of the project than the listed one.
-            let listed = self
-                .sidebar_model
-                .project(project_id)
-                .map(|project| project.repository.clone())
-                .or(repository);
+            // Lists it, or shows that nothing was made.
+            let listed = listed.or(repository);
             let mut tasks = vec![close];
             if let Some(repository) = listed {
                 tasks.push(self.repository_load_task(repository, Some(project_id), false));
@@ -534,7 +553,12 @@ impl Cagents {
                 setup,
             ]);
         }
-        close
+        // Git lists a worktree before it has checked its files out, so one
+        // that wasn't finished may be listed still.
+        let reload = listed.map_or_else(Task::none, |repository| {
+            self.repository_load_task(repository, Some(project_id), false)
+        });
+        Task::batch([close, reload])
     }
     pub(super) fn rehydrate_worktree_operations(&self) -> Task<Message> {
         // A device's are asked for once it answers.
@@ -621,6 +645,7 @@ impl Cagents {
                             losses: 0,
                             taken_on: true,
                             elsewhere: false,
+                            unlisted_since: None,
                             outdated_origin: None,
                         },
                     );
@@ -817,6 +842,7 @@ mod tests {
                     losses: 0,
                     taken_on: false,
                     elsewhere: false,
+                    unlisted_since: None,
                     outdated_origin: None,
                 },
             );
@@ -860,6 +886,64 @@ mod tests {
         }
     }
 
+    /// A channel may record its worktree under another spelling than the one
+    /// it is being made at.
+    #[test]
+    fn a_worktree_is_being_recreated_under_its_alias_too() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let recorded = Path::new("/repo/topic");
+        let alias = PathBuf::from("/link/topic");
+        let id = OperationId::new();
+        app.worktree_operations.insert(
+            id,
+            ActiveWorktreeOperation {
+                project: ProjectId::new(),
+                created_worktree: None,
+                generation: 1,
+                request: Some(CreateWorktreeRequest {
+                    repository: "/repo/.git".into(),
+                    managed_root: "/link".into(),
+                    managed_ignore_root: None,
+                    destination: alias.clone(),
+                    branch: crate::repository::ValidatedBranchName::parse("topic").unwrap(),
+                    base: crate::repository::BaseRevision::object_id("a".repeat(40)).unwrap(),
+                    track: false,
+                    operation_id: id,
+                    setup_intent: None,
+                    resolution_warnings: Vec::new(),
+                    replaces_missing: false,
+                }),
+                token: None,
+                receiver: None,
+                stage: None,
+                started: Instant::now(),
+                termination_requested: false,
+                finished: false,
+                detail: "accepted".into(),
+                completed_elapsed: None,
+                restored: false,
+                label: "topic".into(),
+                state: None,
+                draft: None,
+                lost: false,
+                losses: 0,
+                taken_on: false,
+                elsewhere: false,
+                unlisted_since: None,
+                outdated_origin: None,
+            },
+        );
+        assert!(app.recreating_worktree(&alias));
+        assert!(!app.recreating_worktree(recorded), "not known to be one");
+        app.known_worktree_roots.seed_loaded_paths(&HashMap::from([(
+            alias.clone(),
+            Some(recorded.to_path_buf()),
+        )]));
+        app.known_worktree_roots.insert(alias);
+        assert!(app.recreating_worktree(recorded));
+        assert!(!app.recreating_worktree(Path::new("/repo/other")));
+    }
+
     /// A deleted worktree is never listed again, so the creation that made it
     /// must not be left waiting for it (#245).
     #[test]
@@ -897,6 +981,7 @@ mod tests {
             losses: 0,
             taken_on: false,
             elsewhere: false,
+            unlisted_since: None,
             outdated_origin: None,
         };
         let deleted = OperationId::new();

@@ -1382,6 +1382,7 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        self.created_worktrees_listed(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
         if unread {
             self.device_ui.statuses.wake(project_id);
@@ -1708,7 +1709,7 @@ impl Cagents {
             .recreating
             .as_ref()
             .is_some_and(|recreating| {
-                recreating.path == path
+                self.known_worktree_roots.names(path, &recreating.path)
                     && (!recreating.reloading
                         || self
                             .repository_load
