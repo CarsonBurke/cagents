@@ -623,6 +623,7 @@ pub(super) fn perform_update(
             verify_reopened_service(
                 &recovery,
                 state,
+                &installation.target(job),
                 job,
                 install_result.is_ok().then_some(survivors),
                 reopen_result.is_ok(),
@@ -748,6 +749,7 @@ pub(super) fn restore_previous_build(
 pub(super) fn verify_reopened_service(
     recovery: &recovery::Context,
     state: &Path,
+    target: &Path,
     job: &UpdateJob,
     successor: Option<&mut floor::Survivors>,
     windows_ready: bool,
@@ -762,20 +764,15 @@ pub(super) fn verify_reopened_service(
     let (receipt, recording_error) = if let Some(absence) = absence {
         (absence, None)
     } else {
-        let target = state
-            .parent()
-            .ok_or_else(|| invalid("Update state has no installation root"))?
-            .join("versions")
-            .join(&job.version);
         let recorded = if windows_ready {
-            census.verify_with_target_retiring(&target, state, &job.id)
+            census.verify_with_target_retiring(target, state, &job.id)
         } else {
-            census.verify_with_target(&target, state, &job.id)
+            census.verify_with_target(target, state, &job.id)
         };
         match recorded {
             Ok(receipt) => (receipt, None),
             #[cfg(target_os = "linux")]
-            Err(error) => (census.verify_with_target_transient(&target)?, Some(error)),
+            Err(error) => (census.verify_with_target_transient(target)?, Some(error)),
             #[cfg(not(target_os = "linux"))]
             Err(error) => return Err(error),
         }
@@ -1484,7 +1481,7 @@ pub(super) fn finish_handoff(
         return Ok(Handoff::Served);
     };
     let outcome_path = recovery::outcome_path(state, &job.id);
-    let target = installation.prefix.join("versions").join(&job.version);
+    let target = installation.target(job);
     // Persistence is subordinate to restoring service. Keep recording errors
     // separate so disk-full or an unwritable job directory cannot suppress the
     // one permitted start after shutdown has already been requested.
@@ -1967,11 +1964,7 @@ pub(super) fn run_installer(
         )
         .env(
             "CAGENTS_INSTALL_OWNER_CLI",
-            installation
-                .prefix
-                .join("versions")
-                .join(&installation.version)
-                .join("bin/cagents"),
+            installation.root.join("bin/cagents"),
         )
         .env_remove("CAGENTS_INSTALL_RESULT_FD")
         .env_remove("ENV")

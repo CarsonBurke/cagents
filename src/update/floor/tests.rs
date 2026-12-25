@@ -1286,6 +1286,7 @@ listener.bind(sys.argv[2]);listener.listen()
     let guard = crate::instance::UiUpdateGuard::acquire().unwrap();
     let installation = Installation {
         prefix: root.join("install"),
+        root: root.join("install/versions/old"),
         version: "old".into(),
     };
     let marker = root.join("unexpected-daemon-start");

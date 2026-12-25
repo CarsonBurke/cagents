@@ -1282,8 +1282,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut byte = [0];
-            assert_eq!(daemon.read(&mut byte).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         });
         let mut client = ControlClient::from_stream(stream).unwrap();
         let revision = serde_json::from_value(serde_json::json!({

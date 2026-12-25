@@ -39,6 +39,7 @@ mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
+pub mod next_version;
 mod notifications;
 mod phone_access;
 mod private_store;
@@ -63,6 +64,7 @@ mod state;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod try_out;
 mod unfinished;
 mod update_board;
 mod update_recovery;
@@ -313,6 +315,8 @@ impl From<PlatformError> for HostError {
         Self::Platform(error.to_string())
     }
 }
+
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
@@ -1488,6 +1492,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {
@@ -2420,7 +2433,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
 
     let mut account_refresh = None;
+    let mut next_version = None;
     if !recovery_only {
+        match next_version::start() {
+            Ok(keeper) => {
+                host.services()
+                    .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
+                next_version = keeper;
+            }
+            Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
+        }
         match account_refresh::start(&host) {
             Ok(refresh) => account_refresh = refresh,
             Err(error) => {
@@ -2559,6 +2581,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
+            drop(next_version.take());
             drop(deferred_maintenance.take());
         }
         #[cfg(target_os = "linux")]
@@ -2817,6 +2840,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 
     drop(account_refresh.take());
+    drop(next_version.take());
     drop(deferred_maintenance.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());

@@ -257,8 +257,7 @@ impl Reservation<'_> {
             version_root: self.plan.target.clone(),
         };
         if job.id != self.job
-            || Path::new(&job.version).file_name() != Some(std::ffi::OsStr::new(&job.version))
-            || self.prefix.join("versions").join(&job.version) != self.plan.target
+            || version_named(&self.prefix, &self.plan.target) != Some(job.version.as_str())
             || !self.plan.ready.names_job(&state, &job.id)
         {
             return Err(invalid(
@@ -1096,6 +1095,7 @@ pub(super) fn record(
     state: &Path,
     job: &UpdateJob,
     receipt: &Receipt,
+    target: &Path,
     selection: &installed::Selection,
     stamp: &installed::Stamp,
     binaries: &str,
@@ -1114,7 +1114,7 @@ pub(super) fn record(
         stored_digest: [0; 32],
         plan: Plan {
             version: 1,
-            target: prefix.join("versions").join(&job.version),
+            target: target.to_owned(),
             selection: selection.clone(),
             stamp: stamp.core(),
             binaries: binaries.into(),

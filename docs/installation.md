@@ -323,8 +323,10 @@ keeps the update in the notices list.
 
 Terminals and Codex chats that support it keep running through an update. If other
 chats are working, choose **Update when idle** to let them finish, or **Update now** to
-stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent
-messages or work in progress on a repository hold the update until you deal with them.
+stop them and resume them afterwards. Windows save and reopen, with unsaved edits and
+drafts as you left them. What can't be kept, such as a save or a message on its way,
+work in progress on a repository, or edits whose copy can't be written, holds the
+update until it is done or you deal with it.
 
 If an update fails, the notice says why and offers **Try again**, and About offers
 **Open update log**. A copy that can't update itself says so in About. For the Debian
@@ -465,6 +467,9 @@ After a successful install or stage, cagents keeps the version served by
 process or the installation's runtime owner. A recovered or abandoned retry
 candidate can be removed after two weeks, once a standalone install has
 verified recovery is settled. Unrecognized files and directories are left alone.
+The background service removes the versions it prepared itself, which have more
+than the version in their folder's name. That includes the one you had, soon
+after you install or select another one this way, so you can't go back to it.
 
 To change which retained version `current` serves without applying it, add
 `--select VERSION` to `--stage-only`.

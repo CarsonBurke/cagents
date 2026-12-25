@@ -1990,28 +1990,25 @@ fn retained_job(
     {
         return Err(missing_retained_job());
     }
-    let cli = caller
-        .prefix
-        .join("versions")
-        .join(&job.version)
-        .join("bin/cagents");
-    let target = locate(&cli).map_err(|_| missing_retained_job())?;
-    if target.prefix != caller.prefix || target.version != job.version {
-        return Err(missing_retained_job());
-    }
     let request_bytes = read_private(&state.join(format!("{}.request", job.id)), JOB_STATE_LIMIT)
         .map_err(|_| missing_retained_job())?;
     let request: UpdateRequest =
         serde_json::from_slice(&request_bytes).map_err(|_| missing_retained_job())?;
-    let target_matches = match request {
+    let (root, target_matches) = match request {
         UpdateRequest::Installed { root } | UpdateRequest::InstalledFromTerminal { root, .. } => {
-            root.canonicalize()
-                .is_ok_and(|root| root == target.version_root)
+            (root, true)
         }
-        UpdateRequest::Release(release) | UpdateRequest::ReleaseFromTerminal(release) => {
-            release.version == job.version
-        }
+        // The installer puts a release in a folder named after its version.
+        UpdateRequest::Release(release) | UpdateRequest::ReleaseFromTerminal(release) => (
+            caller.prefix.join("versions").join(&job.version),
+            release.version == job.version,
+        ),
     };
+    let target = locate(&root.join("bin/cagents")).map_err(|_| missing_retained_job())?;
+    if target.prefix != caller.prefix || target.version != job.version {
+        return Err(missing_retained_job());
+    }
+    let cli = target.version_root.join("bin/cagents");
     let path = census_path(&state, &job.id);
     let census_bytes = read_private(&path, JOB_STATE_LIMIT).map_err(|_| missing_retained_job())?;
     let original: Census =

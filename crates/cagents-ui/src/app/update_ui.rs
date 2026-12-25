@@ -1381,17 +1381,29 @@ impl Cagents {
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
-        if let Some(reason) = self.draft_blocker() {
+        if let Some(reason) = self.sending_blocker() {
             return Some(reason.into());
+        }
+        // Another form may have closed the dialog over it.
+        if self.device_ui.saving() {
+            return Some("Wait for the device file to be saved before updating.".into());
         }
         if let Some(reason) = self.parked_chat_restart_blocker() {
             return Some(reason.into());
         }
-        for runtime in self.cards.values() {
-            if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.".into());
-            }
-            if let Some(reason) = runtime.restart_blocker() {
+        for (card, runtime) in &self.cards {
+            let reason = match runtime {
+                // Closing asks about an editor's work by itself, so that isn't
+                // among [`CardRuntime::restart_blocker`]'s.
+                CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
+                    // The next process would show what another window put in
+                    // this one's place, or no pane at all.
+                    (editor.is_dirty() && self.shared_views.holds_editor(*card))
+                        .then_some("Save or discard open editor changes before updating.")
+                }),
+                _ => runtime.restart_blocker(),
+            };
+            if let Some(reason) = reason {
                 return Some(reason.into());
             }
         }

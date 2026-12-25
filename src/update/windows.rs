@@ -361,7 +361,7 @@ pub(super) fn reopen_failure(
         prefix
             .join("current")
             .canonicalize()
-            .is_ok_and(|root| root == prefix.join("versions").join(&job.version))
+            .is_ok_and(|root| version_named(prefix, &root) == Some(job.version.as_str()))
     });
     if selected
         && let Ok(mut saved) = load(state, &job.id)
@@ -582,7 +582,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let selected = served_version_root(&layout)?;
     if saved.version != job.version
-        || selected.file_name().and_then(|name| name.to_str()) != Some(saved.version.as_str())
+        || locate(&selected.join("bin/cagents"))?.version != saved.version
     {
         return Err(invalid("The update's version is no longer selected"));
     }
