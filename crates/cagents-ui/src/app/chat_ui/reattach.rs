@@ -489,7 +489,11 @@ impl Cagents {
                 runtime.disconnected
                     && !runtime.latest_snapshot().exited
                     && (reattach.pending(card)
-                        || ((reattach.tracks(card) || self.card_service_unavailable(card))
+                        || ((reattach.tracks(card)
+                            // The first start of one that only has its page
+                            // yet may be what brings that service up.
+                            || self.card_service_unavailable(card)
+                                && !self.page_awaits_connection(card))
                             // A refusal its pane gives says where it stands.
                             && !matches!(self.reattach_readiness(card), Readiness::Never(_))))
             }
@@ -630,6 +634,12 @@ impl Cagents {
             .collect::<Vec<_>>();
         for card in cards {
             if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
+                continue;
+            }
+            // A page of a chat still being opened lost no connection. The
+            // start under way brings its agent, and the page stays one to
+            // read and write in until then.
+            if !self.chat_ui.reattach.tracks(card) && self.page_awaits_connection(card) {
                 continue;
             }
             let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {

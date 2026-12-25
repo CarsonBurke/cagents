@@ -1211,7 +1211,7 @@ fn resuming_agent_whose_chat_is_gone_from_same_service_falls_back_to_ordinary_re
             app.chat_start_intent_for_test(fallback),
             Some(crate::chat::Intent::Start)
         );
-        assert!(app.blocked_failure(fallback).is_none());
+        assert!(!app.chat_retry_blocked(fallback));
         assert_eq!(app.draft_to_keep(fallback, None).text, text);
 
         // A second refusal on the ordinary resume must not loop.
@@ -1219,7 +1219,7 @@ fn resuming_agent_whose_chat_is_gone_from_same_service_falls_back_to_ordinary_re
         drop(app.update(again));
         assert_eq!(app.workspace.focused(), Some(fallback));
         assert!(app.card_state(fallback).unwrap().existence.is_open());
-        assert!(app.blocked_failure(fallback).is_some());
+        assert!(app.chat_retry_blocked(fallback));
     }
 
     // A refusal for an explicit close tombstone / live cleanup attachment on
@@ -1410,6 +1410,64 @@ fn retained_agent_attach_fallback_preserves_draft_and_queue_across_preparation()
             .and_then(|queues| queues.get(&queue_key)),
         Some(&Some(fallback))
     );
+}
+
+/// The saved page is shown while the attach is under way, and what was sent
+/// or written on it goes along to the chat that opens instead.
+#[test]
+fn missing_agent_attach_fallback_takes_along_what_its_page_holds() {
+    if isolated("missing_agent_attach_fallback_takes_along_what_its_page_holds") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let (_checkout, mut app, _hidden, _fenced, attached, _source, _running) =
+        resume_agent_left_without_pane("Sent on the page");
+    chat_ui::send_on_page_for_test(&mut app, attached, "Written after it");
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+    let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+    drop(app.update(reply));
+
+    assert!(!app.card_state(attached).unwrap().existence.is_open());
+    let fallback = app.workspace.focused().unwrap();
+    assert_ne!(fallback, attached);
+    assert_eq!(
+        app.chat_start_intent_for_test(fallback),
+        Some(crate::chat::Intent::Start)
+    );
+    assert_eq!(
+        app.draft_to_keep(fallback, None).text,
+        "Sent on the page\nWritten after it"
+    );
+}
+
+/// It is the same conversation, so a draft that may have been sent before is
+/// not offered as one that wasn't.
+#[test]
+fn missing_agent_attach_fallback_keeps_the_doubt_about_its_pages_draft() {
+    if isolated("missing_agent_attach_fallback_keeps_the_doubt_about_its_pages_draft") {
+        return;
+    }
+    let _daemon = ScriptedDaemon::start();
+    let text = "Perhaps sent already";
+    let (_checkout, mut app, _hidden, _fenced, attached, _source, _running) =
+        resume_agent_left_without_pane(text);
+    chat_ui::page_with_doubted_draft_for_test(&mut app, attached);
+    assert!(app.draft_to_keep(attached, None).sending);
+    let refusal = crate::chat::StartFailure {
+        message: "Exact native chat not found; only saved read-only history can be reattached without a resident actor".into(),
+        recovery: crate::chat::Recovery::Blocked,
+    };
+    let reply = chat_ui::failed_chat_start_message(&app, attached, refusal);
+    drop(app.update(reply));
+
+    let fallback = app.workspace.focused().unwrap();
+    assert_ne!(fallback, attached);
+    let kept = app.draft_to_keep(fallback, None);
+    assert_eq!(kept.text, text);
+    assert!(kept.sending);
 }
 
 #[test]

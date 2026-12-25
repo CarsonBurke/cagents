@@ -3455,11 +3455,16 @@ impl Cagents {
         card: CardId,
         fallback: SavedConversation,
     ) -> Option<Task<Message>> {
-        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
-            || !self.card_state(card).is_some_and(|state| {
-                state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
-            })
-            || self.workspace.pending_close().is_some()
+        // The page of its saved conversation, shown while the attach was under
+        // way, isn't a connection to it.
+        let shows_page = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.never_attached() => true,
+            Some(CardRuntime::Chat(_)) => return None,
+            _ => false,
+        };
+        if !self.card_state(card).is_some_and(|state| {
+            state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+        }) || self.workspace.pending_close().is_some()
             || self.pane_transfer_pending(card)
             || self.shared_views.quarantined.contains(&card)
         {
@@ -3471,6 +3476,13 @@ impl Cagents {
         }
         if !self.try_prepare_shared_removal_quietly(card) {
             return None;
+        }
+        if shows_page {
+            // What was written on it, and what waits there, goes along. The
+            // conversation stays the same, so a draft that may have been sent
+            // still says so.
+            self.stash_unsent_chat(card);
+            self.cards.remove(&card);
         }
         let on_strip = self.workspace.order().any(|id| id == card);
         let user_title = self.chrome_ui.user_titles.get(&card).cloned();
