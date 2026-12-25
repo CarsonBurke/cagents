@@ -496,8 +496,11 @@ impl Network {
                 network::press(install, &lock, running, version, &press, named, agent)
             })
             .map_err(|error| error.to_string())?;
-        // A new press starts its own try budget.
-        self.counted_try = None;
+        // A new press starts its own try budget (unless an agent press left an
+        // existing wanted entry untouched).
+        if state.wanted.as_ref().is_none_or(|wanted| wanted.tries == 0) {
+            self.counted_try = None;
+        }
         let wanted = state.wanted.map(|wanted| wanted.version);
         Ok(wanted.filter(|wanted| later(wanted, self.running.version())))
     }
@@ -664,8 +667,14 @@ impl Network {
 
     /// Records one automatic switch attempt for `tree` on disk so that any
     /// unexpected loop across restarts stops after [`MAX_SWITCH_TRIES`].
-    fn record_try(&mut self, tree: &Tree) -> TryOutcome {
-        if self.counted_try.as_deref() == Some(tree.name()) {
+    fn record_try(&mut self, host: &SharedHost, tree: &Tree) -> TryOutcome {
+        if self.counted_try.as_deref() == Some(tree.name())
+            || host
+                .services()
+                .supervisor()
+                .is_excused(&tree.program("cagentsd"))
+        {
+            self.counted_try = Some(tree.name().to_owned());
             return TryOutcome::Allowed;
         }
         let seen_tries = self
@@ -673,24 +682,14 @@ impl Network {
             .state()
             .wanted
             .as_ref()
-            .filter(|wanted| wanted.version == tree.version())
+            .filter(|wanted| !later(&wanted.version, tree.version()))
             .map(|wanted| wanted.tries);
         let Some(seen_tries) = seen_tries else {
             return TryOutcome::Allowed;
         };
-        if seen_tries >= MAX_SWITCH_TRIES {
-            if let Err(error) = self
-                .install
-                .lock()
-                .and_then(|lock| self.install.refuse(&lock, tree, TOO_MANY_TRIES, None))
-            {
-                tracing::warn!(%error, version = tree.version(), "can't write down that retries stopped");
-            }
-            return TryOutcome::Exhausted;
-        }
         match self.install.lock().and_then(|lock| {
             self.install
-                .count_try(&lock, tree, MAX_SWITCH_TRIES, TOO_MANY_TRIES)
+                .count_try(&lock, tree, MAX_SWITCH_TRIES, Some(TOO_MANY_TRIES))
         }) {
             Ok(true) => {
                 self.counted_try = Some(tree.name().to_owned());
@@ -700,7 +699,9 @@ impl Network {
             Err(crate::install::Error::Busy) => TryOutcome::Busy,
             Err(error) => {
                 tracing::warn!(%error, version = tree.version(), "can't write down that this version is being tried");
-                if seen_tries == 0 {
+                if seen_tries >= MAX_SWITCH_TRIES {
+                    TryOutcome::Exhausted
+                } else if seen_tries == 0 {
                     // Nothing on disk stops a healthy first switch on a full disk.
                     self.counted_try = Some(tree.name().to_owned());
                     TryOutcome::Allowed
@@ -728,7 +729,7 @@ impl Network {
                 }
                 None
             }
-            Ok(Own::Update(tree)) => match self.record_try(&tree) {
+            Ok(Own::Update(tree)) => match self.record_try(host, &tree) {
                 TryOutcome::Allowed => match any_version::update(host, Some(tree.root())) {
                     Ok(()) => {
                         tracing::info!(version = tree.version(), "another version takes over");

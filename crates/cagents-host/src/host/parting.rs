@@ -480,19 +480,14 @@ fn allow_excuse(line: &Line) -> bool {
         .state()
         .wanted
         .as_ref()
-        .filter(|wanted| wanted.version == tree.version())
+        .filter(|wanted| !crate::install::network::later(&wanted.version, tree.version()))
         .map(|wanted| wanted.tries);
     if seen_tries.is_some_and(|tries| tries >= super::network::MAX_SWITCH_TRIES) {
         return false;
     }
     if seen_tries.is_some()
         && let Ok(lock) = install.lock()
-        && let Ok(false) = install.count_try(
-            &lock,
-            &tree,
-            super::network::MAX_SWITCH_TRIES,
-            super::network::TOO_MANY_TRIES,
-        )
+        && let Ok(false) = install.count_try(&lock, &tree, super::network::MAX_SWITCH_TRIES, None)
     {
         return false;
     }

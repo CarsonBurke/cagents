@@ -725,4 +725,27 @@ fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
         world.supervisor().is_put_off();
     }
     assert!(world.state().failed.is_empty());
+
+    // An excused replacement put off in the same daemon also does not spend a
+    // second try when go_on retries it.
+    world.network.counted_try = None;
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .update_state(&lock, |state| {
+            state.wanted.as_mut().unwrap().tries = MAX_SWITCH_TRIES;
+        })
+        .unwrap();
+    drop(lock);
+    world
+        .supervisor()
+        .is_excused_for_test(world.trees[1].program("cagentsd"));
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(
+        world.state().wanted.as_ref().unwrap().tries,
+        MAX_SWITCH_TRIES
+    );
+    assert!(world.state().failed.is_empty());
 }

@@ -341,29 +341,43 @@ impl Install {
     }
 
     /// Records one automatic switch attempt for `tree` against the current
-    /// `wanted` entry, up to `limit` attempts.
+    /// `wanted` entry (when `tree` reaches `wanted.version`), up to `limit`
+    /// attempts.
     ///
     /// Returns `Ok(true)` if the attempt may proceed (having persisted the
-    /// incremented count when `state.wanted` targets `tree`), or `Ok(false)` if
-    /// `limit` attempts were already made for this press (having marked `tree`
-    /// permanently failed with `reason` and cleared `state.wanted` so nothing
-    /// retries until a person presses again).
-    pub fn count_try(&self, lock: &Lock, tree: &Tree, limit: u32, reason: &str) -> Result<bool> {
+    /// incremented count), or `Ok(false)` if `limit` attempts were already made
+    /// for this press. When `refuse_reason` is `Some(reason)`, reaching `limit`
+    /// also marks `tree` permanently failed with `reason`, unsets `next`, and
+    /// clears `state.wanted` so nothing retries until a person presses again.
+    pub fn count_try(
+        &self,
+        lock: &Lock,
+        tree: &Tree,
+        limit: u32,
+        refuse_reason: Option<&str>,
+    ) -> Result<bool> {
         self.check(lock)?;
         let before = self.read_state()?;
         let Some(wanted) = before.wanted.as_ref() else {
             return Ok(true);
         };
-        if wanted.version != tree.version() {
+        if later(&wanted.version, tree.version()) {
             return Ok(true);
         }
         if wanted.tries >= limit {
-            self.refuse(lock, tree, reason, None)?;
+            if let Some(reason) = refuse_reason {
+                self.refuse(lock, tree, reason, None)?;
+                self.update_state(lock, |state| {
+                    state
+                        .wanted
+                        .take_if(|wanted| !later(&wanted.version, tree.version()));
+                })?;
+            }
             return Ok(false);
         }
         self.update_state(lock, |state| {
             if let Some(wanted) = state.wanted.as_mut()
-                && wanted.version == tree.version()
+                && !later(&wanted.version, tree.version())
             {
                 wanted.tries = wanted.tries.saturating_add(1);
             }
@@ -661,15 +675,31 @@ mod tests {
             .unwrap();
 
         let reason = "It didn't finish taking over after 3 tries";
-        assert!(install.count_try(&lock, &trees[1], 3, reason).unwrap());
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 1);
-        assert!(install.count_try(&lock, &trees[1], 3, reason).unwrap());
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 2);
-        assert!(install.count_try(&lock, &trees[1], 3, reason).unwrap());
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 3);
 
         // Fourth attempt hits the limit: permanent refusal, next unset, wanted cleared.
-        assert!(!install.count_try(&lock, &trees[1], 3, reason).unwrap());
+        assert!(
+            !install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
         let state = install.state();
         assert_eq!(state.wanted, None);
         assert!(install.next().unwrap().is_none());
@@ -690,7 +720,43 @@ mod tests {
             .unwrap();
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
         assert!(install.state().failed.is_empty());
-        assert!(install.count_try(&lock, &trees[1], 3, reason).unwrap());
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 1);
+
+        // A newer staged tree (0.2.22) that reaches wanted (0.2.21) is also capped
+        // and clears wanted when exhausted.
+        let (fixture2, trees2) = Fixture::new(&["0.2.20", "0.2.22"]);
+        let (install2, lock2) = (&fixture2.install, fixture2.lock());
+        install2.set_next(&lock2, Some(&trees2[1])).unwrap();
+        install2
+            .update_state(&lock2, |state| {
+                state.want(Wanted {
+                    version: "0.2.21".into(),
+                    press: Some("p3".into()),
+                    ..Wanted::default()
+                });
+            })
+            .unwrap();
+        for _ in 0..2 {
+            assert!(
+                install2
+                    .count_try(&lock2, &trees2[1], 2, Some(reason))
+                    .unwrap()
+            );
+        }
+        assert!(
+            !install2
+                .count_try(&lock2, &trees2[1], 2, Some(reason))
+                .unwrap()
+        );
+        let state2 = install2.state();
+        assert_eq!(state2.wanted, None);
+        assert!(install2.next().unwrap().is_none());
+        assert_eq!(state2.failed[0].version, "0.2.22");
+        assert_eq!(state2.failed[0].retry, None);
     }
 }
