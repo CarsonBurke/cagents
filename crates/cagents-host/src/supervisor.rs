@@ -216,6 +216,9 @@ struct Before {
     /// As in [`Replace`], of the version on trial.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// As in [`Serving`], for when it comes back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
 }
 
 /// What only the daemon that let go knew. After a crash there is none, so
@@ -673,6 +676,7 @@ impl Place {
             },
             arguments: self.arguments.clone(),
             again,
+            unselected: self.unselected,
         })
     }
 
@@ -987,6 +991,7 @@ impl Service {
                 ..Word::default()
             });
         };
+        place.unselected &= !self.has_selected;
         let started = place.before(again).and_then(|before| {
             let arguments = [&[BESIDE_ANOTHER.to_owned()], &place.arguments[..]].concat();
             Ok((before, Self::start(Some(&program), &arguments)?))
@@ -1063,6 +1068,7 @@ impl Service {
         self.kill()?;
         // It may not know what this one asked for.
         place.arguments = before.arguments;
+        place.unselected = before.unselected;
         place.back = Some(Back {
             unfit: Unfit { program, reason },
             missing,
@@ -1288,7 +1294,6 @@ impl Supervision {
     /// the single-threaded entry point.
     pub fn from_supervisor(beside_another: bool) -> io::Result<Self> {
         daemon::seal_inherited_descriptors()?;
-        crate::process::set_name(DAEMON_NAME);
         let channel = Channel::from_stdin()?;
         warm_up();
         if beside_another && let Some(why) = crate::host::next_version::taken_back_meanwhile(ASKING)
@@ -1299,6 +1304,7 @@ impl Supervision {
             })?;
             return Err(io::Error::other(why));
         }
+        crate::process::set_name(DAEMON_NAME);
         channel.say(&Word {
             ready: true,
             ..Word::default()
@@ -1332,12 +1338,16 @@ impl Supervision {
         let channel = match self {
             Self::None => return None,
             Self::Wanted if SERVICE.leaving() => return None,
-            Self::Wanted => None,
+            Self::Wanted => {
+                duties.line.lock().supervised = true;
+                None
+            }
             Self::After(successor) => {
                 duties.line.follow(&successor.go);
                 Some(successor.channel)
             }
         };
+        let line = Arc::clone(&duties.line);
         let begun = (|| {
             let kept = Kept {
                 listener: listener.try_clone()?,
@@ -1357,6 +1367,7 @@ impl Supervision {
         begun
             .inspect_err(|error| {
                 SERVICE.end();
+                line.stay_alone();
                 tracing::warn!(%error, "this daemon has no supervisor; if it ends unasked, it won't come back by itself");
             })
             .ok()
@@ -1519,7 +1530,7 @@ pub(crate) struct Line(Mutex<LineState>);
 
 #[derive(Default)]
 struct LineState {
-    /// `None` while there is no supervisor.
+    /// `None` while there is no supervisor, also between one and the next.
     channel: Option<Channel>,
     /// The program that is to take this daemon's place, until the supervisor
     /// has answered. A supervisor that ends meanwhile leaves it to the next.
@@ -1536,8 +1547,9 @@ struct LineState {
     /// Those before this one that ended soon, until it has lived longer.
     deaths: Option<Dying>,
     instead: Option<Instead>,
-    /// No supervisor is started any more.
-    alone: bool,
+    /// Supervisors are started for this daemon, the next one as each ends. No
+    /// other program takes its place otherwise.
+    supervised: bool,
     /// This daemon's start is finished.
     started: bool,
     /// This version stays, but another one is still what starts.
@@ -1607,7 +1619,7 @@ impl LineState {
     }
 
     fn want(&mut self, replace: Replace) {
-        if self.alone {
+        if !self.supervised {
             self.unfit = Some(Unfit {
                 program: replace.program,
                 reason: ALONE.into(),
@@ -1666,7 +1678,7 @@ impl Line {
     /// that one is ready. A daemon on trial has to be healthy first.
     pub(crate) fn replace(&self, program: PathBuf) -> Result<(), CantReplace> {
         let mut state = self.lock();
-        if state.alone {
+        if !state.supervised {
             return Err(CantReplace::Unsupervised);
         }
         if state.trial.as_ref().is_some_and(|own| !own.is_healthy()) {
@@ -1679,9 +1691,6 @@ impl Line {
             } else {
                 Err(CantReplace::Underway)
             };
-        }
-        if state.channel.is_none() {
-            return Err(CantReplace::Unsupervised);
         }
         state.unfit = None;
         state.want(Replace {
@@ -1723,6 +1732,7 @@ impl Line {
     /// Goes on with what the start of this daemon says about others.
     fn follow(&self, go: &Go) {
         let mut state = self.lock();
+        state.supervised = true;
         state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
             times: go.deaths,
             until: Instant::now() + SOON,
@@ -1836,7 +1846,7 @@ impl Line {
     /// daemon's place either.
     fn stay_alone(&self) {
         let mut state = self.lock();
-        state.alone = true;
+        state.supervised = false;
         let wanted = state.wanted.take().map(|replace| replace.program);
         if let Some(program) = state.after_trial.take().or(wanted) {
             state.unfit = Some(Unfit {
@@ -2160,7 +2170,7 @@ mod tests {
             trial: Some(Before {
                 program: "/versions/one/bin/cagentsd".into(),
                 arguments: vec!["--a".into()],
-                again: false,
+                ..Before::default()
             }),
             ..Go::default()
         }
@@ -2249,6 +2259,20 @@ mod tests {
         assert_eq!(line.replace(program("three")), Ok(()));
         let asked = supervisor.receive().unwrap().0.replace.unwrap();
         assert_eq!(asked.program, program("three"));
+    }
+
+    #[test]
+    fn a_version_asked_for_between_two_supervisors_is_told_to_the_next() {
+        let line = Line::default();
+        line.follow(&Go::default());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        line.begin(&Channel(daemon)).unwrap();
+        line.end();
+        drop(supervisor);
+        let program = PathBuf::from("/versions/two/bin/cagentsd");
+        assert_eq!(line.replace(program.clone()), Ok(()));
+        let asked = heard_first(&line).unwrap().replace.unwrap();
+        assert_eq!(asked.program, program);
     }
 
     #[test]
