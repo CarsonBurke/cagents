@@ -547,15 +547,16 @@ mod tests {
             started_at: None,
             at: None,
         };
-        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[item.clone()]);
-        let cached = runtime
-            .cache
-            .get_mut(&item.id)
-            .expect("prepared image cache entry");
-        cached.image = None;
-        cached.image_unavailable = true;
-        cached.image_passing = false;
-        cached.image_error = Some("Can't preview oversized.png.".into());
+        let (mut runtime, _handle) = view::prepared_runtime_for_test(&[item.clone()]);
+        {
+            let mut cache = runtime.cache.edit();
+            let cached = cache.get_mut(&item.id).expect("prepared image cache entry");
+            cached.image = None;
+            cached.image_unavailable = true;
+            cached.image_unreadable = false;
+            cached.image_passing = false;
+            cached.image_error = Some("Can't preview oversized.png.".into());
+        }
 
         let (mut tile, tip) = runtime.image_tile(&item, 1);
         assert_eq!(tip, "Can't preview oversized.png.");
