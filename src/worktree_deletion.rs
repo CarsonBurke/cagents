@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     model::TerminalId,
-    terminal_ipc::capabilities::Capability,
+    terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_cleanup::RemovedWorktree,
-    worktree_content::{Blocker, Inspection, Snapshot, Verdict},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Snapshot, Verdict},
 };
 
 /// How long the client waits for either request. Reading a large tree of
@@ -83,22 +83,67 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
+    /// The same, but the folder may be on a disk that isn't connected. Only for
+    /// a client that offered [`Capability::WorktreeDisconnected`]; see
+    /// [`Review::readable_by`].
+    Disconnected {
+        branch: Option<String>,
+        token: String,
+    },
+    /// Inspected, and files somebody discarded there, of which copies are kept,
+    /// can't be put back afterwards. No snapshot holds them. Only for a client that
+    /// offered [`Capability::WorktreeDiscards`]; see [`Review::readable_by`].
+    WithDiscards {
+        inspection: Inspection,
+        /// Says so in a sentence.
+        discarded: String,
+    },
 }
 
 impl Review {
+    /// As a client that offered `capabilities` can read it. What an older one
+    /// says of [`Content::Missing`] also asks about the disk, and it names
+    /// ignored files among what is lost.
+    pub fn readable_by(mut self, capabilities: Capabilities) -> Self {
+        self.content = match self.content {
+            Content::Disconnected { branch, token }
+                if !capabilities.contains(Capability::WorktreeDisconnected) =>
+            {
+                Content::Missing { branch, token }
+            }
+            Content::WithDiscards { mut inspection, .. }
+                if !capabilities.contains(Capability::WorktreeDiscards) =>
+            {
+                let discarded = IgnoredEntry {
+                    path: "discarded files that Undo could still put back".into(),
+                    directory: false,
+                };
+                inspection.ignored.insert(0, discarded);
+                inspection.ignored_total += 1;
+                Content::Inspected(inspection)
+            }
+            content => content,
+        };
+        self
+    }
+
     /// Binds a confirmation to this review; `None` while nothing may be
     /// deleted.
     pub fn token(&self) -> Option<&str> {
         match &self.content {
-            Content::Inspected(inspection) => inspection.token.as_deref(),
-            Content::Missing { token, .. } => Some(token),
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                inspection.token.as_deref()
+            }
+            Content::Missing { token, .. } | Content::Disconnected { token, .. } => Some(token),
         }
     }
 
     pub fn inspection(&self) -> Option<&Inspection> {
         match &self.content {
-            Content::Inspected(inspection) => Some(inspection),
-            Content::Missing { .. } => None,
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                Some(inspection)
+            }
+            Content::Missing { .. } | Content::Disconnected { .. } => None,
         }
     }
 

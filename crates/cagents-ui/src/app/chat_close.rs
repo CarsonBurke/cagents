@@ -59,6 +59,14 @@ impl Cagents {
             .map(|intent| intent.card)
     }
 
+    /// What the open question asks, of which a close can ask several in turn.
+    pub(super) fn chat_close_asks(&self) -> Option<dialog_ui::Question> {
+        self.dialogs
+            .chat_close_confirm
+            .as_ref()
+            .map(|intent| intent.question)
+    }
+
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
         self.reset_shared_removal_for_new_close(card);
@@ -286,6 +294,9 @@ impl Cagents {
             .filter(|card| self.workspace.order().any(|id| id == *card))
             .unwrap_or(intent.card);
         let _ = self.workspace.focus(card);
+        if self.modal_is_open() {
+            return self.focus_after_dialog();
+        }
         self.focus_pane_keyboard(card)
     }
 

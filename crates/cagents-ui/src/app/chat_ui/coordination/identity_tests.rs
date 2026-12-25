@@ -147,17 +147,23 @@ fn an_agent_row_sets_a_chosen_type_apart_from_its_name() {
         let Kind::Spawn(spawn) = step.step().reading.kind.clone() else {
             panic!("an Agent call starts an agent");
         };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-            id: "toolu_step".into(),
-            kind: String::new(),
-            description: "Review the change".into(),
-            status,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: true,
-            items: Vec::new(),
-        }];
+        // A launch Claude Code refused leaves no agent listed.
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = if status == ToolStatus::Failed
+        {
+            Vec::new()
+        } else {
+            vec![chat::Subagent {
+                id: "toolu_step".into(),
+                kind: String::new(),
+                description: "Review the change".into(),
+                status,
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                background: true,
+                items: Vec::new(),
+            }]
+        };
         let default = runtime.spawn_row(step.step(), &spawn, status, "");
         assert_eq!(
             (default.verb.as_ref(), default.shown.as_str()),
@@ -632,8 +638,9 @@ fn an_answered_plan_reads_as_its_title_and_answer() {
 }
 
 /// An agent Claude refused to start, past its limit of agents at once,
-/// says so where it was asked for, and pressing it shows why; one that
-/// worked before it failed is still an agent to open.
+/// says so where it was asked for, and pressing it shows why. One that is
+/// listed ran and is still an agent to open, though a chat with many agents
+/// keeps the steps of only the newest.
 #[test]
 fn a_refused_launch_reads_as_one_that_never_started() {
     let refusal =
@@ -647,8 +654,8 @@ fn a_refused_launch_reads_as_one_that_never_started() {
     let Kind::Spawn(spawn) = &step.step().reading.kind else {
         panic!("an Agent call starts an agent");
     };
-    for worked in [false, true] {
-        let items = if worked {
+    for (started, kept) in [(false, false), (true, false), (true, true)] {
+        let items = if kept {
             vec![std::sync::Arc::new(chat::Item {
                 id: "child".into(),
                 role: chat::Role::Assistant,
@@ -663,7 +670,7 @@ fn a_refused_launch_reads_as_one_that_never_started() {
         } else {
             Vec::new()
         };
-        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
+        let agent = chat::Subagent {
             id: "toolu_step".into(),
             kind: "general-purpose".into(),
             description: "Review the change".into(),
@@ -673,13 +680,15 @@ fn a_refused_launch_reads_as_one_that_never_started() {
             detail: refusal.into(),
             background: false,
             items,
-        }];
+        };
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            started.then_some(agent).into_iter().collect();
         let row = runtime.spawn_row(step.step(), spawn, ToolStatus::Failed, refusal);
         let (tip, accessible) = row.described();
         let tip = tip.plain();
-        assert!(tip.contains(refusal), "{worked}: {tip}");
-        assert!(accessible.contains(refusal), "{worked}: {accessible}");
-        if worked {
+        assert!(tip.contains(refusal), "{started}: {tip}");
+        assert!(accessible.contains(refusal), "{started}: {accessible}");
+        if started {
             assert_eq!(row.verb, "Started");
             assert_eq!(row.state.text, "Failed");
             // Its failure is marked once, by the row's leading glyph.
@@ -703,6 +712,108 @@ fn a_refused_launch_reads_as_one_that_never_started() {
                 "{tip}"
             );
         }
+    }
+}
+
+/// An agent started inside another is in no list, so its launch failing
+/// there doesn't say that it never ran.
+#[test]
+fn a_failed_launch_inside_an_agent_is_not_said_to_have_started_none() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let input = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let item = tool("Agent", input, "The audit failed.", ToolStatus::Failed);
+    let row = |runtime: &Runtime| {
+        only_row(
+            runtime,
+            &item,
+            chat::coordination::recognize(&item, Provider::Claude),
+        )
+    };
+    assert_eq!(row(&runtime).verb, "Couldn't start");
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
+        "outer",
+        ToolStatus::Running,
+        vec![Arc::new(item.clone())],
+    )];
+    let nested = row(&runtime);
+    assert_eq!(nested.verb, "Started");
+    assert_eq!(nested.state.text, "Failed");
+}
+
+/// The daemon drops the oldest finished agents of a long list, so that one
+/// isn't in it doesn't say that it never ran.
+#[test]
+fn a_failed_launch_missing_from_a_long_list_is_not_said_to_have_started_none() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let input = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    for (status, listed, verb) in [
+        (ToolStatus::Failed, 2, "Couldn't start"),
+        (ToolStatus::Stopped, 2, "Didn't start"),
+        (ToolStatus::Failed, 256, "Started"),
+        (ToolStatus::Stopped, 256, "Started"),
+    ] {
+        let item = tool("Agent", input, "The audit ended.", status);
+        Arc::make_mut(&mut runtime.snapshot).subagents = (0..listed)
+            .map(|index| {
+                super::super::tests::subagent(
+                    format!("other-{index}"),
+                    ToolStatus::Succeeded,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let row = only_row(
+            &runtime,
+            &item,
+            chat::coordination::recognize(&item, Provider::Claude),
+        );
+        assert_eq!(row.verb, verb, "{status:?}, {listed} listed");
+    }
+}
+
+/// The CLI names the agent a launch started, so a launch that failed and
+/// names none started none.
+#[test]
+fn a_failed_cli_launch_started_an_agent_only_if_it_names_one() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let spawn = Spawn {
+        agents: vec![crate::chat::coordination::Delegate {
+            name: "Reviewer".into(),
+            kind: String::new(),
+            description: String::new(),
+            prompt: Text::Inline("Review the change".into()),
+        }],
+        ..Default::default()
+    };
+    for (run, verb) in [
+        (None, "Couldn't start"),
+        (
+            Some(Run {
+                agent: "1a2b3c4d".into(),
+                ..Default::default()
+            }),
+            "Started",
+        ),
+    ] {
+        let named = run.is_some();
+        let reading = Coordinated::new(Coordination {
+            kind: Kind::Spawn(spawn.clone()),
+            outcome: crate::chat::coordination::Outcome {
+                run,
+                ..Default::default()
+            },
+            subagents: Vec::new(),
+            cli: true,
+            sequence: None,
+        });
+        let row = runtime.spawn_row(
+            reading.step(),
+            &spawn,
+            ToolStatus::Failed,
+            "cagents: no such account",
+        );
+        assert_eq!(row.verb, verb);
+        assert_eq!(row.open.is_some(), named, "{verb}");
     }
 }
 
@@ -987,6 +1098,24 @@ fn a_delivered_message_is_marked_as_a_finished_step_and_a_queued_one_says_so() {
     assert_eq!(queued.mark, Some(disclosure::Mark::Pending));
 }
 
+/// A start's output keeps the state its run had then. The run may have
+/// finished since, so a row never says it is still queued.
+#[test]
+fn a_run_its_command_left_accepted_reads_as_one_with_no_state() {
+    let accepted = run_status(&Run {
+        state: Some(State::Accepted),
+        ..Run::default()
+    });
+    let unknown = run_status(&Run::default());
+    assert_eq!(accepted.told(), "Launch accepted");
+    assert_eq!(accepted.told(), unknown.told());
+    assert_eq!(accepted.trailing(None), unknown.trailing(None));
+    assert_eq!(
+        accepted.trailing(None).mark,
+        Some(disclosure::Mark::Pending)
+    );
+}
+
 /// #8210: every state a row tells in words also has a mark, or is a
 /// failure, which the row's leading glyph marks. A narrow row keeps only
 /// the mark, so a state without one would leave its slot empty, as a
@@ -1101,6 +1230,132 @@ fn a_message_that_resumed_an_agent_or_was_answered_says_so_beside_its_finish() {
         (delivered.detail, delivered.mark),
         (None, Some(disclosure::Mark::Finished))
     );
+}
+
+/// A prompt an agent took was sent, whatever the command that waited for its
+/// answer ended with: "Not sent" has it sent, and paid for, again.
+#[test]
+fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
+    let failed = |id: &str, command: &str, said: &str| {
+        let mut item = running_command(id, command);
+        if let ItemContent::Command {
+            status,
+            exit_code,
+            output,
+            ..
+        } = &mut item.content
+        {
+            *status = ToolStatus::Failed;
+            *exit_code = Some(4);
+            *output = said.into();
+        }
+        item
+    };
+    let read =
+        |item: &chat::Item| Coordinated::of(chat::coordination::recognize(item, Provider::Claude));
+    let prompt = "cagents agent send 1a2b3c4d --wait 'Fix the build'";
+    let id = "1a2b3c4d-0000-4000-8000-000000000001";
+    let lost = format!(
+        "cagents: The background service closed the connection{}{id} run {id} with idempotency key \"k\"; recover with cagents agent wait {id}",
+        crate::control::transcript_output::WORK_ACCEPTED
+    );
+    let run = "agent 1a2b3c4d (codex) run 5e6f7a8b";
+    for (output, text, tone) in [
+        (
+            format!("{run} Failed\n\nThe build is broken."),
+            "Failed",
+            Tone::Error,
+        ),
+        (
+            format!("{run} Running (wait timed out)"),
+            "No answer yet",
+            Tone::Warning,
+        ),
+        (
+            format!(
+                "{run} Running\n\nMessages arrived while waiting:\n\nab12  from the user\n  hi"
+            ),
+            "No answer yet",
+            Tone::Warning,
+        ),
+        (
+            format!("{run} Waiting"),
+            "Waiting for an answer",
+            Tone::Plain,
+        ),
+        (lost.clone(), "No answer yet", Tone::Warning),
+        (
+            format!(
+                "cagents: The background service didn't answer, so {}. Check with its recipient before you send it again. (an older background service took over)",
+                crate::control::transcript_output::MAY_HAVE_BEEN_SENT
+            ),
+            "Not confirmed",
+            Tone::Warning,
+        ),
+        (
+            "cagents: No such agent 1a2b3c4d".to_owned(),
+            "Not sent",
+            Tone::Error,
+        ),
+    ] {
+        let item = failed("waited", prompt, &output);
+        let coordinated = read(&item);
+        let step = coordinated.step();
+        let Kind::Message(message) = &step.reading.kind else {
+            panic!("a message");
+        };
+        let (status, printed) = reported(&item, step);
+        assert_eq!(status, ToolStatus::Failed);
+        let state = message_state(&step.reading, message, status, printed);
+        assert_eq!((state.text.as_ref(), state.tone), (text, tone), "{output}");
+        // With the service gone, nothing tells whether the turn goes on.
+        let goes_on = state
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("goes on"));
+        assert_eq!(goes_on, output.contains(" Running"), "{output}");
+    }
+
+    // Folded with others, a run that failed is not a message that didn't go.
+    let items = [
+        failed("failed", prompt, &format!("{run} Failed\n\nNo.")),
+        failed("late", prompt, &format!("{run} Running (wait timed out)")),
+        failed("refused", prompt, "cagents: No such agent 1a2b3c4d"),
+    ];
+    let sent: Vec<Coordinated> = items.iter().map(read).collect();
+    let group = MessageRun::of(
+        items
+            .iter()
+            .zip(&sent)
+            .map(|(item, coordinated)| (item, coordinated.step())),
+        &|_| None,
+    )
+    .expect("messages");
+    assert!(group.count.starts_with("2 of 3"), "{}", group.count);
+    assert_eq!(group.state.text, "1 failed · 1 no answer yet");
+    assert_eq!(group.status, Some(disclosure::Status::PartlyFailed));
+
+    // An agent started and waited for is at work once the wait gives up.
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    for output in [format!("{run} Running (wait timed out)"), lost] {
+        let item = failed(
+            "spawned",
+            "cagents agent spawn --wait 'Fix the build'",
+            &output,
+        );
+        let coordinated = read(&item);
+        let step = coordinated.step();
+        let Kind::Spawn(spawn) = &step.reading.kind else {
+            panic!("a launch");
+        };
+        let (status, printed) = reported(&item, step);
+        let row = runtime.spawn_row(step, spawn, status, printed);
+        assert_eq!(
+            (row.verb.as_ref(), row.state.text.as_ref()),
+            ("Started", "No answer yet"),
+            "{output}"
+        );
+    }
 }
 
 /// #8210: a folded group of messages counts how the messages that went
@@ -1247,8 +1502,10 @@ fn a_prompt_that_waited_says_how_its_run_stood() {
             ToolStatus::Failed,
             running,
             RowStatus {
-                detail: Some("The wait timed out".to_owned()),
-                ..RowStatus::live(state_phrase(State::Running)).quiet()
+                detail: Some(
+                    "The wait ended before the agent answered; its work goes on.".to_owned(),
+                ),
+                ..RowStatus::warning("No answer yet")
             },
         ),
         (
@@ -2004,20 +2261,24 @@ fn an_answered_messages_row_shows_the_start_of_its_answer() {
 }
 
 /// An agent Codex couldn't start, and gave no reason for, says so where its
-/// row opens, rather than opening on nothing, whether Codex's record names a
-/// thread or none was made; what it would have run on is not said of an agent
-/// that never ran.
+/// row opens, rather than opening on nothing; what it would have run on is
+/// not said of an agent that never ran. One whose thread Codex's record names
+/// was made, so it failed, and opens.
 #[test]
 fn a_launch_that_failed_without_a_reason_says_so() {
     let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    runtime.session.launch.provider = Provider::Codex;
     Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
         "thread-a",
         ToolStatus::Failed,
         Vec::new(),
     )];
-    for output in [
-        r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#,
-        "{}",
+    for (output, started) in [
+        (
+            r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#,
+            true,
+        ),
+        ("{}", false),
     ] {
         let item = tool("spawnAgent", "", output, ToolStatus::Failed);
         let mut reading = chat::coordination::recognize(&item, Provider::Codex);
@@ -2027,6 +2288,12 @@ fn a_launch_that_failed_without_a_reason_says_so() {
             }
         }
         let row = only_row(&runtime, &item, reading);
+        assert_eq!(row.open.is_some(), started, "{output}");
+        if started {
+            assert_eq!(row.verb, "Started");
+            assert_eq!(row.state.text, "Failed");
+            continue;
+        }
         assert_eq!(row.verb, "Couldn't start", "{output}");
         assert_eq!(row.state.told(), NO_REASON, "{output}");
         assert_eq!(row.runs_on, "", "{output}");
@@ -2085,14 +2352,14 @@ fn a_refused_launchs_reason_is_not_also_its_result() {
         let item = tool("Agent", input, said, status);
         let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
         assert_eq!(
-            told_as_failure(&item, &coordinated.steps()[0], said),
+            told_as_failure(&item, &coordinated.steps()[0].reading, said),
             told,
             "{status:?}"
         );
         // What the row's one line leaves out is still shown.
         assert!(!told_as_failure(
             &item,
-            &coordinated.steps()[0],
+            &coordinated.steps()[0].reading,
             "More. And why."
         ));
     }

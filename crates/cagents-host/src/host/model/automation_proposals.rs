@@ -323,6 +323,15 @@ pub(super) fn published_fixture_from_rows(source: &Registry, version: u32) -> st
         .unwrap();
     super::schema::downgrade(&converted, super::schema::OLDEST_DOWNGRADE).unwrap();
     let converted = Connection::open(&converted).unwrap();
+    // A published store has no settings that the way back left in a request
+    // for the next upgrade.
+    converted
+        .execute(
+            "UPDATE agent_runs SET request = json_remove(request, '$.sandbox')
+             WHERE json_type(request, '$.sandbox') IS NOT NULL",
+            [],
+        )
+        .unwrap();
     let mut legacy = Connection::open(&path).unwrap();
     legacy.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     let tx = legacy.transaction().unwrap();

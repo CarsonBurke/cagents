@@ -2344,7 +2344,7 @@ fn refs_and_remotes_retain_full_names() {
     );
 
     let remotes = parse_remote_config(
-        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0",
+        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0includeif.gitdir:/x\xff/.path\nother\0",
     )
     .unwrap();
     assert_eq!(remotes.len(), 2);
@@ -4061,12 +4061,17 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
         oid(2),
         oid(3)
     );
-    let service = fake_service(vec![
-        success(stages.as_bytes()),
+    let mut answers = vec![success(stages.as_bytes())];
+    if cfg!(any(feature = "ui", feature = "host")) {
+        // Not knowing what the merge is doing hides no side of it.
+        answers.push(exit(128, b""));
+    }
+    answers.extend([
         success(format!("{} blob 5\nbase\n\n", oid(1)).as_bytes()),
         success(format!("{} blob 5\nours\n\n", oid(2)).as_bytes()),
         success(format!("{} blob 7\ntheirs\n\n", oid(3)).as_bytes()),
     ]);
+    let service = fake_service(answers);
     let content = service
         .diff(
             &DiffRequest {
@@ -4085,7 +4090,9 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
             ours,
             theirs,
             worktree: working,
+            conflict,
         } => {
+            assert_eq!(conflict, None);
             assert_eq!(base.text(), Some("base\n"));
             assert_eq!(ours.text(), Some("ours\n"));
             assert_eq!(theirs.text(), Some("theirs\n"));

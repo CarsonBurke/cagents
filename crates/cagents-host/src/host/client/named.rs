@@ -31,6 +31,7 @@ mod automations;
 mod candidates;
 mod chats;
 mod device;
+mod project_trust;
 mod terminals;
 mod usage;
 mod work;
@@ -86,9 +87,7 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
-    {
+    if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
             delivery,
             host,
@@ -122,7 +121,7 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            capability,
+            negotiated,
             pending_transcript,
         )
     }))
@@ -163,20 +162,41 @@ pub(super) fn serve(
     }
 }
 
+/// Whether a connection that relays a linked computer's mail may ask this: it
+/// may do nothing else but wait for that mail and for changes to the sessions
+/// here at once. The capability of that wait has a request for this computer's
+/// own sessions too, so it is told by its kind.
+fn relays(
+    frame: &NamedEnvelope,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+) -> bool {
+    use crate::device_trust::{Relay, Sessions};
+    match capability {
+        Some(Relay::CAPABILITY) => true,
+        Some(Sessions::CAPABILITY) => {
+            matches!(frame.decode_payload(), Ok(Sessions::Watch(_)))
+        }
+        _ => false,
+    }
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+    negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match capability {
+    match frame.capability().filter(|&name| negotiated.contains(name)) {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::Sessions::CAPABILITY) => {
+            device::sessions(host, client_id, frame, proof)
         }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             device::update_interruption(host, client_id, frame, proof)
@@ -281,7 +301,7 @@ fn dispatch(
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof)
+            worktrees::delete(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {
@@ -324,6 +344,9 @@ fn dispatch(
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::project_trust::Request::CAPABILITY) => {
+            project_trust::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

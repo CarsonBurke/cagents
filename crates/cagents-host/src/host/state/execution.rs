@@ -402,9 +402,9 @@ mod tests {
             );
             let _ = worker_host.rollouts();
             let _ = worker_host.device_stats();
-            let before = worker_host.mail_posted().generation();
+            let before = worker_host.mail_posted().generations().mail;
             worker_host.mail_posted().notify();
-            assert!(worker_host.mail_posted().generation() > before);
+            assert!(worker_host.mail_posted().generations().mail > before);
             worker_host
                 .phone_watch()
                 .report(7, "phone-fingerprint".into(), true);

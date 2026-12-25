@@ -130,7 +130,7 @@ REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/
                      "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished", "automations")))
+                         "unfinished", "automations", "during")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
@@ -150,6 +150,7 @@ JOBS = (
                        "tests/fixtures/codex-usage-resets.py", "tests/fixtures/fixture-codex.sh",
                        "tests/fixtures/fixture-gh.sh", "tests/fixtures/fixture-ssh.sh",
                        "tests/fixtures/fixture-xdg-open.sh", "tests/fixtures/neutral-host-name.c",
+                       "tests/fixtures/slept-clock.c",
                        "tests/fixtures/notification-server.py", "tests/fixtures/usage-reset-fixture.py"),
               syntax=(("bash", "scripts/native-evidence"), ("bash", "scripts/native-evidence-remote"),
                       ("bash", "scripts/git-ancestry.sh"))),
@@ -190,7 +191,8 @@ JOBS = (
         Suite("Cargo build layout", "tests/cargo_build_layout.py", sources=("scripts/cargo_build_layout.py",)),
         Suite("build directory pruning", "tests/prune_build_dirs.py",
               sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py",
-                       "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py")),
+                       "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py",
+                       "scripts/cargo_lease_timing.py", "scripts/git_ancestry.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
               sources=("scripts/prune-worktrees", "scripts/script_loader.py",
                        "src/repository/ignored_worktree_files.rs")),
@@ -430,7 +432,9 @@ JOBS = (
                        "scripts/offload_client.py", "scripts/native_slots.py"),
               reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
-                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
+                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**"),
+              # One test gives its main every script.
+              scans=("scripts/**",)),
         Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
@@ -487,7 +491,7 @@ JOBS = (
         Suite("update rehearsal staging", "tests/rehearse_update_staging.py", sources=(*REHEARSAL_SCRIPTS, "install.sh")),
         Suite("update rehearsal retry", "tests/rehearse_update_retry.py",
               sources=("scripts/rehearse_update_retry.py", *REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES,
-                       "tests/fixtures/rehearsal-startup-bind.c", "scripts/script-contracts"),
+                       "tests/fixtures/rehearsal-startup-bind.c", "scripts/script-contracts", "scripts/script_imports.py"),
               reads=("src/update/review.rs", "src/update/terminal_review.rs", "src/update/floor_display.rs",
                      "src/update/installed.rs")),
         Suite("update rehearsal startup bind fixture", "tests/rehearse_update_retry_bind.py",
