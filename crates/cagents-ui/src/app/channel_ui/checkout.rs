@@ -2860,7 +2860,7 @@ mod tests {
         }
     }
 
-    /// + from a worktree's strip opens in the worktree's channel, and the
+    /// The + of a worktree's strip opens in the worktree's channel, and the
     /// panes on screen go there with it, whichever kind of pane is new.
     #[test]
     fn a_new_pane_takes_the_strips_panes_into_the_channel_with_it() {
