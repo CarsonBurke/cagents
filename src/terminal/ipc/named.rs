@@ -1175,6 +1175,49 @@ impl Operation for MergePullRequest {
     type Reply = MergePullRequestReply;
 }
 
+/// Has the background service start an update, for the person or an agent with
+/// Full approvals; see [`crate::update::direct`]. What a chat or terminal runs
+/// can't start one itself. JSON, so either side can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdate(#[serde(with = "automation_reply_json")] pub StartUpdateRequest);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartUpdateRequest {
+    /// The release to update to, or the newest.
+    pub version: Option<String>,
+    /// Go back to the version this computer came from, instead. `version` then
+    /// says which one the person was shown, if they were.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdateReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::direct::Answer,
+);
+
+impl Operation for StartUpdate {
+    const CAPABILITY: Capability = Capability::StartUpdate;
+    type Reply = StartUpdateReply;
+}
+
+/// Asks where updates stand, for the person or an agent with Full approvals,
+/// and waits for news; see [`crate::update::face`]. JSON, so either side can
+/// gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus(#[serde(with = "automation_reply_json")] pub crate::update::face::Question);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::face::Status,
+);
+
+impl Operation for UpdateStatus {
+    const CAPABILITY: Capability = Capability::UpdateStatus;
+    type Reply = UpdateStatusReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3714,6 +3757,48 @@ mod tests {
                 ],
             }))),
             &MergePullRequestReply(Reply::Failed("It conflicts with main.".into())),
+        );
+    }
+
+    #[test]
+    fn start_update_frames_match_the_recording() {
+        use crate::update::direct::Answer;
+        exchange_matches_its_recording(
+            331,
+            &StartUpdate(StartUpdateRequest {
+                version: Some("0.2.21".into()),
+                back: false,
+            }),
+            &StartUpdateReply(Answer::Newest),
+        );
+    }
+
+    #[test]
+    fn update_status_frames_match_the_recording() {
+        use crate::update::face::{Computer, Here, Offer, Question, Status};
+        exchange_matches_its_recording(
+            331,
+            &UpdateStatus(Question {
+                known: Some("5f0c-1".into()),
+                told: None,
+                hold_seconds: 120,
+            }),
+            &UpdateStatusReply(Status {
+                revision: "5f0c-2".into(),
+                here: Here {
+                    running: "0.2.20".into(),
+                    ..Here::default()
+                },
+                offer: Some(Offer {
+                    version: "0.2.21".into(),
+                    notes: None,
+                }),
+                computers: vec![Computer {
+                    name: "laptop".into(),
+                    state: Computer::ASLEEP.into(),
+                    says: None,
+                }],
+            }),
         );
     }
 

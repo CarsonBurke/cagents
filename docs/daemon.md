@@ -207,6 +207,7 @@ cagents daemon stop --confirm
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
 | `daemon status` | Report whether the background service runs, or is about to start again, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `update [VERSION \| --back]` | Update to the newest release, or to a newer VERSION, without asking whether to, and wait for completion. An installed version that the service doesn't run yet goes first. `--back` returns to the version this computer ran before |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
@@ -303,7 +304,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents daemon upgrade`. The
+from the application's update notice or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -497,7 +498,7 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents daemon upgrade` does the same from the command line
+automatically, and `cagents update` does the same from the command line
 (see [Updating](installation.md#updating)). The verified installer's
 `--restart-daemon` replaces the daemon at once, without that review.
 
@@ -515,7 +516,7 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+must still wait for `daemon status` to report stopped. Prefer `cagents update`
 when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
@@ -1185,13 +1186,11 @@ Use matched CLI, UI, daemon, and ceditor builds when enabling this option (wire 
 
 ### Direct daemon admission
 
-A direct `cagentsd` start also observes surviving local windows. Before taking
-mutable daemon ownership, it holds the existing update launch fence and checks
-an authenticated protocol capability in each live window lease. The capability
-belongs to the exact kernel lease owner, process lifetime, boot, and executable;
-it does not depend on the installation pathname. Compatible windows can
-reconnect to a matched daemon, including development builds in their separate
-runtime namespace.
+A direct `cagentsd` start holds the existing update launch fence before it
+takes mutable daemon ownership, so no update runs and no window opens until its
+listener is ready. No open window keeps it from starting: compatible windows
+reconnect, and a window that speaks another protocol is told so when it
+connects.
 
 A daemon that takes the fence itself declares it as an admission until its
 listener is ready, and so does a worktree removal that briefly checks the
@@ -1210,12 +1209,9 @@ is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
 
-An incompatible window, or an older window without this capability, refuses
-startup before socket or daemon state changes. Close that window through the
-reviewed handoff before starting the replacement. Unlocked stale lease records
-do not block startup. Public staged-owner routing and explicit reviewed update
-handoffs keep their existing ownership checks; admission does not stop windows
-or hosted terminals automatically.
+Public staged-owner routing and explicit reviewed update handoffs keep their
+own checks of the open windows; admission does not stop windows or hosted
+terminals.
 
 ## Explicit daemon endpoints
 
