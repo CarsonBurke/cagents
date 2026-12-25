@@ -3008,6 +3008,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         }
     };
 

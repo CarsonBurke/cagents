@@ -1029,7 +1029,7 @@ not ok 4 - a title
         # GitHub ends a job at its limit as cancelled, which says nothing here. tests/rust_ci.py has the Rust workflows.
         suites = {"contracts": {"Run this job's suites"}}
         limited = {
-            SCRIPTS: suites, ".github/workflows/script-contracts-more.yml": suites,
+            SCRIPTS: suites | {"more": {"Run this job's suites"}}, ".github/workflows/script-contracts-daily.yml": {},
             ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
             WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
                       "deploy": {"Deploy to GitHub Pages"}},

@@ -842,8 +842,8 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     lines.join("\n")
 }
 
-/// A firing just requested or changed: its state, what holds or stopped it,
-/// and how to inspect it when it has ended or waits for input.
+/// A firing returned by `automation run-now`: its state, what holds or stopped
+/// it, and how to inspect it when it has ended or waits for input.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     use cagents::automations::FiringState;
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
