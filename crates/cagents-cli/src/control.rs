@@ -620,6 +620,7 @@ where
                 | DaemonCommand::VerifyUpdateCensus { .. }
                 | DaemonCommand::InspectUpdateRecovery { .. }
                 | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                | DaemonCommand::SettleInterruptedUpdate { .. }
                 | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                 | DaemonCommand::PrepareUpgrade { .. }
@@ -713,6 +714,7 @@ where
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
@@ -1277,6 +1279,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::StopForRebuild { .. }
@@ -2204,6 +2207,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 data: json!({"reopened":true,"notes":notes}),
                 human: notes
                     .map_or_else(|| message.into(), |notes| format!("{message}\n\n{notes}")),
+            })
+        }
+        DaemonCommand::SettleInterruptedUpdate {
+            prefix,
+            yes,
+            ignore_running_agents,
+        } => {
+            let set_aside =
+                cagents::update::settle_for_installer(&prefix, yes, ignore_running_agents)
+                    .map_err(|error| AppError::new("interrupted_update", error))?;
+            Ok(CommandOutput {
+                command: "daemon.settle_interrupted_update",
+                data: json!({ "set_aside": set_aside }),
+                // The installer reads this. Nothing in the way says nothing.
+                human: if set_aside {
+                    "set-aside".into()
+                } else {
+                    String::new()
+                },
             })
         }
         DaemonCommand::VerifyUpdateLease => {

@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     daemon::lease_handoff::LeaseHandoff,
     model::HostSessionProof,
+    upgrade::handoff::Phase,
     upgrade::recovery::{
         PendingRecovery, RetirementAcquisition, RetirementGuard, pending_retirement,
     },
@@ -57,7 +58,9 @@ pub(crate) fn run(
             "The serving background service is finishing the previous update. Your saved work was kept; retry after it finishes",
         ));
     };
-    let (pending, archived) = match PendingRecovery::inspect().map_err(invalid)? {
+    let explain = |error: String, phase| invalid(stuck::explain(error, phase, &cli, Locks::Held));
+    let inspected = PendingRecovery::inspect().map_err(|error| explain(error, Phase::Restoring))?;
+    let (pending, archived) = match inspected {
         Some(pending) => (pending, false),
         None => (
             PendingRecovery::inspect_archived(checkpoint, &daemon)
@@ -69,6 +72,13 @@ pub(crate) fn run(
         ),
     };
     let pending = match original_census {
+        // The refusal that named this command can also name a file that is gone.
+        Some(path) if matches!(path.try_exists(), Ok(false)) => {
+            return Err(explain(
+                "The original installer census is unavailable".into(),
+                Phase::Prepared,
+            ));
+        }
         Some(path) => pending.with_original_census(path).map_err(invalid)?,
         None => pending,
     };
