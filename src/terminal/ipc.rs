@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
+pub mod any_version;
 pub mod capabilities;
 pub(crate) mod client_session;
 mod framing;
