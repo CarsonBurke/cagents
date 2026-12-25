@@ -323,6 +323,13 @@ fn the_window_stays_within_its_budget() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    eprintln!(
+        "{} of {} chats were connecting before the scenes opened them",
+        open.iter()
+            .filter(|(card, ..)| app.chat_start_pending(*card))
+            .count(),
+        open.len(),
+    );
     let mut chats = open
         .into_iter()
         .enumerate()
@@ -380,7 +387,11 @@ fn the_window_stays_within_its_budget() {
         |window, round| {
             let parsed = window.open(channels[1 + round]);
             assert!(chat_ui::shown_for_test(&window.app, chat_of(1 + round)));
-            assert!(parsed > 0, "a chat opened for the first time is parsed");
+            assert!(
+                parsed > 0,
+                "a chat opened for the first time is parsed: {}",
+                chat_ui::opening_for_test(&window.app, chat_of(1 + round))
+            );
         },
     ));
     results.push(window.scene(

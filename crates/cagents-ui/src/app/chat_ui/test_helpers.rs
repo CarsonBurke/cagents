@@ -47,6 +47,10 @@ pub(in crate::app) fn drain_preparation_for_test(app: &mut Cagents) {
 /// Opens a live chat for `session`, not shown yet and with nothing parsed, on
 /// a transcript of `turns` exchanges, the last still being answered if `busy`.
 /// Returns the connection that publishes to it.
+///
+/// The workspace may already have begun connecting the card. The chat opened
+/// here is that connection's answer, so the start ends as it does when the
+/// daemon answers: a chat still starting ignores what its connection says.
 #[cfg(all(test, feature = "measurements"))]
 pub(in crate::app) fn open_long_chat_for_test(
     app: &mut Cagents,
@@ -56,6 +60,7 @@ pub(in crate::app) fn open_long_chat_for_test(
     busy: bool,
 ) -> Arc<ClientHandle> {
     let (runtime, handle) = view::long_runtime_for_test(target, session, turns, busy);
+    app.chat_ui.phases.remove(&target.card);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     handle
@@ -76,6 +81,30 @@ pub(in crate::app) fn parse_for_test(app: &Cagents) -> Vec<super::Message> {
             super::Message::ChatUi(Action::MarkdownPrepared(target, id, run, ready))
         })
         .collect()
+}
+
+/// What stands between the chat `card` and a parsed transcript, for a failure
+/// to print.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn opening_for_test(app: &Cagents, card: CardId) -> String {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        return "the card is not a chat".into();
+    };
+    let (entries, running) = runtime.preparation.counts_for_test();
+    format!(
+        "start pending {}, target {:?}, visible {}, evicted {}, connected {:?}, \
+         resident {:?}, items {}, cached {}, preparing {entries} ({running} running)",
+        app.chat_start_pending(card),
+        runtime.target,
+        runtime.visible.load(Ordering::Relaxed),
+        runtime.presentation_evicted,
+        runtime.handle().map(|handle| handle.is_connected()),
+        runtime
+            .handle()
+            .map(|handle| handle.resident_snapshot_with_clock().is_some()),
+        runtime.snapshot.items.len(),
+        runtime.cache.len(),
+    )
 }
 
 /// Whether `card` is a chat on screen.
