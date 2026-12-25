@@ -1,0 +1,213 @@
+//! Which checkouts to show as one project.
+//!
+//! What the person said comes first. Projects they linked are together
+//! whatever the evidence says, and a checkout they separated never joins
+//! anything by itself again. Only the rest is matched, by [`OriginIdentity`]
+//! and only where nothing speaks against it.
+//!
+//! A group says what to list together and nothing else. Each checkout in it
+//! still names its own device, and an action takes the path from the one it
+//! is for.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::{
+    Catalog, Location,
+    origin::{OriginIdentity, Unproven},
+};
+use crate::device::DeviceId;
+
+/// The commits without a parent that a checkout's branches, and `origin`'s
+/// as last fetched, go back to. They can only speak against a match: forks,
+/// mirrors and copies of a template share theirs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum History {
+    /// Not read yet, or reading it failed. Nothing is matched until it is, so
+    /// that no match has to be taken back a moment later.
+    Unread,
+    /// A shallow clone, whose oldest commits only look like the first.
+    Shallow,
+    /// Every one of them, as full object IDs. None in an empty repository.
+    Complete(BTreeSet<String>),
+}
+
+impl History {
+    /// Whether these can't be the same repository, as when one was deleted
+    /// and another made under its name.
+    fn contradicts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Complete(one), Self::Complete(other)) => {
+                !one.is_empty() && !other.is_empty() && one.is_disjoint(other)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A project as its own computer describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkout {
+    pub location: Location,
+    pub origin: Result<OriginIdentity, Unproven>,
+    pub history: History,
+}
+
+impl Checkout {
+    fn agrees(&self, other: &Self) -> bool {
+        self.history != History::Unread
+            && other.history != History::Unread
+            && !self.contradicts(other)
+    }
+
+    fn contradicts(&self, other: &Self) -> bool {
+        self.origin.is_ok()
+            && self.origin == other.origin
+            && self.history.contradicts(&other.history)
+    }
+}
+
+/// The checkouts of each repository that are the only one of it on their
+/// device. A device with a project that couldn't be read has none, as that
+/// project may be a second clone.
+fn sole_checkouts(observed: &[Checkout]) -> impl Iterator<Item = Vec<&Checkout>> {
+    let unread: HashSet<DeviceId> = observed
+        .iter()
+        .filter(|checkout| checkout.origin == Err(Unproven::Unread))
+        .map(|checkout| checkout.location.device)
+        .collect();
+    let mut clones = BTreeMap::<&OriginIdentity, BTreeMap<DeviceId, Vec<&Checkout>>>::new();
+    for checkout in observed {
+        let device = checkout.location.device;
+        if let Ok(origin) = &checkout.origin
+            && !unread.contains(&device)
+        {
+            clones
+                .entry(origin)
+                .or_default()
+                .entry(device)
+                .or_default()
+                .push(checkout);
+        }
+    }
+    clones.into_values().map(|devices| {
+        devices
+            .into_values()
+            .filter_map(|clones| match clones[..] {
+                [only] => Some(only),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+impl Catalog {
+    /// Whether the person took `location` out of a project, so that only they
+    /// put it in one again.
+    fn separated(&self, location: &Location) -> bool {
+        self.declined
+            .iter()
+            .any(|declined| declined.location == *location)
+    }
+
+    /// The checkouts to show as one project, for each project with more than
+    /// one. `observed` has every project of every device that has said what
+    /// its projects are, each once. The result doesn't depend on its order.
+    ///
+    /// A project the person linked is listed whole, also with checkouts that
+    /// aren't observed now. Others join it if they match one of its
+    /// checkouts, unless the person separated any of them. When a match would
+    /// put two checkouts of one device together, or two whose histories
+    /// contradict each other, all it would join stay apart.
+    pub fn groups(&self, observed: &[Checkout]) -> Vec<BTreeSet<Location>> {
+        // What is together already: each linked project, and each other
+        // checkout alone.
+        let mut units: Vec<BTreeSet<&Location>> = self
+            .projects
+            .iter()
+            .filter(|project| project.spans_devices())
+            .map(|project| project.locations().collect())
+            .collect();
+        let linked: HashSet<&Location> = units.iter().flatten().copied().collect();
+        units.extend(
+            observed
+                .iter()
+                .map(|checkout| &checkout.location)
+                .filter(|location| !linked.contains(location))
+                .map(|location| BTreeSet::from([location])),
+        );
+        let unit_of: HashMap<&Location, usize> = units
+            .iter()
+            .enumerate()
+            .flat_map(|(unit, locations)| locations.iter().map(move |location| (*location, unit)))
+            .collect();
+        let matchable: Vec<bool> = units
+            .iter()
+            .map(|unit| !unit.iter().any(|location| self.separated(location)))
+            .collect();
+
+        // The unit each one is joined to, at first itself.
+        let mut joined: Vec<usize> = (0..units.len()).collect();
+        for clones in sole_checkouts(observed) {
+            for (index, one) in clones.iter().enumerate() {
+                for other in &clones[index + 1..] {
+                    let (to, from) = (unit_of[&one.location], unit_of[&other.location]);
+                    if matchable[to] && matchable[from] && one.agrees(other) {
+                        let (to, from) = (joined[to], joined[from]);
+                        for unit in &mut joined {
+                            if *unit == from {
+                                *unit = to;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut matches = BTreeMap::<usize, Vec<usize>>::new();
+        for (unit, &to) in joined.iter().enumerate() {
+            matches.entry(to).or_default().push(unit);
+        }
+
+        let evidence: HashMap<&Location, &Checkout> = observed
+            .iter()
+            .map(|checkout| (&checkout.location, checkout))
+            .collect();
+        let mut groups = Vec::new();
+        for joined in matches.into_values() {
+            let group: BTreeSet<&Location> = joined
+                .iter()
+                .flat_map(|&unit| units[unit].iter().copied())
+                .collect();
+            if joined.len() == 1 || is_one_project(&group, &evidence) {
+                groups.push(group);
+            } else {
+                groups.extend(joined.iter().map(|&unit| units[unit].clone()));
+            }
+        }
+        let mut groups: Vec<BTreeSet<Location>> = groups
+            .into_iter()
+            .filter(|group| group.len() > 1)
+            .map(|group| group.into_iter().cloned().collect())
+            .collect();
+        groups.sort();
+        groups
+    }
+}
+
+/// Whether what matching joined holds together: one checkout per device, and
+/// none that contradicts another.
+fn is_one_project(group: &BTreeSet<&Location>, evidence: &HashMap<&Location, &Checkout>) -> bool {
+    let devices: HashSet<DeviceId> = group.iter().map(|location| location.device).collect();
+    let known: Vec<&Checkout> = group
+        .iter()
+        .filter_map(|location| evidence.get(location).copied())
+        .collect();
+    devices.len() == group.len()
+        && !known.iter().enumerate().any(|(index, one)| {
+            known[index + 1..]
+                .iter()
+                .any(|other| one.contradicts(other))
+        })
+}
+
+#[cfg(test)]
+mod tests;

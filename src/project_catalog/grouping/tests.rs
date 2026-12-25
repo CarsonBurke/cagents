@@ -1,0 +1,366 @@
+use std::{fs, path::PathBuf};
+
+use super::*;
+use crate::project_catalog::{
+    CatalogError, FILE_NAME, load,
+    origin::{FetchUrl, SshHost},
+    update,
+};
+
+const LAPTOP: u128 = 1;
+const FW16: u128 = 2;
+const THIRD: u128 = 3;
+const FOURTH: u128 = 4;
+const APP: &str = "https://github.com/acme/app";
+
+fn at(device: u128, path: &str) -> Location {
+    Location {
+        device: uuid::Uuid::from_u128(device).to_string().parse().unwrap(),
+        path: PathBuf::from(path),
+    }
+}
+
+fn roots(ids: &[&str]) -> History {
+    History::Complete(ids.iter().map(|id| id.repeat(40)).collect())
+}
+
+fn clone_of(url: &str, location: Location) -> Checkout {
+    Checkout {
+        location,
+        origin: FetchUrl::parse(url).and_then(|url| url.identity(None)),
+        history: roots(&["a"]),
+    }
+}
+
+/// A clone of the same repository, which [`APP`] names.
+fn app(location: Location) -> Checkout {
+    clone_of(APP, location)
+}
+
+fn unproven(location: Location, reason: Unproven) -> Checkout {
+    Checkout {
+        origin: Err(reason),
+        ..app(location)
+    }
+}
+
+fn with_history(checkout: Checkout, history: History) -> Checkout {
+    Checkout {
+        history,
+        ..checkout
+    }
+}
+
+fn group<const N: usize>(locations: [&Location; N]) -> BTreeSet<Location> {
+    locations.into_iter().cloned().collect()
+}
+
+#[test]
+fn one_clone_on_each_computer_is_one_project() {
+    let (laptop, fw16) = (at(LAPTOP, "/home/a/app"), at(FW16, "/srv/app"));
+    let catalog = Catalog::default();
+    let over_ssh = Checkout {
+        origin: FetchUrl::parse("work:Acme/App.git").and_then(|url| {
+            url.identity(Some(&SshHost {
+                hostname: "github.com".into(),
+                port: 22,
+                user: "git".into(),
+            }))
+        }),
+        ..app(fw16.clone())
+    };
+    let here = app(laptop.clone());
+    let expected = [group([&laptop, &fw16])];
+    assert_eq!(catalog.groups(&[here.clone(), over_ssh.clone()]), expected);
+    // Whichever computer answered first.
+    assert_eq!(catalog.groups(&[over_ssh, here.clone()]), expected);
+    // With the other away and never heard from, there is nothing to join.
+    assert!(catalog.groups(&[here]).is_empty());
+    assert!(catalog.groups(&[]).is_empty());
+}
+
+#[test]
+fn the_same_path_and_history_never_match_by_themselves() {
+    let (laptop, fw16) = (at(LAPTOP, "/home/a/app"), at(FW16, "/home/a/app"));
+    for reason in [
+        Unproven::Folder,
+        Unproven::Submodule,
+        Unproven::NoOrigin,
+        Unproven::Host,
+        Unproven::Unresolved,
+    ] {
+        let both = [
+            unproven(laptop.clone(), reason),
+            unproven(fw16.clone(), reason),
+        ];
+        assert!(Catalog::default().groups(&both).is_empty(), "{reason:?}");
+        // A submodule doesn't match a clone of its repository either.
+        let one = [app(laptop.clone()), unproven(fw16.clone(), reason)];
+        assert!(Catalog::default().groups(&one).is_empty(), "{reason:?}");
+    }
+}
+
+#[test]
+fn forks_mirrors_and_renamed_repositories_stay_apart() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    for other in [
+        "https://github.com/person/app",
+        "https://gitlab.com/acme/app",
+        "https://github.com/acme/application",
+    ] {
+        // They share the whole history, which proves nothing.
+        let observed = [app(laptop.clone()), clone_of(other, fw16.clone())];
+        assert!(Catalog::default().groups(&observed).is_empty(), "{other}");
+    }
+}
+
+#[test]
+fn two_clones_on_one_computer_leave_it_out() {
+    let (laptop, fw16, second) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(FW16, "/app-2"));
+    let third = at(THIRD, "/app");
+    let catalog = Catalog::default();
+    let mut observed = vec![app(laptop.clone()), app(fw16.clone()), app(second.clone())];
+    assert!(catalog.groups(&observed).is_empty());
+    // It takes nothing from the computers that have one each.
+    observed.push(app(third.clone()));
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &third])]);
+    // The person says which one they mean.
+    let mut catalog = catalog;
+    catalog
+        .add_location(&laptop, "app", second.clone())
+        .unwrap();
+    assert_eq!(
+        catalog.groups(&observed),
+        [group([&laptop, &second, &third])]
+    );
+}
+
+#[test]
+fn a_project_that_could_not_be_read_may_be_a_second_clone() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let observed = [
+        app(laptop),
+        app(fw16),
+        unproven(at(FW16, "/other"), Unproven::Unread),
+    ];
+    assert!(Catalog::default().groups(&observed).is_empty());
+}
+
+#[test]
+fn a_repository_made_again_under_the_same_name_is_another() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let groups = |one: History, other: History| {
+        Catalog::default()
+            .groups(&[
+                with_history(app(laptop.clone()), one),
+                with_history(app(fw16.clone()), other),
+            ])
+            .len()
+    };
+    assert_eq!(groups(roots(&["a"]), roots(&["b"])), 0);
+    // Histories that were joined share one of their first commits.
+    assert_eq!(groups(roots(&["a", "c"]), roots(&["b", "c"])), 1);
+    // A repository without commits says nothing against it.
+    assert_eq!(groups(roots(&["a"]), roots(&[])), 1);
+}
+
+#[test]
+fn a_shallow_boundary_is_not_a_root() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let shallow = with_history(app(fw16.clone()), History::Shallow);
+    assert_eq!(
+        Catalog::default().groups(&[app(laptop.clone()), shallow]),
+        [group([&laptop, &fw16])]
+    );
+}
+
+#[test]
+fn nothing_matches_until_both_histories_are_read() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let unread = with_history(app(fw16), History::Unread);
+    assert!(Catalog::default().groups(&[app(laptop), unread]).is_empty());
+}
+
+#[test]
+fn a_contradiction_among_several_computers_joins_none_of_them() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
+    // The shallow clone fits both of the others, which contradict each other.
+    let observed = [
+        with_history(app(laptop.clone()), roots(&["a"])),
+        with_history(app(fw16), roots(&["b"])),
+        with_history(app(third.clone()), History::Shallow),
+    ];
+    assert!(Catalog::default().groups(&observed).is_empty());
+    // One that only contradicts leaves the rest together.
+    let observed = [
+        observed[0].clone(),
+        observed[1].clone(),
+        with_history(app(third.clone()), roots(&["a"])),
+    ];
+    assert_eq!(
+        Catalog::default().groups(&observed),
+        [group([&laptop, &third])]
+    );
+}
+
+#[test]
+fn a_link_by_hand_needs_no_evidence_and_beats_any() {
+    let (laptop, fw16) = (at(LAPTOP, "/notes"), at(FW16, "/srv/notes"));
+    let mut catalog = Catalog::default();
+    catalog
+        .add_location(&laptop, "notes", fw16.clone())
+        .unwrap();
+    let together = [group([&laptop, &fw16])];
+    for observed in [
+        vec![],
+        vec![unproven(laptop.clone(), Unproven::Folder)],
+        vec![
+            app(laptop.clone()),
+            clone_of("https://github.com/person/app", fw16.clone()),
+        ],
+        vec![
+            with_history(app(laptop.clone()), roots(&["a"])),
+            with_history(app(fw16.clone()), roots(&["b"])),
+        ],
+        vec![
+            app(laptop.clone()),
+            app(fw16.clone()),
+            app(at(FW16, "/second")),
+        ],
+    ] {
+        assert_eq!(catalog.groups(&observed), together, "{observed:?}");
+    }
+}
+
+#[test]
+fn a_match_joins_a_linked_project_unless_it_would_be_its_second_clone() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/fork"), at(THIRD, "/app"));
+    let mut catalog = Catalog::default();
+    catalog.add_location(&laptop, "app", fw16.clone()).unwrap();
+    let mut observed = vec![
+        app(laptop.clone()),
+        clone_of("https://github.com/person/app", fw16.clone()),
+        app(third.clone()),
+    ];
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &fw16, &third])]);
+    // The third computer has the fork too, so either could be meant.
+    observed.push(clone_of(
+        "https://github.com/person/app",
+        at(THIRD, "/fork"),
+    ));
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &fw16])]);
+}
+
+#[test]
+fn a_separated_pair_stays_apart_whatever_changes() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let both = [app(laptop.clone()), app(fw16.clone())];
+    assert_eq!(load(&path).unwrap().groups(&both).len(), 1);
+    update(&path, |catalog| catalog.separate(&fw16, &laptop))
+        .unwrap()
+        .unwrap();
+
+    // As another window, or this one after a restart, reads it.
+    let catalog = load(&path).unwrap();
+    assert!(catalog.groups(&both).is_empty());
+    // While one of them is away, and once it is back.
+    assert!(catalog.groups(&both[..1]).is_empty());
+    assert!(catalog.groups(&both[1..]).is_empty());
+    assert!(catalog.groups(&both).is_empty());
+    // With other remotes, which match again.
+    let moved = "https://codeberg.org/acme/app";
+    assert!(
+        catalog
+            .groups(&[
+                clone_of(moved, laptop.clone()),
+                clone_of(moved, fw16.clone())
+            ])
+            .is_empty()
+    );
+    // It is written the way the catalog has always written it.
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["declined"][0]["location"]["path"], "/app");
+    assert_eq!(saved["projects"], serde_json::json!([]));
+}
+
+#[test]
+fn a_separated_checkout_joins_no_third_computer_and_breaks_up_no_other_pair() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
+    let fourth = at(FOURTH, "/app");
+    let mut catalog = Catalog::default();
+    let mut observed = vec![app(laptop.clone()), app(fw16.clone()), app(third.clone())];
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &fw16, &third])]);
+    catalog.separate(&fw16, &laptop).unwrap();
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &third])]);
+    // Nor does one that comes later bring it back.
+    observed.push(app(fourth.clone()));
+    assert_eq!(
+        catalog.groups(&observed),
+        [group([&laptop, &third, &fourth])]
+    );
+    // Linked to one of them, it brings neither along: it was taken away from
+    // the laptop's.
+    let mut linked = catalog.clone();
+    linked.add_location(&fourth, "app", fw16.clone()).unwrap();
+    assert_eq!(
+        linked.groups(&observed),
+        [group([&laptop, &third]), group([&fw16, &fourth])]
+    );
+}
+
+#[test]
+fn linking_and_separating_the_last_one_counts() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let both = [app(laptop.clone()), app(fw16.clone())];
+    let together = [group([&laptop, &fw16])];
+    // Whichever of the two each was asked of.
+    for (one, other) in [(&laptop, &fw16), (&fw16, &laptop)] {
+        for (anchor, added) in [(&laptop, &fw16), (&fw16, &laptop)] {
+            let mut catalog = Catalog::default();
+            catalog.separate(one, other).unwrap();
+            assert!(catalog.groups(&both).is_empty());
+            catalog.add_location(anchor, "app", added.clone()).unwrap();
+            assert_eq!(catalog.groups(&both), together);
+            assert!(catalog.declined.is_empty(), "nothing contradicts it");
+            catalog.separate(one, other).unwrap();
+            assert!(catalog.groups(&both).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_file_that_says_both_shows_the_link() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let mut catalog = Catalog::default();
+    catalog.separate(&fw16, &laptop).unwrap();
+    let declined = catalog.declined.clone();
+    catalog.add_location(&laptop, "app", fw16.clone()).unwrap();
+    // Only an edit by hand leaves both.
+    catalog.declined = declined;
+    let observed = [
+        app(laptop.clone()),
+        app(fw16.clone()),
+        app(at(THIRD, "/app")),
+    ];
+    // Nothing else joins what is in doubt.
+    assert_eq!(catalog.groups(&observed), [group([&laptop, &fw16])]);
+}
+
+#[test]
+fn separating_from_a_project_it_left_meanwhile_leaves_its_new_one_alone() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/notes"));
+    let mut catalog = Catalog::default();
+    // Another window linked it elsewhere after this one drew the row.
+    catalog.add_location(&third, "notes", fw16.clone()).unwrap();
+    catalog.separate(&fw16, &laptop).unwrap();
+    assert_eq!(
+        catalog.groups(&[app(laptop.clone()), app(fw16.clone())]),
+        [group([&fw16, &third])]
+    );
+    assert_eq!(
+        catalog.add_location(&laptop, "app", fw16),
+        Err(CatalogError::LocationTaken)
+    );
+}

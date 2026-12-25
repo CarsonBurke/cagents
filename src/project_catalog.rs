@@ -11,6 +11,9 @@
 //!
 //! Resolution never crosses devices: a project's location on a device is the
 //! path recorded for that device or nothing.
+//!
+//! [`Catalog::groups`] says what to list together, from what the person said
+//! here and from each checkout's [`origin`].
 
 use std::{
     collections::BTreeMap,
@@ -22,12 +25,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{device::DeviceId, github_identity::GitHubRepoKey};
+use crate::device::DeviceId;
+
+mod grouping;
+pub mod origin;
+pub use grouping::{Checkout, History};
 
 const FILE_NAME: &str = "project-locations.json";
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_PROJECTS: usize = 1024;
-const MAX_DECLINED: usize = 256;
+const MAX_DECLINED: usize = 1024;
 
 /// A catalog project's stable identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -129,8 +136,8 @@ impl CatalogProject {
     }
 }
 
-/// A merge a person turned down, or undid by detaching. It is not proposed
-/// again.
+/// A checkout the person took out of a project. It joins none by itself again,
+/// whatever its `origin` becomes, until they add it to one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Declined {
     location: Location,
@@ -145,46 +152,6 @@ pub struct Catalog {
     declined: Vec<Declined>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
-}
-
-/// What identifies a checkout's repository across devices.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RepositoryIdentity {
-    pub forge: Option<GitHubRepoKey>,
-    /// The repository's first root commit, as a full object ID.
-    pub root_commit: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatchReason {
-    Forge,
-    RootCommit,
-}
-
-impl RepositoryIdentity {
-    /// Why two checkouts are the same repository. A fork shares its source's
-    /// root commit, so the root commit decides only when neither checkout
-    /// names a forge repository.
-    pub fn matches(&self, other: &Self) -> Option<MatchReason> {
-        match (&self.forge, &other.forge) {
-            (Some(a), Some(b)) => a.same_repository(b).then_some(MatchReason::Forge),
-            (None, None) => match (&self.root_commit, &other.root_commit) {
-                (Some(a), Some(b)) if a == b => Some(MatchReason::RootCommit),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-}
-
-/// A suggestion to add an unclaimed checkout to another project.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MergeProposal {
-    pub location: Location,
-    pub into: CatalogProjectId,
-    /// A checkout of `into`, which names it even while it is implicit.
-    pub anchor: Location,
-    pub reason: MatchReason,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -203,6 +170,8 @@ pub enum CatalogError {
     InvalidName,
     #[error("The catalog holds at most {MAX_PROJECTS} projects.")]
     Full,
+    #[error("The catalog remembers at most {MAX_DECLINED} separated checkouts.")]
+    SeparationsFull,
 }
 
 const MAX_NAME_CHARACTERS: usize = 256;
@@ -244,90 +213,6 @@ impl Catalog {
             .collect()
     }
 
-    /// Proposals to add each single-checkout project's checkout in `observed`
-    /// to a project
-    /// with a checkout of the same repository on another device. `identities`
-    /// gives what is known of each observed checkout's repository.
-    ///
-    /// The result does not depend on the order devices answered in: a saved
-    /// project is preferred, then one with a checkout on `primary`, then the
-    /// lowest (device, path). Each pair is proposed once, and a pair a person
-    /// declined is not proposed again.
-    pub fn propose_merges(
-        &self,
-        primary: DeviceId,
-        observed: &[(Location, &str)],
-        identities: &BTreeMap<Location, RepositoryIdentity>,
-    ) -> Vec<MergeProposal> {
-        let mut projects = self.arrange(observed.iter().map(|(location, name)| (location, *name)));
-        let saved = |project: &CatalogProject| self.project(project.id).is_some();
-        let rank = |project: &CatalogProject| {
-            (
-                !saved(project),
-                !project.spans_devices(),
-                project.location_on(primary).is_none(),
-                project.locations().min().cloned(),
-            )
-        };
-        projects.sort_by_cached_key(rank);
-        let mut moving = std::collections::HashSet::new();
-        // The devices each project is already offered a checkout on.
-        let mut receiving = BTreeMap::<CatalogProjectId, Vec<DeviceId>>::new();
-        let mut proposals = Vec::new();
-        // Single-checkout projects, from the least preferred, so a preferred
-        // project receives rather than moves.
-        for own in projects
-            .iter()
-            .rev()
-            .filter(|project| !project.spans_devices())
-        {
-            let location = own.locations().next().expect("a project has a checkout");
-            let Some(identity) = identities.get(location) else {
-                continue;
-            };
-            if receiving.contains_key(&own.id) {
-                continue;
-            }
-            let candidate = projects
-                .iter()
-                .take_while(|project| project.id != own.id)
-                .filter(|project| !moving.contains(&project.id))
-                .filter(|project| project.location_on(location.device).is_none())
-                .filter(|project| {
-                    !receiving
-                        .get(&project.id)
-                        .is_some_and(|devices| devices.contains(&location.device))
-                })
-                .filter(|project| {
-                    !self.declined.contains(&Declined {
-                        location: location.clone(),
-                        project: project.id,
-                    })
-                })
-                .find_map(|project| {
-                    project.locations().find_map(|anchor| {
-                        let reason = identities.get(anchor)?.matches(identity)?;
-                        Some(MergeProposal {
-                            location: location.clone(),
-                            into: project.id,
-                            anchor: anchor.clone(),
-                            reason,
-                        })
-                    })
-                });
-            if let Some(proposal) = candidate {
-                moving.insert(own.id);
-                receiving
-                    .entry(proposal.into)
-                    .or_default()
-                    .push(location.device);
-                proposals.push(proposal);
-            }
-        }
-        proposals.sort_by(|a, b| a.location.cmp(&b.location));
-        proposals
-    }
-
     /// The saved entry of the project `anchor` belongs to, saving it first
     /// when implicit under the name its daemon gives it.
     fn entry(&mut self, anchor: &Location, name: &str) -> Result<usize, CatalogError> {
@@ -349,6 +234,9 @@ impl Catalog {
     /// its name dropped; the caller confirms that first, naming
     /// [`Catalog::claimed`]. A checkout in a project that spans devices is
     /// refused until it is detached.
+    ///
+    /// The person's last word counts, so this also forgets that any two of
+    /// the project's checkouts were separated.
     pub fn add_location(
         &mut self,
         anchor: &Location,
@@ -382,36 +270,58 @@ impl Catalog {
             project.locations.push(location.clone().into());
         }
         let id = project.id;
+        let members: Vec<Location> = project.locations().cloned().collect();
+        let projects: Vec<CatalogProjectId> = members
+            .iter()
+            .map(CatalogProjectId::implicit)
+            .chain([id])
+            .chain(absorbed)
+            .collect();
         self.declined.retain(|declined| {
-            Some(declined.project) != absorbed
-                && (declined.location != location || declined.project != id)
+            !(members.contains(&declined.location) && projects.contains(&declined.project))
         });
         Ok(id)
     }
 
-    /// Turn down adding `proposal`'s checkout to its project.
-    pub fn decline(&mut self, proposal: &MergeProposal) {
-        self.remember_declined(Declined {
-            location: proposal.location.clone(),
-            project: proposal.into,
-        });
+    /// Take `location` out of the project it is listed in with `from`,
+    /// whether the person linked the two or they were only matched. It joins
+    /// nothing by itself again: not after a restart, with another `origin`,
+    /// or while `from`'s device is away.
+    pub fn separate(&mut self, location: &Location, from: &Location) -> Result<(), CatalogError> {
+        let linked = self
+            .claimed(location)
+            .filter(|project| project.holds(from))
+            .map(|project| project.id);
+        if let Some(project) = linked {
+            return self.detach(project, location.device).map(drop);
+        }
+        let declined = Declined {
+            location: location.clone(),
+            project: CatalogProjectId::implicit(from),
+        };
+        self.check_room_for(&declined)?;
+        self.remember_declined(declined);
+        Ok(())
     }
 
-    /// Record a declined pair, forgetting the oldest past the bound so
-    /// declines never crowd projects out of the file.
+    /// Refuses a separation past the bound. Forgetting an older one instead
+    /// would put back together what the person took apart.
+    fn check_room_for(&self, declined: &Declined) -> Result<(), CatalogError> {
+        if self.declined.len() >= MAX_DECLINED && !self.declined.contains(declined) {
+            return Err(CatalogError::SeparationsFull);
+        }
+        Ok(())
+    }
+
     fn remember_declined(&mut self, declined: Declined) {
-        if self.declined.contains(&declined) {
-            return;
+        if !self.declined.contains(&declined) {
+            self.declined.push(declined);
         }
-        if self.declined.len() >= MAX_DECLINED {
-            self.declined.remove(0);
-        }
-        self.declined.push(declined);
     }
 
     /// Detach `project`'s checkout on `device`, which becomes a project of
-    /// its own again and is not proposed for `project` again. The project
-    /// keeps its ID and name, which its channels and the person know.
+    /// its own again and joins none by itself. The project keeps its ID and
+    /// name, which its channels and the person know.
     pub fn detach(
         &mut self,
         project: CatalogProjectId,
@@ -422,7 +332,7 @@ impl Catalog {
             .iter()
             .position(|p| p.id == project)
             .ok_or(CatalogError::UnknownProject)?;
-        let entry = &mut self.projects[index];
+        let entry = &self.projects[index];
         let position = entry
             .locations
             .iter()
@@ -431,7 +341,12 @@ impl Catalog {
         if entry.locations.len() == 1 {
             return Err(CatalogError::LastLocation);
         }
-        let detached = entry.locations.remove(position);
+        let declined = Declined {
+            location: entry.locations[position].at.clone(),
+            project,
+        };
+        self.check_room_for(&declined)?;
+        let detached = self.projects[index].locations.remove(position);
         // The checkout a saved project grew from would resolve back to that
         // project's ID, wherever it has travelled since. Give it an entry and
         // an ID of its own instead.
@@ -449,10 +364,7 @@ impl Catalog {
                 unknown: BTreeMap::new(),
             });
         }
-        self.remember_declined(Declined {
-            location: detached.at.clone(),
-            project,
-        });
+        self.remember_declined(declined);
         Ok(detached.at)
     }
 
@@ -501,11 +413,8 @@ pub fn load(path: &Path) -> io::Result<Catalog> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(io::Error::other(format!("{FILE_NAME} exceeds 256 KiB")));
     }
-    let mut catalog: Catalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     validate(&catalog)?;
-    // Keep the newest declines a larger bound elsewhere may have kept.
-    let excess = catalog.declined.len().saturating_sub(MAX_DECLINED);
-    catalog.declined.drain(..excess);
     Ok(catalog)
 }
 
