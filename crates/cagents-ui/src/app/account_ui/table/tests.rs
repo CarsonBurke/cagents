@@ -159,6 +159,73 @@ fn providers_that_report_no_usage_share_one_compact_list() {
     );
 }
 
+/// A provider without a heading still has Rename, a project's choice and
+/// failed checks in its row: each shows there as it does in a figured one.
+#[test]
+fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let now = app.account_ui.now_ms;
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", now));
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let list = |app: &Cagents, width: f32| {
+        let layout = layout(width);
+        assert_eq!(layout.stacked, width < 500.0);
+        rendered_texts(
+            unreported_list(app, &[Provider::Muse], &layout, Some(project))
+                .expect("Muse has a row"),
+            width,
+        )
+    };
+    let shows = |texts: &[String], words: &str| texts.iter().any(|text| text.contains(words));
+    let hint = "Enter to save, Escape to cancel";
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for absent in ["Fixture", "Muse did not answer", hint, "Try again"] {
+            assert!(!shows(&texts, absent), "{width}: {texts:?}");
+        }
+    }
+
+    app.choose_accounts_for_test(|registry| {
+        registry.set_label(&muse, Some("Personal".into()));
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    app.account_ui
+        .account_mut(&muse.id())
+        .unwrap()
+        .usage_for_test()
+        .failure = Some("Muse did not answer within 30 seconds".into());
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for shown in [
+            "Muse · Personal",
+            "Fixture",
+            "Usage not reported",
+            "Check failed: Muse did not answer within 30 seconds",
+            "Try again",
+        ] {
+            assert!(shows(&texts, shown), "{width}, {shown}: {texts:?}");
+        }
+        // There were no figures to show in the first place.
+        assert!(!shows(&texts, "figures"), "{width}: {texts:?}");
+    }
+
+    drop(app.update_account_ui(Action::Rename(muse.id())));
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        assert!(shows(&texts, hint), "{width}: {texts:?}");
+    }
+}
+
 #[test]
 fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
