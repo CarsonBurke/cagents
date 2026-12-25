@@ -102,6 +102,8 @@ pub mod layout_metrics;
 pub mod lineage_birth;
 pub mod linear;
 pub mod location;
+#[cfg(any(feature = "ui", feature = "host"))]
+mod login_script;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;

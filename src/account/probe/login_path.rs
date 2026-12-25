@@ -34,7 +34,7 @@ use super::{
 /// `[ "$XDG_VTNR" = 1 ] && exec sway` that starts a compositor from a login on
 /// the first virtual terminal, which a daemon started inside that session
 /// would otherwise satisfy, its display variables being scrubbed.
-pub(in crate::account) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
+pub(crate) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
     "SSH_CONNECTION",
     "SSH_CLIENT",
     "SSH_TTY",
