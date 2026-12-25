@@ -5273,6 +5273,81 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
 }
 
 #[test]
+fn an_earlier_run_opened_again_keeps_what_was_typed_over_restarts() {
+    for restarted in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let agent = model.agents[0].clone();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::persistence::StateStore::open(
+            directory.path().join("window.sqlite3"),
+            crate::model::BootId::new("labels-boot"),
+        )
+        .unwrap();
+        let save = |app: &mut Cagents| {
+            let state = app.persistent_workspace();
+            let base = store.stored_generations(state.id).unwrap();
+            let commit = store
+                .save_workspace(
+                    &state,
+                    crate::persistence::SnapshotBase {
+                        workspace: base.workspace,
+                        cards: &base.cards,
+                    },
+                )
+                .unwrap();
+            assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+            store.load_workspace(state.id, None).unwrap().unwrap()
+        };
+        save(&mut app);
+
+        // The next run takes the pane's place, which nobody asked to close.
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert!(app.card_state(pane.id).is_none());
+        let withdrawn = save(&mut app);
+
+        if restarted {
+            let mut restored = super::super::tests::context_inspector_test_app(false);
+            restored.durable = Arc::new(withdrawn);
+            restored.sidebar_model = app.sidebar_model.clone();
+            restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+            restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+            restored.shared_views =
+                super::super::shared_views::State::for_workspace(&restored.durable);
+            drop(restored.initialize_runtimes());
+            drop(restored.apply_workspace_model_update(connected(model)));
+            assert!(
+                restored
+                    .card_state(pane.id)
+                    .is_some_and(|card| !card.existence.is_open()),
+                "storage records the absence, and nothing reopens the pane unasked"
+            );
+            app = restored;
+        }
+
+        app.status = None;
+        assert!(app.open_agent_pane(&agent, "").is_some());
+        assert!(app.status.is_none(), "the person never closed it");
+        app.chat_ui =
+            super::super::chat_ui::State::with_drafts(std::collections::HashMap::from([(
+                pane.id,
+                "send this back".to_owned(),
+            )]));
+        let saved = save(&mut app);
+        let cards: Vec<_> = saved
+            .cards
+            .iter()
+            .filter(|card| card.id == pane.id)
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].existence.is_open());
+        assert_eq!(saved.chat_drafts[&pane.id], "send this back");
+    }
+}
+
+#[test]
 fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
     let (mut app, mut model, pane, _) = mounted_automation_chat();
     let mut frames = super::super::tests::AppFrames::new();
