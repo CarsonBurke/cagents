@@ -544,6 +544,19 @@ impl Handle {
             Owner::Remote(remote) => remote.submit(None, command),
         }
     }
+    /// As [`Self::try_command`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn try_command_once(
+        &self,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, None, command),
+            (Owner::Remote(remote), None) => remote.submit(None, command),
+            (Owner::Local(local), _) => local.try_command(command),
+        }
+    }
     /// Delivers work through the daemon's ledger, which outlives this owner.
     /// The callback starts only on a fresh attempt and reports whether the
     /// work was accepted or may already have reached the provider.
