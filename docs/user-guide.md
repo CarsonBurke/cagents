@@ -2254,14 +2254,15 @@ the moment an alert is sent can lose or repeat it.
   back. In a split diff a row counts with both its lines. A new or deleted file
   is staged whole. **Stage this change** and **Revert this change** take the
   whole change that the lines are part of.
-- **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of a chat: the one whose change you are looking at, else one
-  known to have worked on that branch or pull request, else one you used in the same
-  folder, or a new one. Lines of a pull request go to the chat
-  this window began for it, or to a new one. The status bar says while the chat is being found. If you go
-  to another pane meanwhile, nothing is added and a notice says so. The lines stand
-  folded above what you write: press them to read them, and **×** or Delete to take
-  them off. Several can go in one message. Nothing is sent until you send it.
+- **Ask about these lines** puts the selected lines, and where they are, in the
+  message box of a chat: the one whose change you are looking at, else one known
+  to have worked on that branch or pull request, else one you used in the same
+  folder, or a new one. Lines of a pull request go to the chat this window began
+  for it, or to a new one. The status bar says while the chat is being found. If
+  you go to another pane meanwhile, nothing is added and a notice says so. The
+  lines stand folded above what you write: press them to read them, and **×** or
+  Delete to take them off. Several can go in one message. Nothing is sent until
+  you send it.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
