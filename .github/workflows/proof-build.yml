@@ -20,12 +20,12 @@ jobs:
   build:
     name: ${{ matrix.version }} ${{ matrix.program }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         version: [this, next]
-        program: [cagents, cagentsd]
+        program: [cagents, cagentsd, cagents-ui]
     steps:
       - name: Check out the pushed head
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -67,8 +67,11 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Build
         run: |
-          package=cagents-cli
-          [ ${{ matrix.program }} = cagents ] || package=cagents-host
+          case ${{ matrix.program }} in
+            cagents) package=cagents-cli ;;
+            cagentsd) package=cagents-host ;;
+            *) package=${{ matrix.program }} ;;
+          esac
           cargo build --offline --profile local -p "$package" --bin ${{ matrix.program }}
           strip --strip-debug target/local/${{ matrix.program }}
       - name: Keep the program
