@@ -50,7 +50,8 @@ pub enum Action {
     Reanchored {
         generation: u64,
         composer_revision: u64,
-        context: ReviewContext,
+        /// Boxed: this is the review's largest message.
+        context: Box<ReviewContext>,
         result: Result<Anchor, String>,
         /// Whether the person has gone to a file that isn't the review's by
         /// now, or to none; [`State::apply_action`] knows.
@@ -1497,7 +1498,7 @@ impl State {
                     Ok(anchor) => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.destination = Destination::Line(anchor);
-                            composer.authority.context = context;
+                            composer.authority.context = *context;
                             composer.authority.merge_base =
                                 self.range.as_ref().map(|range| range.merge_base.clone());
                             composer.range = self.range.clone();
@@ -1748,7 +1749,7 @@ impl State {
                 let worktree = authority.target.worktree.clone();
                 let composer_revision = self.discussion.composer_revision;
                 let generation = self.generation;
-                let context = authority.context;
+                let context = Box::new(authority.context);
                 return ActionTask::perform(
                     async move {
                         let result = tokio::task::spawn_blocking(move || {

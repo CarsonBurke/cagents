@@ -1248,7 +1248,9 @@ impl Actor {
                     written = courier_written;
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let refusal = match entry {
-                        CourierEntry::Prompt => (!accepts_courier(&state)).then_some(COURIER_BUSY),
+                        CourierEntry::Prompt => (!accepts_courier(&state)
+                            || self.adapter.stop_unconfirmed())
+                        .then_some(COURIER_BUSY),
                         // Steered into a turn that answers a correlated run,
                         // a message would change the reply its caller waits
                         // for.
@@ -1427,7 +1429,7 @@ impl Actor {
             };
             let command = if interactive_prompt {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                meets_turn(&state, command)
+                meets_turn(&state, self.adapter.stop_unconfirmed(), command)
             } else {
                 command
             };
@@ -1438,13 +1440,6 @@ impl Actor {
                 &command,
                 Command::Prompt { .. } | Command::RunScheduled { .. }
             ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-            let queues = matches!(
-                &command,
-                Command::Prompt {
-                    mode: super::super::PromptMode::Queue,
-                    ..
-                }
-            );
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
@@ -1460,7 +1455,9 @@ impl Actor {
             if run.is_some() {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(&command, Command::Prompt { .. })
-                    && (!accepts_prompt(&state) || self.adapter.compaction_pending())
+                    && (!accepts_prompt(&state)
+                        || self.adapter.compaction_pending()
+                        || self.adapter.stop_unconfirmed())
                 {
                     let _ = refuse(RUN_BUSY.into());
                     continue;
@@ -1527,14 +1524,9 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
-                    // Until the provider answers, a message only given to its
-                    // queue has started nothing that would end again.
-                    let starts_turn = starts_turn
-                        && !(queues
-                            && matches!(
-                                step.prompt_acknowledgement,
-                                Some(PromptAcknowledgement::Pending(_))
-                            ));
+                    // A message only given to the provider's queue has
+                    // started nothing that would end again.
+                    let starts_turn = starts_turn && !step.prompt_queued;
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -1710,6 +1702,16 @@ impl Actor {
             && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
         {
             decline("Idle provider retirement expired".into())
+        } else if matches!(
+            request.mode,
+            // A retained chat's switch that leaves nothing running is a
+            // default close.
+            IdleClose::AccountSwitch(_) | IdleClose::Default
+        ) && self.adapter.mode_pending()
+        {
+            // The conversation goes on in the mode it shows. The answer
+            // changes that, and the switch can be asked for from there.
+            Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement
             && self.native_holder.is_some()
@@ -1837,6 +1839,10 @@ impl Actor {
             || !self.output.is_empty()
             || self.adapter.compaction_pending()
             || self.adapter.first_model_pending()
+            // Closed now, the provider could go on with what was stopped the
+            // next time it opens the conversation. A turn under way keeps it
+            // open by itself.
+            || (self.adapter.stop_unconfirmed() && !state.busy)
         {
             UpdateReadiness::Unready
         } else if state.holds_work() {
@@ -2074,6 +2080,7 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -2663,15 +2670,27 @@ impl Actor {
         if let Some((reply, outcome)) = courier_answer {
             let _ = reply.send(outcome);
         }
-        if let Some(PromptAcknowledgement::Settled { request, result }) =
-            step.prompt_acknowledgement
-            && let Some(index) = self
+        for (request, result) in step
+            .prompt_acknowledgement
+            .map_or_else(Vec::new, PromptAcknowledgement::settled)
+        {
+            if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
-            && let Some((_, reply)) = self.prompt_replies.remove(index)
-        {
-            let _ = reply.send(result.map_err(Rejection::Refused));
+                && let Some((_, reply)) = self.prompt_replies.remove(index)
+            {
+                let _ = reply.send(result.map_err(|reason| {
+                    // The adapter may be unable to tell what became of it.
+                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                        .is_some_and(|outcome| outcome.unknown)
+                    {
+                        Rejection::Unacknowledged(reason)
+                    } else {
+                        Rejection::Refused(reason)
+                    }
+                }));
+            }
         }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()
@@ -3006,6 +3025,7 @@ impl Actor {
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
+            && !self.adapter.stop_unconfirmed()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
             && self.execution.active().is_none()
@@ -3053,9 +3073,9 @@ impl Actor {
         self.waiting_fingerprint = waiting_fingerprint;
         let became_ready = state.ready && !self.ready;
         self.ready = state.ready;
-        let compacting = self.adapter.compaction_pending();
-        self.compaction_pending.store(compacting, Ordering::Release);
-        let prompt_available = !compacting
+        let held = self.adapter.compaction_pending() || self.adapter.stop_unconfirmed();
+        self.compaction_pending.store(held, Ordering::Release);
+        let prompt_available = !held
             && !self.adapter.first_model_pending()
             && accepts_prompt(&state)
             && !self.stop.load(Ordering::Acquire);

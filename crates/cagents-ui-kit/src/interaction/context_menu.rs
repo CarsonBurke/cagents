@@ -97,6 +97,9 @@ struct MenuItems {
     /// What the runtime last moved this surface's overlay by: minus every
     /// scroll offset above it.
     translation: Vector,
+    /// Whether Escape closed the menu from its overlay, which sees the key
+    /// before anything in the window but can't reach the native state.
+    escaped: bool,
 }
 
 pub(super) struct MenuSurface<'a, Message> {
@@ -149,6 +152,14 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             )
             .is_some()
     }
+    /// Closes the menu if Escape did so in its overlay.
+    fn close_escaped(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<MenuItems>();
+        if std::mem::take(&mut state.escaped) {
+            state.open = false;
+            tree.children = vec![self.native_tree()];
+        }
+    }
     /// The native widget's own tree, as `ContextMenu::diff` leaves it.
     ///
     /// `ContextMenu::children` also declares the legacy menu subtree, which the
@@ -177,6 +188,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             anchor: Point::ORIGIN,
             open: false,
             translation: Vector::ZERO,
+            escaped: false,
         })
     }
 
@@ -238,6 +250,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         _renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        // Asked before the next event reaches it, a menu Escape closed is no
+        // longer in anyone's way.
+        self.close_escaped(tree);
         // A surface that took the keyboard over the open menu, such as the
         // command palette, closes it, as the press it would take outside it
         // would; the menu has no message of its own to close with.
@@ -263,6 +278,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        self.close_escaped(tree);
         // Native MenuBounds remembers its opening window. After a resize its
         // cached position can be outside the new window even though this
         // frame's viewport is smaller. Dismiss that geometry; a fresh opening
@@ -431,7 +447,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     /// does, while widget focus stays where it was to be returned to.
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
         let state = tree.state.downcast_ref::<MenuItems>();
-        if !state.open {
+        if !state.open || state.escaped {
             return A11yTree::default();
         }
         let mut menu = menu_nodes(self.native.open_menus(&tree.children[0]));
@@ -451,6 +467,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        self.close_escaped(tree);
         tree.state.downcast_mut::<MenuItems>().translation = translation;
         if self.builder.is_some() && self.shape.items == 0 {
             return None;
@@ -480,9 +497,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             (left + menu_width - anchor.x).max(f32::EPSILON),
             0.5,
         ));
-        let folders = self
-            .native
-            .open_menus(&tree.children[0])
+        let menus = self.native.open_menus(&tree.children[0]);
+        let submenu = menus.len() > 1;
+        let folders = menus
             .iter()
             .enumerate()
             .flat_map(|(depth, menu)| {
@@ -507,11 +524,14 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
                 self.shape.items = 0;
             }
         }
+        let escaped = &mut tree.state.downcast_mut::<MenuItems>().escaped;
         native.map(|inner| {
             overlay::Element::new(Box::new(PointerAwareMenu {
                 inner,
                 anchor,
                 folders,
+                submenu,
+                escaped,
             }))
         })
     }
@@ -584,6 +604,9 @@ struct PointerAwareMenu<'a, Message> {
     anchor: Point,
     /// The folders shown, and where each is.
     folders: Vec<(Id, Point)>,
+    /// Whether a submenu is open, which Escape closes first.
+    submenu: bool,
+    escaped: &'a mut bool,
 }
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
@@ -598,6 +621,45 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        use cosmic::iced::keyboard;
+        // What comes with the Escape that closed the menu is no longer its.
+        if *self.escaped {
+            return;
+        }
+        // Escape closes the innermost menu, before anything behind it, such as
+        // a message box beside the menu's row, can take the key for its own.
+        let restated;
+        let mut event = event;
+        if let Event::Keyboard(pressed) = event
+            && crate::ui_controls::is_escape(pressed)
+            && let keyboard::Event::KeyPressed {
+                physical_key,
+                location,
+                repeat,
+                ..
+            } = pressed
+        {
+            if *repeat || !self.submenu {
+                // Held down, it closes no more than the menu it was pressed on.
+                *self.escaped = !*repeat;
+                super::note_menu_key(event);
+                shell.capture_event();
+                shell.request_redraw();
+                return;
+            }
+            // As Left does, which the native menu answers by itself.
+            let left = keyboard::Key::Named(keyboard::key::Named::ArrowLeft);
+            restated = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: left.clone(),
+                modified_key: left,
+                physical_key: *physical_key,
+                location: *location,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            event = &restated;
+        }
         // The menu takes its presses before the window can note them.
         if matches!(
             event,
@@ -669,14 +731,21 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             .update(event, layout, cursor, renderer, clipboard, shell);
         if matches!(event, Event::Keyboard(_)) {
             // A key came before the menu's first frame. Measuring it for that
-            // frame captures its own motion, which says nothing of the key:
-            // Escape has yet to reach the widget that closes the menu.
+            // frame captures its own motion, which says nothing of the key.
             if motion.is_layout_invalid() {
                 shell.invalidate_layout();
             }
             shell.request_redraw_at(motion.redraw_request());
         } else {
             shell.merge(motion, std::convert::identity);
+        }
+        // A key no item answers stops here rather than typing into what the
+        // menu is open over.
+        if super::types(event) {
+            shell.capture_event();
+        }
+        if shell.is_event_captured() {
+            super::note_menu_key(event);
         }
     }
     fn draw(
@@ -1108,6 +1177,18 @@ mod tests {
                 vec![2],
                 Some("Second"),
             ),
+            // Typing picks no item, and stays with the menu.
+            (
+                ordinary(),
+                vec![
+                    keyboard::Key::Character("n".into()),
+                    keyboard::Key::Named(Named::Backspace),
+                    keyboard::Key::Named(Named::ArrowDown),
+                    keyboard::Key::Named(Named::Enter),
+                ],
+                vec![1],
+                Some("First"),
+            ),
             (
                 checkbox.clone(),
                 vec![
@@ -1255,6 +1336,10 @@ mod tests {
                     );
                 }
                 let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                    text: match &key {
+                        keyboard::Key::Character(text) => Some(text.clone()),
+                        _ => None,
+                    },
                     key: key.clone(),
                     modified_key: key,
                     physical_key: keyboard::key::Physical::Unidentified(
@@ -1262,7 +1347,6 @@ mod tests {
                     ),
                     location: keyboard::Location::Standard,
                     modifiers: keyboard::Modifiers::empty(),
-                    text: None,
                     repeat: false,
                 });
                 let mut shell = Shell::new(&mut messages);
@@ -2141,6 +2225,166 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Escape closes a submenu, then its menu, before anything else in the
+    /// window reads it, and only then reaches what the menu was open over: a
+    /// surface that reads every key, or a popover the menu was opened in. Held
+    /// down, or let go of, it goes no further than the menu it closed, as Enter
+    /// goes no further than the menu it picked from.
+    #[test]
+    fn escape_closes_only_the_innermost_menu() {
+        use cosmic::iced::event::Status;
+        use cosmic::iced::keyboard::{self, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Told {
+            Behind,
+            Closed,
+            Chosen,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Chosen;
+        impl widget::menu::Action for Chosen {
+            type Message = Told;
+            fn message(&self) -> Told {
+                Told::Chosen
+            }
+        }
+        let press = |named: key::Named, code: key::Code, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            })
+        };
+        let escape = |repeat| press(key::Named::Escape, key::Code::Escape, repeat);
+        let let_go = Event::Keyboard(keyboard::Event::KeyReleased {
+            key: keyboard::Key::Named(key::Named::Escape),
+            modified_key: keyboard::Key::Named(key::Named::Escape),
+            physical_key: key::Physical::Code(key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        });
+        let window = Size::new(400.0, 400.0);
+        let at = Point::new(60.0, 60.0);
+        for in_popover in [false, true] {
+            let view = || -> Element<'_, Told> {
+                let menu = context_menu(
+                    cosmic::iced::widget::Space::new().width(100).height(100),
+                    widget::menu::items(
+                        &std::collections::HashMap::new(),
+                        vec![
+                            widget::menu::Item::Folder(
+                                "Folder",
+                                vec![widget::menu::Item::Button("Inside", None, Chosen)],
+                            ),
+                            widget::menu::Item::Button("Beside", None, Chosen),
+                        ],
+                    ),
+                );
+                // Before the menu's row in the window, as a message box is
+                // that has the keyboard while a row below it has a menu.
+                let reads_all = |height: f32| {
+                    unclaimed_key(
+                        cosmic::iced::widget::Space::new().width(20).height(height),
+                        |_| Some(Told::Behind),
+                    )
+                };
+                notes_input(if in_popover {
+                    crate::ui_controls::popover(
+                        reads_all(20.0),
+                        Some(menu),
+                        widget::popover::Position::Point(Point::new(40.0, 40.0)),
+                        crate::ui_controls::Close::new(
+                            Told::Closed,
+                            widget::Id::new("opener"),
+                            |_| Told::Closed,
+                        ),
+                    )
+                } else {
+                    widget::column::with_children(vec![reads_all(20.0), menu]).into()
+                })
+            };
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut cache = Some(Cache::new());
+            let mut send = |events: &[Event]| {
+                let mut ui = UserInterface::build(
+                    view(),
+                    window,
+                    cache.take().expect("the last pass kept its cache"),
+                    &mut renderer,
+                );
+                let mut messages = Vec::new();
+                let (_, statuses) = ui.update(
+                    events,
+                    mouse::Cursor::Available(at),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                cache = Some(ui.into_cache());
+                (statuses, messages)
+            };
+            let opening = || {
+                [
+                    Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+                    Event::Window(window::Event::RedrawRequested(Instant::now())),
+                ]
+            };
+            for event in opening() {
+                send(&[event]);
+            }
+            let taken = (vec![Status::Captured], vec![]);
+            for (named, code) in [
+                (key::Named::Home, key::Code::Home),
+                (key::Named::ArrowRight, key::Code::ArrowRight),
+            ] {
+                assert_eq!(send(&[press(named, code, false)]), taken, "{named:?}");
+            }
+            for (event, what) in [
+                (escape(false), "closes the submenu"),
+                (escape(true), "held down, closes nothing more"),
+                (let_go.clone(), "let go of"),
+                (escape(false), "closes the menu"),
+                (escape(true), "held down, stays with the closed menu"),
+                (let_go.clone(), "let go of with the menu closed"),
+            ] {
+                assert_eq!(send(&[event]), taken, "{what}, in a popover: {in_popover}");
+            }
+            let (_, told) = send(&[escape(false)]);
+            assert_eq!(
+                told,
+                [if in_popover {
+                    Told::Closed
+                } else {
+                    Told::Behind
+                }]
+            );
+
+            for event in opening() {
+                send(&[event]);
+            }
+            let last = press(key::Named::End, key::Code::End, false);
+            assert_eq!(send(&[last]), taken);
+            let enter = |repeat| press(key::Named::Enter, key::Code::Enter, repeat);
+            assert_eq!(
+                send(&[enter(false)]),
+                (vec![Status::Captured], vec![Told::Chosen])
+            );
+            assert_eq!(
+                send(&[enter(true)]),
+                taken,
+                "held down, in a popover: {in_popover}"
+            );
         }
     }
 

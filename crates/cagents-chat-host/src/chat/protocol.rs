@@ -718,6 +718,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than
@@ -764,6 +767,16 @@ impl Step {
             })
             && text
     }
+
+    /// Adds the answer to one submission to those the step already gives.
+    pub(in crate::chat) fn settle_prompt(&mut self, request: String, result: Result<(), String>) {
+        let mut settled = self
+            .prompt_acknowledgement
+            .take()
+            .map_or_else(Vec::new, PromptAcknowledgement::settled);
+        settled.push((request, result));
+        self.prompt_acknowledgement = Some(PromptAcknowledgement::SettledTogether(settled));
+    }
 }
 
 #[derive(Debug)]
@@ -773,6 +786,19 @@ pub enum PromptAcknowledgement {
         request: String,
         result: Result<(), String>,
     },
+    /// Several submissions that one frame answers for.
+    SettledTogether(Vec<(String, Result<(), String>)>),
+}
+
+impl PromptAcknowledgement {
+    /// Each submission this answers, with its result.
+    pub(in crate::chat) fn settled(self) -> Vec<(String, Result<(), String>)> {
+        match self {
+            Self::Pending(_) => Vec::new(),
+            Self::Settled { request, result } => vec![(request, result)],
+            Self::SettledTogether(settled) => settled,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1006,6 +1032,11 @@ pub trait Adapter: Send {
     fn control_pending(&self) -> bool {
         false
     }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
+        false
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None
@@ -1088,6 +1119,12 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
         false
     }
     /// Whether the provider says it is compacting the conversation now, by
