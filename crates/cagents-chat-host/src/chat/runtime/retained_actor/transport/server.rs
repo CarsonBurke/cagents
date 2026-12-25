@@ -523,6 +523,7 @@ impl Server {
             turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            takes_once: true,
             ended_turn,
             work_hold: Some(work_hold),
             account_reports,
@@ -546,6 +547,10 @@ impl Server {
         })
     }
 
+    /// Whether `source` names this chat as this helper did at any time.
+    fn issued(&self, source: &chat::Session) -> bool {
+        self.source.names_same_chat(source) || source.names_one_of(&self.published_sources())
+    }
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
         let continuity = self.installed_continuity();
@@ -578,7 +583,9 @@ impl Server {
                     .lineage
                     .iter()
                     .chain(std::iter::once(&self.source))
-                    .any(|issued| &published_source(issued, Some(session), &continuity) == source)
+                    .any(|issued| {
+                        published_source(issued, Some(session), &continuity).names_same_chat(source)
+                    })
         })
     }
     /// Journal commit precedes every public identity-bearing response. The
@@ -734,12 +741,12 @@ impl Server {
             }
             let (source, expected): (chat::Session, Record) =
                 serde_json::from_value(request.args).map_err(|error| error.to_string())?;
-            if expected != self.identity.record {
+            if !expected.same_holder(&self.identity.record) {
                 return Err(
                     "Retained attachment names another exact actor holder or provider".into(),
                 );
             }
-            if source != self.source && !self.published_sources().contains(&source) {
+            if !self.issued(&source) {
                 return Err(
                     "Retained actor source/account identity does not match this chat".into(),
                 );
@@ -823,7 +830,8 @@ impl Server {
                     return Err("Retained source recognition requires one exact source pair".into());
                 }
                 // The journal and authenticated update_source path record exact
-                // issued aliases. No descriptor normalization grants authority.
+                // issued aliases. A descriptor another version repeats with less
+                // is recognized; one that names another chat never is.
                 // An unacknowledged outcome also issues the projections of the
                 // conversation it followed, which the daemon publishes before
                 // committing it, even after a reset replaced that conversation.
@@ -835,10 +843,10 @@ impl Server {
                     let followed = journal.followed_sessions()?;
                     let mut issued = Vec::new();
                     for source in &sources {
-                        if source == &self.source
-                            || self.lineage.contains(source)
-                            || journal.published_sources().contains(source)
-                        {
+                        let known = std::iter::once(&self.source)
+                            .chain(&self.lineage)
+                            .chain(journal.published_sources());
+                        if source.names_one_of(known) {
                             continue;
                         }
                         if !self.follows(source, &followed) {
@@ -864,7 +872,7 @@ impl Server {
                     return Err("This retained actor is not a live installed attachment".into());
                 }
                 let (source,) = decode!((chat::Session,));
-                if source != self.source && !self.published_sources().contains(&source) {
+                if !self.issued(&source) {
                     return Err(
                         "Retained source resolution requires an exact issued descriptor".into(),
                     );
@@ -924,6 +932,15 @@ impl Server {
                     .ack(through)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 Ok(Value::Null)
+            }
+            "taken" => {
+                let (names,) = decode!((Vec<String>,));
+                value!(
+                    self.journal
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .taken(names)
+                )
             }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
@@ -1037,6 +1054,16 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
+                let (names, payload) = match payload {
+                    InputPayload::Once { names, input } => (names, *input),
+                    input => (Vec::new(), input),
+                };
+                if !journal::can_name(&names) {
+                    refuse!(UNSUPPORTED_INPUT, "an input has too many or too long names");
+                }
+                if journal.was_given(&names) {
+                    refuse!(ALREADY_TAKEN, "an earlier daemon gave some of it");
+                }
                 let provider = |run, command, decline_only, by_agent| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::super::ActorCommand::RetainedProvider {
@@ -1124,8 +1151,12 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Once { .. } => {
+                        refuse!(UNSUPPORTED_INPUT, "a named input is named again")
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
+                journal.remember_names(&identity, names);
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1282,20 +1313,28 @@ impl Server {
                         "Close-only source projection cannot change paired ownership".into(),
                     );
                 }
+                // Kept in this helper's own words: a daemon of another
+                // version repeats a source without what it doesn't know.
                 let mut permitted = self.published_sources();
                 permitted.push(self.source.clone());
-                let matches = permitted.iter().any(|previous| {
-                    let mut expected = previous.clone();
-                    expected.proof = Some(self.proof.clone());
-                    expected.terminal = source.terminal.clone();
-                    expected == source
-                });
-                if !matches {
+                for issued in &mut permitted {
+                    issued.proof = Some(self.proof.clone());
+                    issued.terminal.clone_from(&source.terminal);
+                }
+                let named = permitted
+                    .iter()
+                    .position(|issued| *issued == source)
+                    .or_else(|| {
+                        permitted
+                            .iter()
+                            .rposition(|issued| issued.names_same_chat(&source))
+                    });
+                let Some(source) = named.map(|index| permitted.swap_remove(index)) else {
                     return Err(
                         "Retained source update changed provider/account/issued recipe identity"
                             .into(),
                     );
-                }
+                };
                 validate_pair(
                     &source,
                     console.as_ref(),

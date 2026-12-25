@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::RawValue;
 
 /// Why an idle provider isn't known to have retired.
 pub struct RetirementUnconfirmed {
@@ -62,6 +63,19 @@ impl RemoteActor {
     ) -> Result<T, String> {
         self.answer_until(method, args, deadline)?
     }
+    /// The helper's state, unless its revision still is `after`.
+    pub(super) fn read_state(&self, after: u64) -> Result<Option<Resident>, String> {
+        self.read_state_until(after, Instant::now() + TIMEOUT)
+    }
+    pub(super) fn read_state_until(
+        &self,
+        after: u64,
+        deadline: Instant,
+    ) -> Result<Option<Resident>, String> {
+        let state: Option<Reading<Resident>> =
+            self.call_until("state", json!([after]), deadline)?;
+        Ok(state.map(|Reading(state)| state))
+    }
     pub(super) fn answer<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -81,7 +95,7 @@ impl RemoteActor {
         if self.0.close_only && !close_only_method(method) {
             return Ok(Err(close_only_refusal()));
         }
-        let response: Result<Value, String> = exchange(
+        let response: Result<Box<RawValue>, String> = exchange(
             &self.0.socket,
             &self.0.identity.record,
             &Invocation {
@@ -93,7 +107,7 @@ impl RemoteActor {
             deadline,
         )?;
         match response {
-            Ok(value) => serde_json::from_value(value)
+            Ok(value) => serde_json::from_str(value.get())
                 .map(Ok)
                 .map_err(|error| error.to_string()),
             Err(refusal) => Ok(Err(refusal)),
@@ -174,11 +188,13 @@ impl RemoteActor {
         {
             // Outlasts an earlier input that is still being settled.
             let wait = u64::try_from(2 * ACKNOWLEDGEMENT_WAIT.as_millis()).unwrap_or(u64::MAX);
+            let mut expected = chat::Request {
+                id: raw,
+                ..request.clone()
+            };
+            expected.forget_unread_subject();
             return Ok(InputPayload::Pending(Box::new(chat::PendingAnswer {
-                expected: chat::Request {
-                    id: raw,
-                    ..request.clone()
-                },
+                expected,
                 answer: command,
                 expires_at_ms: chat::now_ms().unwrap_or_default().saturating_add(wait),
             })));
@@ -204,6 +220,7 @@ impl RemoteActor {
             request_id.clone_from(&known);
         }
         expected.id = known;
+        expected.forget_unread_subject();
         Ok(())
     }
     /// Reserve this answer's place without waiting for an unconfirmed input.
@@ -892,6 +909,24 @@ impl RemoteActor {
             steer: entry == super::super::super::CourierEntry::Steer,
         })
     }
+    /// See [`super::super::super::Handle::already_taken`].
+    pub(in crate::chat::runtime) fn already_taken(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<String>, String> {
+        self.call("taken", json!([names]))
+    }
+    /// `input` under `names`, for a helper that takes nothing twice under
+    /// one name.
+    pub(super) fn once(&self, names: Vec<String>, input: InputPayload) -> InputPayload {
+        if names.is_empty() || !self.state().takes_once {
+            return input;
+        }
+        InputPayload::Once {
+            names,
+            input: Box::new(input),
+        }
+    }
     /// Has the helper admit the courier's prompt, waiting for that at most
     /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
     /// courier must not hold its caller that long. A prompt still being
@@ -901,6 +936,7 @@ impl RemoteActor {
         text: String,
         entry: super::super::super::CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        names: Vec<String>,
         wait: Duration,
     ) -> Result<super::super::super::CourierAnswer, Rejection> {
         let steer = entry == super::super::super::CourierEntry::Steer;
@@ -913,6 +949,7 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
+        let payload = self.once(names, payload);
         // Its place in the helper's order is taken here, so no later input
         // overtakes it, and what refuses it at once is answered at once.
         let reserved = self
@@ -1118,8 +1155,9 @@ impl RemoteActor {
                 (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone())
             }
             None => {
-                let mut snapshot: Option<Snapshot> =
+                let snapshot: Option<Reading<Snapshot>> =
                     self.call("snapshot", json!([after])).ok().flatten();
+                let mut snapshot = snapshot.map(|Reading(snapshot)| snapshot);
                 if let Some(snapshot) = &mut snapshot {
                     self.state()
                         .bind_snapshot(self.0.identity.instance, snapshot);
@@ -1189,15 +1227,11 @@ impl RemoteActor {
             Ok(answer) => answer,
             Err(_)
                 if starting
-                    && self
-                        .call::<Option<Resident>>("state", json!([0]))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|state| {
-                            state.installed
-                                && state.close.actor_id == self.0.identity.instance
-                                && state.native_continuity == continuity
-                        }) =>
+                    && self.read_state(0).ok().flatten().is_some_and(|state| {
+                        state.installed
+                            && state.close.actor_id == self.0.identity.instance
+                            && state.native_continuity == continuity
+                    }) =>
             {
                 Ok(())
             }
@@ -1403,7 +1437,7 @@ impl RemoteActor {
     /// asks for the whole state: the revision the daemon holds is current.
     /// A failure leaves the refusal standing, and the next close asks again.
     fn refresh_after_refused_close(&self) {
-        match self.call::<Option<Resident>>("state", json!([0])) {
+        match self.read_state(0) {
             Ok(Some(state)) => {
                 self.publish_resident(state);
             }

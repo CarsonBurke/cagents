@@ -98,6 +98,7 @@ struct Receipt {
     paired_holder: Option<crate::terminal::holder::Record>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(deserialize_with = "super::reading::told")]
     snapshot: Snapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
