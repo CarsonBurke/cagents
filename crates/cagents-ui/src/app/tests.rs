@@ -6034,7 +6034,10 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
     drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
     drop(app.update(pull_request_completion(&app, &dialog, created())));
-    assert!(app.deferred_navigation.is_empty(), "the answer doesn't wait");
+    assert!(
+        app.deferred_navigation.is_empty(),
+        "the answer doesn't wait"
+    );
     let changed = app.dialogs.pull_request.clone().unwrap();
     assert_eq!(changed.title, "Follow up");
     let url = Url::parse("https://github.com/owner/repo/pull/1").unwrap();
