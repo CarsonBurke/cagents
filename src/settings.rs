@@ -10,7 +10,9 @@ use std::{
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
 mod file;
 mod shortcuts;
-pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
+pub use file::{
+    FileProblem, FileRead, UnusedValues, adopt_file, change_file, read_file, save_if_missing,
+};
 #[cfg(feature = "ui")]
 pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
@@ -3472,6 +3474,16 @@ pub fn save(path: impl AsRef<Path>, settings: &AppSettings) -> Result<(), Settin
 }
 
 fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
+    save_replacing(path, settings, &[])
+}
+
+/// [`save_unlocked`], keeping nothing the file has under the names in
+/// `replaced`.
+fn save_replacing(
+    path: &Path,
+    settings: &AppSettings,
+    replaced: &[&str],
+) -> Result<(), SettingsError> {
     let settings = settings.clone().validate()?;
     let parent = settings_parent(path)?;
     prepare_private_directory(parent)?;
@@ -3480,7 +3492,10 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
 
     let mut document = written(&settings)?;
     // Whatever a newer build wrote, and this one cannot represent, survives.
-    if let Some(current) = current_document(path)? {
+    if let Some(mut current) = current_document(path)? {
+        for name in replaced {
+            current.remove(*name);
+        }
         keep_foreign_settings(&current, &mut document);
     }
     let mut document = toml::to_string_pretty(&document)?;

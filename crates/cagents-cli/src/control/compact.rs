@@ -29,8 +29,9 @@ impl Row {
 pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError> {
     use CompactionState::{Completed, Failed, Queued, Submitted, Unconfirmed, Unsupported};
     let mut client = control_daemon_client()?;
-    let authority = Authority::from_environment();
+    let authority = effective_authority();
     let mut transport_failed = false;
+    let mut timed_out = false;
     let mut rows = Vec::with_capacity(arguments.sessions.len());
     for target in arguments.sessions {
         let mut row = Row {
@@ -114,7 +115,14 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
                 );
             }
         }
-        let reason = if Instant::now() >= deadline {
+        let late = Instant::now() >= deadline;
+        // A row that failed outranks those still unconfirmed at the deadline.
+        timed_out = late
+            && rows.iter().any(Row::pending)
+            && rows
+                .iter()
+                .all(|row| row.pending() || matches!(row.state, Completed));
+        let reason = if late {
             "The wait ended before the provider confirmed compaction"
         } else {
             "The background service connection was lost before compaction was confirmed"
@@ -160,7 +168,13 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
         human: lines.join("\n"),
         data: json!({
             "sessions": rows,
-            "outcome": if failed { "failed" } else { "succeeded" },
+            "outcome": if timed_out {
+                "timed_out"
+            } else if failed {
+                "failed"
+            } else {
+                "succeeded"
+            },
         }),
     })
 }

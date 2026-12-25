@@ -834,7 +834,11 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
                 };
                 current.launch.arguments.push("changed-command".into());
             }
-            "kind" => state.kind = CardKind::Settings,
+            "kind" => {
+                state.kind = CardKind::Settings;
+                // Open settings read the projects' trust once.
+                drop(app.refresh_project_trust_answers());
+            }
             "closed" => {
                 state.existence = Existence::Closed {
                     tombstone: crate::model::Tombstone {

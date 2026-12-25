@@ -3276,6 +3276,13 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if let Some(answered) = &pending.request {
+            let mut requests = runtime.snapshot.requests.iter();
+            if let Some(request) = requests.find(|request| &request.id == answered) {
+                pending.asked = unsent_answers::AskedField::all_of(request);
+                pending.answered = Some(Box::new(request.clone()));
+            }
+        }
         if command == Command::Interrupt {
             pending.saw = runtime.name_seen_turn();
         }
@@ -3403,6 +3410,29 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // What the daemon last said is open, which may not be shown yet.
+        let open = runtime
+            .handle()
+            .map_or_else(|| runtime.snapshot.clone(), |handle| handle.snapshot());
+        let misdirected = runtime.commands.withdraw_misdirected(&open.requests);
+        if !misdirected.is_empty() {
+            for mut pending in misdirected {
+                runtime.answer_failed(&pending.asked, false);
+                // Changes to a plan are not about the one that waits now.
+                if let Some(changes) = pending.take_unsent() {
+                    runtime.restore_outgoing(vec![changes]);
+                    runtime.draft_plan = None;
+                    runtime.prepare_local_prompt();
+                }
+            }
+            runtime.note_attempt(unsent_answers::ANSWER_NOT_SENT);
+            self.persist();
+            return self.dispatch_next_chat_command(
+                target,
+                provided_handle,
+                forget_evicted_position,
+            );
+        }
         let snapshot = runtime.snapshot.clone();
         if let Some(device) = elsewhere
             && runtime.commands.next_carries_attachments(&snapshot)

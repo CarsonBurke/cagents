@@ -789,6 +789,8 @@ pub enum Message {
         generation: u64,
     },
     CancelDialog,
+    /// Escape pressed in the dialog on top, which took the key.
+    EscapeDialog,
     KeyEvent {
         event: keyboard::Event,
         /// Whether a widget already consumed this keystroke. The shell's
@@ -834,6 +836,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    DeviceProjectTrust(device_project_trust::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

@@ -31,6 +31,7 @@ mod automations;
 mod candidates;
 mod chats;
 mod device;
+mod project_trust;
 mod terminals;
 mod usage;
 mod work;
@@ -321,6 +322,9 @@ fn dispatch(
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::project_trust::Request::CAPABILITY) => {
+            project_trust::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

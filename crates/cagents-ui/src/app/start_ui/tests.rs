@@ -821,6 +821,11 @@ fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
 
         app.retire_ended_terminal(sign_in, 0, None, false);
         let _ = app.sync_sign_ins();
+        // An update that is taking the window isn't stopped by it.
+        app.window_exit.update_prepared = true;
+        let _ = app.tidy_ended_terminal(sign_in);
+        assert_eq!(app.terminal_close_state.completed_release, None);
+        app.window_exit.update_prepared = false;
         let _ = app.update(Message::AccountUi(account_ui::Action::SignInWorked(
             sign_in,
         )));

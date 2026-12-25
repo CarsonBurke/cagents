@@ -1368,7 +1368,7 @@ pub(super) fn committed_snapshot(mut published: Snapshot) -> Snapshot {
     let Some(dirs) = crate::instance::project_dirs() else {
         return published;
     };
-    match Journal::committed_notices(&dirs.data_dir().join("agent-attention.sqlite3")) {
+    match Journal::committed_notices(&dirs.data_dir().join(FILE_NAME)) {
         Ok(notices) => combine_committed_notices(&mut published, notices),
         Err(error) => {
             tracing::debug!(%error, "could not read the committed attention journal");
@@ -2478,8 +2478,10 @@ impl JournalTestBridge {
     }
 }
 
+pub(super) const FILE_NAME: &str = "agent-attention.sqlite3";
+
 fn journal_path() -> Option<PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
+    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }
 
 async fn run(

@@ -15344,7 +15344,7 @@ fn default_pane_keeps_unsent_work_and_in_flight_starts() {
 }
 
 #[test]
-fn window_close_protects_attachments_and_request_answers() {
+fn window_close_protects_attachments_and_secret_answers() {
     for kind in 0..2 {
         let (mut app, card, _) = draft_app();
         let runtime = chat_runtime_mut(&mut app, card);
@@ -15355,18 +15355,19 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                // An answer begun is saved, except to a secret.
                 Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
                     kind: chat::RequestKind::Question,
                     id: "request".into(),
-                    title: "Questions".into(),
+                    title: "Sign in".into(),
                     description: String::new(),
                     fields: vec![chat::Field {
                         id: "question".into(),
-                        label: "Question".into(),
+                        label: "Token".into(),
                         description: String::new(),
                         choices: Vec::new(),
                         multiple: false,
-                        secret: false,
+                        secret: true,
                         initial: String::new(),
                         choices_only: false,
                     }],
@@ -15377,7 +15378,7 @@ fn window_close_protects_attachments_and_request_answers() {
                     ("request".into(), "question".into()),
                     FieldValue {
                         chosen: Vec::new(),
-                        typed: "partial answer".into(),
+                        typed: "partial secret".into(),
                     },
                 );
             }
@@ -20346,6 +20347,27 @@ fn a_conversations_activity_projects_nothing() {
     // the first update of any kind pays.
     assert_eq!(read(&mut app, false), 1);
     assert_eq!(read(&mut app, true), 0);
+}
+
+/// Only the inspector shows what a conversation set going, so a hidden window
+/// doesn't ask for it.
+#[test]
+fn a_hidden_window_does_not_read_a_conversations_activity() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+
+    // Where nothing says whether it is hidden, it reads without focus too.
+    app.refresh_ui.focused = false;
+    assert_eq!(app.refresh_ui.occluded, None);
+    assert_eq!(app.chat_activity_subscription().units(), 1);
+
+    drop(app.main_window_occlusion_changed(true));
+    assert_eq!(app.chat_activity_subscription().units(), 0);
+
+    drop(app.main_window_occlusion_changed(false));
+    assert_eq!(app.chat_activity_subscription().units(), 1);
 }
 
 #[test]
@@ -46981,6 +47003,11 @@ fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
         idle_subs.is_subset(&schedule_subs) && schedule_subs.len() == idle_subs.len() + 1,
         "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
     );
+
+    // A hidden window has no "runs in 5 min" to keep current.
+    app.refresh_ui.occluded = Some(true);
+    let tick = &schedule_subs - &idle_subs;
+    assert!(fingerprints(app.chat_subscription()).is_disjoint(&tick));
 }
 
 #[test]

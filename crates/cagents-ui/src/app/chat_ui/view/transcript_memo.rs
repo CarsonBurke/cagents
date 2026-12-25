@@ -1105,6 +1105,7 @@ impl Runtime {
                     self.agents_beside.get().hash(&mut hasher);
                     self.work_shown(None).hash(&mut hasher);
                     activity_label(&self.snapshot).hash(&mut hasher);
+                    self.turn_began.hash(&mut hasher);
                     failed.len().hash(&mut hasher);
                     for agent in &failed {
                         (&agent.id, &agent.kind, &agent.description, &agent.detail)

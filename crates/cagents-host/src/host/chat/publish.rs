@@ -758,7 +758,8 @@ pub(super) fn start_publishing(
         execution.is_some(),
         &mut spec,
         adapter.as_mut(),
-    );
+    )
+    .map_err(error)?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote

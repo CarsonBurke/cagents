@@ -1368,6 +1368,170 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
     );
 }
 
+/// A terminal is refused when its command line can't be read, or names
+/// permissions cagents can't rank, and not for an option that has no part in
+/// them. Neither changes what a running session counts as.
+#[cfg(feature = "host")]
+#[test]
+fn a_terminal_an_agent_starts_hides_no_permissions() {
+    let home = tempfile::tempdir().unwrap();
+    let recipe = |program: &str, arguments: &[&str]| crate::model::LaunchRecipe {
+        program: program.into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: [("HOME".into(), home.path().display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let review = crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+    let asking = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let full = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    let refused: [(&str, &[&str]); 43] = [
+        ("agy", &["--new-project", "--dangerously-skip-permissions"]),
+        ("agy", &["-dangerously-skip-permissions"]),
+        ("agy", &["--dangerously-skip-permissions=true"]),
+        (
+            "agy",
+            &["--dangerously-skip-permissions=true", "--settings", review],
+        ),
+        (
+            "agy",
+            &[
+                "--conversation",
+                "--log-file",
+                "--dangerously-skip-permissions",
+            ],
+        ),
+        ("agy", &["--unknown", "--mode", "default"]),
+        ("codex", &["--unknown", "--yolo"]),
+        ("codex", &["--oss", "--yolo"]),
+        ("codex", &["--image", "a.png", "b.png", "--yolo"]),
+        ("codex", &["-s", "danger-full-access"]),
+        ("codex", &["-a", "never"]),
+        ("codex", &["-c", "approval_policy=\"never\""]),
+        (
+            "codex",
+            &[
+                "-a",
+                "untrusted",
+                "-s",
+                "read-only",
+                "--config=sandbox_mode=x",
+            ],
+        ),
+        // A profile, a trusted project's configuration or a feature may set
+        // anything.
+        ("codex", &["-p", "full"]),
+        ("codex", &["--profile=full"]),
+        ("codex", &["-c", "profile=full"]),
+        ("codex", &["-c", "profiles.x={approval_policy=\"never\"}"]),
+        (
+            "codex",
+            &["-c", "projects.\"/repo\".trust_level=\"trusted\""],
+        ),
+        ("codex", &["-c", "features.x=true"]),
+        ("codex", &["--enable", "x"]),
+        // It asks nobody, whatever its policy says.
+        ("codex", &["exec", "-s", "workspace-write"]),
+        ("codex", &["-m", "x", "e", "-s", "workspace-write"]),
+        (
+            "codex",
+            &["-a", "untrusted", "-s", "workspace-write", "exec", "fix it"],
+        ),
+        ("codex", &["exec", "fix it"]),
+        ("codex", &["-s", "workspace-write", "review"]),
+        ("codex", &["review"]),
+        ("codex", &["review", "--uncommitted"]),
+        ("codex", &["review", "--base", "main", "--title", "x"]),
+        // Codex reads its subcommand after a prompt too.
+        ("codex", &["hi", "exec", "-s", "workspace-write", "do it"]),
+        ("codex", &["-m", "x", "hi", "e", "-s", "workspace-write"]),
+        ("codex", &["hi", "review", "change it"]),
+        (
+            "codex",
+            &["--image", "a.png", "exec", "-s", "workspace-write"],
+        ),
+        // What only prints is no cover for an agent.
+        ("agy", &["--dangerously-skip-permissions", "--version"]),
+        ("codex", &["--yolo", "--version"]),
+        ("claude", &["fix it", "--help"]),
+        ("muse", &["--unknown", "--approval-mode", "untrusted"]),
+        ("muse", &["--approval-mode", "untrusted", "--yolo"]),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "--disable-approval"],
+        ),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "-c", "approval.mode=never"],
+        ),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "--permission-profile", "x"],
+        ),
+        ("omp", &["--plan-yolo", "--approval-mode", "always-ask"]),
+        ("omp", &["--print", "--auto-approve"]),
+        ("omp", &["--approval-mode", "always-ask", "--yolo"]),
+    ];
+    for (program, arguments) in refused {
+        let recipe = recipe(program, arguments);
+        assert!(
+            asking.terminal_child(&recipe).is_err(),
+            "{program} {arguments:?}"
+        );
+        assert_eq!(
+            full.terminal_child(&recipe),
+            Ok(()),
+            "{program} {arguments:?}"
+        );
+    }
+    let refusal = asking
+        .terminal_child(&recipe("codex", &["--unknown"]))
+        .unwrap_err();
+    assert!(
+        refusal.contains("with options cagents can't confirm"),
+        "{refusal}"
+    );
+
+    let admitted: [(&str, &[&str]); 23] = [
+        ("agy", &["--new-project", "--mode", "default"]),
+        ("agy", &["-p", "--dangerously-skip-permissions"]),
+        ("codex", &[]),
+        ("codex", &["--oss", "--image", "a.png", "b.png"]),
+        ("codex", &["-c", "model=x"]),
+        ("codex", &["-a", "untrusted", "-s", "workspace-write"]),
+        ("codex", &["exec", "-s", "read-only", "explain it"]),
+        ("codex", &["-s", "read-only", "review", "--uncommitted"]),
+        ("codex", &["login", "--device-auth"]),
+        ("codex", &["login", "--with-api-key"]),
+        ("codex", &["exec", "--help"]),
+        ("codex", &["--version"]),
+        ("claude", &["--help"]),
+        ("claude", &["--version"]),
+        ("claude", &["mcp", "--help"]),
+        ("agy", &["--help"]),
+        ("agy", &["--version"]),
+        ("muse", &["--help"]),
+        ("muse", &["--version"]),
+        ("omp", &["--version"]),
+        ("muse", &["--approval-mode", "untrusted", "-w"]),
+        ("muse", &["--approval-mode", "untrusted", "-c", "model=x"]),
+        ("omp", &["--print", "--approval-mode", "always-ask"]),
+    ];
+    for (program, arguments) in admitted {
+        assert_eq!(
+            asking.terminal_child(&recipe(program, arguments)),
+            Ok(()),
+            "{program} {arguments:?}"
+        );
+    }
+
+    let launched = Ceiling::launched(&recipe(
+        "agy",
+        &["--new-project", "--dangerously-skip-permissions"],
+    ));
+    assert_eq!(launched.tier(), Tier::Ask);
+}
+
 /// Approving a plan leaves the child in the mode the approval names, so
 /// an agent may give it only a mode it could start that child in.
 #[test]
@@ -2210,6 +2374,11 @@ fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
     assert!(
         sandboxed
             .terminal_child(&recipe(&["--approval-mode", "never", "--disable-sandbox"]))
+            .is_err()
+    );
+    assert!(
+        sandboxed
+            .terminal_child(&recipe(&["--image", "a.png", "--disable-sandbox"]))
             .is_err()
     );
 

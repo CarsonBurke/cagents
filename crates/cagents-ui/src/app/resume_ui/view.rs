@@ -73,6 +73,8 @@ pub(super) fn header_height(places: bool) -> f32 {
 /// as expected; and its last exchange. Kept whatever the chosen row holds, so
 /// the panel's edge stays put while the selection moves.
 const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
+/// Above what the search found a conversation by, beneath its first message.
+const FURTHER_ON: &str = "Further on";
 /// Lines of a prompt the preview shows in its bubble, and characters that fit
 /// in them in the narrowest preview.
 const PROMPT_LINES: usize = 4;
@@ -885,7 +887,7 @@ impl Cagents {
     /// How the conversation went, as its pane shows it: the reader's first
     /// message, how many came between, and the last exchange, its reply set
     /// as Markdown.
-    fn resume_conversation<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+    pub(super) fn resume_conversation<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
         let state = &self.resume_ui;
         let notice = |text: String| -> Element<'a, Message> {
             widget::container(
@@ -934,6 +936,10 @@ impl Cagents {
         shown += usize::from(apart);
         let between = (summary.messages() as usize).saturating_sub(shown);
         if let Some((by_reader, passage)) = passage {
+            // Right under the first message it would read as its answer.
+            if !parts.is_empty() {
+                parts.push(aside(FURTHER_ON));
+            }
             let passage = marked(&passage, &state.query);
             parts.push(if by_reader {
                 bubble(passage)
@@ -942,17 +948,10 @@ impl Cagents {
             });
         }
         if between > 0 && !parts.is_empty() {
-            parts.push(
-                widget::container(
-                    design::caption(match between {
-                        1 => "1 more message".to_owned(),
-                        count => format!("{count} more messages"),
-                    })
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-                )
-                .center_x(Length::Fill)
-                .into(),
-            );
+            parts.push(aside(match between {
+                1 => "1 more message".to_owned(),
+                count => format!("{count} more messages"),
+            }));
         }
         if let Some(last) = last {
             parts.push(prompt_bubble(last));
@@ -1210,6 +1209,13 @@ fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
             design::LINE_BODY.into(),
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
+}
+
+/// What the preview says of the conversation between its messages.
+fn aside<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::container(design::caption(text))
+        .center_x(Length::Fill)
         .into()
 }
 

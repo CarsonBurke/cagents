@@ -659,6 +659,7 @@ impl Cagents {
                         .then_some(("browser", id)),
                 )
                 .on_direct_input(self.browser_take_over_on_input(id))
+                .holds_input(self.browser_holds_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,
                     self.settings.ui_scale,

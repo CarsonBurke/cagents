@@ -1681,8 +1681,10 @@ impl Cagents {
             );
         }
         // An inspector's related automation says how soon it runs, which the
-        // daemon's listing does not change as the clock moves.
-        if visible().any(|runtime| runtime.lists_automation_due()) {
+        // daemon's listing does not change as the clock moves. A hidden window
+        // reads no listing, so a run that has passed would keep this going.
+        if !self.refresh_ui.is_occluded() && visible().any(|runtime| runtime.lists_automation_due())
+        {
             subscriptions.push(
                 iced::time::every(SCHEDULE_CHECK_INTERVAL).map(|_| Message::ChatUi(Action::Tick)),
             );
@@ -1964,7 +1966,7 @@ impl Cagents {
             runtime.note_attempt(note.text.clone());
         }
         // Last, as they may join the draft.
-        self.restore_unsent_answers(runtime);
+        self.chat_ui.restore_unsent_answers(runtime);
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -1992,6 +1994,9 @@ impl Cagents {
                 || (!runtime.followups.is_empty() && runtime.awaiting_admission())
                 || runtime.followups_wait_for_reader()
                 || runtime.unfinished_input().is_some()
+                || runtime.answer_begun()
+                // Their question can be gone, which leaves no answer begun.
+                || runtime.words_for_questions().is_some()
         }) || self
             .chat_ui
             .drafts
@@ -2189,6 +2194,8 @@ impl Cagents {
             }) {
                 runtime.await_draft_echo(DraftEcho::Repeat(delivery));
             }
+            // Last, as they may join the draft.
+            self.chat_ui.restore_unsent_answers(runtime);
             return;
         }
         if let Some(text) = text {
@@ -3263,7 +3270,14 @@ impl Cagents {
                     .card_state(*card)
                     .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)));
                 if in_terminal {
-                    runtime.unfinished_blocker()
+                    // Nor has it the question.
+                    runtime.unfinished_blocker().map(|reason| {
+                        if reason == SECRET_ANSWER_BLOCKER {
+                            PARKED_SECRET_ANSWER_BLOCKER
+                        } else {
+                            reason
+                        }
+                    })
                 } else {
                     runtime.restart_blocker()
                 }

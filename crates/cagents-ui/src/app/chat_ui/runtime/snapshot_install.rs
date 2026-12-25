@@ -156,6 +156,7 @@ impl Runtime {
             self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
+            self.observe_turn_start(&snapshot);
             Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
@@ -172,6 +173,7 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.pull_request_tooled
                 .observe(self.session.id, &self.snapshot, &snapshot);
+            self.observe_turn_start(&snapshot);
         }
         let pass = self.install_presented_snapshot(snapshot, source_clock);
         if let Some((row, at)) = landing {
@@ -213,6 +215,41 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         pinned
+    }
+
+    /// Note when the turn `snapshot` is in was asked for. An agent can also
+    /// begin one by itself, long after the newest message, and that message
+    /// may have been stopped before it had any answer. So only one that is
+    /// seen to arrive counts, and no longer than the turn it arrived for.
+    fn observe_turn_start(&mut self, snapshot: &Snapshot) {
+        let before = &self.snapshot;
+        if !snapshot.busy || snapshot.turn_generation != before.turn_generation {
+            self.turn_began = None;
+        }
+        if !snapshot.busy || snapshot.has_later || before.has_later {
+            return;
+        }
+        // Work done in the background is reported as the person's too, but
+        // begins nothing they asked for.
+        let items = &snapshot.items;
+        let newest = items
+            .iter()
+            .rposition(|item| item.reader_message() && !item.steered());
+        let Some(at) = newest else { return };
+        let asked = &items[at];
+        let arrived = match before.items.last() {
+            // An older page brings messages too, but above what was shown.
+            Some(last) => {
+                snapshot.turn_generation <= before.turn_generation.saturating_add(1)
+                    && before.items.iter().rev().all(|item| item.id != asked.id)
+                    && items[..at].iter().rev().any(|item| item.id == last.id)
+            }
+            // Nothing was here to compare with, unless the chat only begins.
+            None => items.len() == 1 && !snapshot.has_earlier && snapshot.turn_generation <= 1,
+        };
+        if arrived {
+            self.turn_began = asked.started_at.or(asked.at);
+        }
     }
 
     /// Rebuild disposable presentation from a publication that is already
@@ -614,8 +651,6 @@ impl Runtime {
             }
         }
         self.keep_answers_of_gone_questions(&snapshot);
-        self.denial_notes
-            .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
             for field in &request.fields {
                 self.answers

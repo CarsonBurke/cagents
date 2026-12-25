@@ -45,9 +45,9 @@ use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
     DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
-    inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
-    split_diff_row_with_review, staging_choices,
+    diff_surface, disk_comparison_view, editable_document_view, editor_surface, find_strip,
+    inline_diff_row, inline_diff_row_with_review, pdf_document_view, replace_field_key,
+    split_diff_row, split_diff_row_with_review, staging_choices,
 };
 pub use view::{
     DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
@@ -684,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -695,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
@@ -4786,5 +4786,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
         .collect()
 }
 
+#[cfg(test)]
+mod diff_page_tests;
 #[cfg(test)]
 mod tests;

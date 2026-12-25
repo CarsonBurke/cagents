@@ -962,6 +962,7 @@ impl Cagents {
             runtime.session.terminal = Some(Box::new(terminal.clone()));
         }
         let session = runtime.session.clone();
+        let chat = session.id;
         if preserve {
             // Save the confirmed thread and console for local conversion.
             // The daemon publishes the managed pane's final surface.
@@ -973,6 +974,8 @@ impl Cagents {
         }
         let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
         if !preserve {
+            // The words of its answers are with what was kept, which comes back.
+            self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {

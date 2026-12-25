@@ -1,4 +1,4 @@
-mod acp_mode;
+pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
 mod browser_panes;
@@ -12,6 +12,7 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod pane_names;
+mod person_answers;
 mod person_shell;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
@@ -644,12 +645,13 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
         candidate.id
     );
+    let feedback = candidates::FeedbackText::plain(&text);
     let FeedbackDelivery::Started { agent, .. } = candidates::deliver_new(
         &host,
         &candidate,
         channel,
         feedback_id,
-        text.clone(),
+        &feedback,
         None,
         None,
     )
@@ -668,7 +670,7 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         Some(Account::system(Provider::Claude).id())
     );
     assert_eq!(
-        candidates::previous_new_feedback(&host, &candidate, feedback_id, &text, None, None)
+        candidates::previous_new_feedback(&host, &candidate, feedback_id, &feedback, None, None)
             .unwrap(),
         Some(FeedbackDelivery::Started {
             agent,
@@ -2195,7 +2197,10 @@ fn taken_back(host: &SharedHost, run: &Run) -> String {
     why.unwrap()
 }
 
-fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
+pub(in crate::host) fn automation_fixture(
+    host: &SharedHost,
+    request: &Submit,
+) -> crate::automations::Automation {
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
     };
@@ -5883,7 +5888,7 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
 }
 
 /// Polls until the agent's latest run waits on a request, and returns them.
-fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
+pub(in crate::host) fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let reply = process(host, Authority::default(), Operation::Requests(agent));
@@ -5902,7 +5907,7 @@ fn pending_requests(host: &SharedHost, agent: AgentId) -> Vec<chat::Request> {
 }
 
 /// The live session an agent runs in, with the authority it was issued.
-fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
+pub(in crate::host) fn agent_authority(host: &SharedHost, agent: AgentId) -> Authority {
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
     let session = registry.agent(agent).unwrap().session.unwrap();
@@ -6953,7 +6958,7 @@ done
     let owner = Authority::default();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;
-    assert_eq!(pending_requests(&host, agent)[0].id, "background-first");
+    let [first]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let (record, _) = status(&host, &owner, agent).unwrap();
     let original_session = record.session.clone();
@@ -6986,7 +6991,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("background-first"),
+            command: answer(&first.id),
         },
     )
     .unwrap();
@@ -7024,8 +7029,8 @@ done
         },
     )
     .unwrap();
-    let barrier = pending_requests(&host, agent);
-    assert_eq!(barrier[0].id, "ack-barrier");
+    let [barrier]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+    assert_ne!(barrier.id, first.id);
     let (_, waiting) = status(&host, &owner, agent).unwrap();
     assert_eq!(waiting.id, followup.run.id);
     assert!(
@@ -7037,7 +7042,7 @@ done
         owner.clone(),
         Operation::Control {
             agent,
-            command: answer("ack-barrier"),
+            command: answer(&barrier.id),
         },
     )
     .unwrap();

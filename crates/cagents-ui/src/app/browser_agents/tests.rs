@@ -316,8 +316,8 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     #[cfg(target_os = "linux")]
     assert!(
         app.browser_take_over_on_input(app.durable.cards[0].id)
-            .is_none(),
-        "after a refusal, only the button asks again"
+            .is_some(),
+        "after a refusal, the next press or key asks again"
     );
 
     // Granted: the edge that shows it clears the request.
@@ -1543,12 +1543,80 @@ async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_refused_take_over_is_asked_again_after_reconnecting() {
+fn a_refused_take_over_holds_input_until_the_page_is_the_persons() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
-    app.browser_agents.refused.insert(browser);
-    assert!(app.browser_take_over_on_input(card).is_none());
-    app.browser_agents.reconnected();
+    drop(app.settle_browser_agents());
+    let ask = |app: &mut Cagents| {
+        drop(app.update_browser_agent(Action::SetControl {
+            browser,
+            control: BrowserControl::Person,
+            pressed: true,
+        }));
+    };
+    let refuse = |app: &mut Cagents| {
+        drop(app.update_browser_agent(Action::ControlSet {
+            browser,
+            control: BrowserControl::Person,
+            pressed: true,
+            result: Err("the disk is full".into()),
+        }));
+    };
+    ask(&mut app);
+    assert!(
+        !app.browser_holds_input(card),
+        "the first press goes through"
+    );
+    refuse(&mut app);
+    assert!(app.browser_holds_input(card));
     assert!(app.browser_take_over_on_input(card).is_some());
+
+    // The next key asks only after a pause, and is held while it waits.
+    ask(&mut app);
+    assert!(app.browser_agents.requested.is_empty());
+    *app.browser_agents.refused.get_mut(&browser).unwrap() -= TAKE_OVER_PAUSE;
+    ask(&mut app);
+    assert!(app.browser_agents.requested.contains_key(&browser));
+    assert!(app.browser_holds_input(card));
+    refuse(&mut app);
+    let key = NoticeKey::BrowserTakeOver(browser);
+    assert!(app.notice_stands(key.clone()));
+
+    app.workspace_model.browser_agents[0].control = BrowserControl::Person;
+    assert!(!app.browser_holds_input(card));
+    drop(app.settle_browser_agents());
+    assert!(app.browser_agents.refused.is_empty());
+    assert!(!app.notice_stands(key.clone()));
+
+    // An agent that goes takes the refusal with it.
+    app.workspace_model.browser_agents[0].control = BrowserControl::Agent;
+    drop(app.settle_browser_agents());
+    ask(&mut app);
+    refuse(&mut app);
+    assert!(app.browser_holds_input(card));
+    app.workspace_model.browser_agents.clear();
+    drop(app.settle_browser_agents());
+    assert!(!app.browser_holds_input(card));
+    assert!(app.browser_agents.refused.is_empty());
+    assert!(!app.notice_stands(key));
+}
+
+#[test]
+fn a_take_over_the_model_shows_is_not_called_failed() {
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
+    drop(app.update_browser_agent(Action::SetControl {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+    }));
+    app.workspace_model.browser_agents[0].control = BrowserControl::Person;
+    drop(app.update_browser_agent(Action::ControlSet {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+        result: Err("the pane could not be read".into()),
+    }));
+    assert!(app.status.is_none());
+    assert!(app.browser_agents.requested.is_empty());
 }
 
 #[cfg(target_os = "linux")]

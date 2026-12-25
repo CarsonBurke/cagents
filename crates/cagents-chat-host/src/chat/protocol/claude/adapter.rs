@@ -9,6 +9,13 @@ impl Adapter for Claude {
         }
     }
 
+    fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
+        if let Some(prepared) = &self.prepared_identity {
+            self.restore_settings = prepared.settings.restricted(limits).controls();
+        }
+        self.limits.clone_from(limits);
+    }
+
     fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
         if request.kind != chat::RequestKind::Approval {
             return None;
@@ -76,18 +83,23 @@ impl Adapter for Claude {
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
         // A failed restart may have confirmed its session on another frame.
         // Keep the last complete overlay for a retry if only part was applied.
+        let prepared = self
+            .prepared_identity
+            .as_ref()
+            .map(|prepared| &prepared.settings);
         let settings = if self.ready {
-            &self.settings
+            self.settings
+                .without(&self.limits, prepared, &self.added_rules)
         } else {
-            let Some(prepared) = self.prepared_identity.as_ref() else {
+            let Some(prepared) = prepared else {
                 return super::super::StoppedContinuity::None;
             };
-            &prepared.settings
+            prepared.clone()
         };
         if settings.is_empty() {
             super::super::StoppedContinuity::None
         } else {
-            super::super::StoppedContinuity::Claude(settings.clone())
+            super::super::StoppedContinuity::Claude(settings)
         }
     }
     fn outcome_pending(&self) -> bool {
@@ -735,6 +747,13 @@ impl Adapter for Claude {
                 Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
+                if let chat::PermissionSettingsUpdate::RemoveRule { behavior, rule } = &update
+                    && self.limits_with(*behavior, rule)
+                {
+                    return Err(
+                        "This rule is the project’s. It stays while the project is off.".into(),
+                    );
+                }
                 let mut step = Step::default();
                 let asking = self.asking_permissions(&mut step);
                 let mut pending = self
@@ -867,8 +886,26 @@ impl Adapter for Claude {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let raw = self.pending.get(request_id)?;
+        let offered = if string(&raw["request"], "subtype") == "elicitation" {
+            matches!(action, "accept" | "decline" | "cancel")
+        } else if plan::is_plan(raw) {
+            // The mode a plan is approved into is limited where the agent's
+            // own mode is known.
+            action == chat::DENY || plan::offers(raw, action)
+        } else {
+            matches!(action, "allow" | "allow_session") || action == chat::DENY
+        };
+        offered.then_some(action == "allow_session")
+    }
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
     }
 
     /// Claude Code reports a compaction, its own or `/compact`'s, by its

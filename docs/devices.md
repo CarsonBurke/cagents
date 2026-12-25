@@ -106,15 +106,22 @@ device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
 empty rings and a dash. The daemon reads these only while a window is
 watching, every two seconds, and sends a reading only when a shown figure
-changes.
+changes. A window stops watching while its status bar is off, or while the
+desktop reports the window hidden, such as when it is minimized; not every
+desktop reports that. Back in view, it shows its last figures until new ones
+arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
 What the device's own daemon reads is set in cagents on the device, or in its
 [`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
-new worktrees go, trust, when work is stale, deleting finished worktrees,
-crediting cagents, sending problems back, reopening chats and agents, and the
-notice about a merged worktree that still has your files.
+new worktrees go, when work is stale, deleting finished worktrees, crediting
+cagents, sending problems back, reopening chats and agents, and the notice
+about a merged worktree that still has your files.
+**Settings → Projects → Trust** is the exception: it shows and changes which
+projects the device's chats [trust](user-guide.md#trust-a-project-in-chats). If
+the device can't be reached, or runs a cagents too old to be asked, it says so,
+and **Chosen on DEVICE**.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -477,8 +484,8 @@ available here until it is saved or discarded.
 ## Agents on a device
 
 An agent running in cagents on this computer can start and drive agents on a
-saved device, once you allow it. Link the device and allow agents from a system
-terminal outside cagents:
+saved device, once you allow it. Link the device and allow agents yourself, from
+a system terminal outside cagents or, on Linux, a shell you opened in cagents:
 
 ```console
 cagents device link build-host --allow-agents
@@ -496,6 +503,17 @@ cagents agent close build-host:AGENT
 `build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
 `send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
 or run. Without either, it is looked up on this computer only.
+
+Your own commands need no link. With `--device`, a command acts on the device
+as you when you run it in a system terminal outside cagents, or type it in an
+interactive shell you opened in cagents with no agent CLI between, as [on this
+computer](agent-execution.md). This computer's daemon decides that from the
+command's process tree, on Linux only. An agent's command, one from a process
+that left the shell's process tree, one the daemon can't confirm, and every
+command typed in cagents on macOS count as a session's, and need a link that
+allows agents. `send`, `ask`, `reply` and `inbox` are always the session's in a
+cagents terminal, since mail comes back to it, and stopping or restarting a
+daemon still takes a system terminal.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
@@ -547,8 +565,10 @@ there.
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
-Only a person may link, allow, deny or unlink: the CLI refuses these commands
-in a cagents session, so an agent cannot grant itself a device through cagents.
+Only a person may link, allow, deny or unlink: in cagents, the CLI takes these
+commands only from a shell where [your own commands](#agents-on-a-device) act as
+you, and refuses them from anything else there, so an agent cannot grant itself
+a device through cagents.
 Like every session scope, this is cagents' own interface, not an
 operating-system sandbox: an agent with a shell and your SSH keys can already
 act as you on the device. A session that tries a device it may not use is told
