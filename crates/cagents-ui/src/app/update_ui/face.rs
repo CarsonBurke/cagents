@@ -102,17 +102,15 @@ fn follow(news: &async_channel::Sender<Status>) {
 }
 
 /// Sends the service on this computer one request.
-fn ask<T: Send + 'static>(
+async fn ask<T: Send + 'static>(
     request: impl FnOnce(&mut ControlClient) -> Result<T, crate::control::ControlError> + Send + 'static,
-) -> impl Future<Output = Result<T, String>> + Send + 'static {
-    async move {
-        tokio::task::spawn_blocking(move || {
-            let mut service = notification_ui::connect_here()?;
-            request(&mut service).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    }
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut service = notification_ui::connect_here()?;
+        request(&mut service).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Tells the service that the person has seen the news about `version`, so
