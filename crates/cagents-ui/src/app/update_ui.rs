@@ -3,7 +3,7 @@ use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
 use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 mod notice;
 
@@ -1330,19 +1330,28 @@ impl Cagents {
         }
     }
 
-    pub(super) fn window_update_blocker(&self) -> Option<&'static str> {
+    pub(super) fn window_update_blocker(&self) -> Option<Cow<'static, str>> {
         if self.window_exit.window_close_save.is_some() {
-            return Some("Wait for the window to finish saving before updating.");
+            return Some("Wait for the window to finish saving before updating.".into());
         }
 
         if self.operation_recovery_pending() {
             return Some(
-                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window."
+                    .into(),
+            );
+        }
+
+        if let Some(name) = self.running_worktree_creation() {
+            return Some(
+                format!(
+                    "The worktree {name} is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
+                .into(),
             );
         }
 
         if self.other_modal_is_open()
-            || self.has_active_worktree_operations()
             || self.project_ui.deletion_running()
             || self.channel_ui.deletion_running()
             || self
@@ -1354,20 +1363,20 @@ impl Cagents {
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
         {
-            return Some("Finish pending operations and dialogs before updating.");
+            return Some("Finish pending operations and dialogs before updating.".into());
         }
         if let Some(reason) = self.draft_blocker() {
-            return Some(reason);
+            return Some(reason.into());
         }
         if let Some(reason) = self.parked_chat_restart_blocker() {
-            return Some(reason);
+            return Some(reason.into());
         }
         for runtime in self.cards.values() {
             if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.");
+                return Some("Save or discard open editor changes before updating.".into());
             }
             if let Some(reason) = runtime.restart_blocker() {
-                return Some(reason);
+                return Some(reason.into());
             }
         }
         None
@@ -1751,8 +1760,7 @@ impl Cagents {
     }
 
     /// The waiting popover's controls in the order it draws them.
-    pub(super) fn waiting_focus_ring(&self) -> Vec<std::borrow::Cow<'static, str>> {
-        use std::borrow::Cow;
+    pub(super) fn waiting_focus_ring(&self) -> Vec<Cow<'static, str>> {
         let Some(wait) = self.idle_wait() else {
             return vec![Cow::Borrowed(WAITING_CONTROL_ID)];
         };
@@ -1829,7 +1837,7 @@ impl Cagents {
         )
         .then(|| self.window_update_blocker())
         .flatten();
-        let label = match blocker {
+        let label = match &blocker {
             Some(reason) => format!("{label} — {reason}"),
             None => label,
         };
@@ -2345,7 +2353,7 @@ impl Cagents {
                 // here so the reason reaches the user as a notice instead of
                 // an opaque asynchronous failure.
                 if let Some(reason) = self.window_update_blocker() {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
@@ -2371,7 +2379,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.window_update_blocker() {
                     self.update_ui.applying = false;
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 if let Err(error) = &refreshed {

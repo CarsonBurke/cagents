@@ -114,14 +114,17 @@ use crate::{
     ui_controls::{Icon, icon_button},
 };
 
-/// Whether what a pane shows of its file leaves room for a review's comments.
+/// Whether what a pane shows leaves room for a review's comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommentRoom {
     /// They show, or will once the comparison is read.
     Shown,
     /// Something else is shown in the comparison's place, such as a preview.
     Covered,
-    /// The comparison couldn't be read, so there is nowhere to show them.
+    /// The pane isn't on a file that would show them.
+    Elsewhere,
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
     Failed,
 }
 

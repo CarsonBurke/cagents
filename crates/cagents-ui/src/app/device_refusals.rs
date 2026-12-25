@@ -102,6 +102,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CancelMutation { key }
         | A::ToggleGitOutput { key }
         | A::CopyGitOutput { key }
+        | A::CopyCommand { key, .. }
         | A::OpenPublish { key, .. }
         | A::PublishRemoteChanged { key, .. }
         | A::PublishBranchChanged { key, .. }

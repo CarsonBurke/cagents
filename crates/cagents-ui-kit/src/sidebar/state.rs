@@ -2795,6 +2795,7 @@ impl SidebarState {
             | SidebarAction::Fetch { .. }
             | SidebarAction::RestoreStash { .. }
             | SidebarAction::CopyGitOutput { .. }
+            | SidebarAction::CopyCommand { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)

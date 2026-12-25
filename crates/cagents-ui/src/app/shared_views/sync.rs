@@ -3228,17 +3228,30 @@ impl Cagents {
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         let LocalViews {
-            scopes,
+            mut scopes,
             cards,
             mut panes,
             mut settled,
         } = projected;
+        // A channel being deleted publishes nothing. It and its baseline may
+        // still hold a pane someone has since moved out of it, so it is no
+        // end of a transfer either.
+        let deleting = |scope: &Scope| {
+            matches!(scope, Scope::Channel(id)
+                if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
+        };
+        let unsettled = panes.len();
+        scopes.retain(|scope| !deleting(scope));
+        panes.retain(|scope, _| !deleting(scope));
+        settled.retain(|scope| !deleting(scope));
+        let withheld = panes.len() != unsettled;
         // Ownership is global even when only one destination is published: a
         // transfer's source can be outside the projected scopes.
         let previous_owners = self
             .shared_views
             .baseline
             .iter()
+            .filter(|(scope, _)| !deleting(scope))
             .flat_map(|(scope, panes)| panes.iter().map(|pane| (pane.id, scope.clone())))
             .collect::<HashMap<_, _>>();
         // A settled scope's panes are its baseline. It publishes nothing
@@ -3280,6 +3293,7 @@ impl Cagents {
         phase.mark("publish_owners");
         if matches!(projection, ViewProjection::All)
             && panes.is_empty()
+            && !withheld
             && self.publication_has_no_outstanding_default_or_close()
         {
             return true;
@@ -3390,7 +3404,6 @@ impl Cagents {
         self.publish_detached_closes();
         // Prioritize the active/visible scope so its SeedView and edits are
         // queued ahead of background or historical scopes.
-        let mut scopes = scopes;
         if let Some(active) = self.active_view_scope()
             && let Some(index) = scopes.iter().position(|scope| *scope == active)
             && index > 0
@@ -3404,18 +3417,15 @@ impl Cagents {
             {
                 continue;
             }
-            if matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
-            {
-                continue;
-            }
             let settled = settled.contains(&scope);
             let panes = panes.remove(&scope).unwrap_or_default();
             if !settled && !self.shared_views.initialized.contains(&scope) {
                 if self.shared_views.seeding.insert(scope.clone()) {
                     // Only close IDs belonging to this host view. The window
                     // store also records omissions, which are not deliberate
-                    // closes. Other views' tombstones and utility panes are
-                    // unrelated client state.
+                    // closes, and closes it only inferred from an older model
+                    // the registry's listing disproves. Other views' tombstones
+                    // and utility panes are unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
                     // A pane given another terminal or conversation since it
                     // closed here isn't what closed.
@@ -3432,6 +3442,7 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
+                                                        && !Self::closed_for_absence(tombstone)
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
                                             ) && holds_what_closed(&card.kind, &pane.kind)

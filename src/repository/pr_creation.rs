@@ -305,8 +305,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             (commit.clone(), commit)
         } else {
             let tracking = consent.remote_ref();
+            // Forced, as the remote's own refspec is: a rewritten branch
+            // replaces the copy of what it was.
             (
-                format!("{}:{tracking}", consent.head_branch.full_ref()),
+                format!("+{}:{tracking}", consent.head_branch.full_ref()),
                 tracking,
             )
         };
@@ -323,6 +325,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags".into(),
                     "--no-recurse-submodules".into(),
                     "--no-write-fetch-head".into(),
+                    // It could remove the unfinished record of the worktree
+                    // that is made next.
+                    "--no-auto-maintenance".into(),
                     "--refmap=".into(),
                     "--end-of-options".into(),
                     alias.clone().into(),

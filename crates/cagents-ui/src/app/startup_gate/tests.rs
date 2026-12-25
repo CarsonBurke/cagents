@@ -734,7 +734,7 @@ fn a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read() {
         "ui_scale =\n"
     };
 
-    let bootstrap = Cagents::load_startup(false).unwrap().bootstrap;
+    let bootstrap = Cagents::load_startup(false, true).unwrap().bootstrap;
     assert_eq!(bootstrap.settings, AppSettings::default());
     let [notice]: [TransientNotice; 1] = bootstrap
         .status
@@ -802,7 +802,7 @@ fn a_launched_window_opens_with_a_layout_it_cannot_use() {
         .save_window_view("{\"sidebar_width\":\"wide\"}")
         .unwrap();
     drop(session);
-    let startup = Cagents::load_startup(false).unwrap();
+    let startup = Cagents::load_startup(false, true).unwrap();
     assert!(startup.window_view.is_none());
     assert!(startup.bootstrap.session.is_some());
     assert!(
@@ -865,13 +865,16 @@ fn a_window_opened_without_its_store_says_why() {
         return;
     };
 
-    let database = SessionRuntime::default_database_path().unwrap();
-    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-    std::fs::write(&database, "not a database ".repeat(100)).unwrap();
+    // A newer version's, which nothing is wrong with and so nothing replaces.
+    drop(SessionRuntime::open_default().unwrap());
+    rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap())
+        .unwrap()
+        .pragma_update(None, "user_version", 1_000_000)
+        .unwrap();
     let Err(refused) = SessionRuntime::open_default().map(drop) else {
         panic!("the fixture store opened");
     };
-    match Cagents::load_startup(false) {
+    match Cagents::load_startup(false, true) {
         Err(error) => {
             assert_eq!(launched, "1");
             assert!(error.contains(&refused.to_string()), "{error}");

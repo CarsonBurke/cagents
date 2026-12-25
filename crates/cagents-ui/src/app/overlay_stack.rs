@@ -25,6 +25,9 @@ pub(super) struct Dialogs {
     pub(super) transient_work_close: Option<window::Id>,
     /// What that question waits for, when the close was asked for here.
     pub(super) awaited_close: Option<AwaitedClose>,
+    /// Why the window that [`Self::transient_work_close`] asks about couldn't
+    /// be saved, once that alone keeps it open.
+    pub(super) close_save_error: Option<String>,
     pub(super) automation_close_generation: u64,
 }
 
@@ -37,6 +40,42 @@ pub(super) struct AwaitedClose {
     /// Something else held it, such as a comment being posted, whose end the
     /// person reads before the window goes.
     pub(super) other: bool,
+}
+
+/// Asks what to do with `window`, which couldn't be saved for `error`. That
+/// may be so for good, and the person must still be able to close it.
+fn close_without_saving_dialog(window: window::Id, error: &str) -> Element<'static, Message> {
+    dialog_ui::overlay(
+        dialog_ui::confirmation_surface(
+            dialog_ui::Question::CloseWithUnsavedWork,
+            widget::column::with_children(vec![
+                design::title("This window couldn't be saved").into(),
+                notice_detail(crate::ui_controls::sentence(error)),
+                notice_detail(
+                    "If you close it without saving, what changed in it since the last save is lost. Agents and terminals keep running.",
+                ),
+            ])
+            .spacing(space::M),
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Keep open")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+                    .on_press(Message::CancelTransientWorkClose)
+                    .into(),
+                crate::ui_controls::button::destructive("Close without saving")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::CloseWithoutSaving)
+                    .into(),
+                crate::ui_controls::button::primary("Try again")
+                    .on_press(Message::WindowCloseRequested(window))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .wrap(),
+            480.0,
+        ),
+        Some(Message::CancelTransientWorkClose),
+        1.0,
+    )
 }
 
 #[cfg(test)]
@@ -236,6 +275,13 @@ impl Cagents {
         self.any_modal_matching(|layer| layer != ModalLayer::TerminalClose)
     }
 
+    /// Whether a dialog keeps a message on its way out from going. The one
+    /// that says why the window can't close yet doesn't: it may be waiting
+    /// for that very message.
+    pub(super) fn modal_holds_sends(&self) -> bool {
+        self.any_modal_matching(|layer| layer != ModalLayer::TransientWorkClose)
+    }
+
     pub(super) fn other_modal_is_open(&self) -> bool {
         self.any_modal_matching(|layer| layer != ModalLayer::UpdateConfirmation)
     }
@@ -283,12 +329,13 @@ impl Cagents {
                 }
                 ModalLayer::Resume => return self.update_resume(resume_ui::Action::Close),
                 ModalLayer::PullRequest => {
+                    let saved = self.pull_request_dictation_keep_heard();
                     if self.dialogs.pull_request.take().is_some() {
                         self.pull_request_dictation_forget();
                         self.dialogs.pull_request_generation =
                             self.dialogs.pull_request_generation.wrapping_add(1);
                     }
-                    return self.focus_after_dialog();
+                    return Task::batch([saved, self.focus_after_dialog()]);
                 }
                 ModalLayer::ChatImageGallery
                 | ModalLayer::TerminalPaste
@@ -716,7 +763,10 @@ impl Cagents {
     }
 
     fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
-        self.dialogs.transient_work_close.as_ref()?;
+        let window = self.dialogs.transient_work_close?;
+        if let Some(error) = &self.dialogs.close_save_error {
+            return Some(close_without_saving_dialog(window, error));
+        }
         let mut controls: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::button::secondary("Cancel close")
                 .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
@@ -790,19 +840,34 @@ impl Cagents {
                 );
             }
         }
-        let mut body: Vec<Element<'_, Message>> = vec![
-            design::title("Keep unsaved work before closing").into(),
-            notice_detail(
-                self.window_close_transient_blocker()
-                    .unwrap_or("The pending work is complete."),
-            ),
-        ];
-        if self
-            .dialogs
-            .awaited_close
-            .as_ref()
-            .is_some_and(|awaited| !awaited.other && !awaited.chats.is_empty())
-        {
+        let blocker = self.window_close_transient_blocker();
+        let closes_by_itself = blocker.is_some()
+            && self
+                .dialogs
+                .awaited_close
+                .as_ref()
+                .is_some_and(|awaited| !awaited.other && !awaited.chats.is_empty());
+        let (title, detail) = if let Some(blocker) = blocker {
+            ("Keep unsaved work before closing", Cow::Borrowed(blocker))
+        } else if let Some(lost) = self.unsent_changes_at_close() {
+            controls.push(
+                crate::ui_controls::button::destructive("Close anyway")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardUnsentChangesAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+            );
+            ("Close before your changes are saved?", Cow::Owned(lost))
+        } else {
+            (
+                "Keep unsaved work before closing",
+                Cow::Borrowed("The pending work is complete. Cancel this dialog and close again."),
+            )
+        };
+        let mut body: Vec<Element<'_, Message>> =
+            vec![design::title(title).into(), notice_detail(detail)];
+        if closes_by_itself {
             body.push(notice_detail("The window closes by itself after that."));
         }
         Some(dialog_ui::overlay(

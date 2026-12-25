@@ -183,6 +183,8 @@ impl Arrival {
             }
             (Some(Handoff::Unknown { .. }), ..) => Arrival::Unknown,
             (_, _, None) => Arrival::User,
+            // Sent before, and asked about again since.
+            (None, ..) if sent.message.state == MessageState::Read => Arrival::Read,
             (_, Reach::Conversation, _) if taken.is_some() => match taken {
                 Some(Taken::Steered) => Arrival::Steered,
                 Some(Taken::Prompted) => Arrival::Prompted,
@@ -196,6 +198,8 @@ impl Arrival {
                     Arrival::Prompted
                 }
             }
+            // The conversation that received it has closed since.
+            _ if sent.message.state == MessageState::Delivered => Arrival::Prompted,
             (_, Reach::Conversation, _) => Arrival::WhenIdle,
             (_, Reach::Inbox, _) => Arrival::Inbox,
             (_, Reach::Hooked, _) if recipient == Some(crate::agent::ActivityState::Working) => {
