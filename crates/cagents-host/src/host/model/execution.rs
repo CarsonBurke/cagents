@@ -2303,14 +2303,39 @@ impl Registry {
         id: AgentId,
         source: &HostedSession,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
-                params![id.to_string(), encode(source)?],
-            )
-            .map_err(|e| e.to_string())?;
+        self.remove_of_source(
+            "SELECT source FROM agent_launches WHERE agent = ?1",
+            "DELETE FROM agent_launches WHERE agent = ?1 AND source = ?2",
+            &id.to_string(),
+            source,
+        )
+    }
+
+    /// Runs `remove` for `key` and what `select` finds saved under it, if that
+    /// is exactly `source` as this version reads it. A later release may have
+    /// saved more of it.
+    fn remove_of_source(
+        &self,
+        select: &str,
+        remove: &str,
+        key: &str,
+        source: &HostedSession,
+    ) -> Result<(), String> {
+        let stored: Option<String> = self
+            .db
+            .query_row(select, [key], |row| row.get(0))
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(stored) = stored
+            && decode::<HostedSession>(&stored).is_ok_and(|kept| kept == *source)
+        {
+            self.db
+                .execute(remove, [key, &stored])
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
+
     /// A post-commit once-only fence, shared by interactive and scheduled
     /// dispatch. The caller performs no launch/send until this commit returns.
     /// An accepted-but-unproved run is never redispatched after a restart.
@@ -2444,13 +2469,12 @@ impl Registry {
     /// Retirement is exact-source fenced: a late close from the old daemon
     /// incarnation cannot revoke the authority of its authenticated successor.
     pub(crate) fn retire_agent_authority(&mut self, source: &HostedSession) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
-                params![source.id().to_string(), encode(source)?],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        self.remove_of_source(
+            "SELECT source FROM agent_authorities WHERE session_id = ?1",
+            "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
+            &source.id().to_string(),
+            source,
+        )
     }
 
     /// [`Self::retire_agent_authority`] after confirmed teardown. `by_process`

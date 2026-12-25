@@ -2350,6 +2350,64 @@ fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
     }
 }
 
+/// Where an agent runs is recognised by what this version knows of it. A later
+/// release may have saved more, and another run of the daemon is still another
+/// place.
+#[test]
+fn a_place_a_later_release_saved_is_given_up_like_any_other() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let agent = accepted.agent.id;
+    registry
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO agent_launches(agent, session_id, source) VALUES (?1, ?2, ?3)",
+            params![
+                agent.to_string(),
+                source.id().to_string(),
+                encode(&source).unwrap()
+            ],
+        )
+        .unwrap();
+    for table in ["agent_launches", "agent_authorities"] {
+        let changed = registry
+            .db
+            .execute(
+                &format!("UPDATE {table} SET source = json_set(source, '$.Chat.later', 1)"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let kept = |registry: &Registry| {
+        ["agent_launches", "agent_authorities"].map(|table| {
+            registry
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        })
+    };
+
+    let mut elsewhere = source.clone();
+    if let HostedSession::Chat(chat) = &mut elsewhere {
+        chat.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new("another");
+    }
+    registry
+        .clear_quiescent_agent_launch(agent, &elsewhere)
+        .unwrap();
+    registry.retire_agent_authority(&elsewhere).unwrap();
+    assert_eq!(kept(&registry), [1, 1]);
+
+    registry
+        .clear_quiescent_agent_launch(agent, &source)
+        .unwrap();
+    registry.retire_agent_authority(&source).unwrap();
+    assert_eq!(kept(&registry), [0, 0]);
+}
+
 #[test]
 fn an_agent_holds_at_most_max_queued_prompts_behind_its_run() {
     use crate::agent_execution::mailbox::State as Mail;
