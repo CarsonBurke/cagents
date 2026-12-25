@@ -1184,6 +1184,7 @@ fn scope_descriptor(
         schema_version: state.schema_version,
         id: state.id,
         generation: state.generation,
+        carried: state.carried,
         existence: state.existence.clone(),
         cards,
         focused,

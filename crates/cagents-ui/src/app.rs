@@ -84,6 +84,7 @@ mod card_chrome;
 mod card_helpers;
 mod card_runtime;
 mod card_views;
+mod carried_state;
 mod chat_activity;
 mod file_navigation;
 mod file_search;
@@ -612,6 +613,8 @@ pub struct Cagents {
     /// What each conversation's pull requests were last listed as, which
     /// labels its chats until an inspector lists it again.
     pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// What this window's next process puts back first.
+    carried: carried_state::State,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -1045,6 +1048,7 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                carried: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -1082,6 +1086,12 @@ impl Cagents {
                 None
             }
         };
+        let mut carried = carried_state::State::default();
+        if let Some(session) = &bootstrap.session {
+            let workspace = &mut bootstrap.workspace;
+            carried = carried_state::State::open(&session.operation_store(), workspace.id);
+            carried.put_back_typed(workspace);
+        }
         if keeps_stopping {
             tracing::warn!("this window kept stopping as it opened, so it opens on Home");
             show_home(&mut bootstrap.workspace, window_view.as_mut());
@@ -1098,6 +1108,7 @@ impl Cagents {
             bootstrap,
             window_view,
             pull_request_memory,
+            carried,
         })
     }
 
@@ -1825,6 +1836,7 @@ impl Application for Cagents {
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
             pull_request_memory: startup.pull_request_memory,
+            carried: startup.carried,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -2745,6 +2757,9 @@ impl Application for Cagents {
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
+        if self.dispatching == 0 {
+            self.carry_changes();
+        }
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.

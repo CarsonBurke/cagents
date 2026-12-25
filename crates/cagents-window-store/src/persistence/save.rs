@@ -30,6 +30,49 @@ const BROWSER_PAYLOAD_IDENTITY: PayloadIdentity = PayloadIdentity {
     payload_by_card: "SELECT browser_id FROM browser_restore WHERE card_id = ?1",
 };
 
+/// Which save of a workspace had which of the changes that its window carries
+/// beside the database; see `Carried`. Every save with them writes one, so a
+/// workspace stored at another generation was last saved without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CarriedMark {
+    pub(super) generation: u64,
+    pub(super) changes: u64,
+}
+
+impl CarriedMark {
+    fn key(workspace: &str) -> String {
+        format!("workspace:{workspace}:carried")
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection, workspace: &str) -> Result<Option<Self>> {
+        Ok(metadata(connection, &Self::key(workspace))?
+            .and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(self, transaction: &Transaction<'_>, workspace: &str) -> Result<()> {
+        set_metadata(transaction, &Self::key(workspace), &to_json(&self)?)
+    }
+
+    /// Keeps the mark with a save of `workspace` that isn't one of what its
+    /// window shows, and so has nothing to do with what is carried.
+    pub(super) fn follow(
+        transaction: &Transaction<'_>,
+        workspace: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        match Self::read(transaction, workspace)? {
+            Some(mark) if mark.generation == from => Self {
+                generation: to,
+                ..mark
+            }
+            .write(transaction, workspace),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
@@ -86,6 +129,13 @@ pub(super) fn save_workspace_transaction(
                 focused,
                 timestamp,
             ])?;
+        if let Some(changes) = state.carried {
+            CarriedMark {
+                generation,
+                changes,
+            }
+            .write(transaction, &workspace_id)?;
+        }
         Ok(generation)
     };
     // Cards need a parent row on their first save. Existing workspaces can

@@ -2339,6 +2339,11 @@ pub struct WorkspaceState {
     pub schema_version: u32,
     pub id: WorkspaceId,
     pub generation: u64,
+    /// How many of the changes this window carries beside its database were
+    /// made before this was captured, which has them all. `None` in a window
+    /// that carries none. Storage notes it with the save.
+    #[serde(skip)]
+    pub carried: Option<u64>,
     pub existence: Existence,
     pub cards: Cards,
     pub focused: Option<CardId>,
@@ -2522,6 +2527,7 @@ impl Default for WorkspaceState {
             schema_version: 1,
             id: WorkspaceId::new(),
             generation: 0,
+            carried: None,
             existence: Existence::Open,
             cards: Cards::new(),
             focused: None,
