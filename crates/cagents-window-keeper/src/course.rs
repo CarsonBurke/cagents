@@ -26,9 +26,10 @@ const LAST_PICTURE: Duration = Duration::from_millis(34);
 /// A new program that crashes this soon after it was shown is a bad one, and the one before
 /// it comes back.
 const TO_SETTLE: Duration = Duration::from_secs(10);
-/// How often in what time a crashed program is started again.
+/// How often in what time a crashed program is started again. One that never draws uses this
+/// up as well, `TO_RETURN` each time.
 const RESTARTS: usize = 2;
-const RESTARTS_IN: Duration = Duration::from_secs(60);
+const RESTARTS_IN: Duration = Duration::from_secs(120);
 
 pub(crate) type Id = u32;
 
