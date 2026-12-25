@@ -1211,14 +1211,24 @@ pub(super) fn reanchor(
     anchor: &Anchor,
     cancellation: &CancellationToken,
 ) -> Result<Anchor, String> {
+    let path = RepoPath::parse(&anchor.path).map_err(|error| error.to_string())?;
     let read = |range: &PullRequestRange| {
+        let old_path = if anchor.side == ReviewDiffSide::Left {
+            git.range_diff_entries(worktree, &range.merge_base, &range.head, cancellation)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|entry| entry.path == path)
+                .and_then(|entry| entry.old_path)
+        } else {
+            None
+        };
         let diff = git
             .diff(
                 &crate::repository::DiffRequest {
                     worktree: worktree.to_path_buf(),
                     basis: range.basis(),
-                    path: RepoPath::parse(&anchor.path).map_err(|error| error.to_string())?,
-                    old_path: None,
+                    path: path.clone(),
+                    old_path,
                 },
                 cancellation,
             )
@@ -1253,6 +1263,45 @@ pub(super) fn reanchor(
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
+    use crate::repository::ValidatedRefName;
+
+    fn git(root: &Path, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Review fixture",
+                "-c",
+                "user.email=review-fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .arg("-C")
+            .arg(root)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn range(merge_base: &Oid, head: &Oid) -> PullRequestRange {
+        PullRequestRange {
+            number: 1,
+            base_branch: ValidatedBranchName::parse("main").unwrap(),
+            head_mirror: ValidatedRefName::parse("refs/cagents/pull/1/head").unwrap(),
+            base_mirror: ValidatedRefName::parse("refs/cagents/pull/1/base").unwrap(),
+            head: head.clone(),
+            base_tip: merge_base.clone(),
+            merge_base: merge_base.clone(),
+        }
+    }
+
     #[test]
     fn reanchor_maps_unchanged_surroundings_and_refuses_ambiguous_text() {
         assert_eq!(
@@ -1266,5 +1315,119 @@ mod anchor_tests {
         );
         assert!(map_range("a\nb\nc\n", "a\nb\nc\na\nb\nc\n", 2, 2).is_err());
         assert!(map_range("a\nb\nc\n", "a\nchanged\nc\n", 2, 2).is_err());
+    }
+
+    #[test]
+    fn reanchor_left_side_uses_old_path_on_renamed_file_across_push_and_rebase() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "--quiet"]);
+
+        let base_text = "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight\n";
+        std::fs::write(root.join("old.rs"), base_text).unwrap();
+        git(root, &["add", "--", "old.rs"]);
+        git(root, &["commit", "--quiet", "-m", "base1"]);
+        let base1 = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        git(root, &["mv", "old.rs", "new.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_pr1\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rename with edits"]);
+        let old_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        std::fs::write(
+            root.join("new.rs"),
+            "line_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_pr2\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "second commit"]);
+        let new_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        let service = RepositoryService::system("git");
+        let cancellation = CancellationToken::new();
+        let anchor = Anchor {
+            path: "new.rs".into(),
+            side: ReviewDiffSide::Left,
+            start_line: 4,
+            line: 5,
+        };
+
+        // Pushing another commit keeps the same merge_base and rename pair.
+        assert_eq!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base1, &new_head),
+                &anchor,
+                &cancellation,
+            ),
+            Ok(anchor.clone())
+        );
+
+        // Rebasing onto a newer merge_base that shifts lines and renames the base file
+        // still remaps the Left-side anchor using each range's own old_path.
+        git(root, &["checkout", "--quiet", "--detach", base1.as_str()]);
+        git(root, &["mv", "old.rs", "mid.rs"]);
+        std::fs::write(root.join("mid.rs"), format!("inserted\n{base_text}")).unwrap();
+        git(root, &["add", "--", "mid.rs"]);
+        git(root, &["commit", "--quiet", "-m", "base2"]);
+        let base2 = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        git(root, &["mv", "mid.rs", "new.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "inserted\nline_one\nline_two\nline_three\nline_four\nline_five\nline_six\nline_seven\nline_eight_rebased\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rebased"]);
+        let rebased_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        assert_eq!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base2, &rebased_head),
+                &anchor,
+                &cancellation,
+            ),
+            Ok(Anchor {
+                start_line: 5,
+                line: 6,
+                ..anchor.clone()
+            })
+        );
+
+        // When the new commit no longer pairs new.rs as a rename from old.rs,
+        // the new range has no Left side and reanchor refuses it cleanly.
+        git(root, &["checkout", "--quiet", "--detach", base1.as_str()]);
+        git(root, &["rm", "--quiet", "old.rs"]);
+        std::fs::write(
+            root.join("new.rs"),
+            "alpha_1\nbeta_2\ngamma_3\ndelta_4\nepsilon_5\nzeta_6\neta_7\ntheta_8\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "new.rs"]);
+        git(root, &["commit", "--quiet", "-m", "rewrite without rename"]);
+        let rewritten_head = Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+
+        assert!(
+            reanchor(
+                &service,
+                root,
+                &range(&base1, &old_head),
+                &range(&base1, &rewritten_head),
+                &anchor,
+                &cancellation,
+            )
+            .is_err()
+        );
     }
 }

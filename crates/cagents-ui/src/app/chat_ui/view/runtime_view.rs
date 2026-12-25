@@ -3741,6 +3741,8 @@ impl Runtime {
                         return None;
                     }
                     text_editor::Binding::from_key_press(press)
+                        // As in a box that takes typing.
+                        .filter(|binding| !matches!(binding, text_editor::Binding::Unfocus))
                         .map(|binding| noting_copy(target, binding))
                 })
                 .into()
@@ -4002,6 +4004,9 @@ impl Runtime {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
+                        // An Escape with nothing to close or stop leaves the
+                        // keyboard here. Nothing else would have it.
+                        Some(text_editor::Binding::Unfocus) => None,
                         binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
