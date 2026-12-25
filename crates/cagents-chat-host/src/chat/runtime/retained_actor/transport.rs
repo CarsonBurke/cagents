@@ -519,6 +519,10 @@ pub struct ActorInspection {
 #[derive(Serialize, Deserialize)]
 struct ClosePublication {
     snapshot: Snapshot,
+    /// The newest messages, where the window in `snapshot` ends before them.
+    /// Absent from an older helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<final_snapshot::Newest>,
     resident: Resident,
     #[cfg(target_os = "macos")]
     #[serde(default)]
@@ -665,15 +669,26 @@ struct Remote {
     state: Mutex<Arc<Resident>>,
     publication: Mutex<()>,
     final_snapshot: Mutex<Option<Arc<Snapshot>>>,
+    /// The newest messages, where the final snapshot's window ends before
+    /// them and they were published. Set before the snapshot is.
+    final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
+    /// The final snapshot as it was published, where there are newest messages
+    /// beside it: readers move the one above between the two.
+    final_left: Mutex<Option<Arc<Snapshot>>>,
     environment: Mutex<crate::terminal_ipc::ChatExecutionEnvironment>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     recovery_environment: BTreeMap<String, String>,
     desired_visible: Mutex<Option<bool>>,
     wake: Arc<push::Wake>,
     binary_codec: std::sync::OnceLock<bool>,
+    /// Whether the helper gives a reader a window of its own in the daemon's
+    /// encoding, or `None` when it predates that read.
+    own_window_codec: std::sync::OnceLock<Option<bool>>,
     /// Open inline frames for a helper built before their current format.
     frames: std::sync::OnceLock<Arc<crate::agent_execution::mailbox::Recognizer>>,
     receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
+    /// The same for the windows of readers' own.
+    receipt_own_window: Mutex<Arc<binary::ReceiptPresentation>>,
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
@@ -1053,6 +1068,8 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
                 Default::default(),
             )),
@@ -1060,6 +1077,7 @@ impl RemoteActor {
             recovery_environment: Default::default(),
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new().unwrap()),
             desired_observe: AtomicBool::new(false),
@@ -1081,6 +1099,7 @@ impl RemoteActor {
             startup: Mutex::new(None),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }))
     }
@@ -1188,6 +1207,13 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.outbox_latest = 1;
         }
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ended_showing_fixture(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        let actor = Self::fixture();
+        actor.publish_closed_inner(last, newest.map(final_snapshot::Newest::of), None);
         actor
     }
 
@@ -2014,6 +2040,7 @@ impl RemoteActor {
             socket,
             desired_visible: Mutex::new(None),
             binary_codec: std::sync::OnceLock::new(),
+            own_window_codec: std::sync::OnceLock::new(),
             frames: std::sync::OnceLock::new(),
             wake: Arc::new(push::Wake::new()?),
             desired_observe: AtomicBool::new(false),
@@ -2024,6 +2051,8 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(attached.resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(attached.execution_environment),
             launch_account_scope: attached.launch_account_scope,
             recovery_environment: attached.recovery_environment,
@@ -2041,6 +2070,7 @@ impl RemoteActor {
             startup: Mutex::new(startup),
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
+            receipt_own_window: Mutex::default(),
             presented_generation: Default::default(),
         }));
         let watch = remote.watch()?;
@@ -2435,16 +2465,29 @@ impl RemoteActor {
     }
     #[cfg(test)]
     fn publish_closed(&self, snapshot: Snapshot) {
-        self.publish_closed_inner(snapshot, None);
+        self.publish_closed_inner(snapshot, None, None);
     }
-    fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+    fn publish_closed_inner(
+        &self,
+        snapshot: Snapshot,
+        newest: Option<final_snapshot::Newest>,
+        resident: Option<Resident>,
+    ) {
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = Arc::new(snapshot);
+        *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
+            newest.is_some().then(|| snapshot.clone());
+        *self
+            .0
+            .final_newest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = newest.map(Arc::new);
         *self
             .0
             .final_snapshot
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(snapshot));
+            .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
         self.abandon_replies();

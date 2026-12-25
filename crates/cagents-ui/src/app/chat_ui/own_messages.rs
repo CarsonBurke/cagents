@@ -430,9 +430,11 @@ impl Runtime {
 
     /// The window didn't move to where a message was asked for from. One the
     /// reader is on the way to stays where it is; the failure says why.
-    pub(super) fn own_message_seek_failed(&mut self) {
+    /// Returns whether there was one.
+    pub(super) fn own_message_seek_failed(&mut self) -> bool {
         self.own_message
-            .take_if(|going| matches!(going.at, At::Window { .. }));
+            .take_if(|going| matches!(going.at, At::Window { .. }))
+            .is_some()
     }
 
     /// Says that the message couldn't be looked for.
@@ -605,6 +607,21 @@ mod tests {
         assert!(chat_runtime(&app, card).goes_to_own_message());
         settle(&mut app, card, Err("The conversation can't be read".into()));
         assert!(!chat_runtime(&app, card).goes_to_own_message());
+    }
+
+    /// The chat ended without the message, which the keys are answered with.
+    #[test]
+    fn a_message_an_ended_chat_did_not_keep_is_answered_at_the_composer() {
+        let refusal = chat::failure::HISTORY_NOT_KEPT;
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, live_window);
+        drop(asked_before_the_window(&mut app, target));
+        settle(&mut app, card, Err(refusal.into()));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.goes_to_own_message());
+        assert_eq!(runtime.composer_note(), Some(refusal));
+        assert_eq!(runtime.error, None);
+        assert!(runtime.failures.is_empty());
     }
 
     #[test]

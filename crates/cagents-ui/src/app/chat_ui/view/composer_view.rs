@@ -27,23 +27,30 @@ impl Runtime {
 
     pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         self.failed_history_seek()?;
-        let severity = crate::app::NoticeSeverity::Error;
-        let retry = widget::button::text("Retry")
-            .id(card_control_id(self.target.card, "retry-earlier-history"))
-            .name("Retry loading earlier history")
-            .class(crate::app::notice_surface_button())
-            .on_press_maybe(
-                (!transitioning && self.can_retry_history_seek())
-                    .then(|| action(Action::RetryEarlierHistory(self.target))),
-            );
+        let notice = if let Some(reason) = self.history_kept_back() {
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Warning,
+                crate::app::notice_body(reason),
+                None,
+            )
+        } else {
+            let retry = widget::button::text("Retry")
+                .id(card_control_id(self.target.card, "retry-earlier-history"))
+                .name("Retry loading earlier history")
+                .class(crate::app::notice_surface_button())
+                .on_press_maybe(
+                    (!transitioning && self.can_retry_history_seek())
+                        .then(|| action(Action::RetryEarlierHistory(self.target))),
+                );
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Error,
+                crate::app::notice_body("Could not load earlier history"),
+                Some(retry.into()),
+            )
+        };
         Some(
             widget::container(
-                widget::container(crate::app::notice_surface(
-                    severity,
-                    crate::app::notice_body("Could not load earlier history"),
-                    Some(retry.into()),
-                ))
-                .max_width(super::super::layout::READING_COLUMN),
+                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
             )
             .padding(step::GAP_M)
             .center(Length::Fill)

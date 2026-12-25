@@ -177,6 +177,7 @@ fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
 fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Result<Value, String> {
     match request.method.as_str() {
         "presentation_codec" => Ok(json!(true)),
+        "own_window_codec" => Err(super::UNKNOWN_METHOD.into()),
         "state" => {
             let mut resident = template.clone();
             resident.changed = script.changed;

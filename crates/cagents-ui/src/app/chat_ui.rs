@@ -3499,7 +3499,7 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     let trimmed = error.trim();
     match page {
         Some(view::Page::Newer) => trimmed == "No newer cached transcript is available",
-        Some(view::Page::Earlier) => trimmed == "No earlier transcript is available",
+        Some(view::Page::Earlier) => trimmed == chat::failure::NO_EARLIER_TRANSCRIPT,
         _ => false,
     }
 }
@@ -4857,8 +4857,9 @@ pub(super) struct Runtime {
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
-    /// Pause automatic navigation into unfetched history until an explicit retry.
-    earlier_page_failed: bool,
+    /// Why a page of unfetched history didn't come. Pauses automatic
+    /// navigation into it until an explicit retry.
+    earlier_page_failed: Option<String>,
     unseen_activity: bool,
     /// The loaded transcript's height when a page of history was last asked
     /// for from that end, and `None` while the reader is not at that end.

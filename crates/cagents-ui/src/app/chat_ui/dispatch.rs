@@ -2224,7 +2224,7 @@ impl Cagents {
                 if !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
-                runtime.earlier_page_failed = false;
+                runtime.earlier_page_failed = None;
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
@@ -3127,6 +3127,14 @@ impl Cagents {
                                 .saved_answers
                                 .retain(|answer| &answer.request != request || !answer.sent);
                         }
+                        if pending.page.is_some() || pending.seeks() {
+                            for refusal in [
+                                chat::failure::HISTORY_NOT_KEPT,
+                                chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                            ] {
+                                runtime.withdraw_attempt(refusal);
+                            }
+                        }
                         runtime.refresh();
                         resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
@@ -3279,7 +3287,7 @@ impl Cagents {
                         let failed_provider_seek = pending.seeks()
                             && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
                         if failed_earlier_page || failed_provider_seek {
-                            runtime.earlier_page_failed = true;
+                            runtime.earlier_page_failed = Some(error.clone());
                         }
                         if pending.page == Some(view::Page::Latest) {
                             runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -3294,12 +3302,16 @@ impl Cagents {
                         if unasked && runtime.handle().is_some_and(|handle| handle.is_connected()) {
                             runtime.kept_place_refused();
                         }
+                        // Whether they asked for one place, such as either
+                        // end, rather than scrolled there.
+                        let mut asked = pending.page == Some(view::Page::Latest)
+                            || runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start);
                         if reading {
                             runtime.page_request = None;
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
-                            runtime.own_message_seek_failed();
+                            asked |= runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
@@ -3345,6 +3357,15 @@ impl Cagents {
                         if let Some(choice) = refused_choice {
                             let note = runtime.choice_refused(choice, &error);
                             runtime.note_attempt(note);
+                        // The chat ended without these messages, which is no
+                        // failure of it. Scrolling on over the space left for
+                        // them says nothing.
+                        } else if reading && chat::failure::history_not_kept(&error) {
+                            let said_in_place = runtime.history_kept_back().is_some()
+                                && runtime.failed_history_seek().is_some();
+                            if asked && !said_in_place {
+                                runtime.note_attempt(error);
+                            }
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
                         } else if !(unasked || reading && runtime.disconnected) {
