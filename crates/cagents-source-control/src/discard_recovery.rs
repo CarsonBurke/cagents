@@ -29,6 +29,8 @@ const MAX_FILES: usize = 32_768;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// What a store holds besides batches, for whoever has it open.
+const LOCK: &str = "lock";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
@@ -62,7 +64,7 @@ impl Store {
         Ok(stores)
     }
 
-    fn name() -> String {
+    pub(super) fn name() -> String {
         // SAFETY: geteuid has no arguments or memory preconditions.
         format!("{STORE}{}", unsafe { libc::geteuid() })
     }
@@ -111,7 +113,7 @@ impl Store {
         }
         fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
         fs_safety::DirectoryNamespace::acquire(&directory)?;
-        let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
+        let lock = fs_safety::open_or_create_within(&directory, OsStr::new(LOCK), 0o600)
             .map_err(io::Error::other)?;
         // Listing opens every store up the ancestor chain, and an ancestor's
         // store (in a shared folder such as /tmp) can be held by another
@@ -251,6 +253,45 @@ impl Store {
             }
         }
         Ok(recoveries)
+    }
+
+    /// Whether everything in it is from discards that Undo has settled or that
+    /// expired. What this doesn't know, such as another checkout's discard or a
+    /// newer file that an undo set aside, isn't.
+    pub(super) fn is_spent(&self, checkout: &Root) -> io::Result<bool> {
+        for name in
+            fs_safety::directory_entries_beneath(&self.directory, Path::new(""), MAX_BATCHES + 32)
+                .map_err(io::Error::other)?
+        {
+            if name == LOCK {
+                continue;
+            }
+            if !is_batch_id(&name) {
+                return Ok(false);
+            }
+            let batch = self.batch(&name)?;
+            let Some(paths) = retained_paths(&batch, checkout)? else {
+                return Ok(false);
+            };
+            if !paths.is_empty() && !expired(batch.metadata()?.modified()?) {
+                return Ok(false);
+            }
+            let known = |name: &OsString| {
+                [MANIFEST, PENDING, LEFT]
+                    .iter()
+                    .any(|record| name == record)
+                    || paths
+                        .iter()
+                        .any(|(slot, _)| name == slot || *name == absence(slot))
+            };
+            let entries =
+                fs_safety::directory_entries_beneath(&batch, Path::new(""), MAX_FILES + RECORDS)
+                    .map_err(io::Error::other)?;
+            if !entries.iter().all(known) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn remove_batch(&self, batch: &Root) -> io::Result<()> {

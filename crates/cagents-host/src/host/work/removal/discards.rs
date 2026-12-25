@@ -51,7 +51,7 @@ impl Discards {
 
 /// Refuses the worktree at `path` while something goes with it that Undo can
 /// still put back, or that can't be told.
-pub(super) fn ensure_none(path: &Path) -> Result<(), String> {
+pub(in crate::host::work) fn ensure_none(path: &Path) -> Result<(), String> {
     match Discards::in_worktree(path)?.lost() {
         Some(lost) => Err(format!("it {lost}")),
         None => Ok(()),

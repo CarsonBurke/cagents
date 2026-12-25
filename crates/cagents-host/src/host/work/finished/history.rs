@@ -6,13 +6,14 @@
 //! can be the only copy of something too.
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
 };
 
 use crate::{
+    host::work::removal::discards,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     repository::RepositoryService,
     worktree_content::{merge_autostash, unfinished_operation},
@@ -52,7 +53,8 @@ const KNOWN: [&str; 19] = [
 /// Refuses the worktree at `path` unless a branch, a tag or the default branch
 /// holds every commit that its HEAD's log, ORIG_HEAD and REBASE_HEAD name. The
 /// log has to be whole, from the worktree's creation to the commit it is on.
-/// Nor may its Git directory hold anything that isn't [`KNOWN`].
+/// Nor may its Git directory hold anything that isn't [`KNOWN`], other than a
+/// folder for discards with nothing in it that Undo could still put back.
 ///
 /// A remote-tracking branch other than the default one holds nothing: a
 /// pruning fetch drops it once it is deleted on the remote. Nor does a branch's
@@ -66,7 +68,12 @@ pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Resu
     if !matches!(merge_autostash(&git.private), Ok(None)) {
         return Err("it still holds changes that a merge set aside".into());
     }
-    if let Some(name) = unknown_in(&git.private, Path::new(""))
+    discards::ensure_none(path)?;
+    let service = RepositoryService::system("git");
+    let spent = cagents_source_control::Index::new(&service)
+        .spent_discards(path)
+        .map_err(|error| format!("what it keeps for Undo can't be read: {error}"))?;
+    if let Some(name) = unknown_in(&git.private, Path::new(""), spent.as_deref())
         .map_err(|error| format!("Git's directory for it can't be read: {error}"))?
     {
         return Err(format!(
@@ -74,7 +81,6 @@ pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Resu
             name.display()
         ));
     }
-    let service = RepositoryService::system("git");
     if let Some(name) = service
         .own_setting(&git.private, cancellation)
         .map_err(|error| format!("its settings can't be read: {error}"))?
@@ -151,10 +157,10 @@ fn is_shared_index(name: &Path) -> bool {
         .is_some_and(|hash| id(hash.as_bytes()).is_some())
 }
 
-/// Something in `folder` of the Git directory `private` that isn't [`KNOWN`],
-/// by its path in there. Git leaves empty folders behind for refs and logs, and
-/// for `core.fsmonitor`, whose process listens on a socket.
-fn unknown_in(private: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
+/// Something in `folder` of the Git directory `private` that isn't [`KNOWN`] or
+/// `spent`, by its path in there. Git leaves empty folders behind for refs and
+/// logs, and for `core.fsmonitor`, whose process listens on a socket.
+fn unknown_in(private: &Path, folder: &Path, spent: Option<&OsStr>) -> io::Result<Option<PathBuf>> {
     for entry in fs::read_dir(private.join(folder))? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -164,14 +170,15 @@ fn unknown_in(private: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
                 .iter()
                 .any(|known| name.starts_with(known))
         {
-            unknown_in(private, &name)?
+            unknown_in(private, &name, spent)?
         } else {
             let known = if kind.is_socket() {
                 name == Path::new("fsmonitor--daemon.ipc")
             } else {
-                kind.is_file()
-                    && (is_shared_index(&name)
-                        || KNOWN.iter().any(|known| name == Path::new(known)))
+                kind.is_dir() && spent.is_some_and(|spent| name == Path::new(spent))
+                    || kind.is_file()
+                        && (is_shared_index(&name)
+                            || KNOWN.iter().any(|known| name == Path::new(known)))
             };
             (!known).then_some(name)
         };

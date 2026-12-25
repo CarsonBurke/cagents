@@ -1174,6 +1174,18 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(saved.into_iter().map(|(_, saved)| saved).collect())
     }
 
+    /// The name of the folder for discards in this checkout's own Git directory,
+    /// if nothing in it is of use any more.
+    pub fn spent_discards(&self, worktree: &Path) -> io::Result<Option<OsString>> {
+        let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
+        let Some(store) = Store::in_repository(checkout.root(), checkout.admin(), false)? else {
+            return Ok(None);
+        };
+        Ok(store
+            .is_spent(checkout.root())?
+            .then(|| Store::name().into()))
+    }
+
     /// Puts back the paths of one discard. A path that changed since is left
     /// as it is, and its saved copy stays available: the answer names the
     /// discard again while there is still something to put back.
