@@ -1570,6 +1570,21 @@ that the computer hasn't read all its histories yet, as just after it
 started, so asking again may find more or change the order; it reads for a
 while before it answers, so a client can ask again at once.
 
+`unsearched` says that the search didn't look through everything that was said,
+so a conversation that matches may be missing. It is absent when the search
+did, without `query`, and from an older computer:
+
+| `unsearched` | Meaning |
+| --- | --- |
+| `reading` | Much of what was said is still to be read for the first time, which can take many minutes. |
+| `latest` | Only the latest is still to be read, which takes a moment. |
+| `partly` | Some of it couldn't be read or searched. |
+| `failed` | None of it could be searched. |
+
+Treat a value you don't know as `partly`. Each passes, so ask again while the
+person looks at the results, but unlike for `reading` above, wait between: a few
+seconds at first and longer after that, or about a minute for `partly`.
+
 The computer runs one of a phone's searches at a time. Of those that wait for
 it only the newest runs, so a client can search as the person types; the ones
 it replaced are `unavailable`.

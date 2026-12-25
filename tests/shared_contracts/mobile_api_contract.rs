@@ -3241,6 +3241,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         ],
                         more: true,
                         reading: true,
+                        unsearched: None,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok saved conversations while what was said is read",
+            server(ServerLine::Ok {
+                id: 69,
+                reply: Reply {
+                    saved: Some(Box::new(SavedConversations {
+                        unsearched: Some(Unsearched::Reading),
+                        ..SavedConversations::default()
                     })),
                     ..Reply::default()
                 },
@@ -3826,6 +3840,10 @@ fn a_reader_tolerates_what_a_later_version_adds() {
         welcome.features,
         [Feature::ConversationDetails, Feature::Unknown]
     );
+
+    let saved: SavedConversations =
+        serde_json::from_value(json!({"conversations": [], "unsearched": "asleep"})).unwrap();
+    assert_eq!(saved.unsearched, Some(Unsearched::Unknown));
 
     let item: Item = serde_json::from_value(json!({
         "id": "x", "role": "narrator", "kind": "hologram", "colour": "blue"

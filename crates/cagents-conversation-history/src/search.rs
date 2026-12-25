@@ -8,9 +8,9 @@ use crate::{
     Cache, Found, Listing,
     account::{Account, home::Homes, registry::Store},
     chat,
-    conversation_search::{self as wire, Hit, Search},
+    conversation_search::{self as wire, Hit, Search, Unsearched},
     model::TerminalId,
-    wire::{Heard, Passage},
+    wire::{Heard, Messages, Passage},
 };
 use memchr::memmem;
 use std::path::Path;
@@ -484,6 +484,7 @@ impl Index {
             hits,
             matched: ranked.len(),
             reading: self.reading(),
+            unsearched: None,
         }
     }
 
@@ -596,6 +597,24 @@ impl Kept {
     }
 }
 
+/// What was said of `search`, and why that may not be all.
+#[cfg(feature = "host")]
+fn heard_of(
+    search: &Search,
+    messages: Result<Messages, String>,
+) -> (Vec<Heard>, Option<Unsearched>) {
+    let (heard, unsearched) = match messages {
+        Ok(messages) => {
+            let unsearched = messages.unsearched();
+            (messages.heard, unsearched)
+        }
+        Err(_) => (Vec::new(), Some(Unsearched::Failed)),
+    };
+    // The newest are listed whatever was said in them.
+    let looks = !Query::new(&search.query).text().is_empty();
+    (heard, unsearched.filter(|_| looks))
+}
+
 /// Searches the histories of the accounts this computer has, keeping what
 /// it read for the next search.
 #[cfg(feature = "host")]
@@ -605,11 +624,14 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
         expiring: AtomicBool::new(false),
     };
     // What was said is searched as far as it was read: a client takes
-    // `reading` to mean the listing, and waits for that.
-    let heard = match &search.exact {
-        Some(_) => Vec::new(),
-        None => crate::messages::installation(&search.query, store.as_deref())
-            .map_or_else(|_| Vec::new(), |messages| messages.heard),
+    // `reading` to mean the listing, and asks again at once until that is
+    // done. `unsearched` tells it of the rest, which can take far longer.
+    let (heard, unsearched) = match &search.exact {
+        Some(_) => (Vec::new(), None),
+        None => heard_of(
+            &search,
+            crate::messages::installation(&search.query, store.as_deref()),
+        ),
     };
     let mut index = KEPT
         .index
@@ -644,7 +666,10 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    Ok(index.search(&search, &heard))
+    Ok(wire::Found {
+        unsearched,
+        ..index.search(&search, &heard)
+    })
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -835,7 +860,40 @@ mod tests {
             ..Default::default()
         };
         let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
+        // As a daemon from before the field writes it.
+        assert!(!reply.contains("unsearched"));
         assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+        let found = wire::Found {
+            unsearched: Some(Unsearched::Reading),
+            ..found
+        };
+        let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
+        assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+    }
+
+    #[test]
+    fn a_search_says_why_what_was_said_was_not_all_looked_through() {
+        let asked = |query: &str| Search {
+            query: query.into(),
+            ..Default::default()
+        };
+        let reading = || Messages {
+            reading: true,
+            ..Default::default()
+        };
+        let unsearched = |query, messages| heard_of(&asked(query), messages).1;
+        assert_eq!(unsearched("invoice", Ok(Messages::default())), None);
+        assert_eq!(
+            unsearched("invoice", Ok(reading())),
+            Some(Unsearched::Reading)
+        );
+        assert_eq!(
+            unsearched("invoice", Err("damaged".into())),
+            Some(Unsearched::Failed)
+        );
+        // The newest are asked for, which nothing said can add to.
+        assert_eq!(unsearched(" ", Ok(reading())), None);
+        assert_eq!(unsearched("", Err("damaged".into())), None);
     }
 
     #[test]

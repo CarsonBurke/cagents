@@ -3,6 +3,7 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.SavedConversations
+import dev.cagents.mobile.protocol.Unsearched
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -10,9 +11,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** What the person looks for among the conversations the computer keeps: [query]'s words, in [project] or in any open one. */
 data class HistoryQuery(val query: String = "", val project: String? = null)
@@ -26,6 +31,8 @@ data class HistoryResults(
     val more: Boolean = false,
     /** Whether the computer still reads its histories, so that these may yet change. */
     val reading: Boolean = false,
+    /** Why what was said wasn't all looked through, so that some may be missing; null when it was, or the computer doesn't say. */
+    val unsearched: Unsearched? = null,
     /** Whether an answer is awaited: to a new query, or for more. */
     val searching: Boolean = false,
     val failure: Exception? = null,
@@ -35,6 +42,24 @@ data class HistoryResults(
     /** Whether what shows was found for something other than [query]. */
     fun answersAnother(query: HistoryQuery): Boolean =
         answers != null && (answers.project != query.project || answers.query.trim() != query.query.trim())
+
+    /** The search that asking again later may find more for; null while it is under way, or has nothing more to find. */
+    internal val unfinished: HistoryQuery?
+        get() = answers.takeIf { unsearched != null && !searching && !reading && failure == null }
+}
+
+/**
+ * What to tell the person of searches that may have missed chats, one of each
+ * computer asked, in the desktop's words. Said once for all of them; null
+ * when there is nothing to tell, as while only the latest is still to be read.
+ */
+fun unsearchedNote(searches: List<Unsearched?>): String? = when {
+    searches.isEmpty() -> null
+    searches.all { it == Unsearched.Failed } -> "Messages couldn't be searched just now. Trying again…"
+    searches.any { it == Unsearched.Failed || it == Unsearched.Partly || it == Unsearched.Unknown } ->
+        "Some messages couldn't be searched, so chats may be missing."
+    searches.any { it == Unsearched.Reading } -> "Still reading chats, so some may be missing."
+    else -> null
 }
 
 /**
@@ -61,20 +86,62 @@ class HistorySearch(
             if (typing) delay(PAUSE)
             var answer: SavedConversations
             do {
-                answer = search(Call.SearchHistory(query.query.trim(), query.project))
-                _results.update { shown ->
-                    // Asked again, as on coming back to the list, it keeps the pages read past the first.
-                    val rest = if (answer.more && shown.answers == query) {
-                        val first = answer.conversations.mapTo(HashSet()) { it.id }
-                        shown.conversations.drop(answer.conversations.size).filter { it.id !in first }
-                    } else {
-                        emptyList()
-                    }
-                    HistoryResults(query, answer.conversations + rest, if (rest.isEmpty()) answer.more else shown.more, answer.reading)
-                }
+                answer = firstPage(query)
+                _results.update { it.answeredBy(answer, query) }
                 // The computer reads for a while before it answers, so this doesn't spin.
             } while (answer.reading)
         }
+    }
+
+    /**
+     * Asks again now and then while the computer hasn't looked through all
+     * that was said, until it has or this is cancelled: run it only while the
+     * results are on screen. What shows stays until there is a better answer.
+     */
+    suspend fun keepLooking() {
+        _results.map { it.unfinished }.distinctUntilChanged().collectLatest { query ->
+            if (query == null) return@collectLatest
+            var pause = SOON
+            while (true) {
+                when (_results.value.unsearched) {
+                    Unsearched.Partly, Unsearched.Unknown -> delay(LATER)
+                    else -> {
+                        delay(pause)
+                        pause = (pause * 2).coerceAtMost(LONGEST)
+                    }
+                }
+                val answer = try {
+                    firstPage(query)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // What it said before still holds.
+                    continue
+                }
+                // One that hasn't read its histories again yet has less than what shows.
+                if (!answer.reading) _results.update { if (it.unfinished == query) it.answeredBy(answer, query) else it }
+            }
+        }
+    }
+
+    private suspend fun firstPage(query: HistoryQuery): SavedConversations =
+        search(Call.SearchHistory(query.query.trim(), query.project))
+
+    /** What shows once [answer] came to [query]: asked again, as on coming back to the list, with the rest of what was read before. */
+    private fun HistoryResults.answeredBy(answer: SavedConversations, query: HistoryQuery): HistoryResults {
+        val rest = if (answer.more && answers == query && conversations.size > answer.conversations.size) {
+            val first = answer.conversations.mapTo(HashSet()) { it.id }
+            conversations.filter { it.id !in first }
+        } else {
+            emptyList()
+        }
+        return HistoryResults(
+            answers = query,
+            conversations = answer.conversations + rest,
+            more = if (rest.isEmpty()) answer.more else more,
+            reading = answer.reading,
+            unsearched = answer.unsearched,
+        )
     }
 
     /** Looks for nothing any more, and shows nothing of what was found. */
@@ -126,5 +193,17 @@ class HistorySearch(
     private companion object {
         /** How long the person stops typing before what they typed is looked for. */
         val PAUSE = 250.milliseconds
+
+        /**
+         * How soon what wasn't all looked through is looked for again, then
+         * twice as late each time up to [LONGEST]. That is less than the 20
+         * seconds after which a computer looks for new messages on being
+         * asked: past it, every answer would say that some are to be read.
+         */
+        val SOON = 3.seconds
+        val LONGEST = 15.seconds
+
+        /** The same when some of it couldn't be: the computer tries that again after a minute. */
+        val LATER = 60.seconds
     }
 }

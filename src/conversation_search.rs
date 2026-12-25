@@ -79,6 +79,24 @@ pub struct Found {
     /// Whether transcripts remain to be read: asking again reads on, and
     /// may find more.
     pub reading: bool,
+    /// Why what was said in the conversations wasn't all looked through, as
+    /// far as it is known: a daemon from before this field doesn't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsearched: Option<Unsearched>,
+}
+
+/// Why a search didn't look through everything that was said. Each passes, so
+/// the same search can find more later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unsearched {
+    /// Much of it is still to be read for the first time.
+    Reading,
+    /// Only the latest is still to be read, which takes a moment.
+    Latest,
+    /// Some of it couldn't be read, or not in the time a search has.
+    Partly,
+    /// None of it could be searched.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

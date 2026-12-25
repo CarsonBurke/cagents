@@ -234,7 +234,11 @@ fun ProjectsScreen(
         if (seeking) AskForMore(list, chats, saved)
 
         val foundNone = listed.all { it.found.isEmpty }
-        val nothingSaved = saved.all { it.on.link.live && it.results.failure == null && !it.results.pending(HistoryQuery(words)) && it.results.conversations.isEmpty() }
+        // Until all that was said is searched, nothing found yet isn't nothing to find.
+        val nothingSaved = saved.all {
+            it.on.link.live && it.results.failure == null && !it.results.pending(HistoryQuery(words)) &&
+                it.results.unsearched == null && it.results.conversations.isEmpty()
+        }
         val outside = listed.filter { it.found.elsewhere.isNotEmpty() }
         // Below the bars rather than scrolling under them, so a project's
         // header stays in sight while its rows scroll beneath it.

@@ -39,9 +39,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.unsearchedNote
 
 /** What the person looks for in Projects, and where they had read to before they did. */
 @Stable
@@ -152,6 +156,10 @@ internal fun LookForSaved(search: HistorySearch, words: String?, live: Boolean) 
     LaunchedEffect(search, words) {
         if (words != null && live) search.ask(HistoryQuery(words), typing = true)
     }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(search, live, words == null, lifecycle) {
+        if (words != null && live) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { search.keepLooking() }
+    }
 }
 
 /** What one computer was asked of its saved chats, and what it found. */
@@ -168,17 +176,21 @@ internal fun LazyListScope.savedConversations(
     onChoose: (SavedChat) -> Unit,
 ) {
     historyProblems(found.filter { !it.results.failedMore }, several = found.size > 1)
+    val unsearched = unsearchedNote(
+        found.filter { it.on.link.live && it.results.answers != null && it.results.failure == null }.map { it.results.unsearched },
+    )
+    if (unsearched != null) item(key = "unsearched", contentType = "note") { FindNote(unsearched) }
     items(shown.chats, key = { "saved/${it.key}" }, contentType = { "conversation" }) { ConversationRow(it.chat, place(it), now) { _ -> onChoose(it) } }
     historyProblems(found.filter { it.results.failedMore }, several = found.size > 1)
     if (shown.waitsFor != null) {
         moreConversations()
-    } else if (shown.chats.isEmpty() && found.none { it.results.failure != null }) {
+    } else if (shown.chats.isEmpty() && unsearched == null && found.none { it.results.failure != null }) {
         val asked = found.filter { it.on.link.live }
         item(key = "saved-note", contentType = "note") {
             FindNote(
                 when {
                     asked.isEmpty() -> "Saved chats are searched once connected again."
-                    asked.any { it.results.pending(HistoryQuery(words)) } -> "Looking through saved chats…"
+                    asked.any { it.results.pending(HistoryQuery(words)) || it.results.unsearched != null } -> "Looking through saved chats…"
                     found.all { it.results.conversations.isEmpty() } -> "No saved chats match."
                     else -> "No others match."
                 },

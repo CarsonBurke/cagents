@@ -149,11 +149,11 @@ a hundredth of the transcripts.
   One only counts as deleted while the nearest folder left of its path is on the
   file system it was on, so a disk that isn't mounted loses nothing.
 - The daemon's `cagents-messages` thread is its only writer. It runs only once
-  a window asks (`Request::Messages`), at idle priority, the latest
-  conversations first, in steps of about 16 MiB, and ends when nothing is left
-  to read. The place reached is saved with the messages before it, so later
-  reads take only what was added. A transcript that was replaced, or written to
-  without growing, is read again from its start.
+  a window or a phone asks (`Request::Messages`, `Request::Search`), at idle
+  priority, the latest conversations first, in steps of about 16 MiB, and ends
+  when nothing is left to read. The place reached is saved with the messages
+  before it, so later reads take only what was added. A transcript that was
+  replaced, or written to without growing, is read again from its start.
 - A search looks through every message rather than keeping an index of words,
   so any part of a word is found, as in the rest of the picker. It answers
   with what has been read so far, and says how far that is. One search runs at a

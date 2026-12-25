@@ -1,7 +1,7 @@
 use super::*;
 use cagents::{
     agent_execution::{HostedSession, Saved, Submitted, Surface, resume::Resumed},
-    conversation_search::{Found, Hit, Search},
+    conversation_search::{Found, Hit, Search, Unsearched},
     model::{CardId, CardKind, LaunchRecipe, TerminalContinuity, TerminalSession},
     workspace_model::views::{Pane, View},
 };
@@ -52,6 +52,7 @@ fn found(hits: Vec<Hit>) -> Found {
         matched: hits.len(),
         hits,
         reading: false,
+        unsearched: None,
     }
 }
 
@@ -208,6 +209,30 @@ fn a_search_covers_the_open_projects_and_names_where_each_conversation_ran() {
     let worktree = gone.worktree.expect("the linked worktree's name");
     assert_eq!(search.places[1].name, format!("project {worktree}"));
     assert!(gone.unavailable.unwrap().contains("Restore the folder"));
+}
+
+#[test]
+fn a_search_says_why_what_was_said_was_not_all_looked_through() {
+    let mut computer = Computer::new();
+    for (why, told) in [
+        (None, None),
+        (Some(Unsearched::Reading), Some(api::Unsearched::Reading)),
+        (Some(Unsearched::Latest), Some(api::Unsearched::Latest)),
+        (Some(Unsearched::Partly), Some(api::Unsearched::Partly)),
+        (Some(Unsearched::Failed), Some(api::Unsearched::Failed)),
+    ] {
+        computer.histories = vec![Found {
+            unsearched: why,
+            ..found(Vec::new())
+        }];
+        let (done, _) = computer.ask("history.search", json!({"query": "invoice"}));
+        let Ok(Done::Saved(saved)) = done else {
+            panic!("{done:?}");
+        };
+        // An installed phone asks again at once while this is set.
+        assert!(!saved.reading);
+        assert_eq!(saved.unsearched, told);
+    }
 }
 
 #[test]
