@@ -178,20 +178,21 @@ fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> 
 
 /// Why the saved history of `source`, where that can be read, can't go on
 /// under `replacement`'s account. That doesn't change by trying again, unlike
-/// what else [`stage`] refuses for.
+/// what else [`stage`] refuses for, such as a file that can't be read now.
 pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
     if source.launch.provider != Provider::Codex {
         return None;
     }
     let (id, original, target) = homes(source, replacement).ok()?;
+    let lasting = |error: &io::Error| !rollouts::unreadable(error);
     match rollouts::lineage(&original, &target, id) {
         Ok(lineage) => lineage?
             .bases
             .iter()
-            .find_map(|base| compare_base(base).err())
-            .map(rollouts::stays),
-        Err(error) => Some(rollouts::stays(error)),
+            .find_map(|base| compare_base(base).err().filter(lasting)),
+        Err(error) => Some(error).filter(lasting),
     }
+    .map(rollouts::stays)
 }
 
 /// Whether `replacement`'s account has the conversation of `source` with other
@@ -251,7 +252,7 @@ fn locate(
         Provider::Codex => {
             let lineage = rollouts::lineage(&original, &target, id)
                 .and_then(|lineage| {
-                    lineage.ok_or_else(|| "The Codex thread's rollout is missing".into())
+                    lineage.ok_or_else(|| io::Error::other("The Codex thread's rollout is missing"))
                 })
                 .map_err(rollouts::stays)?;
             bases = lineage.bases;

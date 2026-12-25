@@ -66,18 +66,19 @@ pub(in crate::account::handoff) enum HistoryMode {
 }
 
 pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
-    if metadata(path, id)?.history_base.is_some() {
+    let metadata = metadata(path, id).map_err(|error| error.to_string())?;
+    if metadata.history_base.is_some() {
         return Err("The rollout depends on history in another rollout.".into());
     }
     Ok(())
 }
 
 /// What the rollout at `path` says of itself, which is thread `id`'s.
-pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> Result<SessionMeta, String> {
-    let file = open_transcript(path).map_err(|error| error.to_string())?;
-    require_regular(&file).map_err(|error| error.to_string())?;
+pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> io::Result<SessionMeta> {
+    let file = open_transcript(path)?;
+    require_regular(&file)?;
     if path.extension().is_some_and(|ext| ext == "zst") {
-        read_metadata(decoder(file).map_err(|error| error.to_string())?, id)
+        read_metadata(decoder(file)?, id)
     } else {
         read_metadata(file, id)
     }
@@ -94,7 +95,7 @@ pub(super) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
     Ok(Box::new(decoder(file)?))
 }
 
-fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<SessionMeta, String> {
+fn read_metadata(reader: impl io::Read, id: Uuid) -> io::Result<SessionMeta> {
     #[derive(Deserialize)]
     #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
     enum Record {
@@ -104,11 +105,11 @@ fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<SessionMeta, String>
     let mut reader = BufReader::new(reader.take(METADATA_LIMIT));
     let mut line = String::new();
     loop {
-        let length = reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
+        let length = reader.read_line(&mut line)?;
         if length == 0 || !line.ends_with('\n') {
-            return Err("The rollout is missing bounded session metadata.".into());
+            return Err(io::Error::other(
+                "The rollout is missing bounded session metadata.",
+            ));
         }
         if !line.trim().is_empty() {
             break;
@@ -116,9 +117,11 @@ fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<SessionMeta, String>
         line.clear();
     }
     let Record::SessionMeta(meta) = serde_json::from_str(&line)
-        .map_err(|_| "The rollout starts with unsupported session metadata.")?;
+        .map_err(|_| io::Error::other("The rollout starts with unsupported session metadata."))?;
     if meta.id != id {
-        return Err("The rollout belongs to a different thread.".into());
+        return Err(io::Error::other(
+            "The rollout belongs to a different thread.",
+        ));
     }
     Ok(meta)
 }

@@ -9,7 +9,10 @@
 use super::inventory::codex::{self, HistoryMode};
 use crate::agent::codex_rollout_files;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 /// The most rollouts, and bytes of them, that are copied for one branch.
@@ -21,6 +24,16 @@ pub(super) fn stays(error: impl std::fmt::Display) -> String {
     let error = error.to_string();
     let error = error.trim_end_matches('.');
     format!("{error}; the conversation stays on its original account")
+}
+
+fn refused(reason: impl Into<String>) -> io::Error {
+    io::Error::other(reason.into())
+}
+
+/// Whether `error` came from the system as a file was read or opened, which
+/// can pass, rather than being for what the files hold.
+pub(super) fn unreadable(error: &io::Error) -> bool {
+    error.raw_os_error().is_some()
 }
 
 /// The rollouts a thread's history is in, as they are read and as they are to
@@ -51,9 +64,10 @@ struct Position {
 
 /// The rollouts with all of thread `id` in the `source` home, or `None` where
 /// that has none of its own. Refuses where they may not be all of it, or where
-/// the `target` home keeps one in another file.
-pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> Result<Option<Lineage>, String> {
-    let id = Uuid::parse_str(id).map_err(|error| error.to_string())?;
+/// the `target` home keeps one in another file. An error of the system's own
+/// ([`unreadable`]) is no such refusal.
+pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> io::Result<Option<Lineage>> {
+    let id = Uuid::parse_str(id).map_err(io::Error::other)?;
     let files = codex_rollout_files(source)?;
     let others = codex_rollout_files(target)?;
     let whose = "This chat";
@@ -61,7 +75,7 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> Result<Option<L
         return Ok(None);
     };
     if !rollout.starts_with("sessions") {
-        return Err(format!("{whose} was archived by Codex"));
+        return Err(refused(format!("{whose} was archived by Codex")));
     }
     let rollout = source.join(rollout);
     let mut next = codex::metadata(&rollout, id)?.history_base;
@@ -76,20 +90,24 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> Result<Option<L
             end_byte_offset: length,
         }) = serde_json::from_value(position)
         else {
-            return Err(
-                "Codex says where this chat was branched in a way cagents can't read".into(),
-            );
+            return Err(refused(
+                "Codex says where this chat was branched in a way cagents can't read",
+            ));
         };
         bytes = bytes.saturating_add(length);
         if bases.len() == BASES || bytes > BASE_BYTES {
-            return Err("This chat was branched from too much history to copy".into());
+            return Err(refused(
+                "This chat was branched from too much history to copy",
+            ));
         }
         // Each rollout begins with what it is, which a branch never leaves out.
         if seen.contains(&id) || records == 0 || length == 0 {
-            return Err("Codex's record of where this chat was branched is damaged".into());
+            return Err(refused(
+                "Codex's record of where this chat was branched is damaged",
+            ));
         }
         let file = only_rollout(&files, &others, id, whose)?
-            .ok_or_else(|| format!("{whose} isn't saved on this account"))?;
+            .ok_or_else(|| refused(format!("{whose} isn't saved on this account")))?;
         let base = Base {
             source: source.join(file),
             destination: target.join(file),
@@ -97,7 +115,9 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> Result<Option<L
         };
         let meta = codex::metadata(&base.source, id)?;
         if meta.history_mode != Some(HistoryMode::Paginated) {
-            return Err(format!("{whose} is in a format it can't be branched from"));
+            return Err(refused(format!(
+                "{whose} is in a format it can't be branched from"
+            )));
         }
         bases.push(base);
         seen.push(id);
@@ -133,27 +153,29 @@ fn only_rollout<'a>(
     others: &[PathBuf],
     id: Uuid,
     whose: &str,
-) -> Result<Option<&'a Path>, String> {
+) -> io::Result<Option<&'a Path>> {
     let mut found = None;
     for file in kept(files, id) {
         if codex::identity(file).is_some_and(|(_, revision)| revision) {
-            return Err(format!(
+            return Err(refused(format!(
                 "{whose} went back to an earlier message in Codex, which keeps that in more than one file"
-            ));
+            )));
         }
         if codex::plain_sibling(file) != *file {
-            return Err(format!("{whose} was compressed by Codex"));
+            return Err(refused(format!("{whose} was compressed by Codex")));
         }
         if found.replace(file).is_some() {
-            return Err(format!("{whose} has more than one history in Codex"));
+            return Err(refused(format!(
+                "{whose} has more than one history in Codex"
+            )));
         }
     }
     if let Some(found) = found
         && kept(others, id).any(|file| file != found)
     {
-        return Err(format!(
+        return Err(refused(format!(
             "{whose} is in a different file on the other account"
-        ));
+        )));
     }
     Ok(found)
 }
@@ -590,6 +612,25 @@ mod tests {
         let base = Some(position(revision, length));
         homes.keep("original", &named(homes.id), homes.id, base);
         homes.assert_stays("went back to an earlier message");
+    }
+
+    /// A file where a folder should be gives the system's own error, as a disk
+    /// that is away for a moment does.
+    #[test]
+    fn a_home_that_cannot_be_read_now_is_refused_but_not_for_good() {
+        let branch = Branch::new();
+        let homes = &branch.homes;
+        let (source, replacement) = (homes.session("original"), homes.session("alternate"));
+        // The first can't be searched, and the second only not opened in.
+        for blocked in ["sessions", "sessions/2026"] {
+            let blocked = homes.home("alternate").join(blocked);
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            fs::write(&blocked, "").unwrap();
+            assert_eq!(stays(&source, &replacement), None);
+            assert!(stage(&source, &replacement).is_err());
+            fs::remove_file(blocked).unwrap();
+        }
+        homes.assert_moves();
     }
 
     /// Its rollout may only not be written yet, so this can be tried again.
