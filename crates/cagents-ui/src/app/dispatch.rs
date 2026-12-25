@@ -2582,10 +2582,12 @@ impl Cagents {
                 self.compare_worktree_base()
             }
             Message::UseWorktreeBase(base) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.use_base(base);
-                }
-                self.compare_worktree_base()
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.use_base(base));
+                Task::batch([focus, self.compare_worktree_base()])
             }
             Message::PickWorktreeBranch(field, name) => {
                 let picked = self

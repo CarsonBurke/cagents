@@ -3423,9 +3423,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
-            return Err(ValidationError::InvalidBase(
-                "An existing branch keeps its history; clear the base override or choose a new branch".into()
-            ).into());
+            return Err(ValidationError::InvalidBase(format!(
+                "{}{BASE_OF_EXISTING_BRANCH}",
+                branch.as_str()
+            ))
+            .into());
         }
         let listed = self.list_worktrees(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
