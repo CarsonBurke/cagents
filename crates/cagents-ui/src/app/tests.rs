@@ -2121,6 +2121,20 @@ impl KeyPress {
         }
     }
 
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
+    }
+
     pub(in crate::app) fn message(self, captured: bool) -> Message {
         Message::KeyEvent {
             event: self.event(),
@@ -6057,6 +6071,41 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// Escape, Cancel and a click outside all leave what was written for the
+/// next time.
+#[test]
+fn a_pull_request_form_closed_any_way_comes_back_as_it_was() {
+    let ways_out: [fn(&mut Cagents); 3] = [
+        |app| Keyboard::new(app).press(keyboard::key::Named::Escape),
+        |app| drop(app.update(Message::CancelDialog)),
+        |app| {
+            click_at(app, iced::Point::new(60.0, 600.0));
+        },
+    ];
+    for (way, close) in ways_out.into_iter().enumerate() {
+        let mut app = context_inspector_test_app(false);
+        let blank = PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..pull_request_test_dialog()
+        };
+        drop(app.open_pull_request_dialog(blank.clone()));
+        drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+        drop(app.update(Message::PullRequestBodyChanged(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new("Why.\n\nHow.".into()),
+            )),
+        )));
+        let written = app.dialogs.pull_request.clone().unwrap();
+        close(&mut app);
+        assert!(app.dialogs.pull_request.is_none(), "way {way}");
+        drop(app.open_pull_request_dialog(blank));
+        let back = app.dialogs.pull_request.as_ref().unwrap();
+        assert_eq!(back.title, "Fix startup", "way {way}");
+        assert_eq!(back.body, written.body, "way {way}");
+    }
 }
 
 #[test]
@@ -15971,6 +16020,19 @@ impl<'a> Keyboard<'a> {
         self.deliver_event(KeyPress::named(key).event())
     }
 
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
+    }
+
     /// As [`Self::deliver`], for any key press.
     pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
         let (messages, mut heard) = self.deliver_together(vec![event]);
@@ -16037,6 +16099,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -16061,7 +16133,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }
