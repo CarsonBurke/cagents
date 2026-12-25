@@ -367,7 +367,24 @@ fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
         && !state.native_closing.contains_key(&id)
         && !state.chat_handoffs.contains_key(&id)
         && !state.chat_close_reservations.contains_key(&id);
-    settled && untouched
+    settled && untouched && !input_waits(state, id, record)
+}
+
+/// Whether something is still to be given to the running provider: follow-ups
+/// a window holds until it can send them, a compaction, or a command the
+/// daemon has begun.
+fn input_waits(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    state.held_followups.is_held(id)
+        || state
+            .services
+            .mailbox()
+            .is_some_and(|courier| courier.has_pending_compaction(id))
+        || state
+            .chat_work_instances
+            .get(&id)
+            .is_some_and(|(instance, work)| {
+                *instance == record.execution_instance() && work.has_pending()
+            })
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
@@ -458,11 +475,11 @@ fn make_room(host: &SharedHost) -> bool {
 /// an announcement, and a refusal is what tells it of them. The actor still
 /// decides whether it is idle. After another turn the caller's reasons for
 /// choosing this chat no longer hold, so it is not asked again.
-fn ask_while_idle(
+fn ask_while_idle<E>(
     handle: &Handle,
     generation: u64,
-    ask: impl Fn(u64) -> Result<bool, String>,
-) -> Result<bool, String> {
+    ask: impl Fn(u64) -> Result<bool, E>,
+) -> Result<bool, E> {
     let finished_at = handle.finished_at();
     if ask(generation)? {
         return Ok(true);
@@ -474,12 +491,44 @@ fn ask_while_idle(
     ask(current)
 }
 
+/// Stops an idle provider, as [`ask_while_idle`] asks. With `park` its chat
+/// counts as paused, so whatever is sent to it next reopens it; otherwise, or
+/// when its helper can't, the chat has ended.
+fn stop_while_idle(
+    id: TerminalId,
+    handle: &Handle,
+    generation: u64,
+    park: bool,
+    detached: crate::daemon::owned_children::DetachedWork,
+) -> Result<bool, chat::runtime::RetirementUnconfirmed> {
+    let park = park && handle.supports_provider_retirement();
+    #[cfg(test)]
+    let park = park && !outdated_test_override::forces_legacy_stop(id);
+    #[cfg(not(test))]
+    let _ = id;
+    ask_while_idle(handle, generation, |generation| {
+        if park {
+            handle.try_retire_idle_provider(generation, detached)
+        } else {
+            // Older retained helpers (such as 0.2.9) predate
+            // `try_retire_idle_provider` but support `try_stop_if_idle`,
+            // which enforces all helper-side `IdleClose::Capacity` safety
+            // checks (background tasks, scheduled work, queued messages,
+            // pending inputs). Never fall back to `try_close_if_idle`,
+            // which skips them.
+            Ok(handle.try_stop_if_idle(generation, detached)?)
+        }
+    })
+}
+
 /// Stops one candidate under a teardown fence, after checking again that it
 /// is the same attachment, still qualifies and still owes nothing. Its
 /// agent's start gate keeps a prompt from being sent to it meanwhile; one
 /// already starting is left alone rather than waited for, since its start
 /// may itself be making room. The actor refuses unless it is idle, as
-/// [`ask_while_idle`] says.
+/// [`ask_while_idle`] says. A chat that an agent or a saved pane can reopen is
+/// parked, as the idle timer would; any other would only keep what is sent to
+/// it waiting.
 fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     let gate = candidate
         .agent
@@ -492,7 +541,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         None => None,
     };
     let generation = candidate.handle.resident_generation();
-    let (fence, registry) = {
+    let (fence, registry, current) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&candidate.id) else {
             return false;
@@ -503,12 +552,18 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
             return false;
         }
         let source = record.session();
+        let current = record.current_session();
         let registry = state.services.execution_registry();
-        match Reservation::closing(host, &mut state, &source) {
-            Ok(fence) => (fence, registry),
-            Err(_) => return false,
-        }
+        let Ok(fence) = Reservation::closing(host, &mut state, &source) else {
+            return false;
+        };
+        // A send that races the stop waits for it, then reopens the chat.
+        state
+            .retiring_providers
+            .insert(candidate.id, Arc::default());
+        (fence, registry, current)
     };
+    let mut reopens = false;
     if let Some(registry) = registry {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let Ok(waiting) = registry.pending_message_lineages() else {
@@ -517,6 +572,18 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         if owes_nothing(&registry, candidate.id, &waiting) != Ok(candidate.agent) {
             return false;
         }
+        let saved = || {
+            let lineage = registry
+                .session_lineage(candidate.id)?
+                .unwrap_or(crate::agent_execution::Lineage(candidate.id));
+            Ok::<_, String>(
+                registry.lineage_agent(lineage)?.is_none()
+                    && registry.chat_pane_descriptor(candidate.id)?.as_ref() == Some(&current),
+            )
+        };
+        reopens = candidate.handle.confirmed_session_id().is_some()
+            && candidate.handle.failure().is_none()
+            && (candidate.agent.is_some() || saved().unwrap_or(false));
     }
     let detached = super::super::agent_execution::detached_work_on_close(host, candidate.id);
     let stopping = match super::super::state::DeliberateClose::record(
@@ -530,16 +597,16 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
             return false;
         }
     };
-    let stopped = ask_while_idle(&candidate.handle, generation, |generation| {
-        candidate.handle.try_stop_if_idle(generation, detached)
-    });
-    if stopped.is_err() {
-        stopping.defer_until_settled();
-    } else {
-        drop(stopping);
-    }
+    let stopped = stop_while_idle(
+        candidate.id,
+        &candidate.handle,
+        generation,
+        reopens,
+        detached,
+    );
     match stopped {
         Ok(true) => {
+            drop(stopping);
             if candidate.outdated
                 && let Err(error) = retained_actor::finish_outdated_exited_attachment(
                     host,
@@ -559,8 +626,14 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
             true
         }
         Ok(false) => false,
-        Err(error) => {
-            tracing::debug!(chat = %candidate.id, %error, "could not stop an idle chat to make room");
+        Err(unconfirmed) => {
+            // Its helper may still act on the request, so this chat stays
+            // reserved until it can't. The one that needs room doesn't wait.
+            unconfirmed.wait_aside(move |error| {
+                tracing::debug!(chat = %candidate.id, %error, "could not stop an idle chat to make room");
+                stopping.defer_until_settled();
+                drop(fence);
+            });
             false
         }
     }

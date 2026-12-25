@@ -963,6 +963,7 @@ impl Cagents {
                                 ))
                             {
                                 self.stash_unsent_chat(pane.id);
+                                self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
                                     || matches!(
@@ -1920,9 +1921,13 @@ impl Cagents {
         };
         let replaced = self.workspace.focused() != front;
         let viewport = if replaced && !asked {
-            self.unasked_after(front, |app| {
+            let viewport = self.unasked_after(front, |app| {
                 app.apply_viewport(update, true, DurableChange::None)
-            })
+            });
+            if let Some(card) = front {
+                self.note_read_ahead(card);
+            }
+            viewport
         } else if !replaced
             && update == ViewportUpdate::unchanged()
             && self.workspace.focused() == self.durable.focused
