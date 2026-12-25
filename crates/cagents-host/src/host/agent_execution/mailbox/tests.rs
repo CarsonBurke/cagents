@@ -1919,6 +1919,8 @@ fn a_message_the_chat_already_has_stays_delivered_and_the_others_go_back() {
     };
     let ids = [fixture.messages[0].id, fixture.messages[1].id];
     let refused = || Err(Rejection::Refused(chat::runtime::ALREADY_TAKEN.into()));
+    let edges = || fixture.courier.0.state.lock().unwrap().generation;
+    let before = edges();
     let handed = answered(
         refused(),
         &fixture.registry,
@@ -1927,7 +1929,8 @@ fn a_message_the_chat_already_has_stays_delivered_and_the_others_go_back() {
         |_| vec![ids[0]],
         || false,
     );
-    assert!(matches!(handed, HandOver::Retry));
+    assert!(matches!(handed, HandOver::Waits));
+    assert_ne!(edges(), before, "the new message goes at once");
     let states: Vec<State> = fixture
         .states()
         .into_iter()

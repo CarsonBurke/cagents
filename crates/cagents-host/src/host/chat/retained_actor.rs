@@ -72,7 +72,7 @@ impl ExecutionOwner {
             return Err("Pending cleanup intent cannot commit execution or affected-run loss; evidence remains unacknowledged".into());
         }
         if owner.actor() != identity.instance
-            || owner.owner() != &identity.record
+            || !owner.owner().same_holder(&identity.record)
             || owner.scope() != scope
         {
             return Err("Retained execution changed its registered actor or captured account; evidence remains unacknowledged".into());
@@ -1852,8 +1852,10 @@ fn enroll_pending_for_start(
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let existing = registry.native_actor_ownership_for_start(identity.instance)?;
     let source = if let Some(existing) = &existing {
-        if existing.owner() != &identity.record
-            || (existing.source() != issued && !aliases.contains(existing.source()))
+        if !existing.owner().same_holder(&identity.record)
+            || !existing
+                .source()
+                .names_one_of(aliases.iter().chain([issued]))
             || existing.scope() != scope
         {
             return Err(
@@ -1891,8 +1893,10 @@ fn verify_workspace_reopening_adoption(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
-                    && (registered.source() == issued || aliases.contains(registered.source()))
+                    && registered.owner().same_holder(&identity.record)
+                    && registered
+                        .source()
+                        .names_one_of(aliases.iter().chain([issued]))
                     && registered.scope() == scope
             })
             .ok_or("The live helper lacks its exact installed workspace ownership")?;
@@ -3204,8 +3208,10 @@ fn verify_close_ownership(
             if ownership.actor() != identity.instance {
                 continue;
             }
-            if ownership.owner() != &identity.record
-                || (ownership.source() != source && !aliases.contains(ownership.source()))
+            if !ownership.owner().same_holder(&identity.record)
+                || !ownership
+                    .source()
+                    .names_one_of(aliases.iter().chain([source]))
                 || ownership.scope() != scope
             {
                 return Err("Close-only attachment changed its registered actor, source or captured account".into());
@@ -4179,7 +4185,7 @@ fn close_verified_unattached(
             }
             _ => return Err("Retained cleanup execution changed to another surface".into()),
         };
-        if source != &receipt.source && !receipt.previous_sources.contains(source) {
+        if !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source])) {
             return Err("Retained cleanup execution is outside the exact issued lineage".into());
         }
         if ending == Ending::Closed {
@@ -4613,7 +4619,7 @@ fn require_retirement_matches(
         .ok_or("Final retirement lost its exact retained actor identity")?;
     let receipt = verified.receipt();
     if receipt.identity != identity
-        || (&receipt.source != source && !receipt.previous_sources.contains(source))
+        || !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source]))
         || receipt
             .launch_account_scope
             .as_ref()
@@ -4668,7 +4674,7 @@ pub(super) fn publish_reopened_authority(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
+                    && registered.owner().same_holder(&identity.record)
                     && registered.scope() == scope
             })
             .ok_or("The installed workspace ownership changed during reopen")?;

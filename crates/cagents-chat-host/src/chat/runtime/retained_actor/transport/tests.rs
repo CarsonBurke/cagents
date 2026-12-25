@@ -1997,7 +1997,12 @@ fn a_daemon_that_knows_less_of_a_chat_still_names_it() {
     let mut fixture = resident_fixture();
     let server = &mut fixture.server;
     server.source.launch.session_id = Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
-    server.source.launch.draft_model = Some("one-it-does-not-know-of".into());
+    server.source.launch.draft_model = Some(Box::new(crate::model::ChatDraftModel {
+        session: server.source.id,
+        provider: server.source.launch.provider,
+        model: Some("one-it-does-not-know-of".into()),
+        reasoning: None,
+    }));
     let own = server.source.clone();
     let mut repeated = own.clone();
     repeated.launch.draft_model = None;
@@ -5575,11 +5580,27 @@ fn an_older_helper_is_given_its_input_without_names() {
     let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
     assert_eq!(encoded["takes_once"], json!(true));
     encoded.as_object_mut().unwrap().remove("takes_once");
-    assert!(
-        !serde_json::from_value::<Resident>(encoded)
-            .unwrap()
-            .takes_once
-    );
+    let older: Resident = serde_json::from_value(encoded).unwrap();
+    assert!(!older.takes_once);
+
+    let prompt = || InputPayload::IdlePrompt {
+        text: "News".into(),
+        steer: false,
+    };
+    let names = || vec!["message".to_owned()];
+    let InputPayload::Once { names: given, .. } = actor.once(names(), prompt()) else {
+        panic!("a helper that keeps names is given them")
+    };
+    assert_eq!(given, names());
+    assert!(matches!(
+        actor.once(Vec::new(), prompt()),
+        InputPayload::IdlePrompt { .. }
+    ));
+    *actor.0.state.lock().unwrap() = Arc::new(older);
+    assert!(matches!(
+        actor.once(names(), prompt()),
+        InputPayload::IdlePrompt { .. }
+    ));
 }
 
 /// A helper that can't stop only one turn says nothing of it, so it is never

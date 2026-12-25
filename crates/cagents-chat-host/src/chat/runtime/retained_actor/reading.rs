@@ -13,7 +13,8 @@ use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
     agent::ActivityState,
-    chat::{Item, Request, SkillReach, Snapshot, Usage},
+    agent_execution::{ResultSummary, State, Update},
+    chat::{Item, Request, SkillReach, Snapshot, Subject, Usage},
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
@@ -63,42 +64,104 @@ impl Told for Snapshot {
 
 impl Told for Vec<OutboxEntry> {
     /// An outcome that cannot be read still takes its turn, as one that
-    /// settles nothing: none may be missing, or every later one would wait
-    /// for it for good.
+    /// settles nothing or, for a run that ended, only that: none may be
+    /// missing, or every later one would wait for it for good.
     fn read_known(mut told: Value) -> Result<Self, String> {
         for entry in told.as_array_mut().into_iter().flatten() {
+            let ended = ended_run(entry);
             if leave_out::<OutboxEntry>(entry, &["sequence"]).is_err()
                 && let Some(entry) = entry.as_object_mut()
             {
-                entry.insert("update".into(), UNREAD_OUTCOME.into());
+                entry.insert(
+                    "update".into(),
+                    ended.unwrap_or_else(|| UNREAD_OUTCOME.into()),
+                );
             }
         }
         serde_json::from_value(told).map_err(|error| error.to_string())
     }
 }
 
+/// The end of a run that `entry` tells of, however it says that the run
+/// ended. Nothing tells of it again, so without it the run would never end
+/// here; how it ended is what stays unknown.
+fn ended_run(entry: &Value) -> Option<Value> {
+    let told = entry.get("update")?.get("Execution")?;
+    let finished = told.get("update")?.get("Finished")?;
+    let mut result = finished
+        .get("result")
+        .and_then(|result| leave_out::<ResultSummary>(&mut result.clone(), &[]).ok())
+        .unwrap_or_default();
+    result.diagnostic.get_or_insert_with(|| {
+        "This chat runs in another version of cagents, which said how the turn ended in words \
+         this version doesn\u{2019}t know."
+            .into()
+    });
+    serde_json::to_value(super::super::Update::Execution {
+        run: part(told, "run")?,
+        update: Update::Finished {
+            state: State::Interrupted,
+            result,
+        },
+    })
+    .ok()
+}
+
 /// [`Update::Presentation`](super::super::Update::Presentation) as written,
 /// which no helper has as an outcome.
 const UNREAD_OUTCOME: &str = "Presentation";
 
-/// A request is shown and answered as its provider asked it, or not at all:
-/// nobody approves what they were shown only in part. Its subject alone may
-/// go, since the description says the same.
+/// Nobody may take part of a request for all of it, so one that does not read
+/// whole says so, and is left to a person.
 fn read_requests(told: &mut Value) {
     let Some(Value::Array(requests)) = told.get_mut("requests") else {
         return;
     };
+    let mut in_part = Vec::new();
     requests.retain_mut(|request| {
-        let reads = |request: &Value| <Request as Deserialize>::deserialize(request).is_ok();
-        if reads(request) {
+        if <Request as Deserialize>::deserialize(&*request).is_ok() {
             return true;
         }
         note("requests");
-        request
-            .as_object_mut()
-            .is_some_and(|request| request.remove("subject").is_some())
-            && reads(request)
+        let Some(known) = known_of_request(request) else {
+            return false;
+        };
+        let Ok(shown) = serde_json::to_value(&known) else {
+            return false;
+        };
+        *request = shown;
+        in_part.push(known.id);
+        true
     });
+    // What it says of the request in a line may not be all of it either.
+    if let Some(Value::Object(readings)) = told.get_mut("request_readings") {
+        readings.retain(|id, _| !in_part.contains(id));
+    }
+}
+
+/// What this version knows of a request it can't read whole. `None` for one
+/// that nothing could answer.
+fn known_of_request(request: &Value) -> Option<Request> {
+    let title: String = part(request, "title").unwrap_or_default();
+    let description: String = part(request, "description").unwrap_or_default();
+    // Its answers go with what it asks to be filled in.
+    let (fields, actions) = part(request, "fields")
+        .zip(part(request, "actions"))
+        .unwrap_or_default();
+    Some(Request {
+        kind: part(request, "kind").unwrap_or_default(),
+        id: part(request, "id")?,
+        subject: Some(Box::new(Subject::unread(&title, &description))),
+        title,
+        description,
+        fields,
+        actions,
+    })
+}
+
+/// The part `name` of `told`, if it is there and reads.
+fn part<T: DeserializeOwned>(told: &Value, name: &str) -> Option<T> {
+    T::deserialize(told.get(name)?).ok()
 }
 
 /// A reply, or part of one, that is read as [`Told`].

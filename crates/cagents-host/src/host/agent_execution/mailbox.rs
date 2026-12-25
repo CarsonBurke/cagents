@@ -3401,6 +3401,7 @@ fn answered(
         }
         result.is_ok()
     };
+    let mut only_had_some = false;
     let claimed = if matches!(&outcome, Err(Rejection::Refused(error)) if error == chat::runtime::ALREADY_TAKEN)
     {
         let had = has(&claimed);
@@ -3414,6 +3415,7 @@ fn answered(
             if others.ids.is_empty() {
                 return HandOver::Given;
             }
+            only_had_some = true;
         }
         others
     } else {
@@ -3442,7 +3444,14 @@ fn answered(
         Ok(()) => HandOver::Given,
         Err(Rejection::Unacknowledged(_)) => HandOver::Unconfirmed,
         Err(Rejection::Refused(_)) => {
-            if !written || waits() {
+            if written
+                && only_had_some
+                && let Some(courier) = courier
+            {
+                // It has nothing against the others, so they go at once.
+                courier.wake();
+                HandOver::Waits
+            } else if !written || waits() {
                 HandOver::Waits
             } else {
                 HandOver::Retry
