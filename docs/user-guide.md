@@ -63,9 +63,10 @@ are listed there too, if there are any.
   To open the project itself then, use the Worktrees pane: the row with the house
   for a repository, or **Project folder** for a folder without Git. The Files
   panel lists children as you expand directories; Git actions appear only for Git
-  projects. Folder projects survive restarts. If you later run `git init`,
-  remove and reopen the project to enable Git features; existing open folder
-  projects keep their identity and channels. `cagents project open PATH` and
+  projects. Folder projects survive restarts. After `git init` in the
+  folder, the open project gains its Git features in place, keeping its name,
+  position, channels and panes. If that `.git` is deleted, it is a plain folder
+  again until one returns. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
 
 ### Trust a project in chats

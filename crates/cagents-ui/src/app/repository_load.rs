@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
+use crate::project_location::ProjectLocation;
 use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
@@ -114,13 +115,101 @@ pub(super) fn finish_repository_load_failure(
     };
 }
 
+/// The kind of the project known under `path`: Git once anything says so, as
+/// the shared registry never forgets it. What is on disk decides the rest.
+pub(super) fn known_kind(known: &[(PathBuf, ProjectKind)], path: &Path) -> Option<ProjectKind> {
+    known
+        .iter()
+        .filter(|(repository, _)| repository == path)
+        .map(|(_, kind)| *kind)
+        .min_by_key(|kind| *kind != ProjectKind::Git)
+}
+
+/// Reads a project among those `known`, so that one opened as a folder becomes
+/// a Git project under the key it has once Git is set up in it. Git is asked
+/// at `checkout`, which is `path` unless a project kept under its Git directory
+/// has its main checkout elsewhere.
+pub(super) fn load_known_project(
+    path: &Path,
+    checkout: &Path,
+    project_id: ProjectId,
+    cancellation: CancellationToken,
+    read_github: bool,
+    kind: Option<ProjectKind>,
+    known: &[(PathBuf, ProjectKind)],
+) -> Result<LoadedRepository, String> {
+    let open = |path: &Path| known_kind(known, path);
+    let load = |kind| {
+        load_project(
+            if kind == Some(ProjectKind::Folder) {
+                path
+            } else {
+                checkout
+            },
+            Some(project_id),
+            cancellation.clone(),
+            read_github,
+            kind,
+        )
+    };
+    if let Ok(folder) = path.canonicalize()
+        && let Some(known) = open(&folder).or(kind.filter(|kind| *kind == ProjectKind::Folder))
+    {
+        let location = ProjectLocation::recorded(folder, known, &open);
+        if location.kind == ProjectKind::Folder {
+            return load(Some(ProjectKind::Folder));
+        }
+        return match load_recorded_repository(&location.key, || load(Some(ProjectKind::Git))) {
+            // The folder is still readable as what it was.
+            Err(error) if kind == Some(ProjectKind::Folder) => {
+                tracing::debug!(%error, "a folder's new repository could not be read");
+                load(Some(ProjectKind::Folder))
+            }
+            read => read,
+        };
+    }
+    let mut loaded = load(kind)?;
+    let location = ProjectLocation {
+        key: loaded.project.repository,
+        kind: loaded.project.kind,
+    };
+    loaded.project.repository = location.among(&open).key;
+    Ok(loaded)
+}
+
+/// The read of the Git project kept under `key`, which fails rather than
+/// answer with a repository around it.
+fn load_recorded_repository(
+    key: &Path,
+    load: impl FnOnce() -> Result<LoadedRepository, String>,
+) -> Result<LoadedRepository, String> {
+    let unreadable = |cause: &dyn std::fmt::Display| {
+        tracing::debug!(path = %key.display(), %cause, "a project's own repository could not be read");
+        unread_repository(&display_path(crate::workspace_model::primary_checkout(key)))
+    };
+    let repository = crate::project_location::recorded_repository(key)
+        .map_err(|error| unreadable(&error))?
+        .ok_or_else(|| unreadable(&"it has no .git of its own"))?;
+    let mut loaded = load()?;
+    match &loaded.repository {
+        Some(read) if read.common_dir == repository => {}
+        read => {
+            return Err(unreadable(&format!(
+                "Git answered with {:?}",
+                read.as_ref().map(|read| &read.common_dir)
+            )));
+        }
+    }
+    loaded.project.repository = key.to_path_buf();
+    Ok(loaded)
+}
+
 pub(super) fn load_project(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
     read_github: bool,
     known_kind: Option<ProjectKind>,
-    kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
@@ -128,7 +217,7 @@ pub(super) fn load_project(
     let directory = path
         .canonicalize()
         .map_err(|error| project_path_error(path, known_kind, error))?;
-    let folder = match known_kind.or_else(|| kind_at(&directory)) {
+    let folder = match known_kind {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {

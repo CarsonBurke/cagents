@@ -639,6 +639,30 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The key of the open project whose common Git directory is `common`:
+    /// that directory, or its main checkout when the project was opened as a
+    /// folder before Git was set up in it.
+    pub(super) fn project_of_repository(&self, common: &Path) -> Result<Option<PathBuf>, String> {
+        let key = repository_key(common)?;
+        let checkout = crate::project_location::main_checkout_of(common)
+            .map(repository_key)
+            .transpose()?;
+        self.db
+            .prepare_cached(
+                "SELECT repository FROM projects
+                 WHERE repository = ?1 OR (repository = ?2 AND kind = 'git')
+                 ORDER BY repository = ?1 DESC LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![key, checkout], |row| {
+                        row.get::<_, String>(0).map(PathBuf::from)
+                    })
+                    .optional()
+            })
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) fn channel_was_deleted(&self, channel: ChannelId) -> Result<bool, String> {
         self.db
             .prepare_cached("SELECT 1 FROM deleted_channels WHERE id = ?1")
@@ -1219,7 +1243,7 @@ impl Registry {
                         |row| row.get(0),
                     )
                     .map_err(|error| error.to_string())?;
-                if already_open || (tombstoned && !explicit) {
+                if tombstoned && !explicit {
                     false
                 } else {
                     let reopened = if explicit {
@@ -1233,24 +1257,38 @@ impl Registry {
                     } else {
                         false
                     };
-                    let existing: Option<String> = transaction
+                    let existing: Option<(String, String)> = transaction
                         .query_row(
-                            "SELECT name FROM projects WHERE repository = ?1",
+                            "SELECT name, kind FROM projects WHERE repository = ?1",
                             params![key],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()
                         .map_err(|error| error.to_string())?;
+                    let own_git_open: bool = transaction
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository = ?1)",
+                            params![repository_key(&repository.join(".git"))?],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| error.to_string())?;
                     match existing {
-                        Some(current) if current == *name => reopened,
-                        Some(_) => {
-                            transaction
-                                .execute(
-                                    "UPDATE projects SET name = ?2 WHERE repository = ?1",
-                                    params![key, name],
-                                )
-                                .map_err(|error| error.to_string())?;
-                            true
+                        Some((current, held)) => {
+                            let held = parse_kind(&held)?;
+                            let kind = held.opened_again(*kind, own_git_open);
+                            let name = if already_open { &current } else { name };
+                            if current == *name && held == kind {
+                                reopened
+                            } else {
+                                transaction
+                                    .execute(
+                                        "UPDATE projects SET name = ?2, kind = ?3 \
+                                         WHERE repository = ?1",
+                                        params![key, name, kind_name(kind)],
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                true
+                            }
                         }
                         None => {
                             let ordinal = take_ordinal(&transaction, "next_project_ordinal")?;
@@ -1258,15 +1296,7 @@ impl Registry {
                                 .execute(
                                     "INSERT INTO projects(repository, name, ordinal, kind) \
                                  VALUES (?1, ?2, ?3, ?4)",
-                                    params![
-                                        key,
-                                        name,
-                                        ordinal,
-                                        match kind {
-                                            ProjectKind::Git => "git",
-                                            ProjectKind::Folder => "folder",
-                                        }
-                                    ],
+                                    params![key, name, ordinal, kind_name(*kind)],
                                 )
                                 .map_err(|error| error.to_string())?;
                             true
@@ -1658,6 +1688,21 @@ fn channel_rows(db: &Connection, version: u32) -> Result<Vec<ModelChannel>, Stri
         .collect()
 }
 
+fn kind_name(kind: ProjectKind) -> &'static str {
+    match kind {
+        ProjectKind::Git => "git",
+        ProjectKind::Folder => "folder",
+    }
+}
+
+fn parse_kind(name: &str) -> Result<ProjectKind, String> {
+    match name {
+        "git" => Ok(ProjectKind::Git),
+        "folder" => Ok(ProjectKind::Folder),
+        _ => Err(format!("unknown project kind {name}")),
+    }
+}
+
 fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
     db.prepare_cached("SELECT repository, name, ordinal, kind FROM projects ORDER BY ordinal")
         .map_err(|error| error.to_string())?
@@ -1666,17 +1711,13 @@ fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
                 repository: PathBuf::from(row.get::<_, String>(0)?),
                 name: row.get(1)?,
                 ordinal: row.get::<_, i64>(2)? as u32,
-                kind: match row.get::<_, String>(3)?.as_str() {
-                    "git" => ProjectKind::Git,
-                    "folder" => ProjectKind::Folder,
-                    value => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            3,
-                            rusqlite::types::Type::Text,
-                            format!("unknown project kind {value}").into(),
-                        ));
-                    }
-                },
+                kind: parse_kind(&row.get::<_, String>(3)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        error.into(),
+                    )
+                })?,
             })
         })
         .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -1712,11 +1753,7 @@ fn public_effects(
                     repository: repository.clone(),
                     name,
                     ordinal: ordinal as u32,
-                    kind: match kind.as_str() {
-                        "git" => ProjectKind::Git,
-                        "folder" => ProjectKind::Folder,
-                        _ => return Err(format!("unknown project kind {kind}")),
-                    },
+                    kind: parse_kind(&kind)?,
                 }),
                 None => effects.removed_projects.push(repository.clone()),
             }
@@ -3151,15 +3188,187 @@ mod tests {
         };
         let applied = registry.apply(&repeat).unwrap();
         observed.fold(applied.model.sequence, &repeat);
-        assert_eq!(applied.model.projects[0].kind, ProjectKind::Folder);
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
+        assert_eq!(observed.projects, applied.model.projects);
+        let stale = ModelEdit::ReopenProject {
+            repository: "/folder".into(),
+            name: "Renamed".into(),
+            kind: ProjectKind::Folder,
+        };
+        let applied = registry.apply(&stale).unwrap();
+        assert!(!applied.changed);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
         registry
             .apply(&ModelEdit::CloseProject {
                 repository: "/folder".into(),
             })
             .unwrap();
-        let reopened = registry.apply(&repeat).unwrap();
+        let reopened = registry.apply(&stale).unwrap();
+        assert_eq!(reopened.model.projects[0].kind, ProjectKind::Folder);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_git_project_keeps_all_that_is_in_it() {
+        use crate::workspace_model::{
+            NavigationItem,
+            views::{Change, Scope},
+        };
+
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let opened = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&open("/work/before/.git")).unwrap();
+        registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        registry.apply(&open("/work/after/.git")).unwrap();
+        let channels = [ChannelId::new(), ChannelId::new()];
+        for channel in channels {
+            registry
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: folder.clone(),
+                    title: "Draft".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+        }
+        for scope in [
+            Scope::Channel(channels[0]),
+            Scope::Worktree {
+                repository: folder.clone(),
+                path: folder.clone(),
+            },
+        ] {
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    expected_revision: registry.view_revision(&scope).unwrap(),
+                    scope,
+                    operation: Uuid::new_v4(),
+                    change: Change::Insert {
+                        pane: views::browser_pane("Reference"),
+                        before: None,
+                    },
+                })
+                .unwrap();
+        }
+        registry
+            .apply(&ModelEdit::ReorderNavigation {
+                repository: folder.clone(),
+                source: NavigationItem::Channel(channels[1]),
+                before: Some(NavigationItem::Channel(channels[0])),
+                fallback: channels.map(NavigationItem::Channel).into(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::ReorderProjects {
+                source: folder.clone(),
+                before: Some("/work/before/.git".into()),
+                fallback: vec![
+                    "/work/before/.git".into(),
+                    folder.clone(),
+                    "/work/after/.git".into(),
+                ],
+            })
+            .unwrap();
+
+        let before = registry.model().unwrap();
+        assert_eq!(before.navigation_orders.len(), 1);
+        assert_eq!(before.project_order.first(), Some(&folder));
+        let mut observed = before.clone();
+        let applied = registry.apply(&opened(ProjectKind::Git)).unwrap();
+        assert!(applied.changed);
+        observed.fold(applied.model.sequence, &opened(ProjectKind::Git));
+        let mut expected = before;
+        expected.sequence = applied.model.sequence;
+        expected
+            .projects
+            .iter_mut()
+            .find(|project| project.repository == folder)
+            .unwrap()
+            .kind = ProjectKind::Git;
+        assert_eq!(applied.model, expected);
+        assert_eq!(observed.projects, expected.projects);
+
+        // A window that has yet to hear of it still publishes a folder.
+        let stale = registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        assert!(!stale.changed);
+        assert_eq!(stale.model, expected);
+    }
+
+    #[test]
+    fn a_folder_stays_one_while_its_repository_is_open_on_its_own() {
+        let (mut registry, _directory) = registry();
+        let opened = |repository: &str, kind| ModelEdit::OpenProject {
+            repository: repository.into(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry
+            .apply(&opened("/work/notes", ProjectKind::Folder))
+            .unwrap();
+        registry
+            .apply(&opened("/work/notes/.git", ProjectKind::Git))
+            .unwrap();
+        let repeat = registry
+            .apply(&opened("/work/notes", ProjectKind::Git))
+            .unwrap();
+        assert!(!repeat.changed);
+        assert_eq!(
+            repeat
+                .model
+                .projects
+                .iter()
+                .map(|project| project.kind)
+                .collect::<Vec<_>>(),
+            [ProjectKind::Folder, ProjectKind::Git]
+        );
+        let common = Path::new("/work/notes/.git");
+        assert_eq!(
+            registry.project_of_repository(common).unwrap().as_deref(),
+            Some(common)
+        );
+    }
+
+    #[test]
+    fn a_closed_folder_with_a_repository_reopens_only_when_asked_for() {
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let common = folder.join(".git");
+        let edit = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&edit(ProjectKind::Folder)).unwrap();
+        assert_eq!(registry.project_of_repository(&common).unwrap(), None);
+        registry.apply(&edit(ProjectKind::Git)).unwrap();
+        assert_eq!(
+            registry.project_of_repository(&common).unwrap(),
+            Some(folder.clone())
+        );
+        registry
+            .apply(&ModelEdit::CloseProject {
+                repository: folder.clone(),
+            })
+            .unwrap();
+        for kind in [ProjectKind::Folder, ProjectKind::Git] {
+            let stale = registry.apply(&edit(kind)).unwrap();
+            assert!(!stale.changed && stale.model.projects.is_empty());
+        }
+        let reopened = registry
+            .apply(&ModelEdit::ReopenProject {
+                repository: folder.clone(),
+                name: "Notes".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        assert_eq!(reopened.model.projects[0].repository, folder);
         assert_eq!(reopened.model.projects[0].kind, ProjectKind::Git);
+        assert!(reopened.model.closed_projects.is_empty());
     }
 
     #[test]

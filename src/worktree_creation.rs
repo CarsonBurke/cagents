@@ -341,7 +341,23 @@ pub fn resolve(
     consent: Option<&PrWorktreeCreationConsent>,
     cancel: &CancellationToken,
 ) -> Result<CreateWorktreeRequest, Refusal> {
+    if !has_repository(&input.repository) {
+        return Err(Refusal::Other(
+            "This project has no Git repository to add a worktree to.".into(),
+        ));
+    }
     pull_request::resolve_request(input, consent, cancel).map_err(Refusal::from)
+}
+
+/// Whether `folder` still has a repository. Git would find the one around a
+/// folder whose `.git` just went, and add the worktree to that.
+fn has_repository(folder: &Path) -> bool {
+    match crate::project_location::recorded_repository(folder) {
+        Ok(Some(_)) => true,
+        // A linked worktree's, or one kept elsewhere.
+        Ok(None) => crate::project_location::git_directories(folder).is_some(),
+        Err(_) => false,
+    }
 }
 
 pub fn prepare_setup(
@@ -361,4 +377,40 @@ pub fn reconcile_pull_request(
     RepositoryService::system("git")
         .reconcile_existing_pr_checkout(plan, cancel)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_without_a_repository_gets_no_worktree_of_the_one_around_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let around = directory.path().canonicalize().unwrap();
+        let folder = around.join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let init = |path: &Path| {
+            let status = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        init(&around);
+        let input = WorktreeInput {
+            repository: folder.clone(),
+            input: "topic".into(),
+            base: "HEAD".into(),
+            managed_directory: ".worktrees".into(),
+            destination: String::new(),
+            operation_id: OperationId::new(),
+        };
+        assert!(matches!(
+            resolve(&input, None, &CancellationToken::new()),
+            Err(Refusal::Other(reason)) if reason.contains("no Git repository")
+        ));
+        init(&folder);
+        assert!(has_repository(&folder));
+    }
 }

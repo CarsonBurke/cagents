@@ -225,6 +225,28 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
         assert!(shown(&app));
         read(&mut app, Err("The device stopped answering".into()));
         assert!(shown(&app));
+
+        // Its folder lost its repository.
+        let folder = app
+            .sidebar_model
+            .project(project)
+            .unwrap()
+            .repository
+            .clone();
+        let plain = crate::device_service::Navigation {
+            repository: folder.clone(),
+            worktrees: vec![crate::device_service::NavigationWorktree {
+                path: folder,
+                ..Default::default()
+            }],
+        };
+        app.repository_load.generations.insert(project, 1);
+        drop(app.device_project_loaded(project, 1, Ok(plain)));
+        assert!(!shown(&app));
+        // An answer from before that doesn't bring it back.
+        drop(app.device_github_read(project, ready()));
+        assert!(!shown(&app));
+        assert!(!app.sidebar_model.project(project).unwrap().github_ready);
     });
 }
 
@@ -381,7 +403,6 @@ fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
             CancellationToken::new(),
             true,
             Some(ProjectKind::Folder),
-            |_| None,
         )
         .unwrap();
         loaded.github = avatar_availability("octocat", "repo");
@@ -429,7 +450,6 @@ fn a_github_refusal_stands_until_github_answers_again() {
             CancellationToken::new(),
             true,
             Some(ProjectKind::Folder),
-            |_| None,
         )
         .unwrap();
         let missing = GitHubAvailability::MissingCli.refusal();
@@ -3788,7 +3808,7 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         std::slice::from_ref(&folder),
         &folder,
         &model.projects,
-        list_worktree_paths,
+        project_worktrees,
     )
     .unwrap();
     assert!(scope.contains(&folder.join("owned")));
@@ -3806,7 +3826,7 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
             std::slice::from_ref(&folder),
             &folder,
             &missing.projects,
-            list_worktree_paths
+            project_worktrees
         )
         .is_err()
     );

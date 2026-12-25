@@ -14,10 +14,9 @@ use crate::{
     model::{ProjectKind, TerminalContinuity},
     persistence::add_saved_owners,
     project_sessions::{
-        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope,
+        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope, project_worktrees,
         shared_project_session_scope,
     },
-    repository::{CancellationToken, RepositoryService},
     terminal_ipc::TerminalCloseResult,
     worktree_deletion::{Session, SessionKind},
 };
@@ -272,28 +271,16 @@ fn project_closure(
         .unwrap_or_else(|p| p.into_inner())
         .projects()
         .map_err(refusal)?;
-    let git = RepositoryService::system("git");
-    let cancellation = CancellationToken::default();
-    let worktrees = |repository: &Path| {
-        git.list_worktrees(repository, &cancellation)
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|record| record.path)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| error.to_string())
-    };
     // A removed or missing checkout still has sessions at its saved paths.
     if kind == ProjectKind::Git
-        && let Ok(current) = worktrees(repository)
+        && let Ok(current) = project_worktrees(repository)
     {
         roots.extend(current);
         roots.sort();
         roots.dedup();
     }
-    let scope =
-        shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
+    let scope = shared_project_session_scope(&roots, repository, &projects, project_worktrees)
+        .map_err(refusal)?;
     add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
         registry
             .lock()

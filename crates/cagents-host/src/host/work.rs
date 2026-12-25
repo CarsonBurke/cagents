@@ -1226,11 +1226,24 @@ fn pause_ends(until: u64) -> Instant {
     Instant::now() + Duration::from_secs(until.saturating_sub(crate::github::polling::now()))
 }
 
+/// The open projects as they are on disk: one whose folder no longer has a
+/// `.git` of its own is a plain folder. Not for use under a lock.
 fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
-    agent_execution::registry(host)?
+    let mut projects = agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .projects()
+        .projects()?;
+    for project in &mut projects {
+        if project.kind == ProjectKind::Git
+            && matches!(
+                crate::project_location::recorded_repository(&project.repository),
+                Ok(None)
+            )
+        {
+            project.kind = ProjectKind::Folder;
+        }
+    }
+    Ok(projects)
 }
 
 /// Live sessions with their directories canonicalized, so a session started
@@ -1329,15 +1342,11 @@ impl Handle {
 
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
-    pub(super) fn candidate_pull_request_worktrees(
-        &self,
-        project: Option<&Path>,
-    ) -> Vec<(PathBuf, PathBuf, String)> {
+    pub(super) fn candidate_pull_request_worktrees(&self) -> Vec<(PathBuf, PathBuf, String)> {
         let projects: Vec<_> = self
             .shared()
             .projects
             .iter()
-            .filter(|(repository, _)| project.is_none_or(|key| *repository == key))
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),

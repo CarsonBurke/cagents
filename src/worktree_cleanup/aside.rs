@@ -638,7 +638,7 @@ fn may_change(directory: &Path) -> bool {
 /// left: a worktree whose files were still whole is put back, and the rest of
 /// one that was being deleted goes. Costs next to nothing where there are none.
 pub fn recover(project: &Path) {
-    let Some(common) = crate::project_location::common_directory(project) else {
+    let Some(common) = crate::project_location::find_common_directory(project) else {
         return;
     };
     let Ok(entries) = fs::read_dir(records(&common)) else {
