@@ -375,8 +375,25 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
+    // Nothing goes that isn't written down first.
+    let state = crate::diagnostics::state_path().unwrap();
+    let log = state.with_file_name("deleted-worktrees.log");
+    assert!(!log.exists());
+    std::fs::create_dir_all(&log).unwrap();
+    stays(2, "can't be written down");
+    std::fs::remove_dir(&log).unwrap();
+
+    let head = git(&landed, &["rev-parse", "HEAD"]);
     let removed = remove(2).unwrap();
     assert_eq!(removed.path, landed);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.ends_with(&format!(
+            " deleting {landed:?}, branch \"landed\", last commit {head}\n"
+        )),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());
     assert!(!fixture.worktrees().contains(".worktrees/landed"));

@@ -45,7 +45,9 @@ pub(super) enum Care<'a> {
     /// changed and untracked files comes last.
     Unattended {
         allows: &'a dyn Fn() -> Result<(), String>,
-        /// Stops it until Git starts to delete.
+        /// The last word before Git starts to delete, which nothing stops then.
+        begins: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until `begins` returned.
         cancellation: &'a CancellationToken,
     },
 }
@@ -133,12 +135,10 @@ impl Handle {
                             error => error.to_string(),
                         })
                 })?;
-                // Git's deletion is not to be cut short, so this is the last
-                // moment to stop it.
-                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
-                    return Err("the daemon is about to stop".into());
+                match care {
+                    Care::Accepted => Ok(()),
+                    Care::Unattended { begins, .. } => begins(),
                 }
-                Ok(())
             },
             matches!(care, Care::Accepted),
             GIT_REMOVE_TIMEOUT,
