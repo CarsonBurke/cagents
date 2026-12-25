@@ -397,6 +397,8 @@ mod service {
         refuses_runs: Arc<AtomicBool>,
         /// A run is taken without its turn starting yet.
         delays_turns: Arc<AtomicBool>,
+        /// What the next turn to settle fails with.
+        fails: Arc<Mutex<Option<String>>>,
         /// Done as the next run reaches the provider.
         on_run: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
         /// Done as the next `SetFastMode { enabled: false }` reaches the
@@ -483,10 +485,20 @@ mod service {
                     }
                     Vec::new()
                 }
-                Command::Refresh | Command::Interrupt => vec![Event::Status {
-                    busy: false,
-                    detail: "Idle".into(),
-                }],
+                Command::Refresh | Command::Interrupt => {
+                    let failed = self.provided.fails.lock().unwrap().take();
+                    failed
+                        .map(|message| Event::Error {
+                            message,
+                            fatal: false,
+                        })
+                        .into_iter()
+                        .chain([Event::Status {
+                            busy: false,
+                            detail: "Idle".into(),
+                        }])
+                        .collect()
+                }
                 Command::RefreshPermissions => {
                     return Ok(Step {
                         writes: vec![json!({"exit": true})],
@@ -888,6 +900,91 @@ mod service {
         until("the run's turn never started", || !chat.handle.is_idle());
         assert_eq!(chat.provided.runs(), ["/loop check CI"]);
         assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    const LOST: &str = "API Error: Connection error.";
+
+    /// Runs the loop's wakeup, which is due, and ends its turn, with
+    /// `failure` if there is one. Returns what is scheduled then.
+    fn loop_turn(fixture: &Fixture, chat: &Conversation, failure: Option<&str>) -> Schedule {
+        let before = chat.handle.turn_generation();
+        fixture.tick();
+        until("the loop's turn never started", || {
+            chat.handle.turn_generation() > before
+        });
+        fixture.tick();
+        assert!(fixture.schedule(chat).wakeup.is_none());
+        *chat.provided.fails.lock().unwrap() = failure.map(str::to_owned);
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the turn never settled", || chat.handle.is_idle());
+        fixture.tick();
+        fixture.schedule(chat)
+    }
+
+    /// The agent sets a loop's next wakeup in the turn the last one began, so
+    /// a connection lost in that turn would end the loop.
+    #[test]
+    fn a_loop_whose_turn_lost_its_connection_is_tried_again() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let lineage = Lineage(chat.id);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        for minutes in [1, 2, 4] {
+            let now = chat::now_ms().unwrap();
+            let again = loop_turn(&fixture, &chat, Some(LOST)).wakeup.unwrap();
+            assert_eq!(again.prompt, "/loop check CI");
+            let wait = again.at - now;
+            assert!((minutes * MINUTE..(minutes + 1) * MINUTE).contains(&wait));
+            // Once, and not before then.
+            let runs = chat.provided.runs().len();
+            fixture.tick();
+            assert_eq!(chat.provided.runs().len(), runs);
+            assert_eq!(fixture.schedule(&chat).wakeup, Some(again));
+
+            let mut work = fixture.service.work();
+            let due = now - 1;
+            let mut schedule = work.schedules[&lineage].clone();
+            schedule.wakeup.as_mut().unwrap().at = due;
+            work.loops.get_mut(&lineage).unwrap().again = Some(due);
+            work.save(lineage, schedule);
+        }
+        // A turn that ends without a next one ends the loop.
+        assert!(loop_turn(&fixture, &chat, None).is_empty());
+        assert!(fixture.service.work().loops.is_empty());
+    }
+
+    #[test]
+    fn a_loop_that_was_stopped_or_failed_for_good_is_not_tried_again() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        let failed = loop_turn(&fixture, &chat, Some("API Error: 400 invalid request"));
+        assert!(failed.is_empty());
+
+        // Stopped while it waits to be tried again.
+        fixture.due_wakeup(&chat, "/loop check CI");
+        assert!(loop_turn(&fixture, &chat, Some(LOST)).wakeup.is_some());
+        stop(&fixture.host, chat.id, &Stop::Wakeup).unwrap();
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+
+        // Stopped, by the reader or by the agent, in the turn that fails.
+        let authority = fixture.authority(&chat);
+        for by_agent in [false, true] {
+            fixture.due_wakeup(&chat, "/loop check CI");
+            fixture.tick();
+            until("the loop's turn never started", || !chat.handle.is_idle());
+            if by_agent {
+                request(&fixture.host, &authority, Request::StopWakeup).unwrap();
+            } else {
+                stop(&fixture.host, chat.id, &Stop::All).unwrap();
+            }
+            *chat.provided.fails.lock().unwrap() = Some(LOST.into());
+            chat.handle.try_command(Command::Refresh).unwrap();
+            until("the turn never settled", || chat.handle.is_idle());
+            fixture.tick();
+            assert!(fixture.schedule(&chat).is_empty());
+        }
     }
 
     /// After a restart the service can be there before the Wi-Fi is. A
