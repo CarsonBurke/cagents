@@ -1597,22 +1597,57 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, runs_on: &[String]) -> S
 /// it went. Its type is the row's to say ([`AgentType`]). Only what was
 /// reported, as native children do not inherit the parent's model merely
 /// because they share a provider.
-fn runs_on(spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+fn runs_on_with(
+    spawn: &Spawn,
+    observed_model: Option<&str>,
+    catalogs: &view::ModelCatalogs,
+    own_models: &[chat::Model],
+    fallback_provider: Option<Provider>,
+) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if !spawn.provider.is_empty() {
-        parts.push(spawn.provider.clone());
+    let provider_raw = spawn.provider.trim();
+    let parsed_provider = (!provider_raw.is_empty())
+        .then(|| Provider::from_program(provider_raw))
+        .flatten();
+    if !provider_raw.is_empty() {
+        parts.push(parsed_provider.map_or_else(
+            || provider_raw.to_owned(),
+            |provider| provider.label().to_owned(),
+        ));
     }
+    let effective_provider = parsed_provider.or(fallback_provider);
+    let mut split_effort = None;
     if let Some(model) = observed_model
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .or_else(|| Some(spawn.model.trim()).filter(|model| !model.is_empty()))
     {
-        parts.push(model.to_owned());
+        if let Some(provider) = effective_provider {
+            let (label, effort) = catalogs.label_parts_with(provider, model, own_models);
+            parts.push(label.into_owned());
+            split_effort = effort;
+        } else {
+            parts.push(model.to_owned());
+        }
     }
-    if !spawn.effort.trim().is_empty() {
-        parts.push(format!("{} effort", spawn.effort.trim()));
+    let effort = Some(spawn.effort.trim())
+        .filter(|effort| !effort.is_empty())
+        .or(split_effort);
+    if let Some(effort) = effort {
+        parts.push(format!("{} effort", view::effort_label(effort)));
     }
     parts
+}
+
+#[cfg(test)]
+fn runs_on(spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+    runs_on_with(
+        spawn,
+        observed_model,
+        &view::ModelCatalogs::default(),
+        &[],
+        None,
+    )
 }
 
 /// How many characters of a name that is not a listed agent's a row shows:
@@ -3284,7 +3319,24 @@ impl Runtime {
         let runs_on = if unstarted {
             Vec::new()
         } else {
-            runs_on(spawn, observed_model)
+            let catalogs = self.model_catalogs.borrow();
+            let fallback_provider = spawned
+                .map(|child| child.provider)
+                .unwrap_or(self.session.launch.provider);
+            let parsed = Provider::from_program(spawn.provider.trim());
+            let own_models = if parsed.unwrap_or(fallback_provider) == self.session.launch.provider
+            {
+                self.snapshot.models.as_slice()
+            } else {
+                &[]
+            };
+            runs_on_with(
+                spawn,
+                observed_model,
+                &catalogs,
+                own_models,
+                Some(fallback_provider),
+            )
         };
         let details = spawn_details(reading, spawn, &runs_on);
         if !details.is_empty() {

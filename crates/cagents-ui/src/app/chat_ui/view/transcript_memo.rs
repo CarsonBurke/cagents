@@ -213,6 +213,7 @@ struct TranscriptKey {
     figures_version: u64,
     page_previews_version: u64,
     edit_previews_version: u64,
+    model_catalogs_version: u64,
     closing_answer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
     strip_global: (
@@ -1300,6 +1301,11 @@ impl Runtime {
             } else {
                 0
             },
+            model_catalogs_version: if memo.turns.iter().any(|turn| turn.has_coordinating) {
+                self.model_catalogs.borrow().version()
+            } else {
+                0
+            },
             closing_answer_hash,
             live_tail,
             strip_global,
@@ -1599,6 +1605,13 @@ impl Runtime {
             if prev_key.edit_previews_version != key.edit_previews_version {
                 for (turn_index, turn) in memo.turns.iter().enumerate() {
                     if turn.has_edits {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.model_catalogs_version != key.model_catalogs_version {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_coordinating {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }

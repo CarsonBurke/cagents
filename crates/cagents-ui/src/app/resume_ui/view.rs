@@ -662,7 +662,7 @@ impl Cagents {
             .map(|day| format!("Kept until {day}"))
             .into_iter()
             .collect();
-        about.extend(resume_identity(row));
+        about.extend(resume_identity_with(row, &self.account_ui));
         about.extend(resume_facts(row, now));
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::caption(about.join(" · "))
@@ -822,7 +822,7 @@ impl Cagents {
         };
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::heading(title).lines(2).into(),
-            FadeText::caption(resume_identity(row).join(" · "))
+            FadeText::caption(resume_identity_with(row, &self.account_ui).join(" · "))
                 .width(Length::Fill)
                 .into(),
             FadeText::caption(resume_facts(row, now).join(" · "))
@@ -1325,6 +1325,20 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool, ran_here: bool)
 fn resume_identity(row: &Row) -> Vec<String> {
     let mut identity = vec![row.provider.label().to_owned()];
     identity.extend(row.model().map(str::to_owned));
+    if !row.account.is_empty() {
+        identity.push(row.account.clone());
+    }
+    identity
+}
+
+/// [`resume_identity`] with the provider's model ID turned into the human name
+/// the model picker gives it, where known.
+fn resume_identity_with(row: &Row, accounts: &crate::app::account_ui::State) -> Vec<String> {
+    let mut identity = vec![row.provider.label().to_owned()];
+    identity.extend(
+        row.model()
+            .map(|model| accounts.model_label(row.provider, model).into_owned()),
+    );
     if !row.account.is_empty() {
         identity.push(row.account.clone());
     }
