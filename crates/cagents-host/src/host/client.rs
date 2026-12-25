@@ -582,7 +582,12 @@ fn serve_connection_inner<R: Into<Answer>>(
         }
         if protocol != Some(envelope.version) {
             let error = unsupported(envelope.version, protocol);
-            let _ = push_error(&delivery, &host, envelope.request_id, error);
+            let told = push_error(&delivery, &host, envelope.request_id, error);
+            // A newer client that still speaks this protocol greets once more
+            // in it: see `client_session::greet_again_in`.
+            if protocol.is_none() && envelope.version > PROTOCOL_VERSION && told.is_ok() {
+                continue;
+            }
             break;
         }
         if let Some(client) = older

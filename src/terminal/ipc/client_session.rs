@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
+use super::{OLDEST_PROTOCOL, ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
 use crate::model::HostSessionProof;
 
 /// Linux AF_UNIX backlog pressure returns EAGAIN without connecting. Retry
@@ -190,6 +190,16 @@ fn remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
         return Err(io::Error::new(io::ErrorKind::TimedOut, message));
     }
     Ok(duration)
+}
+
+/// The protocol to greet a service in once more, on the same connection, after
+/// it answered a greeting in `greeted` with a refusal in `actual`, its own. The
+/// newer side speaks the older one's, so there is none if the service is the
+/// newer one, nor if this build no longer speaks what the service does.
+pub fn greet_again_in(greeted: u16, actual: u16) -> Option<u16> {
+    (OLDEST_PROTOCOL..greeted)
+        .contains(&actual)
+        .then_some(actual)
 }
 
 #[derive(Debug, PartialEq)]

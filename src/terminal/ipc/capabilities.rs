@@ -4,7 +4,7 @@ use std::io::Read;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{FrameError, read_frame_decoding};
+use super::{FrameError, ServerEnvelope, decoding_from, read_frame_decoding};
 use crate::{device::DeviceId, model::DaemonTurn};
 
 const MAGIC: [u8; 4] = *b"CAC1";
@@ -450,6 +450,23 @@ impl<T: DeserializeOwned> Hello<T> {
             turn,
         })
     }
+}
+
+impl Hello<ServerEnvelope> {
+    /// A daemon's answer to a greeting, in the protocol it names: a refusal
+    /// comes in the daemon's own, whatever the greeting's was.
+    pub fn decode_answer(payload: &[u8]) -> Result<Self, FrameError> {
+        let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+        decoding_from(protocol, || Self::decode(payload))
+    }
+}
+
+/// Reads one [`Hello::decode_answer`].
+pub fn read_answer(
+    reader: &mut impl Read,
+    maximum: usize,
+) -> Result<Option<Hello<ServerEnvelope>>, FrameError> {
+    read_frame_decoding(reader, maximum, Hello::decode_answer)
 }
 
 /// Read one handshake frame. Callers decide whether the envelope admits
