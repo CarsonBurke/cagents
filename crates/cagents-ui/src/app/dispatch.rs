@@ -1519,10 +1519,8 @@ impl Cagents {
                     }
                     // Asked before anything stops: from here on the background
                     // service goes too, which holds up a change made just now.
-                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
-                        let _ = request.response.send(format!(
-                            "error: {lost} To update without that, close the window it was done in."
-                        ));
+                    if let Some(refusal) = self.unsent_changes_refusing_update() {
+                        let _ = request.response.send(refusal);
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.

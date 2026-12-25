@@ -585,6 +585,94 @@ fn finishing_with_a_closed_destination_preserves_the_source() {
     }));
 }
 
+/// The banner names what a switch loses before it connects. A window opened
+/// beside this one leaves it open, and asks nothing.
+#[test]
+fn a_switch_asks_about_lost_changes_before_it_connects() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    app.core.set_main_window_id(Some(window::Id::unique()));
+    app.device_ui.devices = vec!["fixture-device".into()];
+    let rename = |app: &mut Cagents, title: &str| {
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                id: crate::model::ChannelId::new(),
+                title: title.into(),
+            })
+        );
+    };
+    let fail = |app: &mut Cagents, replace| {
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Err(OpenFailure::Other("unreachable".into())),
+            replace,
+            source_token: None,
+        })));
+        assert!(!app.device_ui.busy());
+    };
+    rename(&mut app, "Lexer");
+
+    drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+    assert!(app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    fail(&mut app, false);
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy(), "nothing connects yet");
+    assert_eq!(
+        app.device_ui.asked_switch.as_deref(),
+        Some("fixture-device")
+    );
+    drop(app.update(Message::Device(Action::StayOnDevice)));
+    assert!(app.device_ui.asked_switch.is_none());
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(
+        app.changes_lost_by_switch().is_some(),
+        "an answer without a question gives nothing up"
+    );
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    // A change made since asks for itself.
+    rename(&mut app, "Later");
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && !lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    fail(&mut app, true);
+
+    // The answer was for the switch that failed: the next one asks about both.
+    // Sent meanwhile, they leave only the switch to go on with.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
+    let lost = app.changes_lost_by_switch().unwrap();
+    assert!(
+        lost.contains("“Later”") && lost.contains("“Lexer”"),
+        "{lost}"
+    );
+    while requests.try_recv_request().is_ok() {}
+    assert!(app.changes_lost_by_switch().is_none());
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+    fail(&mut app, true);
+
+    // The device can go from the list while the banner asks.
+    rename(&mut app, "Last");
+    drop(app.update(Message::Device(Action::Device(0))));
+    app.device_ui.devices.clear();
+    drop(app.update(Message::Device(Action::SwitchAnyway)));
+    assert!(!app.device_ui.busy());
+    assert!(app.device_ui.asked_switch.is_none());
+    // The answer went with that switch: the next one asks again.
+    assert!(app.changes_lost_by_switch().is_some());
+}
+
 #[test]
 fn refused_branch_worktree_creation_refocuses_the_preserved_draft() {
     let mut app = super::super::tests::context_inspector_test_app(false);
