@@ -1537,6 +1537,7 @@ impl Codex {
             Pending::Config,
         )
     }
+
     pub(super) fn call(
         &mut self,
         step: &mut Step,
