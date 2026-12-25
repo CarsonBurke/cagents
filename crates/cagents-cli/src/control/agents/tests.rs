@@ -2338,6 +2338,29 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             assert_eq!(data["standing"], standing.name());
         }
     }
+    {
+        use cagents::agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        agent.session.state = ActivityState::LeftRunning;
+        agent.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+            ..Default::default()
+        });
+        let says = "A background command is still running: npm run dev";
+        assert_eq!(
+            with_standing(status.into(), Some(&agent), 0),
+            format!("agent 1234 (claude) run 5678 Failed\n{says}\n\nActual result")
+        );
+        let mut data = json!({});
+        standing_json(&mut data, Some(&agent), 0);
+        assert_eq!(data["background"], says);
+        agent.exited = true;
+        assert_eq!(with_standing(status.into(), Some(&agent), 0), status);
+    }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =
         Some(cagents::agent_execution::State::Accepted);

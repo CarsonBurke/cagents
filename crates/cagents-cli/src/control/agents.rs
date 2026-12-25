@@ -2725,6 +2725,10 @@ fn with_standing_once(
         standing.push('\n');
         standing.push_str(line);
     }
+    if let Some(left) = super::sessions::left_going(member, now) {
+        standing.push('\n');
+        standing.push_str(&left);
+    }
     if let Some(limit) = &member.limit {
         standing.push_str(&format!(
             "\nStopped by a usage limit: {}",
@@ -2813,13 +2817,17 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
     }
 }
 
-/// The agent's usage limit and account, as `sessions --json` reports them,
-/// and its prompt cache where a message would find it cold.
+/// The agent's usage limit, account and what it left running, as
+/// `sessions --json` reports them, and its prompt cache where a message would
+/// find it cold.
 fn standing_json(data: &mut Value, member: Option<&Member>, now: u64) {
     data["limit"] = json!(member.and_then(|member| member.limit.as_ref()));
     data["account"] = json!(member.and_then(|member| member.account.as_ref()));
     if let Some(standing) = member.and_then(|member| member.standing) {
         data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = member.and_then(|member| super::sessions::left_going(member, now)) {
+        data["background"] = json!(left);
     }
     if let Some(member) = member.filter(|member| member.cold_context(now).is_some()) {
         data["cache"] = super::sessions::cache_json(member, now, super::fields::Detail::Sparse);
