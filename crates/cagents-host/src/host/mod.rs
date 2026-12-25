@@ -1255,7 +1255,12 @@ fn open_chat_deliveries(
 ) -> io::Result<(Option<Arc<crate::chat::runtime::Deliveries>>, bool)> {
     use crate::chat::runtime::Deliveries;
 
-    match Deliveries::open() {
+    let path = || {
+        crate::instance::project_dirs()
+            .map(|directories| directories.data_dir().join(Deliveries::FILE_NAME))
+            .ok_or_else(|| "the data directory is unavailable".to_owned())
+    };
+    match path().and_then(|path| Deliveries::open(&path, damaged::open_or_copy)) {
         Ok(deliveries) => return Ok((Some(Arc::new(deliveries)), true)),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
@@ -1282,7 +1287,7 @@ fn open_chat_deliveries(
         let Some(deliveries) = fallback.upgrade() else {
             return service::Next::Stop;
         };
-        match deliveries.restore_persistence() {
+        match path().and_then(|path| deliveries.restore_persistence(&path, damaged::open_or_copy)) {
             Ok(()) => {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
@@ -1321,6 +1326,7 @@ fn look_for_damage() {
                 unfinished::FILE_NAME,
                 work::FILE_NAME,
                 notifications::FILE_NAME,
+                crate::chat::runtime::Deliveries::FILE_NAME,
             ] {
                 if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
                     tracing::warn!(%error, store, "a database could not be checked for damage");
@@ -1576,6 +1582,14 @@ fn initialize_serving_host(
     };
     collect_transcript_caches(&paths.directory);
     look_for_damage();
+    // Git may take long over it on a slow disk.
+    let creations = host.services().worktree_creations();
+    let recovering = std::thread::Builder::new()
+        .name("cagents-worktree-creations".into())
+        .spawn(move || creations.recover());
+    if let Err(error) = recovering {
+        tracing::warn!(%error, "interrupted worktree creations are settled when a window asks");
+    }
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
@@ -2836,6 +2850,11 @@ fn finish_shutdown_owners(
     runtime_error: &mut Option<io::Error>,
     close_deliveries: bool,
 ) -> bool {
+    // That the person confirmed the exit is on disk before their agents end by
+    // it, or a daemon killed meanwhile would leave them to the next as cut off.
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.keep();
+    }
     let (handles, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !close_deliveries && state.ordinary_exit_cleanup_blocked() {
