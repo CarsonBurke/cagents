@@ -562,6 +562,19 @@ impl Operation for ChatSettle {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Says that the person can resume `chat` after this connection closes it, as
+/// after an update. Without it a close is for good, and ends the
+/// conversation's schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReopens {
+    pub chat: TerminalId,
+}
+
+impl Operation for ChatReopens {
+    const CAPABILITY: Capability = Capability::ChatReopens;
+    type Reply = ();
+}
+
 /// Reads what each chat was last asked and last said, as far as it changed;
 /// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +739,21 @@ pub struct InterruptAgent {
 impl Operation for InterruptAgent {
     const CAPABILITY: Capability = Capability::InterruptAgent;
     type Reply = crate::agent_execution::Interrupted;
+}
+
+/// Leaves a message as `Deliver` does, under an ID its sender chose, and only
+/// once: a sender whose answer was lost asks again with the same request, and
+/// is told of the message it left the first time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOnce {
+    pub authority: crate::agent_execution::Authority,
+    pub id: crate::model::MessageId,
+    pub outgoing: crate::agent_execution::mailbox::Outgoing,
+}
+
+impl Operation for SendOnce {
+    const CAPABILITY: Capability = Capability::SendOnce;
+    type Reply = Recorded<crate::agent_execution::mailbox::Handed, { super::BACKGROUND_WORK }>;
 }
 
 /// Reads what each open agent whose status `authority` may read lost when it
@@ -1981,6 +2009,17 @@ mod tests {
     }
 
     #[test]
+    fn chat_reopens_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatReopens {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &(),
+        );
+    }
+
+    #[test]
     fn chat_unfinished_frames_match_the_recording() {
         use crate::chat::unfinished::{CUT_OFF, Chat, Fact, Reply, Request};
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
@@ -2207,6 +2246,57 @@ mod tests {
                 seen: 300,
             },
             &ChatStopReply { late: true },
+        );
+    }
+
+    #[test]
+    fn send_once_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Lineage,
+            mailbox::{
+                Delivery, Handed, Handoff, Message, Outgoing, Party, Reach, Sent, State, To,
+            },
+        };
+        let id = crate::model::MessageId::from_uuid(uuid::Uuid::from_u128(1));
+        let body = "Which test fails?";
+        let lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(2)));
+        exchange_matches_its_recording(
+            330,
+            &SendOnce {
+                authority: Default::default(),
+                id,
+                outgoing: Outgoing {
+                    to: To::Session("reviewer".into()),
+                    body: body.into(),
+                    wait_ms: Some(90_000),
+                },
+            },
+            &Recorded(Handed {
+                delivery: Delivery {
+                    sent: Sent {
+                        message: Message {
+                            id,
+                            from: Party::user(),
+                            to: Party {
+                                lineage: Some(lineage),
+                                title: Some("Review".into()),
+                                ..Party::user()
+                            },
+                            reply_to: None,
+                            body: body.into(),
+                            wait_until_ms: Some(91_000),
+                            state: State::Pending,
+                            created_ms: 1_000,
+                        },
+                        reach: Reach::Conversation,
+                    },
+                    recipient: None,
+                    taken: None,
+                },
+                agent: Some(Handoff::Behind {
+                    agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
+                }),
+            }),
         );
     }
 
@@ -3682,10 +3772,23 @@ mod tests {
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
     {
+        exchange_matches_the_recording_of(R::CAPABILITY, version, request, reply);
+    }
+
+    /// The same for what `R` answers only a client that offered `recorded`.
+    fn exchange_matches_the_recording_of<R>(
+        recorded: Capability,
+        version: u16,
+        request: &R,
+        reply: &R::Reply,
+    ) where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
         let feature = R::CAPABILITY;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities")
-            .join(format!("{}.json", feature.name()));
+            .join(format!("{}.json", recorded.name()));
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -3696,7 +3799,7 @@ mod tests {
         let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
         assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
+        frames.insert("feature".into(), recorded.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -5772,6 +5875,26 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn a_review_of_a_disconnected_worktree_matches_its_recording() {
+        use crate::worktree_deletion::{Content, Reply, Request, Review};
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content: Content::Disconnected {
+                branch: Some("feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
     }
 
     #[test]

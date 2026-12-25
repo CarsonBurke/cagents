@@ -736,7 +736,7 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
 
 #[test]
 fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
-    const UNSAVED: &str = "Return to terminal is not saved";
+    const UNSAVED: &str = "A chat's move to a terminal is not saved";
     let flush_failed = || Message::TerminalHandoffsCommitted {
         result: Err("session flush: refused".into()),
     };
@@ -1746,6 +1746,16 @@ fn an_update_waits_for_automation_and_command_drafts() {
         answer.contains("automation has unsaved changes"),
         "{answer}"
     );
+    // The update asks twice a second; the window says it once.
+    let answer = prepare(&mut app).expect("the update hears it again");
+    assert!(answer.starts_with("error:"), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .filter(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .map(|entry| entry.repeats)
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [1]);
     assert!(app.automation_ui.discard_draft_before_close());
 
     let pane = |action| Message::Commands(command_ui::Action::Pane(action));
@@ -2126,7 +2136,6 @@ impl KeyPress {
     pub(in crate::app) fn typing_event(self) -> keyboard::Event {
         let typed = match &self.modified_key {
             keyboard::Key::Character(character) => Some(character.clone()),
-            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
             _ => None,
         };
         let mut event = self.event();
@@ -3236,6 +3245,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert!(state.cards[0].existence.is_open());
     assert!(!state.cards[1].existence.is_open());
     assert_eq!(state.focused, Some(first));
+}
+
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
 }
 
 #[test]
@@ -4404,15 +4452,6 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         app.settings_ui.save_error.as_deref(),
         Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
-
-    let mut app = context_inspector_test_app(false);
-    drop(app.update(Message::NewWindowOpened {
-        saved: Err(String::new()),
-        result: Err(raw.to_owned()),
-    }));
-    let notice = latest_notice(&app);
-    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
-    assert_eq!(notice.details.as_deref(), Some(raw));
 }
 
 /// Opening a worktree that removal holds says so; any other failure to hold
@@ -5812,7 +5851,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
@@ -5824,7 +5863,7 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
@@ -5841,7 +5880,7 @@ fn pull_request_test_dialog() -> PullRequestDialog {
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
@@ -7702,6 +7741,58 @@ fn a_terminal_whose_connection_ended_raises_no_visibility_notice() {
         "{:?}",
         app.status.as_ref().map(|notice| &notice.message)
     );
+}
+
+/// Hiding the panes for another strip hides every terminal still shown,
+/// whether or not the strip counts it as on screen, as the switcher's preview
+/// isn't, and leaves one already hidden as it was. Showing the strip
+/// again shows only its own pane.
+#[test]
+fn hiding_for_another_strip_hides_every_terminal_still_shown() {
+    use crate::terminal_ipc::TerminalVisibility;
+
+    let (mut app, on_screen, directory) = live_agent_app("sh");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let state = terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &state.kind else {
+            unreachable!();
+        };
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(unconnected_surface(directory.path(), session.id)),
+        );
+        Arc::make_mut(&mut app.durable).cards.push(state);
+        others.push(card);
+    }
+    app.index_cards();
+    app.register_presence(on_screen, Exposure::Visible, Residency::Hot);
+    let [previewed, hidden] = others[..] else {
+        unreachable!();
+    };
+    let Some(CardRuntime::Terminal(surface)) = app.cards.get(&hidden) else {
+        unreachable!();
+    };
+    surface.hide().unwrap();
+    for card in [on_screen, previewed] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Visible);
+    }
+
+    app.apply_workspace_surface_visibility(false);
+    for card in [on_screen, previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+    assert!(app.status.is_none());
+
+    app.apply_workspace_surface_visibility(true);
+    assert_eq!(
+        surface_visibility(&app, on_screen),
+        TerminalVisibility::Visible
+    );
+    for card in [previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
 }
 
 /// A visibility failure names the same pane however the runtimes happen
@@ -10322,6 +10413,56 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
             .event();
         assert_eq!(app.offered_global_shortcut(&press), Some(runs));
     }
+}
+
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
 }
 
 #[test]
@@ -16059,16 +16200,53 @@ impl<'a> Keyboard<'a> {
         (messages, heard)
     }
 
-    /// Clicks `control`.
-    pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
+        bounds
             .0
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -16077,7 +16255,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -17457,6 +17637,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     });
     assert_eq!(app.workspace.focused(), Some(first));
     assert!(app.sidebar_state.has_card_update(third_id));
+}
+
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
 }
 
 /// Focusing a pane is enough to read it, by any choice: a press, typing in
@@ -19902,6 +20111,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }
@@ -20354,7 +20564,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
@@ -21698,6 +21910,30 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
         "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
     );
     assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+#[test]
+fn a_trust_command_is_offered_for_exactly_one_folder() {
+    for folder in ["/srv/*", "/srv/a*b"] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic: format!(
+                    "fatal: detected dubious ownership in repository at '{folder}'\n\
+                     To add an exception for this directory, call:\n\n\
+                     \tgit config --global --add safe.directory '{folder}'"
+                ),
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Another user owns {folder}, so Git won't read it. Open a copy that you own instead."
+            )
+        );
+        assert_eq!(error.cause, None);
+    }
 }
 
 /// Whoever owns the folder chose its name, which Git repeats.

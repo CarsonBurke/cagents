@@ -905,7 +905,9 @@ fn an_agent_with_only_the_older_states_is_driven_by_their_own_methods() {
         .unwrap();
     let request = only_write(&step).clone();
     assert_eq!(request["method"], "session/set_mode");
+    assert!(acp.mode_pending());
     let step = acp.receive(reply(&request, Value::Null)).unwrap();
+    assert!(!acp.mode_pending());
     assert!(step.events.iter().any(|event| matches!(event,
         Event::PermissionMode(Some(mode)) if mode == "auto")));
     assert!(
@@ -2304,6 +2306,49 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
         .find(|frame| frame["method"] == "session/prompt")
         .unwrap();
     assert_eq!(prompt_texts(next), ["one", "three"]);
+}
+
+/// A command, however it ends, is no answer to what waits for the reader. A
+/// message they send behind it, or one they move ahead, is.
+#[test]
+fn a_command_leaves_what_a_stop_left_waiting() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let ids = parked(&mut acp, &["one", "two"]);
+    let command = |acp: &mut Acp| {
+        let step = acp
+            .command(Command::Slash {
+                command: "/compact".into(),
+            })
+            .unwrap();
+        only_write(&step).clone()
+    };
+    for stop_reason in ["end_turn", "refusal"] {
+        let compact = command(&mut acp);
+        assert_eq!(prompt_texts(&compact), ["/compact"]);
+        let step = acp
+            .receive(reply(&compact, json!({"stopReason": stop_reason})))
+            .unwrap();
+        assert!(finished(&step).is_some());
+        assert!(!acp.queued_turn_pending());
+        assert_eq!(queue_texts(&acp), ["one", "two"]);
+    }
+
+    let compact = command(&mut acp);
+    acp.command(Command::StartQueued { id: ids[1].clone() })
+        .unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    parked(&mut acp, &["one"]);
+    let compact = command(&mut acp);
+    acp.command(send("two", PromptMode::Queue)).unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
 }
 
 /// The reader's next message lets what a Stop held go, also when they write
@@ -5426,6 +5471,39 @@ fn any_other_file_or_an_oversized_image_goes_by_its_path() {
         && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
+/// What waits goes together in one frame, which can be no larger than the
+/// runtime writes: images past that go by their paths.
+#[test]
+fn queued_images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let current = prompt(&mut acp, "hold");
+    for text in ["these", "and these"] {
+        acp.command(Command::Prompt {
+            text: text.into(),
+            attachments: vec![crate::chat::Attachment::file(path.clone()); 15],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let step = acp.prepare_queued_turn().unwrap();
+    let frame = &step.writes[0];
+    assert!(frame.to_string().len() < 32 * 1024 * 1024);
+    let blocks = frame["params"]["prompt"].as_array().unwrap();
+    let count = |kind: &str| blocks.iter().filter(|block| block["type"] == kind).count();
+    assert_eq!(count("image") + count("resource_link"), 30);
+    assert!(count("image") > 15, "{} images", count("image"));
+    assert!(count("resource_link") > 0);
+}
+
 #[test]
 fn a_non_json_line_is_skipped_unless_it_hides_a_frame() {
     use crate::chat::protocol::EmbeddedFrame;
@@ -7875,10 +7953,19 @@ fn a_child_after_a_resume_is_not_taken_for_a_replayed_subagent() {
 }
 
 /// A subagent whose call failed, or that the reader would not let start,
-/// never ran: it says so at once, is not settled as finished with the
-/// turn, and no child is taken for it.
+/// never ran: it is no agent to list, is not settled as finished with the
+/// turn, and no child is taken for it. The call's own row says why.
 #[test]
-fn a_subagent_that_never_started_ends_as_its_call_did() {
+fn a_subagent_that_never_started_is_not_listed() {
+    let retired = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentRetired { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     let turn = prompt(&mut acp, "Have two subagents check it.");
@@ -7891,10 +7978,17 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     failed["sessionUpdate"] = json!("tool_call_update");
     failed.as_object_mut().unwrap().remove("name");
     let step = acp.receive(update(&session, failed)).unwrap();
-    assert_eq!(
-        listed(&step),
-        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
-    );
+    assert!(listed(&step).is_empty());
+    assert_eq!(retired(&step), ["tool:call_1"]);
+
+    // One first reported as failed never lists its subagent either.
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_0", "Planner", "Plan the change.", "failed"),
+        ))
+        .unwrap();
+    assert!(listed(&step).is_empty());
 
     // A call that reported its subagent started keeps it, whatever a late
     // revision says.
@@ -7922,15 +8016,7 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
             answers: Vec::new(),
         })
         .unwrap();
-    assert_eq!(
-        listed(&step),
-        [(
-            "tool:call_2",
-            "Tester",
-            Some(ToolStatus::Denied),
-            Some(false)
-        )]
-    );
+    assert!(listed(&step).is_empty() && retired(&step).is_empty());
 
     let step = acp
         .receive(update(
@@ -7946,6 +8032,37 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     assert_eq!(
         listed(&step),
         [("tool:call_4", "", Some(ToolStatus::Succeeded), Some(false))]
+    );
+}
+
+/// A call that fails after its child was heard from did start its subagent,
+/// which stays listed, with what it did, as failed.
+#[test]
+fn a_subagent_heard_from_stays_listed_when_its_call_fails() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent check it.");
+    acp.receive(update(
+        &session,
+        invoke("call_1", "Checker", "Run make check.", "in_progress"),
+    ))
+    .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_2", "make check", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, "tool:call_1");
+    let step = acp
+        .receive(update(
+            &session,
+            invoke("call_1", "Checker", "Run make check.", "failed"),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Failed), Some(false))]
     );
 }
 
@@ -9585,20 +9702,50 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert_eq!(follows(&switched, false), (true, None));
 }
 
+/// An Antigravity chat that asks, and the directories it keeps records in.
+fn restartable() -> ([tempfile::TempDir; 2], Acp) {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    ([data, home], acp)
+}
+
+/// A prompt the agent leaves unanswered after a stop holds back neither a
+/// mode that needs a new process nor putting the idle chat away.
+#[test]
+fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let first = prompt(&mut acp, "hold");
+    steer(&mut acp, "more");
+    assert!(acp.control_pending());
+    acp.command(Command::Interrupt).unwrap();
+    let ended = acp
+        .receive(reply(&first, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&ended), Some(Kind::Cancelled));
+    assert!(!acp.control_pending());
+
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert!(statuses(&step).is_empty(), "nothing is waited for");
+    assert!(acp.take_restart().unwrap().is_ok());
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.
 #[test]
 fn a_restart_for_a_mode_leaves_a_held_queue_to_the_reader() {
     for stop in [false, true] {
-        let data = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let launch = antigravity_launch(home.path(), &["--mode", "default"]);
-        let records = antigravity_records(data.path(), home.path());
-        let startup =
-            antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
-        let (_, mut acp) =
-            prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+        let (_directories, mut acp) = restartable();
         let session = ready(&mut acp);
         let running = prompt(&mut acp, "Keep going");
         acp.command(send("Then clean up", PromptMode::Queue))

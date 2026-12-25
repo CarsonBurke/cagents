@@ -378,9 +378,10 @@ impl Cagents {
     }
 
     /// Whether nobody can say for now what `card`'s conversation is doing:
-    /// its connection was lost and the window is still trying to get it back,
-    /// or it was started before and the daemon that would know can't be
-    /// reached. Its agent may be at work all the same.
+    /// its connection was lost and the window is getting it back, or gave
+    /// that up without being told why it couldn't, or it was started before
+    /// and the service on its device that would know can't be asked. Its
+    /// agent may be at work all the same.
     pub(in crate::app) fn chat_out_of_reach(&self, card: CardId) -> bool {
         match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => {
@@ -388,10 +389,12 @@ impl Cagents {
                 runtime.disconnected
                     && !runtime.latest_snapshot().exited
                     && (reattach.pending(card)
-                        || (reattach.tracks(card) && self.daemon_out_of_reach()))
+                        || ((reattach.tracks(card) || self.card_service_unavailable(card))
+                            // A refusal its pane gives says where it stands.
+                            && !matches!(self.reattach_readiness(card), Readiness::Never(_))))
             }
             Some(CardRuntime::Failed(_)) => {
-                self.daemon_out_of_reach()
+                self.card_service_unavailable(card)
                     && self.card_state(card).is_some_and(|state| {
                         matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted())
                     })
@@ -1431,6 +1434,53 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Left);
         assert!(runtime.stopped(false, false).primary.is_some());
+    }
+
+    /// The window giving up says nothing of the agent, which may be at work
+    /// all the same: closing still asks, a question already open keeps
+    /// saying so, and the tab's own close only takes the tab (#9818).
+    #[test]
+    fn a_chat_the_window_gave_up_on_may_still_be_working() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let session = chat_runtime(&app, card).session.id;
+        lose(&mut app, card, Instant::now());
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Retry);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(!app.daemon_out_of_reach());
+        // What the open question reads as it is drawn.
+        assert!(app.chat_close_dialog_visible());
+        assert_eq!(app.chat_working_session(card), Some((session, false)));
+        drop(app.update(Message::CancelChatClose));
+
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        drop(app.update(Message::CancelChatClose));
+        app.observe_agent_activity_for_card(card, None);
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.dialogs.chat_close_confirm.is_none());
+        assert!(app.is_put_away(card));
+        assert!(
+            app.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        );
+    }
+
+    /// A refusal its pane explains is an answer, and closing the pane is one
+    /// of the ways on from it, so that asks nothing.
+    #[test]
+    fn a_chat_that_was_refused_for_good_closes_unasked() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::Blocked);
+        assert_eq!(app.chat_working_session(card), None);
     }
 
     /// A daemon that only answered late, then in time again, is not asked

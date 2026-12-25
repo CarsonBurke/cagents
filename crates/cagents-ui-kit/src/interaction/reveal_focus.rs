@@ -458,6 +458,59 @@ pub fn reveal_focused<T: Send + 'static>() -> cosmic::iced::Task<T> {
     cosmic::iced::advanced::widget::operate(revealing_focused::<T>())
 }
 
+/// Gives the keyboard to the control `target` and scrolls to it, unless
+/// another control has it: for one that comes some time after it was asked for,
+/// when the person may have gone on to something else.
+pub fn focus_if_free<T: Send + 'static>(target: Id) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(FocusIfFree {
+        target,
+        taken: false,
+        look: true,
+    })
+}
+
+/// Looks for a focused control, and focuses its own on a second walk.
+struct FocusIfFree {
+    target: Id,
+    /// Another control has the keyboard.
+    taken: bool,
+    look: bool,
+}
+
+impl<T: 'static> Operation<T> for FocusIfFree {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        let own = id == Some(&self.target);
+        if self.look {
+            self.taken |= state.is_focused() && !own;
+        } else if own {
+            state.focus();
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<T> {
+        if self.taken {
+            operation::Outcome::None
+        } else if self.look {
+            operation::Outcome::Chain(Box::new(Self {
+                target: self.target.clone(),
+                taken: false,
+                look: false,
+            }))
+        } else {
+            operation::Outcome::Chain(Box::new(FindFocus::default()))
+        }
+    }
+}
+
 /// [`reveal_focused`] as an operation, for one that moved the focus to end
 /// in.
 pub(crate) fn revealing_focused<T: 'static>() -> impl Operation<T> {
@@ -1001,6 +1054,31 @@ mod tests {
         assert_eq!(harness.tab_to(8), 330.0 + 24.0 - VIEW);
         // Row 7, at 210..240, is under the top fade and comes out of it.
         assert_eq!(harness.tab_to(7), 210.0 - 24.0);
+    }
+
+    #[test]
+    fn a_control_that_comes_late_takes_the_keyboard_only_if_it_is_free() {
+        for (held, focused) in [(None, 12), (Some(3), 3)] {
+            let mut harness = Harness::new(&[]);
+            if let Some(row) = held {
+                harness.focus(row);
+            }
+            let mut next: Option<Box<dyn Operation>> = Some(Box::new(FocusIfFree {
+                target: id(12),
+                taken: false,
+                look: true,
+            }));
+            while let Some(mut operation) = next.take() {
+                harness.operate(&mut *operation);
+                if let operation::Outcome::Chain(chained) = operation.finish() {
+                    next = Some(chained);
+                }
+            }
+            let mut find = FindFocus::default();
+            harness.operate(&mut find);
+            assert_eq!(find.focused, Some(focused));
+            assert_eq!(harness.scrolled() > 0.0, held.is_none());
+        }
     }
 
     #[test]

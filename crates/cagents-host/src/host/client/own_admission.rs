@@ -3,41 +3,20 @@
 
 use super::*;
 
-/// The GitHub read must not monopolize the exclusive admission fence. All
-/// authorizing local state is checked again only after that fence is held.
-pub(super) fn remove_merged_worktree(
+/// An older window may still ask for a merged worktree to be removed by
+/// itself. It is admitted like any request, and the worktree stays.
+pub(super) fn keep_merged_worktree(
     host: &SharedHost,
     client_id: ClientId,
     gate: &ControlGate,
     request: &ClientRequest,
-    removal_request: &crate::worktree_cleanup::RemovalRequest,
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
-    let prepared = {
-        let _shared = gate.shared();
-        ensure_control_open(host)?;
-        crate::host::agent_execution::terminals::admit(host, client_id, request)?;
-        crate::worktree_cleanup::PreparedRemoval::prepare(removal_request.clone())
-    };
-    let removed = match prepared {
-        Ok(prepared) => {
-            let _exclusive = gate
-                .exclusive_when_free_until(Instant::now() + MERGED_WORKTREE_REMOVAL_PATIENCE)
-                .ok_or_else(control_gate::busy)?;
-            ensure_control_open(host)?;
-            crate::host::account_lifecycle::ensure_idle(host)?;
-            prepared
-                .remove(|windows| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .allow_automatic_worktree_cleanup(client_id, windows)
-                })
-                .ok()
-        }
-        Err(_) => None,
-    };
+    let _shared = gate.shared();
+    ensure_control_open(host)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, request)?;
     Ok((
         ServerResponse::DeviceOperation {
-            reply: crate::device_service::Reply::MergedWorktreeRemoved(removed),
+            reply: crate::device_service::Reply::MergedWorktreeRemoved(None),
         }
         .into(),
         Vec::new(),
@@ -129,6 +108,7 @@ pub(super) fn switch_account(
             until,
             withdrawn: &withdrawn,
             chosen: false,
+            keeps_settings: true,
         }),
         execution_environment.clone(),
     )
@@ -300,21 +280,7 @@ pub(super) fn reply_to_device(
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
     use crate::agent_execution::{Operation, Reply, mailbox::Handed};
 
-    drop(shared);
-    if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-        return Err(WireFailure::Abandoned);
-    }
-    let sent = reply.send().map_err(agent_acceptance_refusal)?;
-    let delivery = if sent.needs_record() {
-        let _shared = gate.shared();
-        if ensure_control_open(host).is_ok() {
-            sent.record().map_err(agent_acceptance_refusal)?
-        } else {
-            sent.into_delivery()
-        }
-    } else {
-        sent.into_delivery()
-    };
+    let delivery = carry_to_device(host, gate, shared, reply, stream)?;
     let reply = match operation {
         Operation::SendMessage(_) => Reply::Sent(delivery.sent),
         Operation::Send(_) => Reply::Delivered(delivery),
@@ -324,6 +290,29 @@ pub(super) fn reply_to_device(
         }),
     };
     Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))
+}
+
+/// Takes `reply` to its device outside the admission `shared` holds, and says
+/// how it reaches its recipient there.
+pub(super) fn carry_to_device(
+    host: &SharedHost,
+    gate: &ControlGate,
+    shared: Option<Shared<'_>>,
+    reply: crate::host::agent_execution::mailbox::DeviceReply,
+    stream: Option<&UnixStream>,
+) -> Result<crate::agent_execution::mailbox::Delivery, WireFailure> {
+    drop(shared);
+    if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+        return Err(WireFailure::Abandoned);
+    }
+    let sent = reply.send().map_err(agent_acceptance_refusal)?;
+    if sent.needs_record() {
+        let _shared = gate.shared();
+        if ensure_control_open(host).is_ok() {
+            return Ok(sent.record().map_err(agent_acceptance_refusal)?);
+        }
+    }
+    Ok(sent.into_delivery())
 }
 
 /// How long after an agent's close was asked for it still waits for the move
