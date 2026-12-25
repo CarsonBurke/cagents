@@ -698,13 +698,17 @@ impl Runtime {
     /// What a screen reader is told of the transcript as it changes. It has a
     /// place of its own: a row of the transcript would say it again each time
     /// it came back in view.
-    fn said_of_transcript<'a>(&self, sign_in: Option<String>) -> Element<'a, Message> {
+    fn said_of_transcript<'a>(
+        &self,
+        sign_in: Option<(auth_recovery::SignIn, String)>,
+    ) -> Element<'a, Message> {
         let card = self.target.card;
+        let (endings, ending) = self.said_ending(sign_in);
         let (arrivals, message) = &self.own_message_said;
         let said = [
             ("chat-find-said".to_owned(), self.find_said()),
-            ("chat-ending-said".to_owned(), self.said_ending(sign_in)),
-            // One of its own for each, as two can begin the same way.
+            // One of its own for each, as two can have the same words.
+            (format!("chat-ending-said-{endings}"), ending),
             (format!("chat-own-message-said-{arrivals}"), message.clone()),
         ];
         widget::column::with_children(
@@ -1417,6 +1421,16 @@ impl Runtime {
 
     /// Whether the newest turn has ended with nothing sent since.
     pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+        self.rested()
+            && self.snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
+    }
+
+    /// Whether the newest turn has ended, also where a message that waited for
+    /// that is about to begin the next.
+    pub(in crate::app::chat_ui) fn rested(&self) -> bool {
         let snapshot = &self.snapshot;
         // What a finished agent left running is said beside this.
         let idle = snapshot.has_finished()
@@ -1425,12 +1439,7 @@ impl Runtime {
                 && !snapshot.waiting
                 && snapshot.requests.is_empty()
                 && !snapshot.is_working());
-        !snapshot.has_later
-            && idle
-            && snapshot.queued_messages.is_empty()
-            && self.queued.is_none()
-            && self.followups.is_empty()
-            && !self.sending()
+        !snapshot.has_later && idle
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -3120,7 +3129,10 @@ impl Runtime {
         }
         let mut sign_in = None;
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
-            sign_in = Some(auth_recovery::heading(self, recovery.as_ref()));
+            sign_in = Some((
+                auth_recovery::sign_in(self, recovery.as_ref()),
+                auth_recovery::heading(self, recovery.as_ref()),
+            ));
             content.push(auth_recovery::view(
                 self,
                 recovery,

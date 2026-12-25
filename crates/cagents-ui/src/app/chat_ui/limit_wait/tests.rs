@@ -1,6 +1,6 @@
 use super::{
     super::{
-        test_support::{a11y_nodes, announced, button_bounds, laid_out},
+        test_support::{a11y_nodes, announced, bring_in_sight, button_bounds, laid_out},
         tests::{chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider},
     },
     *,
@@ -44,10 +44,10 @@ fn answer(app: &mut Cagents, target: Target, answer: Result<Vec<LimitWaitView>, 
 /// What the notice announces at `now`, with the names of the buttons it can be
 /// answered by.
 fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(String, Vec<String>)> {
-    let mut view = app
-        .chat_runtime(target)
-        .unwrap()
-        .limit_wait_notice(None, &calendar(now))?;
+    let runtime = app.chat_runtime(target).unwrap();
+    // The whole of it, as someone hears who comes to the chat now.
+    runtime.limit_wait.heard.take();
+    let mut view = runtime.limit_wait_notice(None, &calendar(now))?;
     let renderer = crate::app::tests::headless_renderer();
     let (tree, node) = laid_out(&mut view, &renderer, iced::Size::new(width, 800.0));
     let accessible = view.as_widget().a11y_nodes(
@@ -323,28 +323,48 @@ fn notices(app: &Cagents, target: Target) -> usize {
         .sum()
 }
 
+/// A wait that goes on for another hour, whatever the time is.
+fn waits_an_hour(app: &Cagents, target: Target) -> LimitWaitView {
+    LimitWaitView {
+        until_ms: chat::now_ms().map(|now| now + 3_600_000),
+        ..view(app, target)
+    }
+}
+
+/// The daemon hasn't said in time that the chat waits.
+fn answer_is_late(app: &mut Cagents, target: Target) {
+    let waits = &app.chat_runtime(target).unwrap().limit_wait;
+    let awaited = waits.awaited.clone().expect("an answer waited for");
+    drop(app.handle_chat_ui(Action::LimitAnswerLate(target, awaited)));
+}
+
 /// What a limit did is heard from the line above the composer or, where the
 /// daemon has nothing go on or doesn't answer, from the transcript's region:
-/// never from both.
+/// never from both. The daemon tells of the limit before it has decided, so
+/// its first answer can be that nothing waits.
 #[test]
 fn a_limit_is_heard_from_one_place() {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Daemon {
         Waits,
+        DecidesToWait,
         LeavesIt,
         IsLate,
     }
-    for daemon in [Daemon::Waits, Daemon::LeavesIt, Daemon::IsLate] {
+    for daemon in [
+        Daemon::Waits,
+        Daemon::DecidesToWait,
+        Daemon::LeavesIt,
+        Daemon::IsLate,
+    ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let (card, target) = limited_automatic_chat(&mut app, "");
-        let said = |app: &Cagents| {
-            announced(app, card)
-                .iter()
-                .any(|said| said.contains("weekly limit"))
+        let says = |app: &Cagents, words: &str| {
+            announced(app, card).iter().any(|said| said.contains(words))
         };
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        runtime.show(true);
-        let handle = runtime.handle().unwrap().clone();
+        let said = |app: &Cagents| says(app, "weekly limit");
+        bring_in_sight(&mut app, target);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
         super::super::tests::publish(&mut app, target, &handle, |snapshot| {
             snapshot.busy = true;
         });
@@ -364,28 +384,85 @@ fn a_limit_is_heard_from_one_place() {
         assert!(chat_runtime(&app, card).failure_closes());
         assert!(!said(&app), "the answer may say it");
 
-        let waiting = view(&app, target);
+        let waiting = waits_an_hour(&app, target);
         match daemon {
-            Daemon::Waits => answer(&mut app, target, Ok(vec![waiting])),
-            Daemon::LeavesIt => answer(&mut app, target, Ok(Vec::new())),
+            Daemon::Waits => answer(&mut app, target, Ok(vec![waiting.clone()])),
+            Daemon::DecidesToWait => {
+                answer(&mut app, target, Ok(Vec::new()));
+                assert!(!said(&app), "it may yet decide to");
+                drop(app.ask_limit_wait(target));
+                answer(&mut app, target, Ok(vec![waiting.clone()]));
+            }
+            Daemon::LeavesIt => {
+                answer(&mut app, target, Ok(Vec::new()));
+                assert!(!said(&app), "it may yet decide to");
+                answer_is_late(&mut app, target);
+            }
             Daemon::IsLate => {
                 // An earlier limit's patience ends nothing.
                 drop(app.handle_chat_ui(Action::LimitAnswerLate(target, Arc::new(()))));
                 assert!(!said(&app));
-                let waits = &chat_runtime(&app, card).limit_wait;
-                let awaited = waits.awaited.clone().unwrap();
-                drop(app.handle_chat_ui(Action::LimitAnswerLate(target, awaited)));
+                answer_is_late(&mut app, target);
             }
         }
-        assert_eq!(said(&app), daemon != Daemon::Waits, "{daemon:?}");
-        if daemon == Daemon::Waits {
+        let by_the_line = matches!(daemon, Daemon::Waits | Daemon::DecidesToWait);
+        assert_eq!(said(&app), !by_the_line, "{daemon:?}");
+        assert_eq!(says(&app, "is out of usage"), by_the_line, "{daemon:?}");
+        if by_the_line {
             assert!(chat_runtime(&app, card).limit_line_in_view());
             drop(app.ask_limit_wait(target));
             answer(&mut app, target, Ok(Vec::new()));
             assert!(!chat_runtime(&app, card).limit_line_in_view());
             assert!(!said(&app), "the line said it already");
+        } else {
+            // It decides after all, and only that is new.
+            drop(app.ask_limit_wait(target));
+            answer(&mut app, target, Ok(vec![waiting]));
+            assert!(chat_runtime(&app, card).limit_line_in_view());
+            assert!(says(&app, "Continues by itself"), "{daemon:?}");
+            assert!(!says(&app, "is out of usage"), "{daemon:?}");
         }
     }
+}
+
+/// Beside others, the line says which chat it is about, and all of it.
+#[test]
+fn the_line_of_a_chat_beside_the_one_in_use_says_its_name() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    let card = target.card;
+    drop(app.workspace.resize_viewport(1600.0));
+    super::super::tests::draft_chat(&mut app);
+    app.chat_runtime_mut(target).unwrap().show(true);
+    assert!(!app.card_holds_keyboard(card));
+    let waiting = waits_an_hour(&app, target);
+    answer(&mut app, target, Ok(vec![waiting]));
+    let title = app.card_display_title(app.card_state(card).unwrap());
+    let begins = format!("{title}: Every Codex account is out of usage. Continues by itself ");
+    let said = announced(&app, card);
+    assert!(
+        said.iter().any(|said| said.starts_with(&begins)),
+        "{said:?}"
+    );
+}
+
+/// What changes in the line is heard without the rest of it.
+#[test]
+fn only_what_changed_in_the_line_is_heard() {
+    let mut heard = Heard::default();
+    let out = "Work is out of usage.";
+    let continues = "Continues by itself today at 15:30.";
+    let whole = format!("{out} {continues}");
+    assert_eq!(heard.say(out, continues, false, None), whole);
+    assert_eq!(
+        heard.say(out, continues, true, Some("Notes")),
+        whole,
+        "it stands"
+    );
+    let stays = "This chat won’t continue by itself.";
+    assert_eq!(heard.say(out, stays, false, None), stays);
+    let back = "Usage is due back.";
+    assert_eq!(heard.say(back, stays, false, None), back);
 }
 
 /// The limit is said once: by the line above the composer while the daemon

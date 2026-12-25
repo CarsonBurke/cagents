@@ -306,13 +306,34 @@ fn the_keyboard_goes_to_the_refusal_and_back_to_the_message() {
 
 #[test]
 fn what_trust_would_allow_is_heard_with_the_question() {
-    use crate::app::tests::current_thread_runtime;
-    use iced_accessibility::accesskit::Live;
-    let fixture = current_thread_runtime().block_on(async {
+    let live = heard(&asking());
+    assert!(live.starts_with("Trust example? It brings "), "{live}");
+    assert!(live.contains("run commands without asking you"), "{live}");
+    assert!(live.contains("Without trust, "), "{live}");
+}
+
+/// A whole path takes long to hear, and its folder comes last in it.
+#[test]
+fn a_project_the_sidebar_does_not_list_is_heard_by_its_folder() {
+    let mut fixture = asking();
+    fixture.app.workspace_model.projects.clear();
+    let live = heard(&fixture);
+    let folder = fixture.checkout.main.file_name().unwrap().to_string_lossy();
+    assert!(live.starts_with(&format!("Trust {folder}? ")), "{live}");
+}
+
+/// A chat whose start waits for the answer.
+fn asking() -> Fixture {
+    crate::app::tests::current_thread_runtime().block_on(async {
         let mut fixture = Fixture::new(true).await;
         fixture.send().await;
         fixture
-    });
+    })
+}
+
+/// What the question has for a screen reader to say.
+fn heard(fixture: &Fixture) -> String {
+    use iced_accessibility::accesskit::Live;
     let mut question = fixture.app.project_trust_card(fixture.runtime()).unwrap();
     let renderer = crate::app::tests::headless_renderer();
     let (tree, node) =
@@ -331,8 +352,7 @@ fn what_trust_would_allow_is_heard_with_the_question() {
     let [live] = live.as_slice() else {
         panic!("one region says it all: {live:?}")
     };
-    assert!(live.starts_with("Trust example? It brings "), "{live}");
-    assert!(live.contains("run commands without asking you"), "{live}");
+    live.clone()
 }
 
 /// Shift+Tab leaves the message for the answer that allows nothing. Enter gives

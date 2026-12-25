@@ -13,13 +13,27 @@ pub(super) enum Unanswered {
     Unfinished,
 }
 
+impl Unanswered {
+    pub(super) fn heading(self) -> &'static str {
+        match self {
+            Self::Untouched => "Your last message wasn't answered.",
+            Self::Unfinished => "The agent stopped partway through your last message.",
+        }
+    }
+}
+
 impl Runtime {
     /// What became of the reader's last message, when a refused sign-in is
     /// what ended its turn and no longer stands in the way.
     pub(super) fn unanswered(&self) -> Option<Unanswered> {
+        self.settled().then(|| self.unanswered_at_rest()).flatten()
+    }
+
+    /// [`Self::unanswered`], also where another message is about to follow.
+    pub(super) fn unanswered_at_rest(&self) -> Option<Unanswered> {
         if self.is_draft()
             || self.selected_subagent.is_some()
-            || !self.settled()
+            || !self.rested()
             || self.auth_error().is_some()
             || self.snapshot.error.is_some()
         {
@@ -109,10 +123,7 @@ impl Runtime {
     }
 
     pub(super) fn unanswered_heading(&self, unanswered: Unanswered) -> String {
-        let heading = match unanswered {
-            Unanswered::Untouched => "Your last message wasn't answered.",
-            Unanswered::Unfinished => "The agent stopped partway through your last message.",
-        };
+        let heading = unanswered.heading();
         if self.signed_in() {
             format!("Signed in. {heading}")
         } else {

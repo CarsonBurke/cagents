@@ -266,22 +266,30 @@ impl Cagents {
     /// requests are shown.
     pub(super) fn project_trust_card<'a>(&self, runtime: &Runtime) -> Option<Element<'a, Message>> {
         let question = runtime.trust_question()?;
-        Some(question.view(runtime.target, self.project_trust_name(&question.project)))
+        let project = &question.project;
+        Some(match self.listed_project_name(project) {
+            Some(name) => question.view(runtime.target, name, name),
+            // The whole path tells it from another of the same name, and takes
+            // long to hear.
+            None => {
+                let checkout = crate::workspace_model::primary_checkout(project);
+                let folder = checkout.file_name().unwrap_or(checkout.as_os_str());
+                question.view(
+                    runtime.target,
+                    &checkout.to_string_lossy(),
+                    &folder.to_string_lossy(),
+                )
+            }
+        })
     }
 
     /// What the sidebar calls the project recorded under `project`.
-    fn project_trust_name(&self, project: &Path) -> String {
-        let listed = self
-            .workspace_model
+    fn listed_project_name(&self, project: &Path) -> Option<&str> {
+        self.workspace_model
             .projects
             .iter()
             .find(|listed| listed.repository == project)
-            .map(|listed| listed.name.clone());
-        listed.unwrap_or_else(|| {
-            crate::workspace_model::primary_checkout(project)
-                .display()
-                .to_string()
-        })
+            .map(|listed| listed.name.as_str())
     }
 }
 
@@ -308,7 +316,8 @@ impl Runtime {
 }
 
 impl Question {
-    fn view<'a>(&self, target: Target, project: String) -> Element<'a, Message> {
+    /// The card that asks about `project`, which is heard as `spoken`.
+    fn view<'a>(&self, target: Target, project: &str, spoken: &str) -> Element<'a, Message> {
         let answer = |trusted| {
             self.saving
                 .is_none()
@@ -320,11 +329,15 @@ impl Question {
             listed(&self.brings),
             self.provider.label()
         );
-        // One region, so that what it would allow is heard after the
+        let refused = format!(
+            "Without trust, {} starts and leaves them off. You can change your answer in Settings, under Projects.",
+            self.provider.label()
+        );
+        // One region, so that what each answer does is heard after the
         // question and never without it.
         let said = crate::interaction::said(
             card_control_id(target.card, "chat-trust-said"),
-            Some(format!("{title} {consequence}")),
+            Some(format!("Trust {spoken}? {consequence} {refused}")),
         );
         let heading = widget::row::with_children(vec![
             crate::sidebar::attention_mark(
@@ -351,12 +364,9 @@ impl Question {
             widget::column::with_children(vec![
                 heading.into(),
                 design::body(consequence).into(),
-                design::caption(format!(
-                    "Without trust, {} starts and leaves them off. You can change your answer in Settings, under Projects.",
-                    self.provider.label()
-                ))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
+                design::caption(refused)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
                 buttons.into(),
             ])
             .spacing(space::S)

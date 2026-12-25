@@ -104,6 +104,12 @@ impl Runtime {
                 if pending.id == *command
         )
     }
+    /// Whether the agent was asked if the sign-in that this turn needs works.
+    fn sign_in_was_asked_about(&self) -> bool {
+        self.sign_in_check.as_ref().is_some_and(|check| {
+            check.turn == self.snapshot.turn_generation && check.state != Asked::NotYet
+        })
+    }
     /// Whether `command`, which was refused, is a check nobody asked for.
     pub(super) fn automatic_check_refused(&mut self, command: u64) -> bool {
         self.sign_in_check
@@ -363,13 +369,45 @@ fn claude_login(runtime: &Runtime) -> Option<ClaudeLogin> {
         .flatten()
 }
 
+/// How far the sign-in a chat needs has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignIn {
+    Needed,
+    UnderWay,
+    /// It worked, `just` now or some time since the chat was refused.
+    Worked {
+        just: bool,
+    },
+    /// The account is signed in, and the chat's agent was asked but has yet to
+    /// say whether that reaches it.
+    Unconfirmed,
+}
+
+pub(super) fn sign_in(runtime: &Runtime, recovery: Option<&Recovery>) -> SignIn {
+    match recovery {
+        Some(recovery) if recovery.just_worked() => SignIn::Worked { just: true },
+        Some(recovery) if recovery.is_untried(runtime) => SignIn::Worked { just: false },
+        Some(recovery) if recovery.signing_in || recovery.login_change.is_some() => {
+            SignIn::UnderWay
+        }
+        Some(_)
+            if runtime.sign_in_was_asked_about()
+                && verification(runtime).is_none()
+                && !runtime.auth_needs_update() =>
+        {
+            SignIn::Unconfirmed
+        }
+        _ => SignIn::Needed,
+    }
+}
+
 /// The heading of the card that asks for the sign-in.
 pub(super) fn heading(runtime: &Runtime, recovery: Option<&Recovery>) -> String {
     let Some(recovery) = recovery else {
         return "Sign-in required · This chat’s account isn’t in Accounts".into();
     };
     let provider = runtime.session.launch.provider.label();
-    let state = if recovery.just_worked() || recovery.is_untried(runtime) {
+    let state = if matches!(sign_in(runtime, Some(recovery)), SignIn::Worked { .. }) {
         "Signed in".to_owned()
     } else if let Some(login) = claude_login(runtime) {
         login.summary().to_owned()

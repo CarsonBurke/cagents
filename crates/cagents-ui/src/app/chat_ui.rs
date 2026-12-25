@@ -4368,6 +4368,8 @@ pub(super) struct Runtime {
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
     /// What is said of how the chat stopped, since the pane came in view.
     ending: std::cell::RefCell<ending::Ending>,
+    /// Which ends of a turn no alert tells of, as it was last drawn.
+    unalerted: std::cell::Cell<ending::Unalerted>,
     /// The chat's name while its pane is not the one in use, as last drawn.
     called: std::cell::RefCell<Option<String>>,
     pub(super) limit_refresh_pending: bool,

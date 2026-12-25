@@ -38,13 +38,20 @@ pub(super) enum Request {
 impl Runtime {
     /// The reader's last message, when its reply is what failed last.
     pub(super) fn failed_reply(&self) -> Option<FailedReply> {
+        self.settled()
+            .then(|| self.failed_reply_at_rest())
+            .flatten()
+    }
+
+    /// [`Self::failed_reply`], also where another message is about to follow.
+    fn failed_reply_at_rest(&self) -> Option<FailedReply> {
         if self.is_draft()
             || self.selected_subagent.is_some()
-            || !self.settled()
+            || !self.rested()
             || !self.composer_available(false)
             || self.snapshot.read_only_reason.is_some()
             || self.auth_error().is_some()
-            || self.unanswered().is_some()
+            || self.unanswered_at_rest().is_some()
             // A later message may have arrived; its own row asks about it.
             // One marked lost has its own row too, and holds nothing back.
             || !self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
@@ -242,11 +249,19 @@ impl Runtime {
     /// The card for a reply that failed without saying why, which no notice
     /// in the transcript stands for.
     pub(super) fn unexplained_failure(&self) -> Option<FailedReply> {
+        self.settled()
+            .then(|| self.unexplained_failure_at_rest())
+            .flatten()
+    }
+
+    /// [`Self::unexplained_failure`], also where another message is about to
+    /// follow.
+    pub(super) fn unexplained_failure_at_rest(&self) -> Option<FailedReply> {
         // Nor is it one while the chat goes on by itself after a usage limit.
         if self.failure_closes() || self.goes_on_after_limit() {
             return None;
         }
-        self.failed_reply()
+        self.failed_reply_at_rest()
     }
 
     pub(super) fn unexplained_heading(&self) -> String {

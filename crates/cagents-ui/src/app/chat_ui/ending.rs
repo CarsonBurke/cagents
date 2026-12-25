@@ -1,17 +1,21 @@
-//! How a turn ended badly, said once to someone who can't see the card that
-//! says it.
+//! How a turn ended, said once to someone who can't see what draws it.
 //!
-//! The card is a row of the transcript, which goes and comes back as it
-//! scrolls, so nothing in it can be said as it appears. What is said here is
-//! only what became of the chat in front of the reader: a chat opened on an
-//! old failure says nothing of it by itself.
+//! The card for a bad ending is a row of the transcript, which goes and comes
+//! back as it scrolls, so nothing in it can be said as it appears. What is said
+//! here is only what became of the chat in front of the reader: a chat opened
+//! on an old failure says nothing of it by itself.
 use super::*;
+use crate::notifications::{Kind, Preferences};
+use auth_recovery::SignIn;
+use view::TurnOutcome;
 
-/// What a chat came to a stop on. The same one is never said twice.
+/// What a chat came to a stop on. The same one is said once for each turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cause {
     /// It needs a sign-in.
     SignIn,
+    /// The sign-in it needed worked, and the chat has yet to say so.
+    SignedIn,
     /// Nobody said whether the turn's work finished.
     Unknown,
     /// And whether signing in is what brought the chat to it.
@@ -20,6 +24,8 @@ enum Cause {
     Failure(String),
     Unexplained,
     CutOff,
+    /// The turn ended this way, and nothing else says so.
+    Ended(TurnOutcome),
 }
 
 /// How the chat is as it is drawn.
@@ -32,33 +38,77 @@ struct Now {
     draft: bool,
     /// How many turns it had.
     turn: u64,
-    /// When the last one ended, in milliseconds.
-    ended: Option<u64>,
+}
+
+impl Now {
+    fn running(self) -> bool {
+        self.connected && self.busy
+    }
+
+    /// Whether another turn began since `last`, which can have ended too.
+    fn turned(self, last: Self) -> bool {
+        last.connected && self.connected && self.turn > last.turn
+    }
+
+    /// Whether the turn that ran in `last` made way for one that runs.
+    fn followed(self, last: Self) -> bool {
+        last.running() && self.running() && self.turned(last)
+    }
+}
+
+/// Which ordinary ends of a turn the pane has to say itself. Someone who has
+/// the chat in front of them gets no alert, and everyone else does.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Unalerted {
+    finished: bool,
+    stopped: bool,
+    failed: bool,
+}
+
+impl Unalerted {
+    /// For the chat in front of someone whose alerts are set as `alerts`.
+    pub(super) fn in_front(alerts: Preferences) -> Self {
+        Self {
+            finished: !alerts.allows(Kind::Succeeded, true),
+            stopped: !alerts.allows(Kind::Cancelled, true),
+            failed: !alerts.allows(Kind::Failed, true),
+        }
+    }
+
+    fn says(self, outcome: TurnOutcome) -> bool {
+        match outcome {
+            TurnOutcome::Finished | TurnOutcome::FinishedWithError => self.finished,
+            TurnOutcome::Stopped => self.stopped,
+            TurnOutcome::Failed => self.failed,
+            TurnOutcome::Unknown => false,
+        }
+    }
 }
 
 /// What was said of it since the pane came in view.
 #[derive(Debug, Default)]
 pub(super) struct Ending {
+    /// Whether the pane has shown the chat as it is. One put away and shown
+    /// again is first drawn as it was left.
+    current: bool,
     /// What the chat stands stopped on, said or not.
     stands: Option<Cause>,
     /// Whether something the reader was there for can still end badly: a
     /// turn, a message on its way, the connection, a sign-in.
     watched: bool,
+    /// The last turn the reader was there for.
+    seen: Option<u64>,
     /// How it was when last drawn.
     last: Now,
-    /// When the pane came in view, in milliseconds, until a turn is seen to
-    /// begin in it.
-    since: Option<u64>,
+    /// How many endings were said. Two can have the same words.
+    said: u64,
     words: Option<String>,
 }
 
 impl Ending {
-    /// Starts over for a pane that comes in view now.
-    pub(super) fn seen_from_now() -> Self {
-        Self {
-            since: chat::now_ms(),
-            ..Self::default()
-        }
+    /// The pane shows the chat as it is now.
+    pub(super) fn catch_up(&mut self) {
+        self.current = true;
     }
 
     /// Has what the chat comes to next said, though no turn runs.
@@ -66,8 +116,14 @@ impl Ending {
         self.watched = true;
     }
 
+    /// Whether `cause` is what the chat stands on, and its words were said.
+    fn has_said(&self, cause: &Cause) -> bool {
+        self.stands.as_ref() == Some(cause) && self.words.is_some()
+    }
+
     /// What to say of a chat that is as `now` and stands stopped on
     /// `heading`, whose words are left out where something else says them.
+    /// While a turn runs, that is how the one before it ended.
     /// `called` is the chat's name, where the reader can't tell which it is.
     fn say(
         &mut self,
@@ -76,48 +132,53 @@ impl Ending {
         called: Option<&str>,
     ) -> Option<String> {
         let last = std::mem::replace(&mut self.last, now);
-        let running = now.connected && now.busy;
+        let running = now.running();
         // One can come and go between two frames, and a draft that starts has
         // its first one ahead.
-        let began = running
-            || (last.connected && now.connected && now.turn > last.turn)
-            || (last.draft && !now.draft);
+        let began = now.turned(last) || (running && !last.running()) || (last.draft && !now.draft);
         if began {
             self.stands = None;
             self.words = None;
         }
+        if running || now.turned(last) {
+            self.seen = Some(now.turn);
+        }
         self.watched |= began
-            || now.sending
+            || running
+            // It may have come back since.
+            || last.sending
             || (last.connected && !now.connected)
             // A draft comes to nothing by itself.
             || (now.draft && heading.is_none());
-        // The turn drawn first can be from before the pane was put away, and
-        // have ended since. Only for that one is the clock of the computer it
-        // ran on asked, which can be another than this one's.
-        if running {
-            if last.connected && !last.busy {
-                self.since = None;
+        let Some((cause, words)) = heading else {
+            // How the turn before ended stands until this one does.
+            if !running {
+                self.words = None;
             }
-        } else if (began || last.busy)
-            && now
-                .ended
-                .zip(self.since)
-                .is_some_and(|(ended, since)| ended < since)
-        {
-            self.watched = false;
-        }
-        let Some((cause, words)) = heading.filter(|_| !running && !now.sending) else {
-            self.words = None;
-            return None;
+            return self.words.clone();
         };
-        if self.stands.as_ref() != Some(&cause) {
+        let news = match &self.stands {
+            Some(stands) if *stands == cause => return self.words.clone(),
+            Some(Cause::Ended(_)) | None if matches!(cause, Cause::Ended(_)) => {
+                self.seen == Some(now.turn)
+            }
+            // What was wrong is gone, and the turn ended long before.
+            Some(_) if matches!(cause, Cause::Ended(_)) => {
+                self.words = None;
+                return None;
+            }
             // What takes the place of something said is news too.
-            let news = self.watched || self.words.is_some();
-            self.words = words.filter(|_| news).map(|words| match called {
-                Some(called) => format!("{called}: {words}"),
-                None => words,
-            });
-            self.watched = false;
+            _ => self.watched || self.words.is_some(),
+        };
+        self.words = words.filter(|_| news).map(|words| match called {
+            Some(called) => format!("{called}: {words}"),
+            None => words,
+        });
+        self.said += u64::from(self.words.is_some());
+        // A provider can say what went wrong after its turn has ended, and
+        // the turn that runs now has its own end ahead.
+        if !running {
+            self.watched &= matches!(cause, Cause::Ended(_));
             self.stands = Some(cause);
         }
         self.words.clone()
@@ -125,51 +186,92 @@ impl Ending {
 }
 
 impl Runtime {
-    /// What is said of how the chat stopped, from the pane's own region.
-    /// `sign_in` is the heading of the sign-in the pane asks for. A pane out
-    /// of view is drawn as it was left, which is no news.
-    pub(super) fn said_ending(&self, sign_in: Option<String>) -> Option<String> {
-        if !self.is_visible() {
-            return None;
-        }
-        let heading = sign_in
-            .map(|heading| (Cause::SignIn, Some(heading)))
-            .or_else(|| self.ending_heading());
+    /// What is said of how the chat stopped, from the pane's own region, and
+    /// how many endings were said before. `sign_in` is the sign-in the pane
+    /// asks for, with its heading. A pane out of view, or not yet caught up,
+    /// is drawn as it was left, which is no news.
+    pub(super) fn said_ending(&self, sign_in: Option<(SignIn, String)>) -> (u64, Option<String>) {
         let now = Now {
             connected: self.connected(),
             busy: self.snapshot.busy,
             sending: self.sending(),
             draft: self.is_draft(),
             turn: self.snapshot.turn_generation,
-            ended: self.snapshot.finished_at,
         };
-        self.ending
-            .borrow_mut()
-            .say(now, heading, self.called.borrow().as_deref())
+        let mut ending = self.ending.borrow_mut();
+        // A chat out of reach is as it was when last heard of.
+        ending.current &= now.connected;
+        if !self.is_visible() || (now.connected && !ending.current) {
+            return (ending.said, None);
+        }
+        let heading = if now.running() {
+            now.followed(ending.last)
+                .then(|| self.failure_before())
+                .flatten()
+        } else if let Some((sign_in, words)) = sign_in {
+            let cause = match sign_in {
+                SignIn::Worked { .. } => Cause::SignedIn,
+                // It was said to work, which stands until the agent disagrees.
+                SignIn::Unconfirmed if ending.stands == Some(Cause::SignedIn) => Cause::SignedIn,
+                SignIn::Needed | SignIn::UnderWay | SignIn::Unconfirmed => Cause::SignIn,
+            };
+            let just_worked = sign_in == SignIn::Worked { just: true };
+            if sign_in == SignIn::UnderWay
+                || (just_worked && ending.stands.as_ref() != Some(&cause))
+            {
+                ending.watch();
+            }
+            Some((cause, Some(words)))
+        } else if let Some(stands) = ending.stands.clone().filter(|stands| {
+            // Told already, and what is seen of the message that follows is
+            // no other way for that turn to have ended.
+            !matches!(stands, Cause::Ended(_)) && !self.settled()
+        }) {
+            Some((stands, None))
+        } else {
+            self.ending_heading(ending.has_said(&Cause::SignedIn))
+        };
+        let words = ending.say(now, heading, self.called.borrow().as_deref());
+        (ending.said, words)
     }
 
-    /// The heading of what the settled transcript ends on.
-    fn ending_heading(&self) -> Option<(Cause, Option<String>)> {
+    /// Whether the usage limit `incident` tells of was said as it came.
+    pub(super) fn limit_was_said(&self, incident: &failure::Incident) -> bool {
+        self.ending
+            .borrow()
+            .has_said(&Cause::Failure(incident.key.clone()))
+    }
+
+    /// The heading of what the ended turn came to, also while the next message
+    /// is about to follow it. `signed_in` says that the sign-in was just said
+    /// to work.
+    fn ending_heading(&self, signed_in: bool) -> Option<(Cause, Option<String>)> {
         // One that can't be started has a card above the composer.
-        if self.is_draft()
-            || self.selected_subagent.is_some()
-            || self.start_blocked.is_some()
-            || !self.settled()
-        {
+        if self.is_draft() || self.start_blocked.is_some() || !self.rested() {
             return None;
         }
-        if self.finished_outcome() == view::TurnOutcome::Unknown
-            && let Some((_, _, again)) = self.closing()
-        {
+        let outcome = self.finished_outcome();
+        // The error can come after the turn's end, and changes nothing of it.
+        let ended = Cause::Ended(match outcome {
+            TurnOutcome::FinishedWithError => TurnOutcome::Finished,
+            outcome => outcome,
+        });
+        if self.selected_subagent.is_some() {
+            return Some((ended, None));
+        }
+        let unanswered = self.unanswered_at_rest();
+        if outcome == TurnOutcome::Unknown && self.auth_error().is_none() && unanswered.is_none() {
             let when = &self.finished_stamp.as_ref()?.when;
-            let words = self.unknown_outcome_text_with_again(when, again.as_deref());
+            let words = self.unknown_outcome_text_with_again(when, self.runs_again().as_deref());
             return Some((Cause::Unknown, Some(words)));
         }
-        if let Some(unanswered) = self.unanswered() {
-            return Some((
-                Cause::Unanswered(unanswered, self.signed_in()),
-                Some(self.unanswered_heading(unanswered)),
-            ));
+        if let Some(unanswered) = unanswered {
+            let words = if signed_in {
+                unanswered.heading().to_owned()
+            } else {
+                self.unanswered_heading(unanswered)
+            };
+            return Some((Cause::Unanswered(unanswered, self.signed_in()), Some(words)));
         }
         if self.failure_closes() {
             let incident = self
@@ -192,22 +294,82 @@ impl Runtime {
             };
             return Some((Cause::Failure(incident.key.clone()), words));
         }
-        if self.unexplained_failure().is_some() {
+        if self.unexplained_failure_at_rest().is_some() {
             return Some((Cause::Unexplained, Some(self.unexplained_heading())));
         }
-        let cut_off = self.cut_off()?;
-        Some((Cause::CutOff, Some(self.cut_off_heading(&cut_off))))
+        if let Some(cut_off) = self.cut_off() {
+            return Some((Cause::CutOff, Some(self.cut_off_heading(&cut_off))));
+        }
+        // A message that follows by itself goes on with the work, and the line
+        // above the composer says why a usage limit stopped it.
+        let words = (self.closing().is_some()
+            && !self.limit_line_in_view()
+            && self.unalerted.get().says(outcome))
+        .then(|| outcome.label().to_owned());
+        Some((ended, words))
+    }
+
+    /// The failure that ended the turn before the newest message, which its
+    /// provider had waiting and went on with at once.
+    fn failure_before(&self) -> Option<(Cause, Option<String>)> {
+        if self.selected_subagent.is_some() {
+            return None;
+        }
+        let items = &self.snapshot.items;
+        let asks = |index: usize| {
+            let item = &items[index];
+            item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. })
+                && !self.steered(index)
+        };
+        let asked = (0..items.len()).rev().find(|index| asks(*index))?;
+        let last = (0..asked)
+            .rev()
+            .find(|index| !asks(*index) && turn::renders(&items[*index].content))?;
+        let last = &items[last];
+        chat::failure::provider_error_text(self.session.launch.provider, last)?;
+        let incident =
+            self.failure_ui.incidents.iter().find(|incident| {
+                incident.child_scope.is_none() && incident.reported_in(&last.id)
+            })?;
+        // What the conversation does about a limit is said once it is known.
+        (!incident.limits()).then(|| {
+            (
+                Cause::Failure(incident.key.clone()),
+                Some(incident.headline()),
+            )
+        })
+    }
+}
+
+impl Cagents {
+    /// Which ends of a turn `card` says itself: those of the chat in front of
+    /// the reader. An alert tells of any other, and of one left in front while
+    /// they work from another computer.
+    pub(super) fn unalerted_ends(&self, card: CardId) -> Unalerted {
+        if self.pane_is_active(card) && !self.left_in_front() {
+            Unalerted::in_front(self.settings.notifications)
+        } else {
+            Unalerted::default()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::announced;
+    use super::super::test_support::{announced, bring_in_sight, catch_up};
     use super::super::tests::{
         answer_start, chat_runtime, draft_chat, fixture_handle, history_app_for, item,
-        presentation_text, publish, republish, starting_chat_in, text, visible_text,
+        presentation_text, publish, starting_chat_in, text, visible_text,
     };
     use super::*;
+
+    /// A Claude conversation in front of the reader.
+    fn chat_in_sight() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+        let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        bring_in_sight(&mut app, target);
+        (app, card, target, handle)
+    }
 
     const OVERLOADED: &str = "API Error: 529 overloaded_error";
     const EXPIRED: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
@@ -249,7 +411,7 @@ mod tests {
             ),
         ] {
             for watched in [false, true] {
-                let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+                let (mut app, card, target, handle) = chat_in_sight();
                 let ask = item("ask:0", chat::Role::User, text("Tidy the notes"));
                 let said = |app: &Cagents| {
                     announced(app, card)
@@ -285,16 +447,18 @@ mod tests {
 
     /// Fails the turn of `target`, which ended at `ended`.
     fn fail(app: &mut Cagents, target: Target, handle: &ClientHandle, ended: Option<u64>) {
-        publish(app, target, handle, |snapshot| {
-            snapshot.has_earlier = false;
-            snapshot.items = vec![
-                item("ask:0", chat::Role::User, text("Tidy the notes")),
-                refused(OVERLOADED),
-            ];
-            snapshot.busy = false;
-            snapshot.detail = chat::TURN_FAILED.into();
-            snapshot.finished_at = ended;
-        });
+        publish(app, target, handle, |snapshot| fails(snapshot, ended));
+    }
+
+    fn fails(snapshot: &mut Snapshot, ended: Option<u64>) {
+        snapshot.has_earlier = false;
+        snapshot.items = vec![
+            item("ask:0", chat::Role::User, text("Tidy the notes")),
+            refused(OVERLOADED),
+        ];
+        snapshot.busy = false;
+        snapshot.detail = chat::TURN_FAILED.into();
+        snapshot.finished_at = ended;
     }
 
     fn starts(app: &mut Cagents, target: Target, handle: &ClientHandle) {
@@ -304,45 +468,115 @@ mod tests {
         });
     }
 
-    /// A hidden pane is still built, from the chat as it was left.
+    fn says(app: &Cagents, card: CardId, words: &str) -> bool {
+        announced(app, card).iter().any(|said| said.contains(words))
+    }
+
+    /// Whether the turn ended before the reader came back is not for its time
+    /// to say, which is that of the computer it ran on: an hour behind or
+    /// ahead here.
     #[test]
-    fn what_failed_while_the_reader_was_away_is_not_said_on_coming_back() {
-        for shown_as_it_was_left in [false, true] {
-            let (mut app, card, target, handle) = history_app_for(Provider::Claude);
-            let said = |app: &Cagents| {
-                announced(app, card)
-                    .iter()
-                    .any(|said| said.contains("temporarily at capacity"))
-            };
+    fn a_failure_is_news_to_whoever_came_back_before_it_whatever_the_clocks_say() {
+        const HOUR: u64 = 3_600_000;
+        let now = chat::now_ms().unwrap();
+        for ended in [now - HOUR, now + HOUR] {
+            for back_in_time in [false, true] {
+                let (mut app, card, target, handle) = chat_in_sight();
+                let said = |app: &Cagents| says(app, card, "temporarily at capacity");
+                starts(&mut app, target, &handle);
+                assert!(!said(&app));
+                let left = (*handle.snapshot()).clone();
+                app.chat_runtime_mut(target).unwrap().show(false);
+                assert!(!said(&app));
+                app.chat_runtime_mut(target).unwrap().show(true);
+                // Drawn as it was left, with its turn running.
+                assert!(!said(&app));
+                if back_in_time {
+                    catch_up(&mut app, target, left);
+                    assert!(!said(&app));
+                    fail(&mut app, target, &handle, Some(ended));
+                } else {
+                    let mut failed = left;
+                    fails(&mut failed, Some(ended));
+                    catch_up(&mut app, target, failed);
+                }
+                assert_eq!(said(&app), back_in_time, "{ended} at {now}");
+                assert!(chat_runtime(&app, card).failure_closes());
+
+                starts(&mut app, target, &handle);
+                assert!(!said(&app));
+                fail(&mut app, target, &handle, Some(ended));
+                assert!(said(&app), "the next one is news");
+            }
+        }
+    }
+
+    /// The message goes out by itself, from here or from the provider, which
+    /// can have begun the next turn before this one is drawn as ended.
+    #[test]
+    fn a_failure_is_said_although_a_message_follows() {
+        for provider_holds_it in [false, true] {
+            let (mut app, card, target, handle) = chat_in_sight();
+            let said = |app: &Cagents| says(app, card, "temporarily at capacity");
             starts(&mut app, target, &handle);
             assert!(!said(&app));
-            app.chat_runtime_mut(target).unwrap().show(false);
-            assert!(!said(&app));
-            let before = chat::now_ms().map(|now| now - 1_000);
-            if shown_as_it_was_left {
-                app.chat_runtime_mut(target).unwrap().show(true);
-                assert!(!said(&app));
-                fail(&mut app, target, &handle, before);
+            if provider_holds_it {
+                publish(&mut app, target, &handle, |snapshot| {
+                    fails(snapshot, None);
+                    snapshot
+                        .items
+                        .push(item("next:0", chat::Role::User, text("And the drafts")));
+                    snapshot.detail = String::new();
+                    snapshot.turn_generation += 1;
+                    snapshot.busy = true;
+                });
             } else {
-                republish(&handle, |snapshot| {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.hold_followup("And the drafts".into());
+                fail(&mut app, target, &handle, chat::now_ms());
+                drop(app.dispatch_queued(target));
+                assert!(!chat_runtime(&app, card).settled());
+            }
+            assert!(said(&app), "held by the provider: {provider_holds_it}");
+        }
+    }
+
+    /// Someone with the chat in front of them gets no alert unless they ask
+    /// for one, and nobody hears of it from both.
+    #[test]
+    fn a_turn_that_ends_well_is_said_where_no_alert_tells_of_it() {
+        for (detail, words) in [("", "Finished"), (chat::TURN_INTERRUPTED, "Stopped")] {
+            for (in_front, alerts_anyway, seen_running) in [
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+                (true, false, false),
+            ] {
+                let (mut app, card, target, handle) = chat_in_sight();
+                app.refresh_ui.focused = in_front;
+                app.settings.notifications.while_focused = alerts_anyway;
+                let said = |app: &Cagents| announced(app, card).iter().any(|said| said == words);
+                if seen_running {
+                    starts(&mut app, target, &handle);
+                    assert!(!said(&app));
+                }
+                publish(&mut app, target, &handle, |snapshot| {
                     snapshot.has_earlier = false;
                     snapshot.items = vec![
                         item("ask:0", chat::Role::User, text("Tidy the notes")),
-                        refused(OVERLOADED),
+                        presentation_text("work", "I renamed the file."),
                     ];
                     snapshot.busy = false;
-                    snapshot.detail = chat::TURN_FAILED.into();
-                    snapshot.finished_at = before;
+                    snapshot.detail = detail.into();
+                    snapshot.finished_at = chat::now_ms();
                 });
-                app.chat_runtime_mut(target).unwrap().show(true);
+                let expected = in_front && !alerts_anyway && seen_running;
+                let case = format!("{words}: {in_front}, {alerts_anyway}, {seen_running}");
+                assert_eq!(said(&app), expected, "{case}");
+                // Nor is it when they come to the window later.
+                app.refresh_ui.focused = true;
+                assert_eq!(said(&app), expected, "{case}");
             }
-            assert!(!said(&app));
-            assert!(chat_runtime(&app, card).failure_closes());
-
-            starts(&mut app, target, &handle);
-            assert!(!said(&app));
-            fail(&mut app, target, &handle, chat::now_ms());
-            assert!(said(&app), "the next one is news");
         }
     }
 
@@ -350,12 +584,12 @@ mod tests {
     /// needn't.
     #[test]
     fn a_chat_beside_the_one_in_use_says_its_name() {
-        let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        let (mut app, card, target, handle) = chat_in_sight();
         drop(app.workspace.resize_viewport(1600.0));
         for beside in [false, true] {
             if beside {
                 draft_chat(&mut app);
-                app.chat_runtime_mut(target).unwrap().show(true);
+                bring_in_sight(&mut app, target);
             }
             assert_eq!(app.card_holds_keyboard(card), !beside);
             starts(&mut app, target, &handle);
@@ -384,7 +618,7 @@ mod tests {
         handle.replace_snapshot_for_test(Snapshot::default());
         answer_start(&mut app, target, Ok(handle.clone()));
         let target = chat_runtime(&app, card).target;
-        app.chat_runtime_mut(target).unwrap().show(true);
+        bring_in_sight(&mut app, target);
         let said = |app: &Cagents| {
             announced(app, card)
                 .iter()
@@ -436,7 +670,6 @@ mod tests {
         sending: false,
         draft: false,
         turn: 1,
-        ended: None,
     };
     const BUSY: Now = Now { busy: true, ..IDLE };
 
@@ -466,6 +699,15 @@ mod tests {
         let next = Now { turn: 2, ..IDLE };
         assert_eq!(ending.say(next, None, None), None);
         assert_eq!(ending.say(next, failed("new"), None), said);
+
+        // Nor need anything be drawn between the two, whose words are the
+        // same: they are heard as those of another ending.
+        let endings = ending.said;
+        let next = Now { turn: 3, ..IDLE };
+        assert_eq!(ending.say(next, failed("new"), None), said);
+        assert_eq!(ending.said, endings + 1);
+        assert_eq!(ending.say(next, failed("new"), None), said);
+        assert_eq!(ending.said, endings + 1);
     }
 
     #[test]

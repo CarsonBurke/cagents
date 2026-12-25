@@ -3724,6 +3724,7 @@ impl Cagents {
                         .filter(|_| !in_use)
                         .map(|state| self.card_display_title(state).to_owned()),
                 );
+                runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,

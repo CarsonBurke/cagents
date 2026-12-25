@@ -1,5 +1,6 @@
 //! An expired Claude sign-in, from the failure to the message sent again.
 use super::super::blocked_recovery_tests::buttons;
+use super::super::test_support::{announced, bring_in_sight};
 use super::super::tests::{
     chat_runtime, history_app_for, item, presentation_text, publish, report_codex_quota, republish,
     text, visible_text,
@@ -202,6 +203,51 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
     assert_eq!(sent, ["Tidy the notes"], "{:?}", runtime.composer_note());
     assert!(runtime.composer_is_untouched());
     assert_eq!(runtime.unanswered(), None);
+}
+
+/// Someone who can't see the card hears the sign-in expire, then that it works,
+/// and then what is left to do, with nothing of the old words in between.
+#[test]
+fn a_sign_in_is_heard_to_expire_and_then_to_work() {
+    let (mut app, card, target, handle, id) = expired();
+    bring_in_sight(&mut app, target);
+    let hears = |app: &Cagents, words: &str| {
+        announced(app, card)
+            .iter()
+            .filter(|said| said.contains(words))
+            .count()
+    };
+    assert_eq!(hears(&app, "sign-in expired"), 0, "it was so already");
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.turn_generation = 2;
+        snapshot.busy = true;
+        snapshot.error = None;
+        snapshot
+            .items
+            .push(asked("again", "Tidy the notes, please"));
+    });
+    assert_eq!(hears(&app, "sign-in expired"), 0);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.items.push(refused("refused-again"));
+        snapshot.error = Some(report());
+        snapshot.finished_at = chat::now_ms();
+    });
+    assert_eq!(hears(&app, "sign-in expired"), 1);
+    drop(app.check_signed_in_chats());
+    read(&mut app, &id, UsageStatus::NeedsLogin);
+    assert_eq!(hears(&app, "sign-in expired"), 1);
+
+    read(&mut app, &id, UsageStatus::Ok);
+    assert!(checking(&app, card));
+    assert_eq!(hears(&app, "Signed in · "), 1);
+    assert_eq!(hears(&app, "sign-in expired"), 0);
+    // The agent has taken the question, and answers it later.
+    check_answered(&mut app, card, target, Ok(()));
+    assert_eq!(hears(&app, "sign-in expired"), 0);
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    assert_eq!(hears(&app, "Your last message wasn't answered."), 1);
+    assert_eq!(hears(&app, "Signed in"), 0, "that was heard");
 }
 
 /// Signing in puts the keyboard on Send again, so this is where Enter leads.

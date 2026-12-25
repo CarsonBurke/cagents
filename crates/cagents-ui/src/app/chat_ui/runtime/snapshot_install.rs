@@ -13,6 +13,7 @@ impl Runtime {
             && self.shows_publication()
         {
             self.scroll_memory.look_away(None);
+            self.ending.get_mut().catch_up();
         }
         self.release_refused_send();
         self.settle_draft_echo();

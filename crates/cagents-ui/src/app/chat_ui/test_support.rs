@@ -57,6 +57,26 @@ pub(in crate::app) fn a11y_nodes(
     tree.root().iter().chain(tree.children())
 }
 
+/// Shows the chat at `target`, and answers the read made for that with
+/// `snapshot`: the pane has the conversation as it is.
+pub(super) fn catch_up(app: &mut Cagents, target: Target, mut snapshot: Snapshot) {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    snapshot.generation += 1;
+    runtime
+        .handle()
+        .unwrap()
+        .deliver_snapshot_for_test(snapshot);
+    runtime.refresh();
+}
+
+/// [`catch_up`] with a chat that nothing happened to.
+pub(super) fn bring_in_sight(app: &mut Cagents, target: Target) {
+    let runtime = app.chat_runtime(target).unwrap();
+    let latest = (*runtime.handle().unwrap().snapshot()).clone();
+    catch_up(app, target, latest);
+}
+
 /// What the chat in `card` has for a screen reader to say, beyond what it
 /// draws.
 pub(super) fn announced(app: &Cagents, card: CardId) -> Vec<String> {

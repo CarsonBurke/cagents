@@ -10,7 +10,6 @@ use super::*;
 use crate::terminal_ipc::named::{
     LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits, LimitWaitsReply,
 };
-use iced_accessibility::accesskit::Live;
 
 /// The daemon's answer, as this window last heard it.
 #[derive(Debug, Default)]
@@ -24,9 +23,50 @@ pub(super) struct Waits {
     refused: Option<String>,
     /// Whether `view` is the daemon's answer, also where that is none.
     read: bool,
-    /// Set from when a limit is reported until the daemon says whether the
+    /// Set from when a limit is reported until the daemon says that the
     /// conversation waits for it, for [`ANSWER_PATIENCE`] at most.
     awaited: Option<Arc<()>>,
+    /// What of the line was last heard.
+    heard: std::cell::RefCell<Heard>,
+}
+
+/// What the line above the composer has for a screen reader, from when it
+/// comes until it goes.
+#[derive(Debug, Default)]
+struct Heard {
+    what: String,
+    next: String,
+    words: Option<String>,
+}
+
+impl Heard {
+    /// What to say of a line that reads `what` and then `next`: only as much
+    /// of it as is new. `known` says that something else told of the limit
+    /// before the line came. `called` is the chat's name, where the reader
+    /// can't tell which it is.
+    fn say(&mut self, what: &str, next: &str, known: bool, called: Option<&str>) -> String {
+        if let Some(words) = &self.words
+            && self.what == what
+            && self.next == next
+        {
+            return words.clone();
+        }
+        let comes = self.words.is_none();
+        let told = |now: &str, before: &str| if comes { known } else { now == before };
+        let mut words = called.map_or_else(String::new, |called| format!("{called}: "));
+        if !told(what, &self.what) {
+            words.push_str(what);
+            words.push(' ');
+        }
+        if comes || self.next != next {
+            words.push_str(next);
+        }
+        let words = words.trim_end().to_owned();
+        what.clone_into(&mut self.what);
+        next.clone_into(&mut self.next);
+        self.words = Some(words.clone());
+        words
+    }
 }
 
 /// How long what a usage limit did is left unsaid for the line above the
@@ -228,6 +268,11 @@ impl Runtime {
             // The transcript says the limit again.
             self.refresh_failure_ui();
         }
+    }
+
+    /// Has the line heard from its start again by whoever comes back to it.
+    pub(super) fn forget_heard_limit(&mut self) {
+        *self.limit_wait.heard.get_mut() = Heard::default();
     }
 
     /// Whether the line above the composer says what this conversation waits
@@ -434,7 +479,10 @@ impl Runtime {
         &self,
         resets: Option<&crate::app::account_ui::resets::Controls>,
     ) -> Option<Element<'static, Message>> {
-        self.limit_wait.view.as_ref()?;
+        if !self.limit_wait_shown() {
+            self.limit_wait.heard.take();
+            return None;
+        }
         self.limit_wait_notice(resets, &crate::ui_controls::Calendar::now())
     }
 
@@ -474,6 +522,12 @@ impl Runtime {
             .refused
             .iter()
             .fold(said.next, |next, refused| format!("{next} {refused}"));
+        let heard = waits.heard.borrow_mut().say(
+            &said.what,
+            &next,
+            incident.is_some_and(|incident| self.limit_was_said(incident)),
+            self.called.borrow().as_deref(),
+        );
         let ways = self.limit_ways.borrow();
         let offer = ways.offer.as_ref();
         // An account with room answers it now, so it comes first.
@@ -513,16 +567,23 @@ impl Runtime {
                 ),
                 widget::column::with_children(vec![
                     design::body(said.what)
-                        .live(Live::Polite)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill)
                         .into(),
-                    design::caption(next)
-                        .live(Live::Polite)
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill)
-                        .into(),
+                    // Beside its text, where it takes no room.
+                    widget::column::with_children(vec![
+                        design::caption(next)
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
+                        crate::interaction::said(
+                            card_control_id(self.target.card, "chat-limit-said"),
+                            Some(heard),
+                        ),
+                    ])
+                    .width(Length::Fill)
+                    .into(),
                 ])
                 .spacing(space::XXS)
                 .width(Length::Fill)
@@ -733,7 +794,14 @@ impl Cagents {
             return Task::none();
         }
         waits.asked = None;
-        waits.awaited = None;
+        // The daemon tells of a limit before it has decided to wait, so an
+        // answer without a wait may be followed by one with it.
+        let none_yet = answer
+            .as_ref()
+            .is_ok_and(|reply| reply.as_ref().is_none_or(|reply| reply.waits.is_empty()));
+        if !none_yet {
+            waits.awaited = None;
+        }
         let changed = std::mem::take(&mut waits.changing);
         match answer {
             Ok(reply) => {
