@@ -68,35 +68,29 @@ fn stopped() -> (Claude, [String; 2]) {
     let first = queue(&mut adapter, "first", PromptMode::Queue, true);
     let second = queue(&mut adapter, "second", PromptMode::Queue, true);
     adapter.interrupt_by_reader().unwrap();
-    for id in [&first, &second] {
-        lifecycle(&mut adapter, id, "cancelled");
-    }
     end_turn(&mut adapter);
     assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
     (adapter, [first, second])
 }
 
 #[test]
 fn a_stop_takes_the_queue_from_claude_before_the_turn_ends_and_keeps_it_listed() {
     let mut adapter = working();
-    // One Claude Code has yet to say it queued is withdrawn as well.
+    // An in-flight Steer is withdrawn from Claude Code; a locally buffered
+    // Queue message is held immediately with zero wire traffic.
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
-    let second = queue(&mut adapter, "second", PromptMode::Queue, false);
+    let _second = queue(&mut adapter, "second", PromptMode::Queue, false);
     let stop = adapter.interrupt_by_reader().unwrap();
-    assert_eq!(
-        written(&stop),
-        ["cancel_async_message", "cancel_async_message", "interrupt"]
-    );
+    assert_eq!(written(&stop), ["cancel_async_message", "interrupt"]);
     assert_eq!(stop.writes[0]["request"]["message_uuid"], first.as_str());
-    assert_eq!(stop.writes[1]["request"]["message_uuid"], second.as_str());
-    for id in [&first, &second] {
-        let gone = lifecycle(&mut adapter, id, "cancelled");
-        assert_eq!(listed(&gone), Some(vec!["first", "second"]));
-        assert!(removals(&gone).is_empty(), "nobody took it back");
-        assert!(gone.writes.is_empty());
-    }
+    let gone = lifecycle(&mut adapter, &first, "cancelled");
+    assert_eq!(listed(&gone), Some(vec!["first", "second"]));
+    assert!(removals(&gone).is_empty(), "nobody took it back");
+    assert!(gone.writes.is_empty());
     let ended = end_turn(&mut adapter);
     assert!(ended.writes.is_empty(), "nothing starts by itself");
+    assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert!(
         adapter.capabilities().queue_holds,
@@ -145,7 +139,7 @@ fn a_stop_says_the_queue_waits_before_claude_has_let_go_of_it() {
         .unwrap();
     assert_eq!(holds(&taken), Some(false));
     let mut adapter = working();
-    let started = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let started = queue(&mut adapter, "first", PromptMode::Steer, true);
     adapter.interrupt_by_reader().unwrap();
     assert_eq!(
         holds(&lifecycle(&mut adapter, &started, "started")),
@@ -159,8 +153,10 @@ fn a_stop_says_the_queue_waits_before_claude_has_let_go_of_it() {
 fn a_stop_the_daemon_makes_leaves_the_queue_with_claude() {
     let mut adapter = working();
     queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "steer", PromptMode::Steer, true);
     let run = crate::model::RunId::new();
     assert_eq!(written(&adapter.interrupt_run(run).unwrap()), ["interrupt"]);
+    assert!(!adapter.capabilities().queue_holds);
 }
 
 /// `cagents agent interrupt` stops the conversation as the window does.
@@ -168,13 +164,15 @@ fn a_stop_the_daemon_makes_leaves_the_queue_with_claude() {
 fn a_stop_from_the_command_line_takes_the_queue_from_claude() {
     for run in [None, Some(crate::model::RunId::new())] {
         let mut adapter = working();
-        queue(&mut adapter, "first", PromptMode::Queue, true);
+        queue(&mut adapter, "first", PromptMode::Steer, true);
+        queue(&mut adapter, "later", PromptMode::Queue, true);
         let stop = adapter.interrupt_by_owner(run, false).unwrap();
         assert_eq!(written(&stop), ["cancel_async_message", "interrupt"]);
         assert!(
             stop.writes[0]["request"].get("_cagents_hold").is_none(),
             "Claude Code is told nothing it doesn't know"
         );
+        assert!(adapter.capabilities().queue_holds);
     }
 }
 
@@ -185,11 +183,12 @@ fn another_stop_takes_what_was_queued_since_the_first() {
     let mut adapter = working();
     adapter.interrupt_by_reader().unwrap();
     adapter.interrupt_by_reader().unwrap();
-    let id = queue(&mut adapter, "since", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "since", PromptMode::Steer, true);
     let again = adapter.interrupt_by_reader().unwrap();
     assert_eq!(written(&again), ["cancel_async_message"]);
     lifecycle(&mut adapter, &id, "cancelled");
     assert_eq!(adapter.held.len(), 1);
+    assert!(adapter.capabilities().queue_holds);
 }
 
 /// Claude Code says a message was not there to cancel either by refusing
@@ -197,7 +196,7 @@ fn another_stop_takes_what_was_queued_since_the_first() {
 #[test]
 fn a_message_the_stop_could_not_withdraw_can_still_be_taken_back() {
     let mut adapter = working();
-    let id = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "first", PromptMode::Steer, true);
     let stop = adapter.interrupt_by_reader().unwrap();
     let answer = |step: &Step| {
         json!({"type":"control_response","response":{"subtype":"success",
@@ -217,7 +216,7 @@ fn a_message_the_stop_could_not_withdraw_can_still_be_taken_back() {
 #[test]
 fn a_message_claude_started_before_the_stop_stays_the_turn_it_became() {
     let mut adapter = working();
-    let id = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "first", PromptMode::Steer, true);
     let stop = adapter.interrupt_by_reader().unwrap();
     let started = lifecycle(&mut adapter, &id, "started");
     assert_eq!(listed(&started), Some(vec![]));
@@ -234,20 +233,19 @@ fn a_message_claude_started_before_the_stop_stays_the_turn_it_became() {
 
 #[test]
 fn the_next_message_takes_what_a_stop_left_along() {
-    let (mut adapter, old) = stopped();
+    let (mut adapter, _) = stopped();
     let sent = send(&mut adapter, "third");
-    assert_eq!(written(&sent), ["third", "first", "second"]);
+    assert_eq!(written(&sent), ["third"]);
     assert_eq!(sent.writes[0]["priority"], "next");
-    assert_eq!(sent.writes[1]["priority"], "later");
-    // Claude Code has dropped the old IDs, so they go under new ones.
-    assert!(old.iter().all(|id| {
-        sent.writes[1..]
-            .iter()
-            .all(|write| write["uuid"] != id.as_str())
-    }));
     assert_eq!(listed(&sent), Some(vec!["first", "second"]));
-    assert!(adapter.held.is_empty());
+    assert_eq!(adapter.held.len(), 2);
     assert!(!adapter.capabilities().queue_holds);
+    // Once "third" finishes, the released buffered messages auto-advance in order.
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let next = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&next), ["first"]);
+    assert_eq!(listed(&next), Some(vec!["second"]));
 }
 
 /// An agent's or automation's run starts a turn of its own. It is not the
@@ -267,18 +265,18 @@ fn a_run_leaves_what_a_stop_left_waiting() {
         .unwrap();
     assert_eq!(written(&sent), ["run"]);
     assert_eq!(adapter.held.len(), 2);
+    assert!(adapter.capabilities().queue_holds);
 }
 
 /// Written while the stopped turn is still ending, or during a turn nobody
-/// asked for, a message goes with what Claude Code has let go of and with
-/// what it has yet to.
+/// asked for, a message releases what is held and what Claude Code has yet to
+/// cancel back into the auto-advancing queue.
 #[test]
 fn a_message_queued_since_the_stop_takes_the_rest_along() {
     let mut adapter = working();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
-    let second = queue(&mut adapter, "second", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
+    let second = queue(&mut adapter, "second", PromptMode::Steer, true);
     adapter.interrupt_by_reader().unwrap();
-    lifecycle(&mut adapter, &first, "cancelled");
     let sent = adapter
         .command(Command::Prompt {
             text: "third".into(),
@@ -286,29 +284,34 @@ fn a_message_queued_since_the_stop_takes_the_rest_along() {
             mode: PromptMode::Queue,
         })
         .unwrap();
-    assert_eq!(written(&sent), ["first", "third"], "older first");
+    assert!(sent.writes.is_empty(), "stays buffered locally");
+    assert!(!adapter.capabilities().queue_holds);
     assert_eq!(
         listed(&sent),
         Some(vec!["second", "first", "third"]),
         "listed as they go"
     );
     let late = lifecycle(&mut adapter, &second, "cancelled");
-    assert_eq!(written(&late), ["second"]);
-    assert!(adapter.held.is_empty());
+    assert!(late.writes.is_empty(), "stays buffered locally");
+    assert_eq!(listed(&late), Some(vec!["second", "first", "third"]));
+    assert!(!adapter.capabilities().queue_holds);
 }
 
 /// The reader stops again after writing: that holds everything once more.
 #[test]
 fn a_second_stop_holds_what_the_message_between_them_let_go() {
     let mut adapter = working();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     adapter.interrupt_by_reader().unwrap();
-    let between = queue(&mut adapter, "between", PromptMode::Queue, true);
+    queue(&mut adapter, "between", PromptMode::Queue, true);
     adapter.interrupt_by_reader().unwrap();
-    for id in [&first, &between] {
-        assert!(lifecycle(&mut adapter, id, "cancelled").writes.is_empty());
-    }
+    assert!(
+        lifecycle(&mut adapter, &first, "cancelled")
+            .writes
+            .is_empty()
+    );
     assert_eq!(adapter.held.len(), 2);
+    assert!(adapter.capabilities().queue_holds);
 }
 
 /// A reset leaves nothing of the queue to say what order it was in.
@@ -317,7 +320,7 @@ fn messages_a_stop_is_still_withdrawing_keep_their_order_over_a_reset() {
     let mut adapter = working();
     let texts: Vec<String> = (0..8).map(|number| format!("message {number}")).collect();
     for text in &texts {
-        queue(&mut adapter, text, PromptMode::Queue, true);
+        queue(&mut adapter, text, PromptMode::Steer, true);
     }
     adapter.interrupt_by_reader().unwrap();
     let reset = adapter
@@ -329,12 +332,12 @@ fn messages_a_stop_is_still_withdrawing_keep_their_order_over_a_reset() {
     );
 }
 
-/// Claude Code 2.1.354 keeps its queue over `/clear` and starts what is in it
-/// afterwards, so the person still sees it, and can still take it back.
+/// Locally buffered Queue messages survive `/clear` and start in the new
+/// conversation once `/clear`'s turn finishes, and can be removed locally.
 #[test]
 fn messages_queued_behind_a_clear_wait_for_the_next_conversation() {
     let mut adapter = working();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
     let second = queue(&mut adapter, "second", PromptMode::Queue, true);
     adapter.attached_files.push_back("/work/notes.txt".into());
     let reset = adapter
@@ -349,7 +352,10 @@ fn messages_queued_behind_a_clear_wait_for_the_next_conversation() {
         "the reset empties the listing published before it"
     );
 
-    let started = lifecycle(&mut adapter, &first, "started");
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let started = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&started), ["first"]);
     assert_eq!(listed(&started), Some(vec!["second"]));
     assert!(started.events.iter().any(|event| matches!(
         event,
@@ -359,10 +365,10 @@ fn messages_queued_behind_a_clear_wait_for_the_next_conversation() {
     let taken = adapter
         .command(Command::RemoveQueued { id: second.clone() })
         .unwrap();
-    assert_eq!(taken.writes[0]["request"]["message_uuid"], second);
-    let gone = lifecycle(&mut adapter, &second, "cancelled");
-    assert_eq!(listed(&gone), Some(vec![]));
-    assert!(adapter.submissions.is_empty());
+    assert!(taken.writes.is_empty());
+    assert_eq!(removals(&taken), [(second.as_str(), true)]);
+    assert_eq!(listed(&taken), Some(vec![]));
+    assert!(adapter.held.is_empty());
 }
 
 /// A command may replace the conversation they were written for.
@@ -375,17 +381,18 @@ fn a_command_leaves_what_a_stop_left_waiting() {
         .unwrap();
     assert_eq!(listed(&reset), Some(vec!["first", "second"]));
     assert_eq!(adapter.held.len(), 2);
+    assert!(adapter.capabilities().queue_holds);
 }
 
 #[test]
 fn send_now_starts_a_turn_with_the_first_message_a_stop_left() {
     let (mut adapter, _) = stopped();
     let sent = adapter.command(Command::SendQueuedNow).unwrap();
-    assert_eq!(written(&sent), ["first", "second"]);
+    assert_eq!(written(&sent), ["first"]);
     assert_eq!(sent.writes[0]["priority"], "next");
-    assert_eq!(sent.writes[1]["priority"], "later");
     assert_eq!(listed(&sent), Some(vec!["second"]));
     assert!(adapter.activity.is_busy());
+    assert!(!adapter.capabilities().queue_holds);
 }
 
 #[test]
@@ -409,7 +416,7 @@ fn a_message_a_stop_left_returns_to_whoever_takes_it_back() {
 #[test]
 fn a_message_taken_back_while_the_stop_withdraws_it_leaves_once() {
     let mut adapter = working();
-    let id = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "first", PromptMode::Steer, true);
     adapter.interrupt_by_reader().unwrap();
     let asked = adapter
         .command(Command::RemoveQueued { id: id.clone() })
@@ -505,4 +512,297 @@ fn subagents_a_stop_spared_can_still_be_stopped_before_the_turn_ends() {
     );
     let again = adapter.interrupt_by_owner(None, true).unwrap();
     assert!(again.writes.is_empty(), "each is on its way out already");
+}
+
+fn provider_error_items(step: &Step) -> Vec<(&str, &str)> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => chat::failure::provider_error_text(Provider::Claude, item)
+                .map(|body| (item.id.as_str(), body)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn step_errors(step: &Step) -> Vec<&str> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sign_in_failure_holds_buffered_queue_and_withdraws_steer_without_double_send() {
+    const LIMIT: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+    let auth_assistant = |uuid: &str| json!({"type":"assistant","uuid":uuid,"error":"authentication_failed","message":{"id":uuid,"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":LIMIT}]}});
+
+    // Assistant + result authentication failure holds buffered Queue locally
+    // and cancels an unconsumed Steer, moving it to held only on confirmation.
+    let mut adapter = working();
+    let steer = queue(&mut adapter, "mid-turn steer", PromptMode::Steer, true);
+    queue(&mut adapter, "next turn task", PromptMode::Queue, true);
+    let said = adapter.receive(auth_assistant("a-auth")).unwrap();
+    assert_eq!(written(&said), ["cancel_async_message"]);
+    assert_eq!(said.writes[0]["request"]["message_uuid"], steer.as_str());
+    assert!(said.writes[0]["request"].get("_cagents_hold").is_none());
+    assert!(adapter.capabilities().queue_holds);
+
+    let ended = adapter
+        .receive(json!({"type":"result","uuid":"auth-r1","subtype":"success","is_error":true,"result":LIMIT}))
+        .unwrap();
+    assert!(ended.writes.is_empty(), "no duplicate cancel or Turn 2");
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
+    assert!(
+        provider_error_items(&ended).is_empty(),
+        "assistant error item must not be duplicated on result"
+    );
+
+    let gone = lifecycle(&mut adapter, &steer, "cancelled");
+    assert_eq!(
+        listed(&gone),
+        Some(vec!["mid-turn steer", "next turn task"])
+    );
+    assert!(removals(&gone).is_empty());
+    let recovered: Vec<_> = adapter
+        .recovery_queue()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(recovered, ["mid-turn steer", "next turn task"]);
+
+    // If an in-flight Steer already started before cancel_async_message landed,
+    // it must never be moved to held or sent twice.
+    let mut adapter = working();
+    let steer = queue(&mut adapter, "already started", PromptMode::Steer, true);
+    queue(&mut adapter, "waiting behind", PromptMode::Queue, true);
+    let said = adapter.receive(auth_assistant("a-auth-2")).unwrap();
+    let cancel_id = string(&said.writes[0], "request_id").to_owned();
+    lifecycle(&mut adapter, &steer, "started");
+    let kept = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"success","request_id":cancel_id,"response":{"cancelled":false,"message_uuid":steer}}}))
+        .unwrap();
+    assert!(removals(&kept).is_empty());
+    assert_eq!(
+        adapter
+            .held
+            .iter()
+            .map(|held| held.input.preview.text.as_str())
+            .collect::<Vec<_>>(),
+        ["waiting behind"]
+    );
+    assert!(adapter.capabilities().queue_holds);
+
+    // Result-only sign-in failure holds buffered Queue and emits a persistent
+    // mark_provider_error item.
+    let mut adapter = working();
+    queue(&mut adapter, "after sign-in", PromptMode::Queue, true);
+    let ended = adapter
+        .receive(json!({"type":"result","uuid":"auth-only","subtype":"error_during_execution","is_error":true,"result":"Not logged in · Please run /login"}))
+        .unwrap();
+    assert!(ended.writes.is_empty());
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
+    assert_eq!(
+        provider_error_items(&ended),
+        [(
+            "claude-result-error:auth-only:0",
+            "Not logged in · Please run /login"
+        )]
+    );
+    let error_item = ended
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Item(item) if item.id == "claude-result-error:auth-only:0" => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        chat::failure::provider_error_carrier(Provider::Claude, error_item),
+        Some("claude-result-error:auth-only")
+    );
+}
+
+#[test]
+fn usage_limit_holds_buffered_queue_for_explicit_and_neutral_prose() {
+    for (uuid, text) in [
+        ("rl-explicit", "You've hit your limit · resets 5pm (UTC)"),
+        ("rl-neutral", "Please try again later"),
+    ] {
+        let mut adapter = working();
+        queue(&mut adapter, "after limit", PromptMode::Queue, true);
+        let said = adapter
+            .receive(json!({"type":"assistant","uuid":uuid,"error":"rate_limit","message":{"id":uuid,"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":text}]}}))
+            .unwrap();
+        assert!(said.writes.is_empty());
+        assert!(adapter.capabilities().queue_holds);
+
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":format!("{uuid}-res"),"subtype":"success","is_error":true,"result":text}))
+            .unwrap();
+        assert!(ended.writes.is_empty());
+        assert!(!adapter.queued_turn_pending());
+        assert!(!adapter.activity.is_busy());
+        assert!(adapter.capabilities().queue_holds);
+        assert_eq!(
+            step_errors(&ended),
+            [chat::failure::claude_error_report("rate_limit", text).as_str()]
+        );
+        assert!(
+            provider_error_items(&ended).is_empty(),
+            "assistant error item must not be duplicated on result"
+        );
+    }
+}
+
+#[test]
+fn login_recovered_keeps_queue_held_and_reader_controls_work_without_double_send() {
+    const LIMIT: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+    let report = chat::failure::claude_error_report("authentication_failed", LIMIT);
+    let mut adapter = working();
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let second = queue(&mut adapter, "second", PromptMode::Queue, true);
+    adapter
+        .receive(json!({"type":"assistant","uuid":"a-auth","error":"authentication_failed","message":{"id":"a-auth","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":LIMIT}]}}))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"result","uuid":"r-auth","subtype":"success","is_error":true,"result":LIMIT}))
+        .unwrap();
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
+
+    let asked = adapter
+        .command(Command::ResumeAfterLogin {
+            failure: report.clone(),
+            expected: None,
+        })
+        .unwrap();
+    let request_id = string(&asked.writes[0], "request_id").to_owned();
+    let checked = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"rate_limits_available":false}}}))
+        .unwrap();
+    assert_eq!(checked.events, [Event::LoginRecovered { failure: report }]);
+    assert!(
+        checked.writes.is_empty(),
+        "nothing is auto-sent on login recovery"
+    );
+    assert!(adapter.capabilities().queue_holds);
+    assert_eq!(adapter.held.len(), 2);
+
+    let taken = adapter
+        .command(Command::RemoveQueued { id: second.clone() })
+        .unwrap();
+    assert!(taken.writes.is_empty());
+    assert_eq!(removals(&taken), [(second.as_str(), true)]);
+    assert_eq!(listed(&taken), Some(vec!["first"]));
+    assert!(adapter.capabilities().queue_holds);
+
+    let sent = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(written(&sent), ["first"]);
+    assert_eq!(sent.writes[0]["uuid"], first.as_str());
+    assert_eq!(listed(&sent), Some(vec![]));
+    assert!(adapter.activity.is_busy());
+    assert!(!adapter.capabilities().queue_holds);
+    assert!(adapter.held.is_empty());
+}
+
+#[test]
+fn ordinary_failure_auto_advances_buffered_queue_and_emits_persistent_result_error_item() {
+    // Result-only ordinary failure emits a persistent error item and reserves
+    // the next buffered Queue turn.
+    let mut adapter = working();
+    let next_id = queue(&mut adapter, "try again", PromptMode::Queue, true);
+    let ended = adapter
+        .receive(json!({"type":"result","uuid":"ord-1","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 overloaded"]}))
+        .unwrap();
+    assert!(!adapter.capabilities().queue_holds);
+    assert!(adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    assert_eq!(
+        provider_error_items(&ended),
+        [("claude-result-error:ord-1:0", "API Error: 529 overloaded")]
+    );
+    assert_eq!(step_errors(&ended), ["API Error: 529 overloaded"]);
+
+    let started = adapter.prepare_queued_turn().unwrap();
+    assert!(!adapter.queued_turn_pending());
+    assert_eq!(written(&started), ["try again"]);
+    assert_eq!(started.writes[0]["uuid"], next_id.as_str());
+    assert_eq!(listed(&started), Some(vec![]));
+    assert!(started.events.contains(&Event::TurnStarted));
+    assert!(adapter.held.is_empty());
+
+    // Deferring on actor shutdown releases busy reservation while retaining
+    // the buffered queue for recovery.
+    let mut adapter = working();
+    queue(&mut adapter, "recover on close", PromptMode::Queue, true);
+    adapter
+        .receive(json!({"type":"result","uuid":"ord-close","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 overloaded"]}))
+        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    adapter.defer_queued_turn();
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    let recovered: Vec<_> = adapter
+        .recovery_queue()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(recovered, ["recover on close"]);
+
+    // Assistant error frame + matching result failure does not duplicate the
+    // transcript error item and still auto-advances on ordinary failure.
+    let mut adapter = working();
+    queue(&mut adapter, "continue", PromptMode::Queue, true);
+    let said = adapter
+        .receive(json!({"type":"assistant","uuid":"a-500","error":"server_error","message":{"id":"a-500","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: 500 Internal server error"}]}}))
+        .unwrap();
+    assert_eq!(
+        provider_error_items(&said),
+        [("a-500:0", "API Error: 500 Internal server error")]
+    );
+    assert!(!adapter.capabilities().queue_holds);
+    let ended = adapter
+        .receive(json!({"type":"result","uuid":"ord-2","subtype":"success","is_error":true,"result":"API Error: 500 Internal server error"}))
+        .unwrap();
+    assert!(provider_error_items(&ended).is_empty());
+    assert!(adapter.queued_turn_pending());
+
+    // If prepare_queued_turn fails to send (e.g. a deleted attachment), it
+    // holds the message for the reader with an error and idle status.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("missing.txt");
+    std::fs::write(&path, "hello").unwrap();
+    let mut adapter = working();
+    adapter
+        .send_prompt(
+            "use file".into(),
+            vec![Attachment::file(path.clone())],
+            PromptMode::Queue,
+        )
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let failed = adapter.prepare_queued_turn().unwrap();
+    assert!(failed.writes.is_empty());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
+    assert_eq!(adapter.held.len(), 1);
+    assert!(!step_errors(&failed).is_empty());
+    assert!(
+        failed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Status { busy: false, .. }))
+    );
 }

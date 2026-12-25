@@ -1,5 +1,18 @@
 use super::*;
 
+/// Whether a main-turn error report should hold the queue for the reader
+/// instead of auto-advancing the next buffered prompt.
+pub(super) fn is_blocking_turn_failure(report: &str) -> bool {
+    chat::failure::Failure::parse(Provider::Claude, report).is_some_and(|failure| {
+        matches!(
+            failure.kind,
+            chat::failure::FailureKind::Authentication
+                | chat::failure::FailureKind::AccountLimit
+                | chat::failure::FailureKind::NoAllowance
+        )
+    })
+}
+
 impl Claude {
     pub(super) fn warn_unknown(&mut self, kind: &str, name: &str) {
         // Provider-controlled names cannot grow the rate-limit map forever.
@@ -407,16 +420,42 @@ impl Claude {
             step.events.push(Event::SendNow(state));
         }
     }
-    /// Everything waiting, as the reader sees it: what a Stop left held, then
-    /// what Claude Code has queued since.
+    /// Everything waiting, as the reader sees it: while held for the reader,
+    /// cancelled steers and in-flight steers precede queued next-turn items in
+    /// FIFO order; otherwise in-flight wire messages (`NextStep` steers or
+    /// flushed Send-now items) precede locally buffered `NextTurn` messages.
     pub(super) fn queue_listing(&self) -> Event {
-        Event::QueueChanged(
+        let messages = if self.held_state == BufferedState::ForReader {
             self.held
                 .iter()
-                .map(|held| held.input.preview.clone())
-                .chain(self.queued.iter().cloned())
-                .collect(),
-        )
+                .map(|held| &held.input.preview)
+                .filter(|message| message.delivery == chat::QueueDelivery::NextStep)
+                .chain(
+                    self.queued
+                        .iter()
+                        .filter(|message| message.delivery == chat::QueueDelivery::NextStep),
+                )
+                .chain(
+                    self.queued
+                        .iter()
+                        .filter(|message| message.delivery != chat::QueueDelivery::NextStep),
+                )
+                .chain(
+                    self.held
+                        .iter()
+                        .map(|held| &held.input.preview)
+                        .filter(|message| message.delivery != chat::QueueDelivery::NextStep),
+                )
+                .cloned()
+                .collect()
+        } else {
+            self.queued
+                .iter()
+                .chain(self.held.iter().map(|held| &held.input.preview))
+                .cloned()
+                .collect()
+        };
+        Event::QueueChanged(messages)
     }
 
     /// Says what waits after `held` changed, and whether any of it does so
@@ -426,10 +465,78 @@ impl Claude {
         step.events.push(self.queue_listing());
     }
 
-    /// Whether what waits does so for the reader: a Stop took it out of Claude
-    /// Code's queue, or is taking it out of there before the turn ends.
+    /// Whether locally buffered messages wait to auto-advance into the next
+    /// turn (neither held for the reader nor waiting for a restart).
+    pub(super) fn has_next_turn_buffered(&self) -> bool {
+        !self.held.is_empty() && self.held_state == BufferedState::NextTurn
+    }
+
+    /// Whether the conversation is clear to auto-advance the next locally
+    /// buffered `NextTurn` message once the current turn ends.
+    pub(super) fn can_auto_advance_buffered(&self) -> bool {
+        self.has_next_turn_buffered()
+            && self.pending.is_empty()
+            && !self.awaiting_courier
+            && !self.courier_held()
+            && self.hand_over.is_none()
+            && self.queued.is_empty()
+            && self.deferred_attention.is_empty()
+            && !self.restart_takes_queue()
+    }
+
+    /// Reserves the next locally buffered `NextTurn` message so the actor
+    /// calls `prepare_queued_turn()` right after committing this step.
+    pub(super) fn reserve_queued_turn(&mut self, step: &mut Step) -> bool {
+        if !self.can_auto_advance_buffered() {
+            return false;
+        }
+        self.queued_turn_reserved = true;
+        self.status(true, "Claude is starting the next queued message", step);
+        true
+    }
+
+    /// Pops and starts the first locally buffered `NextTurn` message via
+    /// `PromptMode::Send`. If sending fails (for example, a missing retained
+    /// attachment), keeps it held for the reader with an error and idle status.
+    pub(super) fn start_next_buffered(&mut self, step: &mut Step) {
+        if !self.has_next_turn_buffered() {
+            return;
+        }
+        let held = self.held.remove(0);
+        let first = held.input.recovery();
+        let reuse_id = (!held.seen_by_provider)
+            .then(|| uuid::Uuid::parse_str(&first.id).ok())
+            .flatten();
+        match self.submit_prompt(
+            first.text,
+            first.attachments,
+            PromptMode::Send,
+            false,
+            reuse_id,
+        ) {
+            Ok(sent) => {
+                step.writes.extend(sent.writes);
+                step.events.extend(sent.events);
+                step.events.push(self.queue_listing());
+            }
+            Err(message) => {
+                self.held.insert(0, held);
+                self.held_state = BufferedState::ForReader;
+                step.events.push(Event::Error {
+                    message,
+                    fatal: false,
+                });
+                self.publish_held(step);
+                self.status(false, "Claude turn complete", step);
+            }
+        }
+    }
+
+    /// Whether what waits does so for the reader: a Stop or blocking turn
+    /// failure held locally buffered messages or is withdrawing an in-flight
+    /// steer before the turn ends.
     pub(super) fn holds_for_reader(&self) -> bool {
-        (!self.held.is_empty() && !self.held_for_restart)
+        (!self.held.is_empty() && self.held_state == BufferedState::ForReader)
             || (self.activity.is_busy()
                 && self
                     .submissions
@@ -450,11 +557,11 @@ impl Claude {
         }
     }
 
-    /// Takes everything the reader queued out of Claude Code's queue, ahead
-    /// of the Stop written after it: Claude Code starts what it still holds
-    /// as soon as the stopped turn ends. One it has already started on stays
-    /// the turn it became, which the Stop ends.
-    fn hold_queue(&mut self) -> Result<Vec<Value>, String> {
+    /// Marks locally buffered messages as held for the reader, and asks Claude
+    /// Code to withdraw any unconsumed in-flight wire messages ahead of a Stop
+    /// or on a blocking turn failure. A message Claude Code has already
+    /// started stays the turn it became and is never sent again.
+    pub(super) fn hold_queue(&mut self) -> Result<Vec<Value>, String> {
         // One an earlier Stop is still getting back waits for this one too,
         // whatever the reader has written in between.
         for submission in self.submissions.values_mut() {
@@ -462,8 +569,19 @@ impl Claude {
                 submission.hold = Some(Hold::ForReader);
             }
         }
-        self.held_for_restart = false;
+        if !self.held.is_empty() {
+            self.held_state = BufferedState::ForReader;
+        }
         self.take_from_queue(Hold::ForReader, |_| true)
+    }
+
+    /// Holds locally buffered messages for the reader and writes best-effort
+    /// `cancel_async_message` requests into `step` for any in-flight wire
+    /// steers.
+    pub(super) fn hold_queue_for_reader(&mut self, step: &mut Step) -> Result<(), String> {
+        let writes = self.hold_queue()?;
+        step.writes.extend(writes);
+        Ok(())
     }
 
     /// Asks Claude Code for the queued messages `wanted` names, to `hold`
@@ -496,10 +614,41 @@ impl Claude {
 
     /// Keeps a message Claude Code let go of. Beside one that waits for the
     /// reader, it does too.
-    pub(super) fn keep_held(&mut self, input: QueuedInput, bytes: usize, hold: Hold) {
-        self.held_for_restart =
-            hold == Hold::ForRestart && (self.held.is_empty() || self.held_for_restart);
-        self.held.push(Held { input, bytes });
+    pub(super) fn keep_held(
+        &mut self,
+        input: QueuedInput,
+        bytes: usize,
+        hold: Hold,
+        seen_by_provider: bool,
+    ) {
+        match hold {
+            Hold::ForReader => self.held_state = BufferedState::ForReader,
+            Hold::ForRestart => {
+                if self.held.is_empty() || self.held_state == BufferedState::ForRestart {
+                    self.held_state = BufferedState::ForRestart;
+                }
+            }
+            Hold::Released => {
+                if self.held.is_empty() {
+                    self.held_state = BufferedState::NextTurn;
+                }
+            }
+        }
+        let held = Held {
+            input,
+            bytes,
+            seen_by_provider,
+        };
+        if held.input.preview.delivery == chat::QueueDelivery::NextStep {
+            let position = self
+                .held
+                .iter()
+                .position(|known| known.input.preview.delivery != chat::QueueDelivery::NextStep)
+                .unwrap_or(self.held.len());
+            self.held.insert(position, held);
+        } else {
+            self.held.push(held);
+        }
     }
 
     /// The reader asks for a message a Stop is taking out of the queue. It
@@ -522,9 +671,9 @@ impl Claude {
         stopping
     }
 
-    /// Gives Claude Code what a Stop left held, to run after the turn under
-    /// way, and what the Stop has yet to get back once it does. One it can't
-    /// be given stays held, and says why.
+    /// Releases reader-held or restart-held messages back to `NextTurn`,
+    /// keeping them buffered locally so they advance only once the current
+    /// turn finishes without a Stop or blocking failure.
     pub(super) fn release_held(&mut self, step: &mut Step) {
         let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
@@ -532,22 +681,42 @@ impl Claude {
                 submission.hold = Some(Hold::Released);
             }
         }
-        if self.held.is_empty() {
+        let previous = self.held_state;
+        self.held_state = BufferedState::NextTurn;
+        if !self.held.is_empty() && previous != BufferedState::NextTurn {
+            self.publish_held(step);
+        } else {
             self.publish_hold_change(held, step);
-            return;
         }
-        self.held_for_restart = false;
+    }
+
+    /// Flushes locally buffered messages to Claude Code's stdin queue so
+    /// `interrupt { send_now: true }` can deliver them during a running turn.
+    fn flush_buffered_to_wire(&mut self, step: &mut Step) {
+        for submission in self.submissions.values_mut() {
+            if submission.hold.is_some() {
+                submission.hold = Some(Hold::Released);
+            }
+        }
+        self.held_state = BufferedState::NextTurn;
         for held in std::mem::take(&mut self.held) {
             let chat::QueuedMessage {
-                text, attachments, ..
+                id,
+                text,
+                attachments,
+                ..
             } = held.input.recovery();
-            match self.send_prompt(text, attachments, PromptMode::Queue) {
+            let reuse_id = (!held.seen_by_provider)
+                .then(|| uuid::Uuid::parse_str(&id).ok())
+                .flatten();
+            match self.write_queued_to_wire(text, attachments, reuse_id) {
                 Ok(sent) => {
                     step.writes.extend(sent.writes);
                     step.events.extend(sent.events);
                 }
                 Err(message) => {
                     self.held.push(held);
+                    self.held_state = BufferedState::ForReader;
                     step.events.push(Event::Error {
                         message,
                         fatal: false,
@@ -558,25 +727,49 @@ impl Claude {
         self.publish_held(step);
     }
 
-    /// The reader's Send now for what a Stop left held: the first starts the
-    /// next turn, and the rest follow it. During a turn they join its queue,
-    /// all of which then goes now if Claude Code can.
+    /// The reader's Send now for locally buffered or reader-held messages:
+    /// when idle, pops the first and sends it as `PromptMode::Send` while the
+    /// rest remain buffered as `NextTurn`; when busy, flushes buffered
+    /// messages to stdin and asks Claude Code to deliver them now.
     pub(super) fn send_held_now(&mut self) -> Result<Step, String> {
         if self.activity.is_busy() {
-            let mut step = Step::default();
-            self.release_held(&mut step);
-            if self.send_now_advertised {
-                let now = self.request_send_now()?;
-                step.writes.extend(now.writes);
-                step.events.extend(now.events);
+            if !self.send_now_advertised {
+                if self.holds_for_reader() {
+                    let mut step = Step::default();
+                    self.release_held(&mut step);
+                    return Ok(step);
+                }
+                return Err("This Claude version cannot take queued messages early".into());
             }
+            if self.send_now.is_some_and(chat::SendNow::in_flight) && !self.holds_for_reader() {
+                return Ok(Step::default());
+            }
+            let mut step = Step::default();
+            self.flush_buffered_to_wire(&mut step);
+            let now = self.request_send_now()?;
+            step.writes.extend(now.writes);
+            step.events.extend(now.events);
             return Ok(step);
         }
         let first = self.held[0].input.recovery();
-        let mut step = self.send_prompt(first.text, first.attachments, PromptMode::Send)?;
+        let reuse_id = (!self.held[0].seen_by_provider)
+            .then(|| uuid::Uuid::parse_str(&first.id).ok())
+            .flatten();
+        let mut step = self.submit_prompt(
+            first.text,
+            first.attachments,
+            PromptMode::Send,
+            false,
+            reuse_id,
+        )?;
         self.held.remove(0);
+        for submission in self.submissions.values_mut() {
+            if submission.hold.is_some() {
+                submission.hold = Some(Hold::Released);
+            }
+        }
+        self.held_state = BufferedState::NextTurn;
         self.publish_held(&mut step);
-        self.release_held(&mut step);
         Ok(step)
     }
 
@@ -727,6 +920,9 @@ impl Claude {
         // A courier message held meanwhile starts the next turn instead.
         self.awaiting_courier = self.courier_held();
         let busy = !self.pending.is_empty() || self.awaiting_courier;
+        if !busy && self.reserve_queued_turn(step) {
+            return;
+        }
         self.status(
             busy,
             if !self.pending.is_empty() {
@@ -801,6 +997,7 @@ impl Claude {
         self.advance_attention_generation();
         self.activity.end_turn();
         self.turn_carriers = Default::default();
+        self.turn_error_items.clear();
         self.activity.set_compacting(false);
         self.awaiting_courier = self.courier_held();
         self.status(
@@ -876,6 +1073,10 @@ impl Claude {
             "Claude is idle".into(),
             &mut step,
         );
+        if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
+            self.held_state = BufferedState::ForReader;
+            self.publish_held(&mut step);
+        }
         Some(step)
     }
 
@@ -944,6 +1145,9 @@ impl Claude {
         }
         self.awaiting_courier = false;
         if self.pending.is_empty() && !self.turn_start.is_started() {
+            if !self.ended_interrupted && self.reserve_queued_turn(step) {
+                return;
+            }
             let detail = if self.ended_interrupted {
                 chat::TURN_INTERRUPTED
             } else {
@@ -1058,6 +1262,7 @@ impl Claude {
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
+            self.turn_error_items.clear();
             self.suggestion_turn = None;
             step.events.push(Event::PromptSuggestionCleared);
             self.stop_marked = false;
@@ -1327,16 +1532,20 @@ impl Claude {
         // this idle generation also identifies the next prompt.
         if self.pending.is_empty() && !self.turn_start.is_started() {
             self.clear_between_turn_interrupts();
-            // A courier message Claude Code holds for its next turn still
-            // keeps the conversation at work.
-            let detail = if self.awaiting_courier {
-                "Claude is starting a message from another session"
-            } else if self.ended_interrupted {
-                chat::TURN_INTERRUPTED
-            } else {
-                "Claude turn complete"
-            };
-            self.status(self.awaiting_courier, detail, step);
+            // When unblocked, reserve the next buffered turn so the actor runs
+            // `stage_queued_turn()` (and account scope revalidation) after this step.
+            if self.awaiting_courier || self.ended_interrupted || !self.reserve_queued_turn(step) {
+                // A courier message Claude Code holds for its next turn still
+                // keeps the conversation at work.
+                let detail = if self.awaiting_courier {
+                    "Claude is starting a message from another session"
+                } else if self.ended_interrupted {
+                    chat::TURN_INTERRUPTED
+                } else {
+                    "Claude turn complete"
+                };
+                self.status(self.awaiting_courier, detail, step);
+            }
         }
         self.retired.push_back(id);
         if self.retired.len() > 512 {
@@ -1554,6 +1763,9 @@ impl Claude {
                     message,
                     fatal: false,
                 });
+            }
+            if latest && !self.activity.is_busy() {
+                self.reserve_queued_turn(step);
             }
             ended.outcome
         };

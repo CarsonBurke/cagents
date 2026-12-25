@@ -5,6 +5,17 @@ use super::*;
 pub(super) const REVISION_FOLLOWS: &str =
     "What to change is in the message sent with this answer, along with its attachments.";
 
+/// How a `PromptMode::Queue` or courier prompt is routed through `submit_prompt_inner`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptRoute {
+    /// Ordinary prompt: `Send` and `Steer` write to stdin; `Queue` buffers locally.
+    Standard,
+    /// Courier steer: written to stdin without joining the reader's visible queue.
+    Courier,
+    /// Buffered `Queue` flushed to stdin (`"priority": "later"`) for `SendQueuedNow`.
+    WireQueue,
+}
+
 impl Claude {
     pub(super) fn tool(&mut self, parent: Option<&str>, item: &Item) {
         let key = ScopedId::new(parent, &item.id);
@@ -266,7 +277,9 @@ impl Claude {
             .sum()
     }
 
-    /// Writes a prompt; `courier` marks one the courier steered in, and `id`
+    /// Writes a prompt, or buffers `PromptMode::Queue` locally so a sign-in
+    /// failure, usage limit, or Stop never races Claude Code popping its own
+    /// `"later"` queue; `courier` marks one the courier steered in, and `id`
     /// is the ID to give it in place of a new random one.
     pub(super) fn submit_prompt(
         &mut self,
@@ -276,6 +289,41 @@ impl Claude {
         courier: bool,
         id: Option<uuid::Uuid>,
     ) -> Result<Step, String> {
+        let route = if courier {
+            PromptRoute::Courier
+        } else {
+            PromptRoute::Standard
+        };
+        self.submit_prompt_inner(text, attachments, mode, id, route)
+    }
+
+    /// Writes a buffered `PromptMode::Queue` message to Claude Code's stdin
+    /// (`"priority": "later"`) so `interrupt { send_now: true }` can deliver
+    /// it during a running turn.
+    pub(super) fn write_queued_to_wire(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        id: Option<uuid::Uuid>,
+    ) -> Result<Step, String> {
+        self.submit_prompt_inner(
+            text,
+            attachments,
+            PromptMode::Queue,
+            id,
+            PromptRoute::WireQueue,
+        )
+    }
+
+    fn submit_prompt_inner(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        mode: PromptMode,
+        id: Option<uuid::Uuid>,
+        route: PromptRoute,
+    ) -> Result<Step, String> {
+        let courier = route == PromptRoute::Courier;
         if !self.ready {
             return Err("Claude is still initializing".into());
         }
@@ -417,6 +465,24 @@ impl Claude {
         }
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
+        if mode == PromptMode::Queue && route != PromptRoute::WireQueue {
+            let input = QueuedInput::new(id, text, attachments, chat::QueueDelivery::NextTurn);
+            if self.held.is_empty() {
+                self.held_state = if self.restart_takes_queue() {
+                    BufferedState::ForRestart
+                } else {
+                    BufferedState::NextTurn
+                };
+            }
+            self.held.push(Held {
+                input,
+                bytes: deferred_bytes,
+                seen_by_provider: false,
+            });
+            step.events.push(self.queue_listing());
+            step.prompt_queued = true;
+            return Ok(step);
+        }
         self.message(&frame, &mut step)?;
         if self.async_input {
             let delivery = if mode == PromptMode::Steer {

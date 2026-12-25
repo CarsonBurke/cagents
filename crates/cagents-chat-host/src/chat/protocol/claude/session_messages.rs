@@ -1505,8 +1505,15 @@ impl Claude {
             }
             if frame["error"].as_str().is_some() {
                 for event in &mut step.events[event_start..] {
-                    if let Event::Item(item) = event {
-                        chat::failure::mark_provider_error(Provider::Claude, item);
+                    if let Event::Item(item) = event
+                        && chat::failure::mark_provider_error(Provider::Claude, item)
+                        && child.is_none()
+                        && !history
+                        && self.turn_error_items.len() < 64
+                        && let Some(body) =
+                            chat::failure::provider_error_text(Provider::Claude, item)
+                    {
+                        self.turn_error_items.push(body.to_owned());
                     }
                 }
             }
@@ -1518,6 +1525,15 @@ impl Claude {
                 let message = self.login.report(error, &content_text(&message["content"]));
                 if child.is_none() {
                     self.login.said(Some(&message));
+                    if !history
+                        && is_blocking_turn_failure(&message)
+                        && let Err(hold_error) = self.hold_queue_for_reader(step)
+                    {
+                        tracing::warn!(
+                            error = %hold_error,
+                            "could not cancel in-flight Claude queue on blocking assistant error"
+                        );
+                    }
                 }
                 step.events.push(Event::Error {
                     message,

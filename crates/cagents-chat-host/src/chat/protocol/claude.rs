@@ -1087,12 +1087,34 @@ enum Hold {
     ForRestart,
 }
 
-/// A message taken out of Claude Code's queue. It stays listed. One a Stop
-/// took goes only once the reader sends something or says so, and one a
-/// restart took once that is over.
+/// Why locally buffered messages in `held` are waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BufferedState {
+    /// Queued for the next turn: auto-advances via `prepare_queued_turn`
+    /// once the current turn finishes without a reader/owner stop or a
+    /// blocking failure.
+    #[default]
+    NextTurn,
+    /// Held for the reader after a reader/owner Stop, sign-in failure, or
+    /// usage limit. Stays idle until the reader sends a new message, chooses
+    /// Send now, or removes it.
+    ForReader,
+    /// Waiting for a bypassPermissions process restart; auto-starts once the
+    /// restarted process is ready.
+    ForRestart,
+}
+
+/// A message held locally in the adapter rather than in Claude Code's queue:
+/// either a `PromptMode::Queue` prompt buffered before the next turn, or an
+/// in-flight message Claude Code let go of after a Stop, blocking failure, or
+/// restart.
 struct Held {
     input: QueuedInput,
     bytes: usize,
+    /// Whether Claude Code has already seen (and dropped) `input.preview.id`.
+    /// Locally buffered messages were never sent to stdin and keep their ID
+    /// when flushed or started; cancelled wire messages get a fresh UUID.
+    seen_by_provider: bool,
 }
 
 /// A written request to send what is queued now.
@@ -1520,10 +1542,18 @@ struct Claude {
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
-    /// What a Stop or a restart took out of `queued`, in the order it waited.
+    /// Locally buffered `PromptMode::Queue` messages, plus any in-flight wire
+    /// messages a Stop, blocking failure, or restart took out of `queued`.
     held: Vec<Held>,
-    /// Whether `held` waits for the restart rather than for the reader.
-    held_for_restart: bool,
+    /// Why `held` is waiting (`NextTurn`, `ForReader`, or `ForRestart`).
+    held_state: BufferedState,
+    /// The latest settled frame reserved the next `NextTurn` buffered message
+    /// for the actor to start through `prepare_queued_turn`.
+    queued_turn_reserved: bool,
+    /// Bodies of main-conversation `mark_provider_error` items already emitted
+    /// during the current turn, so a `result`-only failure emits a persistent
+    /// item without duplicating an `assistant` error item.
+    turn_error_items: Vec<String>,
     /// The person chose [`BYPASS`] and this process, launched in another mode,
     /// refused it: the conversation goes on in a new one once it is at rest.
     /// Only their own choice sets it; what the session reports never does.
@@ -4142,6 +4172,7 @@ mod plan;
 mod restart;
 mod saved_output;
 mod session;
+use session::is_blocking_turn_failure;
 mod session_messages;
 mod session_prompts;
 mod session_tasks;

@@ -138,9 +138,9 @@ impl Adapter for Claude {
         }
         self.bypass_awaited = false;
         let restarted = self.restarted();
-        if restarted.is_err() {
+        if restarted.is_err() && self.held_state == BufferedState::ForRestart {
             // Nothing takes them on, so they wait for the reader.
-            self.held_for_restart = false;
+            self.held_state = BufferedState::ForReader;
         }
         Some(restarted)
     }
@@ -204,22 +204,47 @@ impl Adapter for Claude {
         if !self.async_input {
             return None;
         }
-        let proved: Vec<_> = self
-            .held
-            .iter()
-            .map(|held| &held.input)
-            .chain(
+        let admitted = |message: &chat::QueuedMessage| {
+            self.submissions
+                .get(&message.id)
+                .filter(|submission| submission.admitted)
+                .map(|submission| &submission.input)
+        };
+        let proved: Vec<_> =
+            if self.held_state == BufferedState::ForReader {
+                self.held
+                    .iter()
+                    .map(|held| &held.input)
+                    .filter(|input| input.preview.delivery == chat::QueueDelivery::NextStep)
+                    .chain(
+                        self.queued.iter().filter_map(admitted).filter(|input| {
+                            input.preview.delivery == chat::QueueDelivery::NextStep
+                        }),
+                    )
+                    .chain(
+                        self.queued.iter().filter_map(admitted).filter(|input| {
+                            input.preview.delivery != chat::QueueDelivery::NextStep
+                        }),
+                    )
+                    .chain(
+                        self.held.iter().map(|held| &held.input).filter(|input| {
+                            input.preview.delivery != chat::QueueDelivery::NextStep
+                        }),
+                    )
+                    .map(QueuedInput::recovery)
+                    .collect()
+            } else {
                 self.queued
                     .iter()
-                    .filter_map(|message| self.submissions.get(&message.id))
-                    .filter(|submission| submission.admitted)
-                    .map(|submission| &submission.input),
-            )
-            .map(QueuedInput::recovery)
-            .collect();
-        // Optimistically shown submissions have not been reported held by
-        // the provider. A later receipt must never claim they were returned.
-        // The courier's are its own to deliver, never the person's.
+                    .filter_map(admitted)
+                    .chain(self.held.iter().map(|held| &held.input))
+                    .map(QueuedInput::recovery)
+                    .collect()
+            };
+        // Optimistically shown wire submissions have not been reported held by
+        // the provider. Locally buffered messages were never written and are
+        // always proved. The courier's are its own to deliver, never the
+        // person's.
         (!proved.is_empty()
             || (self.queued.is_empty()
                 && self
@@ -227,6 +252,27 @@ impl Adapter for Claude {
                     .values()
                     .all(|submission| submission.courier)))
         .then_some(proved)
+    }
+    fn queued_turn_pending(&self) -> bool {
+        self.queued_turn_reserved
+    }
+    fn defer_queued_turn(&mut self) {
+        if std::mem::take(&mut self.queued_turn_reserved) {
+            self.activity.set_reserved(false);
+        }
+    }
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        if !std::mem::take(&mut self.queued_turn_reserved) {
+            return Err("Claude has no queued turn to prepare".into());
+        }
+        self.activity.set_reserved(false);
+        let mut step = Step::default();
+        if self.has_next_turn_buffered() {
+            self.start_next_buffered(&mut step);
+        } else {
+            self.status(false, "Claude turn complete", &mut step);
+        }
+        Ok(step)
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {
         if !self.ready
@@ -615,9 +661,9 @@ impl Adapter for Claude {
             return Err(READ_ONLY.into());
         }
         // Claude Code's stop reaches whichever turn it runs when it reads it.
-        // What the person queued starts by itself once this turn ends, so a
-        // stop that comes late could end that instead.
-        if !self.queued.is_empty() {
+        // What the person queued starts once this turn ends, so a stop that
+        // comes late or interrupts the turn should not displace their queue.
+        if !self.queued.is_empty() || !self.held.is_empty() {
             return Err(crate::chat::protocol::PERSON_QUEUED.into());
         }
         if !self.turn_start.is_started() {
@@ -654,30 +700,59 @@ impl Adapter for Claude {
                 attachments,
                 mode,
             } => {
-                // A command may replace the conversation, so what a Stop left
-                // held waits for a message.
+                // A command may replace the conversation, so what a Stop or
+                // blocking failure left held waits for a message.
                 let resumes = !text.trim_start().starts_with('/');
-                let waiting = self.queued.len();
-                let mut step = self.send_prompt(text, attachments, mode)?;
-                if resumes && self.restart_takes_queue() {
-                    self.leave_held_to_restart(&mut step);
-                } else if resumes {
-                    let written = step.writes.len();
-                    let listed = self.queued.len() > waiting;
-                    self.release_held(&mut step);
-                    if mode == PromptMode::Queue {
-                        // They have waited longer than what is queued now.
-                        step.writes.rotate_left(written);
-                        if listed {
-                            self.queued[waiting..].rotate_left(1);
-                            step.events.push(self.queue_listing());
+                Ok(
+                    if mode == PromptMode::Queue
+                        && self.async_input
+                        && !self.activity.is_busy()
+                        && !self.restart_takes_queue()
+                        && self.queued.is_empty()
+                    {
+                        if resumes && !self.held.is_empty() {
+                            // Validate and append behind older held messages first
+                            // so a failed validation mutates nothing, then start
+                            // the oldest message immediately.
+                            let mut buffered =
+                                self.send_prompt(text, attachments, PromptMode::Queue)?;
+                            self.release_held(&mut buffered);
+                            match self.send_held_now() {
+                                Ok(started) => {
+                                    buffered.writes.extend(started.writes);
+                                    buffered.events.extend(started.events);
+                                    buffered.prompt_queued = false;
+                                }
+                                Err(message) => {
+                                    self.held_state = BufferedState::ForReader;
+                                    buffered.events.push(Event::Error {
+                                        message,
+                                        fatal: false,
+                                    });
+                                    self.publish_held(&mut buffered);
+                                }
+                            }
+                            buffered
+                        } else {
+                            let mut sent = self.send_prompt(text, attachments, PromptMode::Send)?;
+                            if resumes {
+                                self.release_held(&mut sent);
+                            }
+                            sent
                         }
-                    }
-                }
-                if mode == PromptMode::Queue {
-                    self.queue_for_restart(&mut step)?;
-                }
-                Ok(step)
+                    } else {
+                        let mut step = self.send_prompt(text, attachments, mode)?;
+                        if resumes && self.restart_takes_queue() {
+                            self.leave_held_to_restart(&mut step);
+                        } else if resumes {
+                            self.release_held(&mut step);
+                        }
+                        if mode == PromptMode::Queue {
+                            self.queue_for_restart(&mut step)?;
+                        }
+                        step
+                    },
+                )
             }
             Command::RemoveQueued { id } => {
                 if let Some(at) = self
@@ -686,6 +761,9 @@ impl Adapter for Claude {
                     .position(|held| held.input.preview.id == id)
                 {
                     self.held.remove(at);
+                    if self.held.is_empty() {
+                        self.held_state = BufferedState::NextTurn;
+                    }
                     let mut step = Step::default();
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,

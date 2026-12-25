@@ -20,10 +20,15 @@ pub(super) fn working() -> Claude {
     adapter
 }
 
-/// Queues `text` as `mode` and returns its ID, admitted by the CLI when
-/// `admitted` says so.
+/// Queues `text` as `mode` and returns its ID. `PromptMode::Queue` buffers
+/// locally in the adapter; `PromptMode::Steer` writes to stdin immediately and
+/// is admitted by the CLI when `admitted` says so.
 pub(super) fn queue(adapter: &mut Claude, text: &str, mode: PromptMode, admitted: bool) -> String {
     let step = adapter.send_prompt(text.into(), vec![], mode).unwrap();
+    if mode == PromptMode::Queue {
+        assert!(step.writes.is_empty(), "Queue prompts buffer locally");
+        return adapter.held.last().unwrap().input.preview.id.clone();
+    }
     let id = string(&step.writes[0], "uuid").to_owned();
     if admitted {
         adapter
@@ -126,15 +131,22 @@ fn the_request_names_the_first_queued_message_once_every_one_is_admitted() {
     let later = queue(&mut adapter, "after the turn", PromptMode::Queue, true);
     let next = queue(&mut adapter, "at the next step", PromptMode::Steer, false);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
-    // A message Claude Code is still admitting would not be found waiting.
+    // Buffered Queue input flushes to stdin first; a message Claude Code is
+    // still admitting would not be found waiting by interrupt { send_now }.
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
-    assert!(asked.writes.is_empty());
+    assert!(requests(&asked).is_empty());
+    assert_eq!(asked.writes.len(), 1);
+    assert_eq!(asked.writes[0]["uuid"], later.as_str());
     // Asking again while it is held changes nothing.
     let again = adapter.command(Command::SendQueuedNow).unwrap();
     assert!(again.writes.is_empty() && again.events.is_empty());
 
-    let admitted = adapter
+    let partial = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":next,"state":"queued"}))
+        .unwrap();
+    assert!(requests(&partial).is_empty(), "later is not admitted yet");
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":later,"state":"queued"}))
         .unwrap();
     let written = requests(&admitted);
     assert_eq!(written.len(), 1);
@@ -181,9 +193,13 @@ fn nothing_waiting_is_said_until_the_queue_changes() {
     let mut adapter = working();
     let first = queue(&mut adapter, "first", PromptMode::Queue, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(asked.writes.len(), 1);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":"queued"}))
+        .unwrap();
     let declined = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[],"send_now":"nothing_waiting"}),
     );
     assert_eq!(states(&declined), [Some(chat::SendNow::Declined)]);
@@ -523,7 +539,7 @@ fn a_message_being_taken_back_is_not_sent_now() {
 #[test]
 fn a_refused_take_back_is_answered_as_kept_and_not_as_an_error() {
     let mut adapter = working();
-    let id = queue(&mut adapter, "started already", PromptMode::Queue, true);
+    let id = queue(&mut adapter, "started already", PromptMode::Steer, true);
     let asked = adapter
         .command(Command::RemoveQueued { id: id.clone() })
         .unwrap();
@@ -681,7 +697,12 @@ mod recorded {
                 };
                 let text = frame["message"]["content"][0]["text"].as_str().unwrap();
                 let step = self.adapter.send_prompt(text.into(), vec![], mode).unwrap();
-                (string(frame, "uuid").to_owned(), step)
+                let recorded = string(frame, "uuid").to_owned();
+                if mode == PromptMode::Queue {
+                    let chosen = self.adapter.held.last().unwrap().input.preview.id.clone();
+                    self.names.insert(recorded.clone(), chosen);
+                }
+                (recorded, step)
             } else {
                 let command = if frame["request"]["send_now"] == true {
                     Command::SendQueuedNow
@@ -694,9 +715,35 @@ mod recorded {
             let writes = self.take(step);
             if let Some(chosen) = writes
                 .iter()
-                .find_map(|write| write["uuid"].as_str().or(write["request_id"].as_str()))
+                .find_map(|write| write["request_id"].as_str())
+                .or_else(|| {
+                    (frame["type"] == "user")
+                        .then(|| writes.iter().find_map(|write| write["uuid"].as_str()))
+                        .flatten()
+                })
             {
                 self.names.insert(recorded, chosen.to_owned());
+            } else if frame["request"]["send_now"] == true {
+                // Locally buffered Queue messages flush on SendQueuedNow and
+                // wait for `queued` admission before writing the interrupt.
+                let flushed: Vec<String> = writes
+                    .iter()
+                    .filter(|write| write["type"] == "user")
+                    .filter_map(|write| write["uuid"].as_str().map(str::to_owned))
+                    .collect();
+                for uuid in flushed {
+                    let admitted = self
+                        .adapter
+                        .receive(
+                            json!({"type":"command_lifecycle","command_uuid":uuid,"state":"queued"}),
+                        )
+                        .unwrap();
+                    let sent = self.take(admitted);
+                    if let Some(chosen) = sent.iter().find_map(|write| write["request_id"].as_str())
+                    {
+                        self.names.insert(recorded.clone(), chosen.to_owned());
+                    }
+                }
             }
         }
 
@@ -932,9 +979,12 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
 
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"delivering"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
@@ -942,7 +992,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // Claude Code repeats the status while it writes the summary, and the
     // turn reports other progress meanwhile: neither replaces it.
     assert!(adapter.receive(compacting(1200)).unwrap().events.is_empty());
-    let more = queue(&mut adapter, "and the timeout", PromptMode::Queue, false);
+    let more = queue(&mut adapter, "and the timeout", PromptMode::Steer, false);
     let admitted = adapter
         .receive(json!({"type":"command_lifecycle","command_uuid":more,"state":"queued"}))
         .unwrap();
@@ -965,7 +1015,7 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
             .iter()
             .map(|message| &message.id)
             .collect::<Vec<_>>(),
-        [&id, &more]
+        [&more, &id]
     );
     for message in [&id, &more] {
         adapter
@@ -993,12 +1043,15 @@ fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
     );
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let started = adapter.receive(compacting(0)).unwrap();
     assert_eq!(shown(&started), Some((true, COMPACTING)));
     assert!(states(&started).is_empty());
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"delivering"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
@@ -1149,9 +1202,13 @@ fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
         true,
     );
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"queued"}))
+        .unwrap();
     let answered = answer(
         &mut adapter,
-        &asked,
+        &admitted,
         json!({"still_queued":[id],"send_now":"stopped"}),
     );
     assert_eq!(states(&answered), [Some(chat::SendNow::Stopped)]);

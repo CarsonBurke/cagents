@@ -72,21 +72,6 @@ fn end_turn(adapter: &mut Claude) -> Step {
         .unwrap()
 }
 
-/// Claude Code lets go of a queued message, answering whoever asked for it.
-fn cancelled(adapter: &mut Claude, id: &str) -> Step {
-    let asked = adapter
-        .controls
-        .iter()
-        .find(|(_, request)| request["message_uuid"] == id)
-        .map(|(request, _)| json!({"request_id":request}));
-    if let Some(asked) = asked {
-        answer(adapter, &asked, json!({"cancelled":true}));
-    }
-    adapter
-        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"cancelled"}))
-        .unwrap()
-}
-
 fn background(adapter: &mut Claude, tasks: Value) -> Step {
     adapter
         .receive(
@@ -303,20 +288,17 @@ fn a_chat_without_a_prompt_keeps_its_session_id() {
 #[test]
 fn a_turn_holds_the_switch_and_the_queue_goes_to_the_new_process() {
     let mut adapter = asking();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
     let steer = queue(&mut adapter, "steer", PromptMode::Steer, true);
     let refused = choose_bypass(&mut adapter);
     assert_eq!(
         status(&refused),
         Some("Claude switches to YOLO when this turn ends")
     );
-    assert_eq!(
-        written(&refused),
-        ["cancel_async_message"],
-        "what is steered into the turn stays in it"
+    assert!(
+        refused.writes.is_empty(),
+        "buffered Queue waits locally and what is steered stays in the turn"
     );
-    assert_eq!(refused.writes[0]["request"]["message_uuid"], first.as_str());
-    cancelled(&mut adapter, &first);
     let second = adapter
         .command(Command::Prompt {
             text: "second".into(),
@@ -324,9 +306,7 @@ fn a_turn_holds_the_switch_and_the_queue_goes_to_the_new_process() {
             mode: PromptMode::Queue,
         })
         .unwrap();
-    assert_eq!(written(&second), ["second", "cancel_async_message"]);
-    let id = string(&second.writes[0], "uuid").to_owned();
-    cancelled(&mut adapter, &id);
+    assert!(second.writes.is_empty());
     assert!(
         !adapter.capabilities().queue_holds,
         "it doesn't wait for the reader"
@@ -339,6 +319,7 @@ fn a_turn_holds_the_switch_and_the_queue_goes_to_the_new_process() {
     }
     let ended = end_turn(&mut adapter);
     assert!(ended.writes.is_empty(), "{:?}", ended.writes);
+    assert!(!adapter.queued_turn_pending());
 
     let mut restart = restarted(&mut adapter);
     let kept: Vec<_> = restart
@@ -350,7 +331,14 @@ fn a_turn_holds_the_switch_and_the_queue_goes_to_the_new_process() {
         .collect();
     assert_eq!(kept, ["first", "second"], "even if the process won't start");
     let ready = open(&mut restart);
-    assert_eq!(written(&ready), ["first", "second"]);
+    assert_eq!(written(&ready), ["first"]);
+    restart
+        .adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(restart.adapter.queued_turn_pending());
+    let next = restart.adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&next), ["second"]);
 }
 
 /// A Send now that Claude Code left unanswered may still act on the queue, so
@@ -360,6 +348,9 @@ fn a_send_now_left_unanswered_does_not_hold_the_switch() {
     let mut adapter = asking();
     let first = queue(&mut adapter, "first", PromptMode::Queue, true);
     adapter.command(Command::SendQueuedNow).unwrap();
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":first,"state":"queued"}))
+        .unwrap();
     let deadline = adapter.outcome_deadline().unwrap();
     adapter.expire_outcome(deadline).unwrap();
     let refused = choose_bypass(&mut adapter);
@@ -384,9 +375,8 @@ fn a_send_now_left_unanswered_does_not_hold_the_switch() {
 #[test]
 fn a_restart_leaves_a_queue_the_reader_stopped_to_them() {
     let mut adapter = asking();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
     choose_bypass(&mut adapter);
-    cancelled(&mut adapter, &first);
     adapter.interrupt_by_reader().unwrap();
     assert!(adapter.capabilities().queue_holds);
     let stop = adapter
@@ -418,8 +408,12 @@ fn background_work_holds_the_switch_until_claude_has_answered_for_it() {
             mode: PromptMode::Queue,
         })
         .unwrap();
-    assert_eq!(written(&queued), ["meanwhile"]);
-    let id = string(&queued.writes[0], "uuid").to_owned();
+    assert!(queued.writes.is_empty());
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let started = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&started), ["meanwhile"]);
+    let id = string(&started.writes[0], "uuid").to_owned();
     for state in ["started", "completed"] {
         adapter
             .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":state}))
@@ -534,19 +528,20 @@ fn approving_a_plan_in_an_asking_mode_withdraws_the_switch() {
     for approval in ["approve:manual", "approve:acceptEdits"] {
         // After Claude Code refused the mode.
         let mut adapter = asking();
-        let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+        queue(&mut adapter, "first", PromptMode::Queue, true);
         choose_bypass(&mut adapter);
-        cancelled(&mut adapter, &first);
         adapter.receive(plan()).unwrap();
-        let approved = adapter
+        adapter
             .answer("plan".into(), approval.into(), vec![])
             .unwrap();
         assert!(!adapter.mode_pending(), "{approval}");
+        end_turn(&mut adapter);
         assert!(
-            written(&approved).contains(&"first"),
+            adapter.queued_turn_pending(),
             "{approval}: the queue waits for the new process no more"
         );
-        end_turn(&mut adapter);
+        let next = adapter.prepare_queued_turn().unwrap();
+        assert_eq!(written(&next), ["first"], "{approval}");
         assert!(adapter.take_restart().is_none(), "{approval}");
 
         // And before it does.
@@ -568,9 +563,8 @@ fn approving_a_plan_in_an_asking_mode_withdraws_the_switch() {
 #[test]
 fn keeping_a_plan_in_planning_withdraws_the_switch() {
     let mut adapter = asking();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
     choose_bypass(&mut adapter);
-    cancelled(&mut adapter, &first);
     adapter
         .receive(
             json!({"type":"control_request","request_id":"plan","request":{
@@ -583,11 +577,12 @@ fn keeping_a_plan_in_planning_withdraws_the_switch() {
         .unwrap();
     assert!(!adapter.mode_pending());
     assert!(modes(&kept).is_empty(), "{:?}", kept.events);
+    end_turn(&mut adapter);
     assert!(
-        written(&kept).contains(&"first"),
+        adapter.queued_turn_pending(),
         "the queue waits for the new process no more"
     );
-    end_turn(&mut adapter);
+    assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["first"]);
     assert!(adapter.take_restart().is_none());
 }
 
@@ -599,9 +594,8 @@ fn a_mode_chosen_while_the_new_process_starts_is_the_one_it_runs_in() {
     let starting = || {
         let mut adapter = asking();
         adapter.settings.model = Some("opus".into());
-        let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+        queue(&mut adapter, "first", PromptMode::Queue, true);
         choose_bypass(&mut adapter);
-        cancelled(&mut adapter, &first);
         end_turn(&mut adapter);
         restarted(&mut adapter)
     };
@@ -1008,15 +1002,14 @@ fn a_sandbox_is_told_as_claude_code_reads_it() {
 #[test]
 fn choosing_an_asking_mode_withdraws_the_switch_and_gives_the_queue_back() {
     let mut adapter = asking();
-    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    queue(&mut adapter, "first", PromptMode::Queue, true);
     choose_bypass(&mut adapter);
-    cancelled(&mut adapter, &first);
     let plan = choose(&mut adapter, "plan");
-    assert_eq!(written(&plan), ["set_permission_mode", "first"]);
+    assert_eq!(written(&plan), ["set_permission_mode"]);
     answer(&mut adapter, &plan.writes[0], json!({}));
-    let id = string(&plan.writes[1], "uuid").to_owned();
-    cancelled(&mut adapter, &id);
     end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["first"]);
     assert!(adapter.take_restart().is_none());
 
     // Chosen before the refusal arrived, it withdraws the switch as well.
