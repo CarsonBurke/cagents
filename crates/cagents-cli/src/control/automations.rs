@@ -519,11 +519,7 @@ fn detail_human(
         if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
         }
-        if let Some(diagnostic) = &result.diagnostic
-            && firing.note() != Some(diagnostic.as_str())
-        {
-            lines.push(diagnostic.clone());
-        }
+        lines.extend(firing.also_reported(result).map(str::to_owned));
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
     if let (cagents::automations::FiringState::Waiting, Some(agent)) = (firing.state, firing.agent)
@@ -967,6 +963,24 @@ mod tests {
         assert_eq!(
             detail_human(&succeeded, Some(&result), 120_000),
             "00000000-0000-0000-0000-000000000001\tFinished\nAll checks passed"
+        );
+        let went_on = "It was cut off, and cagents had it go on by itself.";
+        let at_work = cagents::automations::SUBAGENTS_AT_WORK;
+        let awaiting = Firing {
+            release_pending: true,
+            diagnostic: Some(format!("{at_work} {went_on}")),
+            ..succeeded.clone()
+        };
+        let resumed = ResultSummary {
+            diagnostic: Some(went_on.into()),
+            ..result.clone()
+        };
+        assert_eq!(
+            detail_human(&awaiting, Some(&resumed), 120_000)
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            [format!("{at_work} {went_on}")]
         );
         let routed = Firing {
             account: Some(cagents::automations::RunAccount {

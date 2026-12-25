@@ -1609,6 +1609,14 @@ impl Firing {
         (!note.is_empty()).then_some(note)
     }
 
+    /// What its run's `result` reports besides, which its note often repeats:
+    /// as it is, or after saying that its subagents are at work.
+    pub fn also_reported<'a>(&self, result: &'a agent_execution::ResultSummary) -> Option<&'a str> {
+        let reported = result.diagnostic.as_deref()?;
+        let repeated = self.note().is_some_and(|note| note.ends_with(reported));
+        (!repeated).then_some(reported)
+    }
+
     /// Why this firing waits, where it does for something other than its turn:
     /// to start, or to go on after its account or model stopped it.
     pub fn waits_for(&self) -> Option<&'static str> {

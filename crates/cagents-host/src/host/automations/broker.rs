@@ -1716,11 +1716,14 @@ impl Handle {
                 Ok(true)
             }
             Err(error) => {
-                registry.block_automation_release(
+                let news = registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
+                    "The run ended, but its chat could not be closed. End the chat, then enable the automation again.".into(),
                     now,
                 )?;
+                if news {
+                    tracing::warn!(run = %run.id, %error, "cannot let go of an automation's chat");
+                }
                 Ok(false)
             }
         }
