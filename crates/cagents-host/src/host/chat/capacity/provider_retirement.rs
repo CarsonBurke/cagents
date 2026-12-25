@@ -938,14 +938,17 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             libc::kill(owner.holder.pid, libc::SIGSTOP);
             libc::kill(owner.root.pid, libc::SIGKILL);
         }
+        // Saying why it stopped waits for that owner, which takes longer than
+        // this test does.
         agent_execution::tests::eventually(
-            || handle.failure().is_some(),
+            || owner.root.exited() && handle.worker_stopped(),
             "the chat did not notice that its server crashed",
         );
         handle.settle_lost_native_owner();
         assert_eq!(crash_resume(&host, &current()), None);
         assert!(resume().is_err());
         assert_eq!(resumed(), "");
+        assert!(!owner.holder.exited());
 
         drop(holder);
         agent_execution::tests::eventually(
