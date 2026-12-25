@@ -1476,12 +1476,11 @@ mod tests {
         assert!(!app.chat_composer_read_only(card));
         assert!(chat_runtime(&app, card).composer.is_empty());
         assert!(chat_runtime(&app, card).send_under_way());
-        let said = shown(&app, card);
         assert_eq!(
-            said.matches("Goes once Claude Code connects").count(),
-            1,
-            "{said}"
+            chat_runtime(&app, card).queue_title(1),
+            "Queued · 1 · goes once Claude Code connects"
         );
+        let said = shown(&app, card);
         assert!(!said.contains("Your message is sent once"), "{said}");
 
         write(&mut app, card, "And the roof");
