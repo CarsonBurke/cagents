@@ -1300,15 +1300,8 @@ fn recreate_worktree_command(
     // folder that has appeared there since.
     if replaces_missing {
         let kept = keep_missing(service, &root, repository, path)?;
-        let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
-        remove.stdout_limit = MAX_TEXT_BYTES as usize;
-        let output = SystemProcessExecutor
-            .execute(&remove, &CancellationToken::new())
-            .map_err(|error| kept.after_failure(error.to_string()))?;
-        if !output.success {
-            let error = lines_without_credentials(String::from_utf8_lossy(&output.stderr).trim());
-            return Err(kept.after_failure(error));
-        }
+        crate::worktree_cleanup::forget_missing(repository, path)
+            .map_err(|error| kept.after_failure(error))?;
         kept.after_removal(path);
     }
     Ok(command

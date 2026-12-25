@@ -689,6 +689,44 @@ fn whoever_asked_hears_where_a_folder_is_that_could_not_be_put_back() {
     assert_eq!(fs::read_to_string(made.join("later")).unwrap(), "later");
 }
 
+/// Git itself would delete a clean worktree, and what it ignores with it.
+#[test]
+fn forgetting_a_missing_worktree_keeps_a_folder_that_is_back() {
+    isolated!("forgetting_a_missing_worktree_keeps_a_folder_that_is_back");
+    let fixture = Fixture::new();
+    fixture.git(&["-C", "linked", "checkout", "--", "notes.txt"]);
+    fixture.git(&["worktree", "add", "-b", "other", "other"]);
+    let ignored = fixture.worktree.join("kept/ignored.txt");
+    let admin = fixture.common.join("worktrees/linked");
+    assert_eq!(fixture.git(&["-C", "linked", "status", "--porcelain"]), "");
+    let forget = || forget_missing(&fixture.common, &fixture.worktree);
+    let error = forget().unwrap_err();
+    assert!(error.contains("its folder is back"), "{error}");
+    assert_eq!(fs::read_to_string(&ignored).unwrap(), "mine");
+
+    // One found locked once it is taken is put back whole.
+    let away = fixture.repository.join("away");
+    fs::rename(&fixture.worktree, &away).unwrap();
+    fixture.git(&["worktree", "lock", "linked"]);
+    let error = forget().unwrap_err();
+    assert!(error.contains("it has been locked"), "{error}");
+    fixture.git(&["worktree", "unlock", "linked"]);
+    fs::rename(&away, &fixture.worktree).unwrap();
+    assert_eq!(fixture.git(&["-C", "linked", "status", "--porcelain"]), "");
+
+    fs::rename(&fixture.worktree, &away).unwrap();
+    forget().unwrap();
+    assert!(!admin.exists());
+    assert_eq!(fs::read_dir(records(&fixture.common)).unwrap().count(), 0);
+    let listed = fixture.git(&["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("/linked"), "{listed}");
+    assert!(listed.contains("refs/heads/other"), "{listed}");
+    assert_eq!(
+        fs::read_to_string(away.join("kept/ignored.txt")).unwrap(),
+        "mine"
+    );
+}
+
 #[test]
 fn a_lock_is_only_abandoned_once_its_record_is_gone() {
     isolated!("a_lock_is_only_abandoned_once_its_record_is_gone");

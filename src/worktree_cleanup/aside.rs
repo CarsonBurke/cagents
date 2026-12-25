@@ -727,6 +727,66 @@ impl Removal {
     }
 }
 
+/// Removes Git's record of the worktree at `path`, whose folder is gone, and
+/// nothing else. `git worktree remove` would delete a clean folder that is back
+/// by then, with its ignored files. `common` is the repository's Git directory.
+///
+/// The caller has checked what the record holds.
+pub fn forget_missing(common: &Path, path: &Path) -> Result<(), String> {
+    let kept = |error: &dyn std::fmt::Display| {
+        format!(
+            "Git's record of the worktree at {} was kept: {error}",
+            path.display()
+        )
+    };
+    // A folder that comes back finds either its whole record or none.
+    let ensure_missing = || {
+        if is_free(path) {
+            Ok(())
+        } else {
+            Err(kept(&"its folder is back"))
+        }
+    };
+    let made = |admin: &Path| fs::symlink_metadata(admin).map(|metadata| Made::of(&metadata));
+    ensure_missing()?;
+    let admin = crate::workspace_model::registered_linked_worktree(common, path)
+        .ok_or_else(|| kept(&"it can't be found or read"))?;
+    let meant = made(&admin).map_err(|error| kept(&error))?;
+    // The name could have gone to another worktree in between.
+    if !crate::workspace_model::names_checkout(&admin, path) {
+        return Err(kept(&"it changed"));
+    }
+    let directory = records(common);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|error| kept(&error))?;
+    let taken = directory.join(format!("{}.admin", uuid::Uuid::new_v4()));
+    fs::rename(&admin, &taken).map_err(|error| kept(&error))?;
+    let checked = match made(&taken) {
+        Ok(taken) if taken != meant => Err(kept(&"it changed")),
+        Err(error) => Err(kept(&error)),
+        Ok(_) if !is_free(&taken.join("locked")) => Err(kept(&"it has been locked")),
+        Ok(_) => ensure_missing(),
+    };
+    if let Err(refusal) = checked {
+        // This replaces nothing but an empty directory.
+        return Err(match fs::rename(&taken, &admin) {
+            Ok(()) => refusal,
+            Err(error) => format!(
+                "{refusal}. But it couldn't be put back: {error}. Move {} to {}",
+                taken.display(),
+                admin.display()
+            ),
+        });
+    }
+    if let Err(error) = remove_tree(&taken) {
+        tracing::warn!(path = %taken.display(), %error, "the rest of Git's record of a missing worktree is left");
+    }
+    Ok(())
+}
+
 /// What is at `path`, if anything. An error leaves that open.
 fn look(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
