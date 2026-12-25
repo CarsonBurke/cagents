@@ -24,6 +24,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
+use super::table_layout::{Face, Measure};
 use super::{image_preview, math, pull_request_links};
 use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
@@ -620,6 +621,14 @@ impl Content {
     /// Returns the URLs of the Markdown images present in the [`Content`].
     pub fn images(&self) -> &HashSet<Uri> {
         &self.state.images
+    }
+
+    /// Each image the [`Content`] shows and how it came to, in reading order.
+    /// One shown twice is here twice.
+    pub fn pictures(&self) -> Vec<(&Uri, Place)> {
+        let mut pictures = Vec::new();
+        each_image(self.iter(), &mut |url, place| pictures.push((url, place)));
+        pictures
     }
 }
 
@@ -1513,6 +1522,17 @@ impl Text {
         read(&self.spans.text)
     }
 
+    /// How much room this text wants as a table's cell.
+    pub fn measure(&self) -> Measure {
+        Measure::of_runs(
+            &self.spans.text,
+            self.spans.runs.iter().map(|run| {
+                let Attributes { code, strong, .. } = run.attributes;
+                (run.end, Face { code, strong })
+            }),
+        )
+    }
+
     /// Feeds `state` everything this text draws or copies as: its text, how
     /// each run is set and where it links, its pull request labels and its
     /// formulas. Two texts that feed the same draw the same, so a block kept
@@ -1870,24 +1890,33 @@ pub fn shows_image(item: &Item) -> bool {
 }
 
 fn collect_images<'a>(items: impl IntoIterator<Item = &'a Item>, images: &mut HashSet<Uri>) {
+    each_image(items, &mut |url, _| {
+        images.insert(url.clone());
+    });
+}
+
+/// Visits the images `items` show, within quotes, lists and tables too, in
+/// reading order.
+fn each_image<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    visit: &mut dyn FnMut(&'a Uri, Place),
+) {
     for item in items {
         match item {
-            Item::Image { url, .. } => {
-                images.insert(url.clone());
-            }
-            Item::Quote(items) => collect_images(items, images),
+            Item::Image { url, place, .. } => visit(url, *place),
+            Item::Quote(items) => each_image(items, visit),
             Item::List { bullets, .. } => {
                 for bullet in bullets {
-                    collect_images(bullet.items(), images);
+                    each_image(bullet.items(), visit);
                 }
             }
             Item::Table { columns, rows } => {
                 for column in columns {
-                    collect_images(&column.header, images);
+                    each_image(&column.header, visit);
                 }
                 for row in rows {
                     for cell in &row.cells {
-                        collect_images(cell, images);
+                        each_image(cell, visit);
                     }
                 }
             }
