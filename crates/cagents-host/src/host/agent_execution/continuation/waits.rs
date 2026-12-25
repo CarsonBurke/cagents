@@ -449,7 +449,9 @@ impl Continuations {
             && !network::may_connect()
         {
             // It is asked once, which would be lost without a network, as
-            // where its usage came back while the computer slept.
+            // where its usage came back while the computer slept. Its window
+            // could send nothing either, so it has as long again after that.
+            self.stops_giving_way(wait.lineage);
             return Ok(Look::At(Some(after(now, RECHECK))));
         }
         // Only from here on does the time run out that the window has.
@@ -820,8 +822,8 @@ impl Continuations {
         Some(after(since, FOLLOW_UP_FIRST + SETTLING)).filter(|until| now < *until)
     }
 
-    /// The conversation of `lineage` no longer goes on by itself, so nothing
-    /// waits for what the person lined up any more.
+    /// The conversation of `lineage` no longer goes on by itself, or can't yet,
+    /// so nothing waits for what the person lined up.
     fn stops_giving_way(&self, lineage: Lineage) {
         if let Some(followed) = self.state().waits.get_mut(&lineage) {
             followed.gave_way = None;
