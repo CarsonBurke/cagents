@@ -102,7 +102,8 @@ class ChatDraftTest {
     @Test
     fun twoScreensOfOneChatWriteOneDraft() = runTest {
         val drafts = drafts()
-        val open = OpenChatDrafts(backgroundScope) { computer, session, scope -> ChatDraft(outgoing, drafts, computer, session, scope) }
+        val screens = CoroutineScope(coroutineContext + Job())
+        val open = OpenChatDrafts(screens) { computer, session, scope -> ChatDraft(outgoing, drafts, computer, session, scope) }
         val settle = {
             Snapshot.sendApplyNotifications()
             advanceUntilIdle()
@@ -134,6 +135,7 @@ class ChatDraftTest {
         val again = open.open(DESK, S)
         settle()
         assertEquals("Half a comment, and the rest", again.text)
+        screens.cancel()
     }
 
     @Test
