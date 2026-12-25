@@ -86,10 +86,10 @@ impl ReadProgress {
             if let Some((header, length)) = FrameHeader::parse(&mut cursor)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
             {
-                if length > FRAME_LIMIT as u64 {
+                if length > READ_LIMIT as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "WebSocket frame exceeds 32 MiB",
+                        "WebSocket frame exceeds 128 MiB",
                     ));
                 }
                 let data = matches!(header.opcode, OpCode::Data(_));
@@ -434,8 +434,8 @@ impl Actor {
             .read_buffer_size(8192)
             .write_buffer_size(0)
             .max_write_buffer_size(FRAME_LIMIT + 1024)
-            .max_message_size(Some(FRAME_LIMIT))
-            .max_frame_size(Some(FRAME_LIMIT));
+            .max_message_size(Some(READ_LIMIT))
+            .max_frame_size(Some(READ_LIMIT));
         let stream = Stream {
             socket,
             budget: 64 * 1024,
@@ -786,16 +786,17 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = crate::descriptor::accept(&listener).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Text(_)));
-            socket
-                .send(Message::Text(json!({"ready":true}).to_string().into()))
-                .unwrap();
+            // More than may be written to a provider, as a page of history with
+            // many pictures is.
+            let page = json!({"ready":true, "page":"x".repeat(FRAME_LIMIT)});
+            socket.send(Message::Text(page.to_string().into())).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Close(_)));
             // Model an application reply already in flight when the client
             // closes. Write its server frame directly because tungstenite's
@@ -827,7 +828,7 @@ mod tests {
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-        initialized.recv_timeout(Duration::from_secs(5)).unwrap();
+        initialized.recv_timeout(Duration::from_secs(30)).unwrap();
         let (closed, settled) = crossbeam_channel::bounded(1);
         let closing = handle.clone();
         let closer = thread::spawn(move || closed.send(closing.close()).unwrap());
@@ -846,6 +847,31 @@ mod tests {
             Some("Final provider title"),
             "closing must retain semantic events from the in-flight response"
         );
+    }
+
+    /// A page of a conversation full of screenshots is one large message.
+    #[test]
+    fn a_message_may_be_larger_than_a_request_but_not_boundless() {
+        for (length, fits) in [
+            (FRAME_LIMIT + 1, true),
+            (READ_LIMIT, true),
+            (READ_LIMIT + 1, false),
+        ] {
+            let mut progress = ReadProgress {
+                upgraded: true,
+                ..ReadProgress::default()
+            };
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&(length as u64).to_be_bytes());
+            assert_eq!(progress.receive(&header).is_ok(), fits, "{length}");
+            let mut line = Vec::new();
+            // With the newline that ends it.
+            assert_eq!(
+                reserve_frame(&mut line, length + 1).is_ok(),
+                fits,
+                "{length}"
+            );
+        }
     }
 
     #[test]
