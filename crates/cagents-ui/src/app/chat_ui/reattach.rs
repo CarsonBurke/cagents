@@ -482,15 +482,28 @@ impl Cagents {
     /// they write on meanwhile. Once a message of theirs waits for it,
     /// the pane says that it connects.
     pub(in crate::app) fn chat_rejoins_quietly(&self, card: CardId) -> bool {
+        self.chat_attaches_quietly(card)
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.idle_resume.is_none()
+            )
+    }
+
+    /// Whether the start under way for `card` is an attempt of the window's
+    /// to bring its conversation back before its pane says that it was lost.
+    fn chat_attaches_quietly(&self, card: CardId) -> bool {
         self.chat_reconnects_quietly(card)
             && self
                 .chat_ui
                 .attempt(card)
                 .is_some_and(|attempt| self.chat_ui.reattach.attaching(attempt.target))
-            && matches!(
-                self.cards.get(&card),
-                Some(CardRuntime::Chat(runtime)) if runtime.idle_resume.is_none()
-            )
+    }
+
+    /// Whether a start under way for `card` turns away what its reader sends.
+    /// The window's own attempt to bring a conversation back in silence
+    /// doesn't: a message waits for it, and a second press changes nothing.
+    pub(in crate::app) fn chat_start_refuses_sending(&self, card: CardId) -> bool {
+        self.chat_start_pending(card) && !self.chat_attaches_quietly(card)
     }
 
     /// Whether something of the reader's waits for `card`'s conversation to
@@ -1298,9 +1311,12 @@ mod tests {
                 make_attempt(&mut app, card);
             }
             submit(&mut app, card);
+            // It is on its way, so another press has nothing to add.
+            submit(&mut app, card);
             let runtime = chat_runtime(&app, card);
             assert!(runtime.idle_resume.is_some(), "attaching: {attaching}");
             assert_eq!(runtime.composer.text().trim(), "Go on");
+            assert_eq!(runtime.composer_note(), None, "attaching: {attaching}");
 
             reconnect(&mut app, card);
             let runtime = chat_runtime(&app, card);

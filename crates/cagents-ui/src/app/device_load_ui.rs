@@ -380,7 +380,8 @@ impl Cagents {
     /// primary daemon's health. An outage immediately drops any watch (hanging
     /// up a blocked stats read and preventing buffered live samples from
     /// racing) and clears stale live readings to unavailable; recovery resets
-    /// to waiting and resumes watching when the bar can be seen.
+    /// to waiting and resumes watching when the bar can be seen. While one
+    /// daemon replaces another, the figures stand until the next one reports.
     pub(super) fn device_load_daemon_health_changed(
         &mut self,
         answered_again: bool,
@@ -389,6 +390,12 @@ impl Cagents {
             if self.device_ui.load_watch.take().is_some() {
                 self.device_ui.load_watch_suspended =
                     self.settings.show_status_bar && !self.refresh_ui.is_occluded();
+            }
+            if matches!(
+                self.daemon_health_ui.health,
+                crate::daemon_health::State::Away { .. }
+            ) {
+                return Task::none();
             }
             let reason = unavailable_reason(
                 endpoint_label(registry().primary()),
@@ -401,7 +408,11 @@ impl Cagents {
             let resume =
                 self.device_ui.load_watch.take().is_some() || self.device_ui.load_watch_suspended;
             self.device_ui.load_watch_suspended = false;
-            self.device_ui.load.set(DeviceLoad::Waiting);
+            // Any other outage has taken the figures down by now.
+            let stand = resume && matches!(self.device_ui.load.get(), DeviceLoad::Live(_));
+            if !stand {
+                self.device_ui.load.set(DeviceLoad::Waiting);
+            }
             if resume {
                 return self.sync_device_load_watch();
             }
@@ -1875,6 +1886,45 @@ pub(super) mod tests {
         assert!(matches!(
             actions[2],
             iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
+        ));
+    }
+
+    /// A daemon that is replaced is back within a moment, and the figures it
+    /// gave last stand until the next one reports.
+    #[test]
+    fn the_load_stands_while_the_daemon_is_replaced() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.sync_device_load_watch());
+        drop(app.update(Message::DeviceLoad(reading(42, 61, 38))));
+        let since = std::time::SystemTime::UNIX_EPOCH;
+
+        drop(
+            app.update(Message::DaemonHealth(crate::daemon_health::State::Away {
+                since,
+            })),
+        );
+        assert!(app.device_ui.load_watch.is_none(), "nobody answers it");
+        assert_eq!(app.device_ui.load.get(), reading(42, 61, 38));
+
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(app.device_ui.load_watch.is_some(), "the next one is asked");
+        assert_eq!(app.device_ui.load.get(), reading(42, 61, 38));
+
+        // One that stays away is said to report nothing.
+        drop(
+            app.update(Message::DaemonHealth(crate::daemon_health::State::Away {
+                since,
+            })),
+        );
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Unreachable { since },
+        )));
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
         ));
     }
 
