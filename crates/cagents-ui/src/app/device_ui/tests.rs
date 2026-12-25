@@ -624,6 +624,38 @@ fn a_device_that_cannot_get_cagents_from_here_says_why() {
     );
 }
 
+/// A check that failed for a reason of its own says it, beside what the window
+/// said, when the device's daemon doesn't tell which side is older.
+#[test]
+fn a_check_that_failed_is_not_dropped_when_the_daemon_is_silent() {
+    let failure = |reason| {
+        let failure = diagnose_with("box", reason, None, |arguments| {
+            Ok((
+                false,
+                if arguments[0] == "device" {
+                    r#"{"ok":false,"error":{"kind":"device","message":"box selects no version."}}"#
+                        .into()
+                } else {
+                    String::new()
+                },
+            ))
+        });
+        match failure {
+            OpenFailure::Other(message) => message,
+            OpenFailure::Needs { .. } => panic!("nothing says which side is older"),
+        }
+    };
+    assert_eq!(failure(None), "Box selects no version.");
+    assert_eq!(
+        failure(Some("the background service stopped")),
+        "The background service stopped. Box selects no version."
+    );
+    assert_eq!(
+        failure(Some("it failed: Box selects no version.")),
+        "It failed: Box selects no version."
+    );
+}
+
 #[test]
 fn a_peer_reachability_failure_skips_update_and_status_probes() {
     let output =

@@ -459,8 +459,8 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
         Daemon::Speaks(protocol) => Some(protocol),
         _ => remote.protocol,
     };
-    if let Some(refused) = install_refused(&remote, &planned)
-        .or_else(|| update_needs_installer(&remote, protocol, &planned))
+    if let Some(refused) =
+        install_refused(&remote, &planned).or_else(|| update_refused(&remote, protocol, &planned))
     {
         return Ok((refused, None));
     }
@@ -496,15 +496,22 @@ fn install_refused(remote: &Remote, planned: &io::Result<Plan>) -> Option<Check>
     })
 }
 
-/// What an older device needs instead of an update from here when there is a
-/// command to run on it, as on a Mac that needs its own installer first.
-fn update_needs_installer(
+/// What stands between an older device and an update from here, as on a Mac
+/// that needs its own installer first, or on a full disk. One whose cagents
+/// speaks this computer's protocol is called older only when there is a
+/// command to run on it.
+fn update_refused(
     remote: &Remote,
     protocol: Option<u16>,
     planned: &io::Result<Plan>,
 ) -> Option<Check> {
-    let blocked = Blocked::from(planned.as_ref().err()?);
-    (remote.resolved.is_some() && blocked.command.is_some()).then_some(Check::Update {
+    let error = planned.as_ref().err()?;
+    if remote.resolved.is_none() || error.kind() != io::ErrorKind::Unsupported {
+        return None;
+    }
+    let blocked = Blocked::from(error);
+    let older = protocol.is_none_or(|protocol| protocol < PROTOCOL_VERSION);
+    (older || blocked.command.is_some()).then_some(Check::Update {
         protocol,
         blocked: Some(blocked),
     })
@@ -1174,6 +1181,29 @@ fn plain_word(value: &str) -> String {
     }
 }
 
+/// The end of what SSH printed, as one line of plain text, unless it printed
+/// nothing.
+fn said(stderr: &[u8]) -> Option<String> {
+    const LIMIT: usize = 400;
+    let text: String = String::from_utf8_lossy(stderr)
+        .chars()
+        .filter(|character| !crate::names::is_bidi_control(*character))
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = line.chars().count().saturating_sub(LIMIT);
+    match cut {
+        0 => (!line.is_empty()).then_some(line),
+        _ => Some(format!("…{}", line.chars().skip(cut).collect::<String>())),
+    }
+}
+
 impl Remote {
     /// Whether the inspection ran there, rather than something else that
     /// answered in its place, such as a menu the account starts with.
@@ -1212,14 +1242,16 @@ impl Remote {
             if answer.lines().any(|line| line == "answered=1") {
                 return Ok(Self::parse(&answer));
             }
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "{} didn't say what it runs within {} seconds.",
-                    session.name,
-                    limit.as_secs()
-                ),
-            ));
+            let mut message = format!(
+                "{} didn't say what it runs within {} seconds.",
+                session.name,
+                limit.as_secs()
+            );
+            // It may have waited for a key to be touched or a link to be opened.
+            if let Some(said) = said(&output.stderr) {
+                message.push_str(&format!(" SSH said: {said}"));
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
         Err(session.failure("inspect", &output))
     }
@@ -1529,14 +1561,14 @@ fn refuse_doomed_install(
         return if remote.systemd {
             refuse(
                 format!(
-                    "cagents can't start on {name}: signing in over SSH gives your account no folder for running programs there. Run this on {name} to have one from now on:"
+                    "cagents can't start on {name}: signing in over SSH gives your account no folder for running programs there. Run this on {name}, signed in as the account you use over SSH, to have one from now on:"
                 ),
-                Some(r#"sudo loginctl enable-linger "$(id -un)""#),
+                Some(r#"sudo loginctl enable-linger "$USER""#),
             )
         } else {
             refuse(
                 format!(
-                    "cagents can't start on {name}: your account has no folder for running programs there, as {name} doesn't use systemd. Set up elogind on {name}, which makes one when you sign in over SSH."
+                    "cagents can't start on {name}: your account has no folder for running programs there, as {name} doesn't use systemd. Set up elogind on {name}, which makes one when you sign in over SSH, or have SSH commands there get XDG_RUNTIME_DIR set to a folder that only your account can open."
                 ),
                 None,
             )

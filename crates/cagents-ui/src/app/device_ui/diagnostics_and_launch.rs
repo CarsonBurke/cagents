@@ -515,8 +515,30 @@ pub(super) fn diagnose_with(
                     .into(),
             ),
         },
-        None => OpenFailure::Other(failed()),
+        // The device's daemon didn't tell either, so both are worth knowing.
+        None => OpenFailure::Other(match (reason, refusal) {
+            (_, None) => failed(),
+            (None, Some(refusal)) => refusal,
+            (Some(reason), Some(refusal)) => both(&sentence(reason), &refusal),
+        }),
     }
+}
+
+/// `first` and then `second`, or the one that already says the other.
+fn both(first: &str, second: &str) -> String {
+    let (first, second) = (first.trim_end(), second.trim_end());
+    if first.contains(second) {
+        return first.to_owned();
+    }
+    if second.contains(first) {
+        return second.to_owned();
+    }
+    let stop = if first.ends_with(['.', '!', '?', ':']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{first}{stop} {second}")
 }
 
 /// Runs this computer's CLI with `--json`: whether it succeeded, and the

@@ -351,10 +351,11 @@ fn an_install_that_could_not_work_is_refused_before_sending() {
     assert!(systemd.reason.contains("can't start"), "{systemd}");
     assert_eq!(
         systemd.command.as_deref(),
-        Some(r#"sudo loginctl enable-linger "$(id -un)""#)
+        Some(r#"sudo loginctl enable-linger "$USER""#)
     );
     let other = blocked("uid=1000\nno_runtime=1");
     assert!(other.reason.contains("elogind"), "{other}");
+    assert!(other.reason.contains("XDG_RUNTIME_DIR"), "{other}");
     assert_eq!(other.command, None);
 
     let full = blocked("uid=1000\nfree_kib=102400");
@@ -447,7 +448,7 @@ fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
     let older = installed("0.2.3");
     assert_eq!(install_refused(&older, &refused), None);
     assert_eq!(
-        update_needs_installer(&older, Some(208), &refused),
+        update_refused(&older, Some(208), &refused),
         Some(Check::Update {
             protocol: Some(208),
             blocked: Some(installer)
@@ -456,11 +457,37 @@ fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
     // One that may pass is no reason that it can't be installed.
     let offline = Err(io::Error::other("Could not verify the release"));
     assert_eq!(install_refused(&arm, &offline), None);
-    assert_eq!(update_needs_installer(&older, None, &offline), None);
+    assert_eq!(update_refused(&older, None, &offline), None);
 
     arm.arch = "x86_64".into();
     let planned = plan(&device("cagents"), &OURS, &arm, &Daemon::Stopped);
     assert_eq!(install_refused(&arm, &planned), None);
+}
+
+/// What stops an update is found by a check that worked, with a command to run
+/// there or without.
+#[test]
+fn an_older_device_that_cannot_be_updated_from_here_says_why() {
+    let mut full = installed("0.2.4+local.old");
+    full.free_kib = Some(1);
+    let planned = plan(&device("cagents"), &OURS, &full, &older());
+    for protocol in [Some(PROTOCOL_VERSION - 2), None] {
+        let Some(Check::Update {
+            protocol: said,
+            blocked: Some(blocked),
+        }) = update_refused(&full, protocol, &planned)
+        else {
+            panic!("not reported as a blocked update: {planned:?}");
+        };
+        assert_eq!(said, protocol);
+        assert!(blocked.reason.contains("Free some space"), "{blocked}");
+        assert_eq!(blocked.command, None);
+    }
+    // One that speaks this computer's protocol isn't an older one.
+    assert_eq!(
+        update_refused(&full, Some(PROTOCOL_VERSION), &planned),
+        None
+    );
 }
 
 /// An account that starts a menu or prints a greeting, and then ends without
@@ -694,9 +721,32 @@ fn a_device_has_a_limited_time_to_say_what_it_runs() {
     let error = probe("printf 'os=Linux\\n'; exec sleep 60").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(error.to_string().contains("build-host"), "{error}");
+    assert!(!error.to_string().contains("SSH said"), "{error}");
+    // What a sign-in waits for is passed on.
+    let error = probe("echo 'Touch your key' >&2; exec sleep 60").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        error.to_string().ends_with("SSH said: Touch your key"),
+        "{error}"
+    );
     // A failure of SSH's own still says why.
     let error = probe(&format!("{answered}; echo denied >&2; exit 255")).unwrap_err();
     assert!(error.to_string().contains("denied"), "{error}");
+}
+
+#[test]
+fn what_ssh_printed_is_one_plain_line_and_its_end_is_kept() {
+    assert_eq!(said(b" \r\n"), None);
+    assert_eq!(
+        said("Visit\r\n\u{1b}https://example.com/\u{202e}a\n".as_bytes()).as_deref(),
+        Some("Visit https://example.com/a")
+    );
+    let long = said(format!("{} open the link", "banner ".repeat(200)).as_bytes()).unwrap();
+    assert_eq!(long.chars().count(), 401);
+    assert!(
+        long.starts_with('…') && long.ends_with("open the link"),
+        "{long}"
+    );
 }
 
 /// Asking for more would refuse a device its installer accepts.
