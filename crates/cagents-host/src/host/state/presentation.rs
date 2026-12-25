@@ -2050,13 +2050,18 @@ mod tests {
         handle.input(b"more\n".to_vec()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if handle.snapshot().lines.iter().any(|row| {
-                row.cells
-                    .iter()
-                    .map(|cell| cell.text.as_str())
-                    .collect::<String>()
-                    .contains("ROW-105")
-            }) {
+            let shown = handle.snapshot();
+            // The worker stores a screen just before its generation, which is
+            // what a client's read goes by.
+            if handle.generation() >= shown.generation
+                && shown.lines.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .contains("ROW-105")
+                })
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "the shell never replied");
