@@ -208,15 +208,6 @@ impl Registry {
         Ok(waits)
     }
 
-    /// When each conversation that waits goes on, where that is known.
-    pub(in crate::host) fn limited_until(&self) -> Result<BTreeMap<Lineage, u64>, String> {
-        Ok(self
-            .limit_waits()?
-            .into_iter()
-            .filter_map(|wait| Some((wait.lineage, wait.goes_on_ms()?)))
-            .collect())
-    }
-
     pub(in crate::host) fn limit_wait(
         &self,
         lineage: Lineage,

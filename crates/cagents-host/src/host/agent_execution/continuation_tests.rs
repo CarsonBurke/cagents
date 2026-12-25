@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
+    agent::standing::Standing,
     agent_execution::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
@@ -509,6 +510,41 @@ impl Limited {
         let handle = self.handle(opened);
         eventually("it taking a prompt", || handle.takes_courier());
         assert_eq!(handle.failure(), None);
+    }
+
+    /// Whether a limit stops the conversation, as both its standing and a
+    /// listing say, and what the listing says of it.
+    fn listed_limit(&self) -> Option<UsageLimit> {
+        let id = self.running_chat();
+        let standing = super::super::standings(&self.host)
+            .into_iter()
+            .find_map(|(chat, standing)| (chat == id).then_some(standing))
+            .expect("it is hosted");
+        let listing = super::super::directory::sessions(
+            &self.host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        );
+        let member = listing
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|member| member.session.id == id)
+            .expect("it is listed");
+        assert_eq!(
+            member.limit.is_some(),
+            standing == Standing::Limited,
+            "{standing:?}"
+        );
+        member.limit
+    }
+
+    fn running_chat(&self) -> TerminalId {
+        let running = self.running();
+        let [(chat, _)] = running.as_slice() else {
+            panic!("one process runs the conversation: {running:?}");
+        };
+        *chat
     }
 
     /// Another session's message for the conversation.
@@ -1354,6 +1390,71 @@ fn a_message_from_another_session_waits_for_no_wait_long_over() {
     chat.reset_passed(Duration::from_secs(25 * 60 * 60));
     let mail = chat.mail();
     chat.assert_given(&mail);
+}
+
+/// The process it has since the reboot reports no limit, and the saved wait
+/// says when it goes on.
+#[test]
+fn a_conversation_opened_after_a_reboot_is_limited_until_it_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_opened_after_a_reboot_is_limited_until_it_goes_on").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let until = now() / 1000 * 1000 + 7_200_000;
+    chat.change_wait(|wait| wait.waits_for.as_mut().unwrap().until_ms = Some(until));
+    let limit = chat.listed_limit().expect("it waits for usage");
+    assert_eq!(limit.summary, "Claude usage limit reached");
+    assert_eq!(limit.resets_at, Some(until as i64 / 1000));
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// The person's own turn ends that before the daemon looks at the wait again.
+#[test]
+fn a_conversation_the_person_went_on_with_is_limited_no_more() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_the_person_went_on_with_is_limited_no_more").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    assert!(chat.listed_limit().is_some());
+    // Nothing looks at the wait from here on.
+    chat.courier = None;
+    chat.prompt(chat.chat.id, "something else");
+    let handle = chat.handle(chat.chat.id);
+    eventually("the turn ending", || handle.finished_at().is_some());
+    assert!(chat.wait().is_some());
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// Nor is one that nothing starts by itself any more.
+#[test]
+fn a_conversation_that_stays_stopped_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_stays_stopped_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(chat.listed_limit(), None);
+    chat.plan(Some(LimitWaitChange::Again));
+    assert!(chat.listed_limit().is_some());
+    chat.assert_rests();
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Overdue));
+    assert_eq!(chat.listed_limit(), None);
+}
+
+/// It only waits for its turn, under an account that has usage.
+#[test]
+fn a_conversation_that_moved_and_waits_for_a_follow_up_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_moved_and_waits_for_a_follow_up_is_not_limited").is_some() {
+        return;
+    }
+    let (chat, _) = Limited::moved_with_a_follow_up();
+    assert_eq!(chat.listed_limit(), None);
 }
 
 #[test]
