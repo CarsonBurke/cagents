@@ -1,15 +1,49 @@
+use crate::github_identity::PullRequestKey;
+
+/// An issue or pull request as a person or another command gives it: by its
+/// number, or by its link, which names its repository too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Numbered {
+    Number(u64),
+    Link(PullRequestKey),
+}
+
+impl std::str::FromStr for Numbered {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        if value.contains("://") {
+            return PullRequestKey::from_url(value)
+                .or_else(|_| PullRequestKey::from_issue_url(value))
+                .map(Self::Link)
+                .map_err(|_| {
+                    "use a link that ends in /OWNER/REPOSITORY/pull/NUMBER or /issues/NUMBER".into()
+                });
+        }
+        value
+            .strip_prefix('#')
+            .unwrap_or(value)
+            .parse::<i32>()
+            .ok()
+            .and_then(|number| u64::try_from(number).ok())
+            .filter(|number| *number > 0)
+            .map(Self::Number)
+            .ok_or_else(|| "use a number or a link".into())
+    }
+}
+
 #[derive(Debug, clap::Subcommand)]
 #[command(defer = true)]
 pub enum GhCommand {
     /// Read a pull request's status through the shared cache.
     #[command(after_help = "Makes at most one network read per PR every two minutes.")]
     PrStatus {
-        /// Positive pull request number.
-        #[arg(value_parser = clap::value_parser!(u64).range(1..=i32::MAX as u64))]
-        number: u64,
-        /// Repository owner/name. Required so a cached read needs no discovery request.
+        /// The pull request's number or link.
+        #[arg(value_name = "NUMBER|URL")]
+        number: Numbered,
+        /// Repository owner/name. Required with a number, so a cached read needs no discovery request.
         #[arg(short = 'R', long = "repo")]
-        repository: String,
+        repository: Option<String>,
         /// GitHub host (defaults to github.com); enterprise hosts are supported.
         #[arg(long, default_value = "github.com")]
         hostname: String,
@@ -23,13 +57,12 @@ pub enum GhCommand {
         Exits 0 when GitHub answered for every number, finished or not, and 4 when any is unknown."
     )]
     IssueStatus {
-        /// Issue or pull request numbers.
-        #[arg(required = true, value_name = "NUMBER",
-            value_parser = clap::value_parser!(u64).range(1..=i32::MAX as u64))]
-        numbers: Vec<u64>,
-        /// Repository owner/name.
+        /// Issue or pull request numbers, or links, all of one repository.
+        #[arg(required = true, value_name = "NUMBER|URL")]
+        numbers: Vec<Numbered>,
+        /// Repository owner/name. Required unless a link names it.
         #[arg(short = 'R', long = "repo")]
-        repository: String,
+        repository: Option<String>,
         /// GitHub host (defaults to github.com); enterprise hosts are supported.
         #[arg(long, default_value = "github.com")]
         hostname: String,
