@@ -4,7 +4,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
 /// How long an idle Codex is given to begin its goal's next turn, which takes it
@@ -17,18 +16,9 @@ const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
 pub(super) fn listed() -> chat::SlashCommand {
     chat::SlashCommand {
-        name: COMMAND.into(),
+        name: chat::GOAL_COMMAND.into(),
         description: "Give Codex a goal to keep working on; also pause, resume, clear".into(),
     }
-}
-
-/// What follows `/goal`, when `text` is that command.
-pub(super) fn arguments(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix('/')?;
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let (name, arguments) = rest.split_at(end);
-    name.eq_ignore_ascii_case(COMMAND)
-        .then(|| arguments.trim_start())
 }
 
 #[derive(Clone)]
@@ -314,7 +304,7 @@ impl Codex {
                 "Codex is still answering the last /goal. Send this again in a moment.".into(),
             );
         }
-        let arguments = arguments(typed).ok_or("Not a /goal command")?;
+        let arguments = chat::goal_arguments(typed).ok_or("Not a /goal command")?;
         let call = match arguments.to_ascii_lowercase().as_str() {
             "" => Call::Get,
             "clear" => Call::Clear,

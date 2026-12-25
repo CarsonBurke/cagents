@@ -122,10 +122,6 @@ pub(super) fn begin_chat_command(
 ) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
-    // Whether the person says something with it. Send now does, though the
-    // messages it hurries were given earlier: a Stop holds those back.
-    let writes = gives_work && !matches!(command, chat::Command::Compact)
-        || matches!(command, chat::Command::SendQueuedNow);
     let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
@@ -134,6 +130,11 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    let only_asks = command.only_asks(provider);
+    // Whether the person says something with it. Send now does, though the
+    // messages it hurries were given earlier: a Stop holds those back.
+    let writes = gives_work && !only_asks && !matches!(command, chat::Command::Compact)
+        || matches!(command, chat::Command::SendQueuedNow);
     if matches!(command, chat::Command::Interrupt) {
         super::super::agent_execution::continuation::interrupted(host, chat_id);
     }
@@ -230,7 +231,12 @@ pub(super) fn begin_chat_command(
     let tried = std::cell::Cell::new(false);
     let begin = || {
         tried.set(true);
-        super::super::agent_execution::admit_chat_input(host, chat_id, &handle).inspect_err(|error| {
+        let admitted = if only_asks {
+            super::super::agent_execution::admit_chat_question(host, chat_id, &handle)
+        } else {
+            super::super::agent_execution::admit_chat_input(host, chat_id, &handle)
+        };
+        admitted.inspect_err(|error| {
             parked_before_input.set(matches!(
                 error,
                 chat::runtime::Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT
@@ -290,8 +296,10 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                host.held_followups().sent(chat_id, client);
-                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+                if writes {
+                    host.held_followups().sent(chat_id, client);
+                    unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+                }
                 return Ok(Begun::Unanswered(Unanswered(unanswered)));
             }
             delivery => delivery.settle(),

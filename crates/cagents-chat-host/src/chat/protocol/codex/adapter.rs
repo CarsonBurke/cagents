@@ -405,7 +405,7 @@ impl Adapter for Codex {
             // What the composer sends while Codex works arrives as a message, and
             // one that waited out the turn as a prompt.
             Command::Prompt { text, attachments, .. }
-                if goal::arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
+                if chat::goal_arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
             Command::Prompt { text, attachments, mode: PromptMode::Send }
                 if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
@@ -572,7 +572,7 @@ impl Adapter for Codex {
                 let cursor = self.cursor.clone().ok_or("No earlier Codex history is available")?;
                 self.history(&mut step, Some(cursor))?;
             }
-            Command::Slash { command } if goal::arguments(&command).is_some() => self.goal_command(&command, &[], &mut step)?,
+            Command::Slash { command } if chat::goal_arguments(&command).is_some() => self.goal_command(&command, &[], &mut step)?,
             Command::Slash { .. } => return Err("Codex app-server has no TUI slash-command dispatcher; use the native model, compact, interrupt and prompt controls".into()),
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
