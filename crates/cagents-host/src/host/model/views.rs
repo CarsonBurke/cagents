@@ -387,13 +387,15 @@ fn current_agent_process(
 
 /// Publish the exact bound surface with the shared view's ordinary insertion
 /// rules. Automatic successors inherit the predecessor's slot and width.
-/// An existing owner, alias or retired card already settled placement.
+/// An existing owner or alias already settled placement, and so did the
+/// person's close of the card unless `reopen` says it no longer holds.
 pub(super) fn publish_automation_pane(
     transaction: &rusqlite::Transaction<'_>,
     agent: &crate::agent_execution::Agent,
     title: &str,
     requested: Option<&crate::agent_execution::HostedSession>,
     predecessors: &[crate::agent_execution::Agent],
+    reopen: bool,
 ) -> Result<Option<Vec<crate::chat::Session>>, String> {
     use crate::agent_execution::{HostedSession, Surface};
     use crate::model::{CardId, CardKind};
@@ -401,7 +403,7 @@ pub(super) fn publish_automation_pane(
     if agent.closed
         || !matches!(agent.placement, Scope::Channel(_))
         || owner(transaction, id)?.is_some()
-        || store::is_retired(transaction, id)?
+        || (!reopen && store::is_retired(transaction, id)?)
     {
         return Ok(None);
     }
@@ -474,6 +476,8 @@ pub(super) fn publish_automation_pane(
             .map(|pane| pane.id)
     });
     view.panes.retain(|pane| !withdrawn.contains(&pane.id));
+    // An insertion never brings back a pane its view still lists as closed.
+    view.retired.retain(|retired| *retired != id);
     view.apply(&Change::Insert {
         pane,
         before: insert_before,
@@ -486,6 +490,19 @@ pub(super) fn publish_automation_pane(
 fn automation_pane_hidden(db: &Connection, id: crate::model::CardId) -> Result<bool, String> {
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1 AND hidden=1)",
+    )
+    .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
+/// Whether `id` is the pane of an automation's agent that hasn't closed. The
+/// saved origin says so also once the person has taken its chat over, which
+/// the workspace then shows as their own.
+fn is_open_automation_agent(db: &Connection, id: crate::model::CardId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND closed=0
+             AND CASE WHEN json_valid(origin)
+                      THEN json_extract(origin, '$.Automation.id') END IS NOT NULL)",
     )
     .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
     .map_err(|error| error.to_string())
@@ -908,6 +925,13 @@ pub(super) fn apply_with_chat_source(
             // Migration is additive, including old independent windows. Closed
             // IDs are applied first and prevent stale caches from resurrecting.
             for id in closed {
+                // A window that quit may still hold a close from before the
+                // agent's latest wait listed its pane again. A seed can't
+                // tell that from a later close the window quit without
+                // sending, so the pane then stays too, until closed again.
+                if is_open_automation_agent(transaction, *id)? {
+                    continue;
+                }
                 if view.apply(&Change::Remove { id: *id })? {
                     changed = true;
                     recorder.closed.push(*id);

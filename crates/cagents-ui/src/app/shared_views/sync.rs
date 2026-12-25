@@ -1986,6 +1986,7 @@ impl Cagents {
                 .shared_views
                 .chat_adoptions
                 .keys()
+                .chain(&self.shared_views.chat_returns)
                 .any(|id| selected.contains(id))
             || self
                 .durable

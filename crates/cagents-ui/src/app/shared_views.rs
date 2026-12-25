@@ -876,6 +876,9 @@ pub(super) struct State {
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
     pub chat_adoptions: HashMap<CardId, crate::session::ChatIdentityAdoption>,
+    /// Closed chat cards that something new reopened since this window last
+    /// saved, whose close its own store must be told to let go.
+    pub chat_returns: HashSet<CardId>,
     pub restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     restoration_requests: HashMap<CardId, TerminalId>,
     /// A committed source-scoped retirement that still held this terminal.
@@ -1013,6 +1016,12 @@ impl State {
                 && !self.blocked.contains(scope))
     }
 
+    /// Whether the store must be told something about a chat card before it
+    /// takes the snapshot that shows it.
+    pub(super) fn chats_need_recording(&self) -> bool {
+        !self.chat_adoptions.is_empty() || !self.chat_returns.is_empty()
+    }
+
     /// What a reconciliation decides for this window's views, as text that
     /// reads the same whatever order its sets iterate in.
     #[cfg(test)]
@@ -1028,7 +1037,7 @@ impl State {
              sent creations: {}\nunqueued creations: {}\nrefused creations: {}\nretained: {}\nseeding: {}\nseed attempts: {}\nseed failures: {}\n\
              requested transfers: {}\ndefaults: {}\nstrip detached: {}\n\
              closed chats: {}\nobserved chats: {}\nobserved terminals: {}\n\
-             adoptions: {:?}\nchat adoptions: {}\nrestorations: {:?}\n\
+             adoptions: {:?}\nchat adoptions: {}\nchat returns: {}\nrestorations: {:?}\n\
              restoration requests: {}\ndeferred default: {:?}\ndetached closes: {}\n\
              seen reveals: {}\npending reveals: {}",
             self.pending,
@@ -1051,6 +1060,7 @@ impl State {
             sorted_entries(&self.observed_terminals),
             self.adoptions,
             sorted_entries(&self.chat_adoptions),
+            set(&mut self.chat_returns.iter().map(|id| format!("{id:?}"))),
             self.restorations,
             sorted_entries(&self.restoration_requests),
             self.deferred_default,
@@ -1246,6 +1256,7 @@ impl State {
             adoptions,
             carried_names,
             chat_adoptions,
+            chat_returns,
             restorations,
             restoration_requests,
             terminal_retirements,
@@ -1322,6 +1333,7 @@ impl State {
             adoptions: adoptions.clone(),
             carried_names: carried_names.clone(),
             chat_adoptions: chat_adoptions.clone(),
+            chat_returns: chat_returns.clone(),
             restorations: restorations.clone(),
             restoration_requests: restoration_requests.clone(),
             terminal_retirements: terminal_retirements.clone(),

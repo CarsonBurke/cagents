@@ -353,6 +353,7 @@ impl Cagents {
             }
             model.sequence = model.sequence.max(self.workspace_model.sequence);
         }
+        self.admit_reopened_panes(&model.views, &[]);
         if self.shared_views.project_moves_in_flight > 0 {
             // A read taken before the registry answered this window's move
             // would put the project back until the answer arrives. It may
@@ -1083,7 +1084,7 @@ impl Cagents {
         if !matches!(projection, Projection::ScopedChrome(_))
             || !self.shared_views.adoptions.is_empty()
             || !self.shared_views.restorations.is_empty()
-            || !self.shared_views.chat_adoptions.is_empty()
+            || self.shared_views.chats_need_recording()
         {
             self.materialize_replica_snapshot();
         }
@@ -1741,9 +1742,9 @@ impl Cagents {
         if sequence >= self.shared_views.snapshot_sequence {
             self.observe_terminal_retirement(sequence, edit, &changes);
         }
-        self.shared_views
-            .closed
-            .extend(changes.effects.closed.iter().copied());
+        let closes = self.closes_still_standing(&changes.effects);
+        self.shared_views.closed.extend(closes.iter().copied());
+        self.admit_reopened_panes(&changes.views.views, &closes);
         let mut changed = self.install_edge_views(
             changes.views,
             sequence > self.shared_views.snapshot_sequence,
@@ -2151,6 +2152,7 @@ impl Cagents {
         changes: ViewChanges,
         current: bool,
     ) -> bool {
+        self.admit_reopened_panes(&changes.views, &[]);
         let shared_views = &mut self.shared_views;
         let retirements = &mut shared_views.terminal_retirements;
         let changed = crate::workspace_model::registry_copy::install_view_changes(
@@ -2526,6 +2528,7 @@ impl Cagents {
         self.shared_views.reset_blocked_scopes();
         self.shared_views.quarantined =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
+        self.admit_withdrawn_automation_terminals(&model.agents, &display_index);
         let mut new_managed_panes = Vec::new();
         let mut adopted_scopes = HashSet::new();
         let local_channels =
@@ -2730,6 +2733,18 @@ impl Cagents {
         display: crate::workspace_model::views::ManagedDisplay,
         channels: Option<&ManagedChannels>,
     ) -> Option<Task<Message>> {
+        // A pane nobody asked for waits for the task that names it, as does a
+        // chat a save only left out.
+        if !matches!(
+            agent.origin,
+            crate::agent_execution::Origin::Automation { .. }
+        ) && !self.chrome_ui.agent_labels.contains_key(&agent.id)
+            && self
+                .card_state(CardId::from_uuid(agent.id.as_uuid()))
+                .is_none_or(cagents_window_store::chat_may_return)
+        {
+            return None;
+        }
         let session = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(session)) => {
                 crate::agent_execution::HostedSession::Chat(session.clone())
@@ -2955,15 +2970,13 @@ impl Cagents {
             HostedSession::Terminal(session) => CardKind::Terminal(session.clone()),
         };
         let label = self.chrome_ui.agent_labels.get(&agent.id);
-        if !automation && label.is_none() {
-            return None;
-        }
         let title = display
             .pane
             .as_ref()
             .map(|pane| &pane.title)
             .into_iter()
             .chain(label)
+            .chain(agent.name.as_ref().filter(|_| !automation))
             .find(|title| crate::names::normalize_card_name(title).is_some())
             .cloned()
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
@@ -3043,7 +3056,7 @@ impl Cagents {
         // newly adopted chat Loading there would never subscribe to its actor.
         let attach = match &session {
             HostedSession::Chat(session) => {
-                if automation && self.durable.kept_chat_drafts.contains_key(&card_id) {
+                if self.durable.kept_chat_drafts.contains_key(&card_id) {
                     self.reclaim_kept_draft_for_actor(card_id);
                 }
                 self.open_chat(card_id, session.clone(), crate::chat::Intent::Restore)
