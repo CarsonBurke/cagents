@@ -199,7 +199,7 @@ impl Shared {
     /// How long the file `name` is, if there is one.
     fn len(&self, name: &str) -> Option<u64> {
         match fs::symlink_metadata(self.directory.join(name)) {
-            Ok(file) => file.is_file().then(|| file.len()),
+            Ok(file) => file.is_file().then_some(file.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             // It may well be there, and reading it says what is wrong.
             Err(_) => Some(0),
