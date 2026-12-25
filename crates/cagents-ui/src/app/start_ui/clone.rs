@@ -9,6 +9,8 @@
 use super::*;
 use crate::clone_recipe::{self, Source};
 
+mod kept;
+
 const ADDRESS_ID: &str = "start.clone-address";
 
 #[derive(Debug, Clone)]

@@ -90,6 +90,20 @@ pub struct Source {
     github_https: bool,
 }
 
+/// Whether `typed`, finished or not, may hold a password or a token: any login
+/// but Git's own over SSH, or what may yet become one, and what a server can
+/// be told after a `?` or by an option of the command.
+pub fn may_hold_secret(typed: &str) -> bool {
+    let typed = typed.trim();
+    let typed = typed.strip_prefix("git clone ").unwrap_or(typed).trim();
+    let address = typed.split_once("://").map_or(typed, |(_, rest)| rest);
+    address.contains(char::is_whitespace)
+        || match address.strip_prefix("git@") {
+            Some(address) => address.contains(['@', '?']),
+            None => address.contains(['@', ':', '?']),
+        }
+}
+
 impl Source {
     /// Reads what a person typed or pasted: an address, a page of a
     /// repository on its host, `owner/repository` for GitHub, or a whole
@@ -347,6 +361,32 @@ mod tests {
 
     fn read(typed: &str) -> Result<(String, String), &'static str> {
         Source::parse(typed).map(|source| (source.address, source.name))
+    }
+
+    #[test]
+    fn only_an_address_without_a_login_is_kept_as_it_is_typed() {
+        for typed in [
+            "",
+            "own",
+            "owner/repo",
+            "https://git",
+            "https://github.com/o/r",
+            "git clone git@github.com:o/r.git",
+            "ssh://git@host/o/r",
+        ] {
+            assert!(!may_hold_secret(typed), "{typed}");
+        }
+        for typed in [
+            "https://me:hun",
+            "me:hunter2@host/r",
+            "https://token@host/o/r",
+            "https://git:hunter2@host/r",
+            "https://host/o/r?private_token=hunter2",
+            "git clone -c http.extraHeader=hunter2 owner/repo",
+            "git clone  https://me:hunter2@host/r",
+        ] {
+            assert!(may_hold_secret(typed), "{typed}");
+        }
     }
 
     #[test]

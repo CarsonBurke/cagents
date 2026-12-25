@@ -19,6 +19,7 @@ pub(super) enum TabMark {
     Own,
 }
 
+mod kept;
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and
