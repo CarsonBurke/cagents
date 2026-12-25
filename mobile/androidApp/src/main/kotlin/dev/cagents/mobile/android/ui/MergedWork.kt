@@ -124,7 +124,14 @@ internal data class MergedWork(
  * is read: work of their own in Work's list, and everything else, such as a
  * question answered, in the chat.
  */
-internal class FinishedWork(val toRead: List<PlacedWork>, val others: List<PlacedEntry>) {
+internal class FinishedWork(
+    val toRead: List<PlacedWork>,
+    val others: List<PlacedEntry>,
+    /** Whether a computer has yet to say which of the two some of it is. */
+    val unsorted: Boolean = false,
+) {
+    val isEmpty: Boolean get() = toRead.isEmpty() && others.isEmpty() && !unsorted
+
     companion object {
         fun of(finished: List<PlacedEntry>, listed: List<ListedWork>): FinishedWork {
             // Only what Work can show: an older computer's is only its agents' branches.
@@ -132,11 +139,11 @@ internal class FinishedWork(val toRead: List<PlacedWork>, val others: List<Place
             val read = work.flatMapTo(HashSet()) { one -> one.item.sessions.map { one.computer to it } }
             // Not listed yet, it isn't known which it is: a card would only turn into the other.
             val unknown = listed.filter { !it.outdated && it.live && it.work == null && it.failure == null }.mapTo(HashSet()) { it.computer }
+            val (unsorted, sorted) = finished.partition { it.entry.ask == Ask.Finished && it.computer in unknown && it.entry.session?.worktree != null }
             return FinishedWork(
                 work,
-                finished.filterNot { one ->
-                    one.entry.ask == Ask.Finished && ((one.computer to one.entry.session?.id) in read || (one.computer in unknown && one.entry.session?.worktree != null))
-                },
+                sorted.filterNot { it.entry.ask == Ask.Finished && (it.computer to it.entry.session?.id) in read },
+                unsorted.isNotEmpty(),
             )
         }
     }

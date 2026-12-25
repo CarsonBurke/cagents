@@ -241,6 +241,18 @@ class NavigatorTest {
     }
 
     @Test
+    fun anotherOfTheListTakesItsPageAlsoFromAnAgentsChat() {
+        val nav = navigator()
+        nav.select(Destination.Work)
+        nav.openWork(DESK, "a", listed = true)
+        nav.openChannel(DESK, "channel/c", "s1")
+        // Beside them on a tablet, the list opens another.
+        nav.openWork(LAPTOP, "b", listed = true)
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        assertEquals(2, nav.stacks.getValue(Destination.Work).size, "one page for the list, not one beneath another")
+    }
+
+    @Test
     fun aConversationAndWhatItChangedLeadToEachOtherWithoutPilingUp() {
         val nav = navigator()
         nav.openChannel(DESK, "channel/c", "s1")

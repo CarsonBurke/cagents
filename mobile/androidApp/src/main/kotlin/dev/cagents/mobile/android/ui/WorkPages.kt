@@ -22,6 +22,8 @@ internal class WorkPage(
     val onNext: (() -> Unit)?,
     /** Whether there is a next one. */
     val more: Boolean,
+    /** Which it is, as "2 of 5"; null when it is the only one. */
+    val position: String?,
 )
 
 /**
@@ -36,12 +38,12 @@ internal fun WorkPages(places: List<WorkPlace>, place: WorkPlace, onShown: (Work
         val pager = rememberPagerState(initialPage = places.indexOf(place).coerceAtLeast(0)) { places.size }
         val scope = rememberCoroutineScope()
         val told by rememberUpdatedState(onShown)
-        // Another one chosen in the list beside it.
-        LaunchedEffect(place) {
+        LaunchedEffect(pager, place) {
+            // Another one chosen in the list beside it: shown first, so the page left isn't told as swiped to.
             val asked = places.indexOf(place)
             if (asked >= 0 && asked != pager.settledPage) pager.scrollToPage(asked)
+            snapshotFlow { pager.settledPage }.collect { settled -> places.getOrNull(settled)?.let(told) }
         }
-        LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect { settled -> places.getOrNull(settled)?.let(told) } }
         HorizontalPager(pager, Modifier.fillMaxSize(), key = { index -> places[index].let { "${it.computer}/${it.item}" } }) { index ->
             page(
                 WorkPage(
@@ -49,6 +51,7 @@ internal fun WorkPages(places: List<WorkPlace>, place: WorkPlace, onShown: (Work
                     shown = index == pager.settledPage,
                     onNext = if (places.size > 1) ({ scope.launch { pager.animateScrollToPage((index + 1).coerceAtMost(places.lastIndex)) } }) else null,
                     more = index < places.lastIndex,
+                    position = if (places.size > 1) "${index + 1} of ${places.size}" else null,
                 ),
             )
         }

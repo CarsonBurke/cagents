@@ -217,9 +217,11 @@ private fun WorkList(
 ) {
     val now = rememberNow()
     var older by rememberSaveable { mutableStateOf(false) }
-    val (stale, fresh) = remember(shown) { shown.partition { it.item.stale } }
+    // What an agent just finished isn't folded away unread.
+    val (stale, fresh) = remember(shown) { shown.partition { it.item.stale && !it.unread } }
     val projects = remember(fresh) { byProject(fresh) }
-    val order = remember(projects, stale) { projects.flatMap { it.second } + stale }
+    val olderProjects = remember(stale) { byProject(stale) }
+    val order = remember(projects, olderProjects) { (projects + olderProjects).flatMap { it.second } }
     fun LazyListScope.rows(items: List<PlacedWork>) = items(items, key = { it.key }, contentType = { "work" }) { placed ->
         val on = all.firstOrNull { it.id == placed.computer } ?: return@items
         // A pull request is the same one on every computer; whose a branch is, its project leaves open.
@@ -298,17 +300,18 @@ private fun WorkList(
                     )
                 }
             }
-            projects.forEach { (project, items) ->
+            fun rows(projects: List<Pair<String, List<PlacedWork>>>, part: String) = projects.forEach { (project, items) ->
                 if (project.isNotBlank() && only == null) {
-                    item(key = "project/${projectKey(project)}", contentType = "project") { ProjectHeading(project, items.size, Modifier.animateItem()) }
+                    item(key = "$part/${projectKey(project)}", contentType = "project") { ProjectHeading(project, items.size, Modifier.animateItem()) }
                 }
                 rows(items)
             }
+            rows(projects, "project")
             if (stale.isNotEmpty()) {
                 item(key = "older", contentType = "older") {
                     OlderRow(stale.size, all = fresh.isEmpty(), open = older) { older = !older }
                 }
-                if (older) rows(stale)
+                if (older) rows(olderProjects, "older")
             }
             after()
         }
@@ -403,7 +406,11 @@ internal fun heldUp(item: WorkItem, state: RowState?): HeldUp? {
     return null
 }
 
-/** What stands before an item: what holds it up, that an agent is on it, that its checks passed, or what it is. */
+/** Whether [item] can be merged as it is, as far as its computer knows. */
+internal fun readyToMerge(item: WorkItem, held: HeldUp?): Boolean =
+    held == null && item.pullRequest?.state == PullRequestState.Open && item.nextStep?.group == NextStepGroup.ReadyToMerge
+
+/** What stands before an item: what holds it up, that an agent is on it, that it is ready to merge, or what it is. */
 @Composable
 private fun WorkRowMark(item: WorkItem, held: HeldUp?, state: RowState?, modifier: Modifier) {
     val status = LocalStatusColors.current
@@ -416,12 +423,10 @@ private fun WorkRowMark(item: WorkItem, held: HeldUp?, state: RowState?, modifie
         HeldUp.Mark.Unpushed -> Icons.Outlined.ArrowUpward
         else -> null
     }
-    val passed = held == null && pullRequest?.state == PullRequestState.Open && !pullRequest.draft &&
-        pullRequest.checks?.let { it.passed > 0 && it.failed == 0 && it.pending == 0 && it.cancelled == 0 } == true
     when {
         held != null -> Icon(glyph ?: workMark(pullRequest), null, modifier, tint = if (held.problem) MaterialTheme.colorScheme.error else status.attention)
-        passed -> Icon(Icons.Outlined.Check, null, modifier, tint = status.success)
-        // Green says that its checks passed.
+        readyToMerge(item, held) -> Icon(Icons.Outlined.Check, null, modifier, tint = status.success)
+        // Green says that it is ready.
         pullRequest?.state == PullRequestState.Open -> Icon(workMark(pullRequest), null, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         else -> Icon(workMark(pullRequest), null, modifier, tint = workTint(pullRequest))
     }
@@ -452,6 +457,7 @@ private fun WorkRow(
             workKind(item.pullRequest),
             computer?.let { "on $it" },
             held?.text?.removeSuffix("."),
+            "Ready to merge".takeIf { readyToMerge(item, held) },
             state?.takeIf { held?.mark != HeldUp.Mark.Agent }?.let { "agent: ${rowStateLabel(it)}" },
             summary?.removeSuffix("."),
             spokenAge(item.touchedAt, now)?.let { "last changed $it" },

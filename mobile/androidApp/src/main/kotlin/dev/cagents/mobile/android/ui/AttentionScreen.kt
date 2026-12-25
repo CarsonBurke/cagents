@@ -171,7 +171,7 @@ private fun AttentionList(
 ) {
     // Kept to read; it can be answered once the computer is back.
     val asked = away.filter { it.standing.needsYou > 0 }
-    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && asked.isEmpty() && (all.size == 1 || all.all { it.link.loaded && !it.standing.away })) {
+    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && finished.isEmpty && asked.isEmpty() && (all.size == 1 || all.all { it.link.loaded && !it.standing.away })) {
         EmptyState(
             Icons.Outlined.DoneAll,
             "Nothing needs you",
@@ -204,6 +204,16 @@ private fun AttentionList(
         if (finished.toRead.isNotEmpty()) {
             item(key = "to read", contentType = "to read") {
                 ToRead(finished.toRead, Modifier.animateItem()) { finished.toRead.map { it.place }.let { onRead(it.first(), it) } }
+            }
+        }
+        if (finished.unsorted) {
+            item(key = "unsorted", contentType = "unsorted") {
+                Text(
+                    "Reading what your agents finished…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().clearOfSides().padding(16.dp).animateItem(),
+                )
             }
         }
         section(list, "Finished", finished.others, listed, selected, now, acts, clears = true)

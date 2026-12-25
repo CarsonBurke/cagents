@@ -43,6 +43,15 @@ class WorkFactsTest {
     }
 
     @Test
+    fun onlyWhatCanBeMergedIsMarkedReady() {
+        val passed = WorkItem("i", pullRequest = open.copy(checks = CheckCounts(passed = 3)))
+        assertFalse(readyToMerge(passed, null), "it may still wait for a review")
+        val ready = passed.copy(nextStep = NextStep(NextStepGroup.ReadyToMerge))
+        assertTrue(readyToMerge(ready, null))
+        assertFalse(readyToMerge(ready, heldUp(ready, RowState.Approval)))
+    }
+
+    @Test
     fun whatAnAgentIsPuttingRightIsNotHeldUp() {
         val failing = WorkItem("i", pullRequest = open.copy(checks = CheckCounts(failed = 1)))
         assertNull(held(failing, RowState.Working))

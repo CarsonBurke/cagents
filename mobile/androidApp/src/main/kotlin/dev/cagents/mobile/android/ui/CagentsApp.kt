@@ -301,10 +301,11 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
             val overAnother = navigator.stacks.getValue(route.from).indexOf(route) > 1
             val reading by app.reading.collectAsStateWithLifecycle()
             val alone = remember(route.place) { listOf(route.place) }
+            val list = remember(reading, computers) { reading[route.from]?.filter { on -> computers.any { it.id == on.computer } } }
             PaneSides(ListDetailPaneScaffoldRole.Detail) {
                 WorkPages(
                     // The list it was opened from is forgotten with the app's process.
-                    reading[route.from]?.takeIf { route.listed && route.place in it } ?: alone,
+                    list?.takeIf { route.listed && route.place in it } ?: alone,
                     route.place,
                     onShown = { if (route.listed) navigator.showWork(route.from, it) },
                 ) { page ->
@@ -319,6 +320,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         shown = page.shown,
                         onNext = page.onNext,
                         more = page.more,
+                        position = page.position,
                     )
                 }
             }

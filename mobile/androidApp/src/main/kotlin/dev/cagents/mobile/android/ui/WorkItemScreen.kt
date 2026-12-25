@@ -149,6 +149,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
     /** The step whose sheet is open. */
     var open: WorkStep? by mutableStateOf(null)
 
+    /** What the agents on it last said as they finished, by session, once the page has taken that as read. */
+    var news: Map<String, String> by mutableStateOf(emptyMap())
+
     /** What the person has typed for a commit, kept while its sheet is closed or the computer is away. */
     internal var commitDraft by mutableStateOf(CommitDraft())
 
@@ -246,8 +249,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
 
 /**
  * A branch or pull request in progress, read in the order it is judged: what
- * it is, what is wrong with it, who is on it, what it says it does, then its
- * checks, commits and files, each file opening its patch.
+ * it is, what is wrong with it, whose question it waits on, what it says it
+ * does, who else is on it, then its checks, commits and files, each file
+ * opening its patch.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -265,12 +269,15 @@ fun WorkItemScreen(
     onNext: (() -> Unit)? = null,
     /** Whether there is a next one. */
     more: Boolean = false,
+    /** Which of the list it is, as "2 of 5"; null when it was opened by itself. */
+    position: String? = null,
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
     val work by vm.work.collectAsStateWithLifecycle()
     val agents by vm.agents.collectAsStateWithLifecycle()
-    val model = viewModel(key = "work/$id") { WorkItemModel(vm, id) }
+    // Pages of several computers share one owner, and two may know the same branch by the same ID.
+    val model = viewModel(key = "work/${vm.id}/$id") { WorkItemModel(vm, id) }
     val reading by model.reading.collectAsStateWithLifecycle()
     val listed = remember(work, id) { work.work?.items?.firstOrNull { it.id == id } }
     val item = listed ?: model.item
@@ -280,7 +287,12 @@ fun WorkItemScreen(
     val finished = remember(inbox, listed) { inbox.finished.filter { it.ask == Ask.Finished && it.session?.id in listed?.sessions.orEmpty() } }
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val seen = shown && link.live && lifecycle == Lifecycle.State.RESUMED
-    LaunchedEffect(seen, finished) { if (seen && finished.isNotEmpty()) vm.clear(finished) }
+    LaunchedEffect(seen, finished) {
+        if (!seen || finished.isEmpty()) return@LaunchedEffect
+        model.news += finished.mapNotNull { entry -> entry.session?.id?.let { id -> entry.detail?.let { id to it } } }
+        // A problem its session reports as well is news still.
+        vm.clear(finished.map { it.copy(problem = null) })
+    }
     val steps by model.steps.collectAsStateWithLifecycle()
     val question by model.merge.question.collectAsStateWithLifecycle()
     val mergeButton = when {
@@ -339,7 +351,7 @@ fun WorkItemScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                among?.let {
+                                listOfNotNull(position, among).joinToString(" · ").ifEmpty { null }?.let {
                                     Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -382,6 +394,7 @@ fun WorkItemScreen(
                         vm, item, reading,
                         gone = gone,
                         sessions = sessions,
+                        news = model.news,
                         note = when {
                             listed == null -> null
                             publishes && steps.next?.blocked != null -> steps.next?.blocked
@@ -429,6 +442,8 @@ private fun Page(
     /** It has left the computer's list since, and not because its project was closed or couldn't be read. */
     gone: Boolean,
     sessions: List<Session>,
+    /** What those that finished said last; see [WorkItemModel.news]. */
+    news: Map<String, String>,
     /** What stands in the way of committing, pushing or opening its pull request. */
     note: String?,
     bottom: Dp,
@@ -476,11 +491,25 @@ private fun Page(
         note?.let { item(key = "note") { Quiet(it) } }
         reading.pullRequestFailure?.let { failure -> item(key = "pull request failure") { Failure(failure, onRetry) } }
 
-        fun agents() {
-            items(sessions, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
+        fun agents(some: List<Session>) = items(some, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
+            Column {
                 SessionRow(session, session.worktree, channel = null, selected = false, now = now, onOpen = onOpenSession, showProvider = true)
+                news[session.id]?.takeIf { it != summary }?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        // Beneath its name, past its mark.
+                        modifier = Modifier.clearOfSides().padding(start = 52.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
             }
         }
+        // Nothing goes on until those are answered.
+        val (asking, others) = sessions.partition { it.waiting }
+        agents(asking)
 
         // What it says it does, then who is on it, before the detail.
         when {
@@ -502,7 +531,7 @@ private fun Page(
                         MarkdownBlocks(description.opening, Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
                     }
                 }
-                agents()
+                agents(others)
                 itemsIndexed(description.sections, key = { index, _ -> "section/$index" }, contentType = { _, _ -> "section" }) { index, section ->
                     // By its place too: two may have one name.
                     val key = "$index/${section.title}"
@@ -520,7 +549,7 @@ private fun Page(
             }
         }
 
-        if (description == null || description.isBlank) agents()
+        if (description == null || description.isBlank) agents(others)
 
         page?.checks?.takeIf { it.isNotEmpty() }?.let { checks ->
             item(key = "checks", contentType = "part") {

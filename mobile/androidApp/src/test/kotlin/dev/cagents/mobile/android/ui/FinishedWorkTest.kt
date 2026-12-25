@@ -8,6 +8,7 @@ import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkProject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 
 class FinishedWorkTest {
     private fun entry(session: String, ask: Ask = Ask.Finished, worktree: String? = null) =
@@ -35,6 +36,7 @@ class FinishedWorkTest {
         val entries = listOf(entry("made", worktree = "tiles"), entry("asked"))
         fun others(listed: ListedWork) = FinishedWork.of(entries, listOf(listed)).others.map { it.entry.session?.id }
         assertEquals(listOf("asked"), others(ListedWork("desk", "desk", null)))
+        assertFalse(FinishedWork.of(listOf(entry("made", worktree = "tiles")), listOf(ListedWork("desk", "desk", null))).isEmpty, "it says that it is being read")
         assertEquals(listOf<String?>("made", "asked"), others(ListedWork("desk", "desk", null, live = false)), "it may be long before it is")
         assertEquals(listOf<String?>("made", "asked"), others(ListedWork("desk", "desk", work, outdated = true)), "it can't be read there")
     }

@@ -225,8 +225,14 @@ class Navigator(
         if (stack.last() == route) return
         // Opened again from the conversation it leads to, it is gone back to.
         val already = stack.indexOfFirst { it is WorkItemRoute && it.place == route.place && (it.listed || !listed) }
+        // The list has one page, which shows another of it: also from the chat of an agent on the last one.
+        val page = if (listed) stack.indexOfFirst { it is WorkItemRoute && it.listed } else -1
         when {
             already >= 0 -> while (stack.lastIndex > already) stack.removeAt(stack.lastIndex)
+            page >= 0 -> {
+                while (stack.lastIndex > page) stack.removeAt(stack.lastIndex)
+                stack[page] = route
+            }
             stack.last() is WorkItemRoute -> stack[stack.lastIndex] = route
             else -> stack.add(route)
         }
