@@ -202,14 +202,9 @@ impl Source {
             check_ssh_user(url.username(), url.host_str().unwrap_or_default())?;
         }
         // A slash in a password that starts with digits ends the address's host
-        // early: `u:12/x@host` is port 12 of `u`. No repository has an `@` in
-        // its path, only GitHub's pages beneath one, which are left out.
-        let (rest, read) = if github {
-            (url.path(), 3)
-        } else {
-            (&url[Position::BeforePath..], usize::MAX)
-        };
-        if rest.split('/').take(read).any(|part| part.contains('@')) {
+        // early: `u:12/x@host` is port 12 of `u`. Without a port, an `@` there
+        // is part of an ordinary address.
+        if url[Position::BeforePath..].contains('@') && names_port(typed) {
             return Err(HAS_LOGIN);
         }
         url.set_query(None);
@@ -263,6 +258,20 @@ impl Source {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+/// Whether the host in `url` has a port typed after it, also its scheme's own,
+/// which [`Url::port`] leaves out.
+fn names_port(url: &str) -> bool {
+    let after_scheme = url.split_once(':').map_or(url, |(_, rest)| rest);
+    let authority = after_scheme
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // An IPv6 address has colons of its own, in brackets.
+    let after_address = authority.rsplit(']').next().unwrap_or_default();
+    after_address.contains(':')
 }
 
 /// Whether `part` is a host or a user as `ssh` takes them, and no option.
@@ -382,6 +391,24 @@ mod tests {
                 "c",
             ),
             (
+                "https://gitlab.com/a/b/-/blob/main/@types/x",
+                "https://gitlab.com/a/b",
+                "b",
+            ),
+            (
+                "https://tangled.org/@user/repo",
+                "https://tangled.org/@user/repo",
+                "repo",
+            ),
+            ("https://h/a/b?at=x@1", "https://h/a/b", "b"),
+            ("https://h/a/b#x@1", "https://h/a/b", "b"),
+            ("ssh://git@[::1]/@user/r", "ssh://git@[::1]/@user/r", "r"),
+            (
+                "https://git.example.test:8443/a/b",
+                "https://git.example.test:8443/a/b",
+                "b",
+            ),
+            (
                 "https://name@bitbucket.org/o/r",
                 "https://bitbucket.org/o/r",
                 "r",
@@ -433,6 +460,8 @@ mod tests {
             ("token@github.com/o/r", HAS_LOGIN),
             ("https://token@github.com/o/r", HAS_LOGIN),
             ("https://u:123/w@host/x", HAS_LOGIN),
+            ("https://u:443/w@host/x", HAS_LOGIN),
+            ("https:///u:443/w@host/x", HAS_LOGIN),
             ("https://u:443/a/-/w@host/x", HAS_LOGIN),
             ("https://u:123/a?w@host/x", HAS_LOGIN),
             ("https://u:123/a#w@host/x", HAS_LOGIN),
