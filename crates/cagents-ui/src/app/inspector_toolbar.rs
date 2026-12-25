@@ -479,8 +479,8 @@ mod tests {
         press(&mut app, Action::Menu(card));
         press(&mut app, Action::CopyBranch(card));
         assert_eq!(app.pane_inspectors.menu(), None);
-        let notice = app.status.as_ref().expect("the copy is confirmed");
-        assert_eq!(notice.message, "Copied branch main");
+        let logged = app.notices.recent().next().expect("the copy is confirmed");
+        assert_eq!(logged.notice.message, "Copied branch main");
 
         let environment = context_sections::Section::Environment;
         let before = app.context_sections.is_open(environment);
