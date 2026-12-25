@@ -143,6 +143,11 @@ impl Followed {
         self.failures
     }
 
+    /// Before when the accounts aren't looked at.
+    pub(super) fn next_look(&self) -> Option<u64> {
+        self.look
+    }
+
     /// The next refused attempt is the last.
     pub(super) fn nearly_given_up(&mut self) {
         self.failures = RUN_ATTEMPTS - 1;
@@ -714,6 +719,18 @@ impl Continuations {
             };
             let given_up = followed.failures >= attempts || followed.closed >= MOST_REOPENS;
             followed.pressed &= !given_up;
+            // The person was told when it continues, which still holds.
+            let promised = begun
+                .until_ms()
+                .filter(|until| followed.failures >= attempts && now < *until);
+            if let Some(until) = promised {
+                followed.look = Some(after(until, GRACE));
+                // It gets more attempts then. One is still on record, since
+                // the conversation has been asked nothing.
+                followed.failures = 1;
+                followed.failed.clear();
+                followed.gave_way = None;
+            }
             if outcome.successor.is_some() {
                 followed.original = false;
                 if outcome.after != After::Holds {
@@ -729,7 +746,9 @@ impl Continuations {
                 state.next_start = after(now, SPACING);
             }
             (
-                if given_up {
+                if promised.is_some() {
+                    After::Waits
+                } else if given_up {
                     After::Stays
                 } else {
                     outcome.after

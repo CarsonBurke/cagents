@@ -2955,6 +2955,60 @@ fn a_move_that_failed_is_made_again() {
     assert_eq!(chat.prompts().len(), 2, "it is asked once");
 }
 
+/// The person was told when it goes on. An account that has room before then,
+/// and can't run it, doesn't end that.
+#[test]
+fn a_waiting_conversation_keeps_its_time_where_moves_fail_before_it() {
+    if isolated("host::agent_execution::continuation::tests::a_waiting_conversation_keeps_its_time_where_moves_fail_before_it").is_some() {
+        return;
+    }
+    let refusal = |accounts: &Accounts| {
+        let home = accounts.other.resolved_home().unwrap();
+        home.join("refuse-start")
+    };
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+        std::fs::write(refusal(accounts), "").unwrap();
+    });
+    chat.run_out();
+    chat.settled();
+    let until = chat.wait().unwrap().until_ms();
+    assert!(until.is_some_and(|until| until > now()));
+    let Accounts { other, .. } = &chat.accounts;
+    chat.accounts.keep(other, UsageStatus::Ok, 0.0);
+    chat.look_now();
+    chat.failed_once();
+    let courier = chat.continuations();
+    for followed in courier.continuations().state().waits.values_mut() {
+        followed.nearly_given_up();
+    }
+    chat.look_now();
+    // The last attempt leaves one on record.
+    chat.failed_once();
+    assert_eq!(chat.starts(other), 2);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+    assert_eq!(chat.wait().unwrap().until_ms(), until);
+    let next = {
+        let state = courier.continuations().state();
+        state.waits.values().next().unwrap().next_look()
+    };
+    assert!(next > until, "it isn't tried again before then");
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(chat.starts(other), 2);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+    assert_eq!(chat.prompts().len(), 1);
+
+    std::fs::remove_file(refusal(&chat.accounts)).unwrap();
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2
+    });
+    chat.assert_moved();
+}
+
 /// A message the person writes while a move fails comes instead of what was
 /// stopped, so no other attempt goes on over it.
 #[test]
