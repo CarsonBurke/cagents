@@ -516,6 +516,7 @@ fn a_copy_overtaken_by_a_chunk_copies_only_the_text_it_was_made_for() {
         pane.runtime.selection_bookmark().borrow_mut().pending = pending;
         let copy = request(&pane);
         pane.select(Some("scout".into()));
+        pane.settle_geometry();
         let (catalog, bookmark) = pane.runtime.selection_document();
         let (anchor, end) = catalog.endpoints().unwrap();
         *bookmark.borrow_mut() = selection::Bookmark {
