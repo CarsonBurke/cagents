@@ -894,7 +894,7 @@ impl State {
             .filter(|job| job.phase == UpdatePhase::Failed)
     }
 
-    fn updating(&self) -> bool {
+    pub(super) fn updating(&self) -> bool {
         self.applying || self.active_job().is_some()
     }
 
