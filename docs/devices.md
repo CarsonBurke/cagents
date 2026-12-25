@@ -282,6 +282,10 @@ cagents version this window can't talk to. cagents looks again by itself and
 never starts the background service of another computer only to list it. A
 computer appears once this window has reached it.
 
+A row belongs to the computer it was listed for, not to its name. If you give
+the name to another computer in the meantime, pressing the row opens nothing
+and says why. Reopen the window to list the new computer.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is

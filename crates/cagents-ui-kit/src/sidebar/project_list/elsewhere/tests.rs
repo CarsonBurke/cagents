@@ -13,7 +13,10 @@ fn channel(title: &str, attention: AttentionSummary) -> ElsewhereChannel {
 fn project(device: &str, channels: Vec<ElsewhereChannel>) -> ElsewhereProject {
     ElsewhereProject {
         device: device.into(),
-        target: device.into(),
+        computer: ElsewhereComputer {
+            target: device.into(),
+            device_id: None,
+        },
         repository: "/home/user/cagents".into(),
         name: "cagents".into(),
         channels,
@@ -63,9 +66,11 @@ fn search(state: &mut SidebarState, query: &str) {
 /// own channels, its own fold and its own way there.
 #[test]
 fn the_same_folder_on_two_computers_is_two_projects() {
+    let mut attic = project("attic", vec![channel("fix the build", working())]);
+    attic.computer.device_id = Some("b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap());
     let model = model(vec![
         project("studio", vec![channel("fix the build", working())]),
-        project("attic", vec![channel("fix the build", working())]),
+        attic,
     ]);
     let mut state = SidebarState::default();
     state.apply(&SidebarAction::ToggleElsewhere(model.elsewhere[0].key()));
@@ -87,7 +92,11 @@ fn the_same_folder_on_two_computers_is_two_projects() {
     );
     assert_eq!(
         first_elsewhere_result(&model, &state, false),
-        Some(("attic".to_owned(), model.elsewhere[1].channels[0].id))
+        Some((
+            model.elsewhere[1].computer.clone(),
+            model.elsewhere[1].channels[0].id
+        )),
+        "with the computer's identity, not its name alone"
     );
     search(&mut state, "build");
     assert_eq!(shown(&model, &state).len(), 2);

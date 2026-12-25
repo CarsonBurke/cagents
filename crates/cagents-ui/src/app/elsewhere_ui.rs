@@ -12,15 +12,16 @@ use std::{
 
 use crate::{
     device::DeviceEndpoint,
+    instance::WindowAnswer,
     model::ChannelId,
-    sidebar::{ElsewhereChannel, ElsewhereProject},
+    sidebar::{ElsewhereChannel, ElsewhereComputer, ElsewhereProject},
     workspace_model::WorkspaceModel,
 };
 
 use super::*;
 use super::{
     device_activity::{ChannelActivity, Loss},
-    device_ui::OpenFailure,
+    device_ui::{CounterpartFailure, OpenFailure},
     notices::{NoticeKey, Raised, TransientNotice},
 };
 
@@ -38,9 +39,10 @@ const WINDOW_LISTENS: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    /// The channel to show in each computer's window that is opening, by
-    /// the name that opens it. Another row pressed meanwhile takes over.
-    opening: HashMap<String, ChannelId>,
+    /// The channel to show in each computer's window that is opening.
+    /// Another row pressed meanwhile on the same computer takes over; one of
+    /// another computer that has the name now doesn't.
+    opening: HashMap<ElsewhereComputer, ChannelId>,
     /// The channel another window sent the person here for, until it loads.
     awaited: Option<ChannelId>,
     /// Tells a wait's expiry from a later wait.
@@ -50,8 +52,8 @@ pub(super) struct State {
 /// A computer's window is open, in the slot it names, or why it isn't.
 #[derive(Debug, Clone)]
 pub struct Opened {
-    target: String,
-    slot: Result<String, OpenFailure>,
+    computer: ElsewhereComputer,
+    slot: Result<String, CounterpartFailure>,
 }
 
 /// What the list calls `target`'s computer.
@@ -118,14 +120,18 @@ impl Shown {
 }
 
 /// A device's projects in the order its own sidebar lists them.
-fn projects(target: &str, model: &WorkspaceModel, shown: &Shown) -> Vec<ElsewhereProject> {
+fn projects(
+    computer: &ElsewhereComputer,
+    model: &WorkspaceModel,
+    shown: &Shown,
+) -> Vec<ElsewhereProject> {
     model
         .projects_in_order()
         .into_iter()
         .filter(|project| !model.closed_projects.contains(&project.repository))
         .map(|project| ElsewhereProject {
-            device: named(target).to_owned(),
-            target: target.to_owned(),
+            device: named(&computer.target).to_owned(),
+            computer: computer.clone(),
             repository: project.repository.clone(),
             name: project.name.clone(),
             channels: model
@@ -154,24 +160,28 @@ impl Cagents {
 
     /// Lists the other computers' projects again: those of the devices whose
     /// registry `changed` anew, the others' as they are, and none of a
-    /// device no longer observed. The list keeps its revision, and so its
-    /// rows, when nothing they show changed.
+    /// device no longer observed. A device's rows are also listed again once
+    /// its ID is another, so that a press on one goes to the computer it
+    /// shows. The list keeps its revision, and so its rows, when nothing they
+    /// show changed.
     pub(super) fn relist_elsewhere(&mut self, changed: impl Fn(DeviceEndpoint) -> bool) {
         let listed = &self.sidebar_model.elsewhere;
         let mut elsewhere = Vec::with_capacity(listed.len());
         if self.watches_devices() {
             for endpoint in self.device_mirrors.observed() {
-                let target = target(endpoint);
-                if !changed(endpoint) {
-                    elsewhere.extend(
-                        listed
-                            .iter()
-                            .filter(|project| project.target == target)
-                            .cloned(),
-                    );
+                let computer = computer(endpoint);
+                let mut kept = listed
+                    .iter()
+                    .filter(|project| project.computer.target == computer.target)
+                    .peekable();
+                let same = kept
+                    .peek()
+                    .is_none_or(|project| project.computer == computer);
+                if !changed(endpoint) && same {
+                    elsewhere.extend(kept.cloned());
                 } else if let Some(model) = self.device_registry(endpoint) {
                     let shown = self.shown_elsewhere(endpoint);
-                    elsewhere.extend(projects(target, model, &shown).into_iter().map(Arc::new));
+                    elsewhere.extend(projects(&computer, model, &shown).into_iter().map(Arc::new));
                 }
             }
         }
@@ -189,12 +199,14 @@ impl Cagents {
             return;
         }
         let observed = self.device_mirrors.observed();
-        // Learning whose daemon answered can show that two were one.
+        // Learning whose daemon answered can show that two were one, or give
+        // a computer the ID its rows go by.
+        let computers: Vec<_> = observed.iter().map(|&one| computer(one)).collect();
         if self
             .sidebar_model
             .elsewhere
             .iter()
-            .any(|project| observed.iter().all(|&one| target(one) != project.target))
+            .any(|project| !computers.contains(&project.computer))
         {
             self.relist_elsewhere(|_| false);
         }
@@ -209,7 +221,7 @@ impl Cagents {
                     .elsewhere
                     .iter()
                     .enumerate()
-                    .filter(|(_, project)| project.target == target)
+                    .filter(|(_, project)| project.computer.target == target)
                     .filter_map(|(index, project)| Some((index, shown.apply(project)?))),
             );
         }
@@ -256,45 +268,56 @@ impl Cagents {
         }
     }
 
-    /// Goes to a channel on the computer `target` opens.
+    /// Goes to a channel on `computer`, if its name still opens it.
     pub(super) fn open_channel_elsewhere(
         &mut self,
-        target: String,
+        computer: ElsewhereComputer,
         channel: ChannelId,
     ) -> Task<Message> {
         // Its window is already opening: it shows the row pressed last.
         if self
             .elsewhere_ui
             .opening
-            .insert(target.clone(), channel)
+            .insert(computer.clone(), channel)
             .is_some()
         {
             return Task::none();
         }
-        self.status = Some(opening_notice(&target));
+        self.status = Some(opening_notice(&computer.target));
         cosmic::task::future(async move {
-            let name = target.clone();
-            let slot = tokio::task::spawn_blocking(move || device_ui::open_counterpart(&name))
+            let asked = computer.clone();
+            let slot = tokio::task::spawn_blocking(move || device_ui::open_counterpart_of(&asked))
                 .await
-                .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())));
-            Message::ElsewhereOpened(Opened { target, slot })
+                .unwrap_or_else(|error| {
+                    Err(CounterpartFailure::Open(OpenFailure::Other(
+                        error.to_string(),
+                    )))
+                });
+            Message::ElsewhereOpened(Opened { computer, slot })
         })
     }
 
     /// The computer's window is up, so it is asked to show the channel.
     pub(super) fn elsewhere_opened(&mut self, opened: Opened) -> Task<Message> {
-        let Opened { target, slot } = opened;
-        let Some(channel) = self.elsewhere_ui.opening.remove(&target) else {
+        let Opened { computer, slot } = opened;
+        let Some(channel) = self.elsewhere_ui.opening.remove(&computer) else {
             return Task::none();
         };
+        let ElsewhereComputer { target, device_id } = computer;
         match self.elsewhere_ui.opening.keys().next() {
             // Another is still on its way, which the notice says instead.
-            Some(other) => self.status = Some(opening_notice(other)),
+            Some(other) => self.status = Some(opening_notice(&other.target)),
             None => self.resolve_notice(NoticeKey::Elsewhere),
         }
         let slot = match slot {
             Ok(slot) => slot,
-            Err(OpenFailure::Needs { need, blocked }) => {
+            Err(CounterpartFailure::Moved(reason)) => {
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                // The rows of a computer that lost its name go.
+                self.device_mirrors.relist();
+                return Task::none();
+            }
+            Err(CounterpartFailure::Open(OpenFailure::Needs { need, blocked })) => {
                 return self.update_device_update(device_update_ui::Action::Offer {
                     device: target,
                     need,
@@ -302,7 +325,7 @@ impl Cagents {
                     replace: false,
                 });
             }
-            Err(OpenFailure::Other(reason)) => {
+            Err(CounterpartFailure::Open(OpenFailure::Other(reason))) => {
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
@@ -317,7 +340,7 @@ impl Cagents {
             let (slot, target) = (slot.clone(), target.clone());
             cosmic::task::future(async move {
                 let shown = tokio::task::spawn_blocking(move || {
-                    show_in_window(&slot, channel, token.as_deref())
+                    show_in_window(&slot, device_id, channel, token.as_deref())
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
@@ -399,21 +422,40 @@ impl Cagents {
     }
 }
 
-/// Asks the window at `slot` to show `channel`. A window that just started
-/// may not take requests yet, so it has a moment to.
-fn show_in_window(slot: &str, channel: ChannelId, token: Option<&str>) -> Result<(), String> {
+/// Asks the window at `slot` to show `channel`, if it is `device`'s when that
+/// is known. A window that just started may not take requests yet, so it has a
+/// moment to.
+fn show_in_window(
+    slot: &str,
+    device: Option<crate::device::DeviceId>,
+    channel: ChannelId,
+    token: Option<&str>,
+) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_LISTENS;
     loop {
-        match instance::activate_window_channel(slot, channel, token)
+        match instance::activate_window_channel(slot, device, channel, token)
             .map_err(|error| error.to_string())?
         {
-            Some(true) => return Ok(()),
-            Some(false) => return Err("Its window is an older one.".to_owned()),
+            Some(WindowAnswer::Taken) => return Ok(()),
+            Some(WindowAnswer::OtherComputer) => {
+                return Err("Its window shows another computer.".to_owned());
+            }
+            Some(WindowAnswer::Refused) => return Err("Its window is an older one.".to_owned()),
             None if Instant::now() >= deadline => {
                 return Err("Its window did not finish opening.".to_owned());
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+/// `endpoint`'s computer, as its rows go to it. This one's ID isn't kept: its
+/// name is always its own, and its daemon may report another ID after a fresh
+/// install.
+fn computer(endpoint: DeviceEndpoint) -> ElsewhereComputer {
+    ElsewhereComputer {
+        target: target(endpoint).to_owned(),
+        device_id: endpoint.is_remote().then(|| endpoint.device_id()).flatten(),
     }
 }
 

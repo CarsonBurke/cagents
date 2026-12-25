@@ -216,7 +216,8 @@ fn each_device_keeps_its_own_registry() {
     let [listed_project] = app.sidebar_model.elsewhere.as_slice() else {
         panic!("one project elsewhere")
     };
-    assert_eq!(listed_project.target, "studio");
+    assert_eq!(listed_project.computer.target, "studio");
+    assert_eq!(listed_project.computer.device_id, studio.device_id());
     assert_eq!(listed_project.channels[0].id, channel);
     assert_eq!(listed_project.away, None);
     let lost = |endpoint| device_activity::Arrived {
@@ -299,7 +300,7 @@ fn each_device_keeps_its_own_registry() {
     // A row of a computer no longer observed goes with the next news of any.
     let mut twice = (*app.sidebar_model.elsewhere).clone();
     let mut duplicate = (*twice[0]).clone();
-    duplicate.target = "again".into();
+    duplicate.computer.target = "again".into();
     twice.push(Arc::new(duplicate));
     app.sidebar_model.elsewhere = twice.into();
     app.device_activity_arrived(lost(laptop));
@@ -307,9 +308,20 @@ fn each_device_keeps_its_own_registry() {
         app.sidebar_model
             .elsewhere
             .iter()
-            .all(|project| project.target == "studio")
+            .all(|project| project.computer.target == "studio")
             && !app.sidebar_model.elsewhere.is_empty()
     );
+
+    // Rows drawn before the studio's ID was known take it with any news, so
+    // that a press carries it.
+    let mut unnamed = (*app.sidebar_model.elsewhere).clone();
+    for project in &mut unnamed {
+        Arc::make_mut(project).computer.device_id = None;
+    }
+    app.sidebar_model.elsewhere = unnamed.into();
+    app.device_activity_arrived(lost(laptop));
+    let shown = &app.sidebar_model.elsewhere[0].computer;
+    assert!(shown.device_id.is_some() && shown.device_id == studio.device_id());
 
     // Hidden behind the experiment, and kept across a failed read.
     app.settings
@@ -321,6 +333,15 @@ fn each_device_keeps_its_own_registry() {
     app.device_mirrors_listed(Err("unreadable".into()));
     assert!(app.device_registry(studio).is_some());
     assert!(!app.sidebar_model.elsewhere.is_empty());
+
+    // The name saved for another computer: this process still reaches the
+    // first one, so the name isn't listed as it.
+    let saved = std::fs::read_to_string(&configuration).unwrap();
+    let other_id = "5f0c7c1e-9a51-4f4e-8a3c-1b2d3e4f5a6b";
+    std::fs::write(&configuration, saved.replace(studio_id, other_id)).unwrap();
+    let bindings = configuration.with_file_name("device-bindings.json");
+    assert!(!bindings.exists(), "nothing connected to bind a name");
+    assert_eq!(saved_endpoints().unwrap(), [laptop]);
 
     // Removed from the saved devices: forgotten.
     app.device_mirrors_listed(Ok(vec![laptop]));

@@ -1519,6 +1519,74 @@ fn a_device_is_known_once_it_has_connected_and_can_again() {
     );
 }
 
+/// What was shown for a computer goes there by name only while the name is
+/// still that computer's.
+#[test]
+fn a_name_given_to_another_computer_is_noticed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = |n: u128| -> DeviceId { uuid::Uuid::from_u128(n).to_string().parse().unwrap() };
+    let save = |host: &str, saved: Option<DeviceId>| {
+        let mut device =
+            serde_json::json!({"name": "studio", "host": host, "executable": "cagents"});
+        if let Some(saved) = saved {
+            device["device_id"] = saved.to_string().into();
+        }
+        fs::write(
+            &path,
+            serde_json::json!({ "devices": [device] }).to_string(),
+        )
+        .unwrap();
+    };
+    let shown = profile("studio", "studio.lan", "cagents");
+    let check = |id| still_named_in(&path, "studio", id, Some(&shown)).map_err(|e| e.to_string());
+    let refused = |moved: fn(String) -> NameMoved| Err(moved("studio".into()).to_string());
+
+    save("studio.lan", Some(id(1)));
+    assert_eq!(check(Some(id(1))), Ok(Some(id(1))));
+    assert_eq!(check(Some(id(2))), refused(NameMoved::Another));
+    // Shown before its daemon reported an ID, over the connection still saved.
+    assert_eq!(check(None), Ok(Some(id(1))));
+
+    // The same computer over another connection is still the same.
+    save("studio.vpn", Some(id(1)));
+    assert_eq!(check(Some(id(1))), Ok(Some(id(1))));
+    assert_eq!(check(None), refused(NameMoved::Unverified));
+
+    // Added again, and not connected since.
+    save("studio.lan", None);
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
+    assert_eq!(check(None), Ok(None));
+    assert!(still_named_in(&path, "studio", None, None).is_err());
+
+    fs::write(&path, r#"{"devices":[]}"#).unwrap();
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Removed));
+}
+
+/// A process told which computer to expect goes on only with that one.
+#[test]
+fn a_selected_device_must_be_the_expected_one() {
+    let id = |n: u128| -> DeviceId { uuid::Uuid::from_u128(n).to_string().parse().unwrap() };
+    let selected = |saved: Option<DeviceId>| {
+        let registry = DeviceRegistry::new();
+        registry
+            .select_primary(ConnectionContext::with_binding(
+                profile("studio", "studio.lan", "cagents"),
+                Some(identity::Binding::new(PathBuf::new(), saved)),
+            ))
+            .unwrap();
+        expect_primary(&registry, id(1)).map_err(|error| error.to_string())
+    };
+    assert_eq!(selected(Some(id(1))), Ok(()));
+    for (saved, moved) in [
+        (Some(id(2)), NameMoved::Another("studio".into())),
+        (None, NameMoved::Unverified("studio".into())),
+    ] {
+        assert_eq!(selected(saved), Err(moved.to_string()));
+    }
+    assert!(expect_primary(&DeviceRegistry::new(), id(1)).is_err());
+}
+
 #[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();

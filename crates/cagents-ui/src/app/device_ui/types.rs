@@ -441,6 +441,15 @@ pub enum OpenFailure {
     },
     Other(String),
 }
+
+/// Why the window of the computer a row is on did not open.
+#[derive(Debug, Clone)]
+pub enum CounterpartFailure {
+    /// The row's computer isn't known to be the one its name opens now, in a
+    /// sentence. Nothing was opened or started.
+    Moved(String),
+    Open(OpenFailure),
+}
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     #[default]

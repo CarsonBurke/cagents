@@ -87,7 +87,7 @@ impl Cagents {
     }
 
     /// The first channel a search finds on another computer.
-    fn first_elsewhere_result(&self) -> Option<(String, ChannelId)> {
+    fn first_elsewhere_result(&self) -> Option<(sidebar::ElsewhereComputer, ChannelId)> {
         sidebar::first_elsewhere_result(
             &self.sidebar_model,
             &self.sidebar_state,
@@ -565,16 +565,16 @@ impl Cagents {
             ).map(cosmic::Action::App),
             SidebarAction::OpenFirstSearchResult => match self.first_sidebar_result() {
                 Some(row) => self.activate_focused_sidebar_row(row),
-                None => self.first_elsewhere_result().map_or_else(Task::none, |(target, channel)| {
-                    self.open_channel_elsewhere(target, channel)
+                None => self.first_elsewhere_result().map_or_else(Task::none, |(computer, channel)| {
+                    self.open_channel_elsewhere(computer, channel)
                 }),
             },
             SidebarAction::FocusFirstSearchResult => self
                 .first_sidebar_result()
                 .map(sidebar::selection_row_focus_id)
                 .or_else(|| {
-                    self.first_elsewhere_result().map(|(target, channel)| {
-                        sidebar::elsewhere_channel_focus_id(&target, channel)
+                    self.first_elsewhere_result().map(|(computer, channel)| {
+                        sidebar::elsewhere_channel_focus_id(&computer.target, channel)
                     })
                 })
                 .map_or_else(
@@ -730,8 +730,8 @@ impl Cagents {
             SidebarAction::RetryUnavailableProject(repository) => {
                 self.retry_shared_checkout(&repository)
             }
-            SidebarAction::OpenElsewhere { target, channel } => {
-                self.open_channel_elsewhere(target, channel)
+            SidebarAction::OpenElsewhere { computer, channel } => {
+                self.open_channel_elsewhere(computer, channel)
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
                 self.remove_unavailable_project(&repository)

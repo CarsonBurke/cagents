@@ -136,7 +136,18 @@ fn saved_endpoints() -> Result<Vec<DeviceEndpoint>, String> {
     }
     for device in devices {
         match registry.connect_saved(&device.name) {
-            Ok(endpoint) => endpoints.push(endpoint),
+            // A connection lasts as long as this process, so its name may be
+            // another computer's by now, whose rows these wouldn't be.
+            Ok(endpoint) => match crate::device::still_named(
+                &device.name,
+                endpoint.device_id(),
+                endpoint.profile(),
+            ) {
+                Ok(_) => endpoints.push(endpoint),
+                Err(error) => {
+                    tracing::info!(%error, "a saved device is no longer the one observed");
+                }
+            },
             Err(error) => {
                 tracing::debug!(%error, device = device.name, "a saved device can't be observed");
             }

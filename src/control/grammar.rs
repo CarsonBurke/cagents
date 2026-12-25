@@ -313,6 +313,9 @@ pub enum TopCommand {
         /// The calling window shows a startup failure itself.
         #[arg(long, hide = true)]
         caller_reports_startup_failure: bool,
+        /// Open nothing unless --device is the computer with this ID.
+        #[arg(long, hide = true, value_name = "ID")]
+        expect_device: Option<crate::device::DeviceId>,
     },
     /// Manage the projects every window shares.
     Project {
