@@ -11972,9 +11972,9 @@ fn a_hidden_query_is_neither_saved_nor_restored() {
     assert_eq!(restored.saved_view().query, "");
 }
 
-/// The sidebar once had a Pull requests filter; it no
-/// longer has. A view saved with it, the search
-/// controls open or not, restores the rest of the view under All.
+/// The sidebar no longer has the Pull requests filter it once had. A view saved
+/// with it, the search controls open or not, restores the rest of itself under
+/// All.
 #[test]
 fn a_saved_pull_request_filter_restores_as_all() {
     for controls_expanded in [false, true] {

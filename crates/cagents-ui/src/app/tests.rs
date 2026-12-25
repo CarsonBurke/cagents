@@ -17079,6 +17079,7 @@ fn every_way_to_candidates_shows_the_same_pane() {
         assert_eq!(app.workspace.focused(), Some(card), "{way}");
     }
 }
+
 #[test]
 fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
     let directory = tempfile::tempdir().unwrap();
