@@ -1,5 +1,6 @@
 //! Keeping the answers a person has begun to an agent's question, so that
-//! they come back with the question however the window went.
+//! they come back with the question however the window went, or what was typed
+//! goes to the message box where the question doesn't.
 
 use super::*;
 use crate::model::UnsentAnswer;
@@ -21,6 +22,10 @@ fn asked(request: &chat::Request, field: &chat::Field) -> String {
     asked.finalize().to_hex().to_string()
 }
 
+/// Said over the message box that has the words typed for a question.
+const QUESTION_GONE: &str =
+    "The question you were answering is no longer open. What you typed is here.";
+
 /// The answer a field starts with.
 pub(super) fn initial(field: &chat::Field) -> Vec<String> {
     // A preset a choices-only field would refuse is not shown as an answer
@@ -40,8 +45,14 @@ pub(super) fn initial(field: &chat::Field) -> Vec<String> {
 impl Runtime {
     /// The answers begun and not sent, with those whose question hasn't come
     /// back yet. A secret is never among them.
-    fn unsent_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
-        let begun = self.snapshot.requests.iter().flat_map(move |request| {
+    pub(super) fn unsent_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
+        self.begun_answers()
+            .chain(self.saved_answers.iter().cloned())
+    }
+
+    /// The answers begun and not sent to the questions shown.
+    fn begun_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
+        self.snapshot.requests.iter().flat_map(move |request| {
             request.fields.iter().filter_map(move |field| {
                 let values = self.answers.get(&(request.id.clone(), field.id.clone()))?;
                 (!field.secret && *values != initial(field)).then(|| UnsentAnswer {
@@ -50,15 +61,31 @@ impl Runtime {
                     field: field.id.clone(),
                     asked: asked(request, field),
                     values: values.clone(),
+                    typed: values
+                        .last()
+                        .is_some_and(|value| field.choices.iter().all(|c| c.id != *value)),
                 })
             })
-        });
-        begun.chain(self.saved_answers.iter().cloned())
+        })
     }
 
     pub(super) fn restore_answers(&mut self, saved: Vec<UnsentAnswer>) {
         self.saved_answers = saved;
         self.put_answers_back();
+    }
+
+    /// Sets aside the answers begun to questions `snapshot` no longer asks.
+    pub(super) fn keep_answers_of_gone_questions(&mut self, snapshot: &Snapshot) {
+        let asks = |id: &str| snapshot.requests.iter().any(|request| request.id == id);
+        if self.answers.keys().all(|(id, _)| asks(id)) {
+            return;
+        }
+        let gone: Vec<_> = self
+            .begun_answers()
+            .filter(|answer| !asks(&answer.request))
+            .collect();
+        self.saved_answers.extend(gone);
+        self.answers.retain(|(id, _), _| asks(id));
     }
 
     /// Fills in the saved answers of each question that is asked again.
@@ -98,35 +125,62 @@ impl Runtime {
                 *values = saved.values;
             }
         }
-        // An idle agent waits for none of them.
-        if self.connected() && !snapshot.busy && snapshot.requests.is_empty() {
-            self.saved_answers.clear();
+        // An idle agent waits for none of them. An answer still on its way
+        // may have reached it.
+        if self.connected()
+            && !snapshot.busy
+            && snapshot.requests.is_empty()
+            && !self
+                .saved_answers
+                .iter()
+                .any(|answer| self.commands.answering(&answer.request))
+        {
+            let typed: Vec<_> = std::mem::take(&mut self.saved_answers)
+                .into_iter()
+                .filter(|answer| answer.typed)
+                .filter_map(|mut answer| answer.values.pop())
+                .filter(|text| !text.trim().is_empty())
+                .collect();
+            if !typed.is_empty() {
+                self.prepend_to_draft(&typed.join("\n"), Vec::new());
+                self.note_attempt(QUESTION_GONE);
+                self.draft_echo_settled = true;
+            }
         }
     }
 }
 
 impl Cagents {
-    /// The answers begun in this window's open chats and not sent.
-    pub(in crate::app) fn unsent_answers(&self) -> Vec<UnsentAnswer> {
-        let held = self.chat_ui.unsent_answers.iter().filter(|answer| {
-            self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Chat(session) if session.id == answer.chat)
-            })
-        });
+    fn chat_runtimes(&self) -> impl Iterator<Item = &Runtime> {
         let open = self.cards.values().filter_map(|card| match card {
             CardRuntime::Chat(runtime) => Some(runtime),
             _ => None,
         });
+        self.chat_ui
+            .parked
+            .values()
+            .chain(open)
+            .map(|runtime| &**runtime)
+    }
+
+    /// The answers begun in this window's open chats and not sent.
+    pub(in crate::app) fn unsent_answers(&self) -> Vec<UnsentAnswer> {
+        let shown = |answer: &UnsentAnswer| {
+            self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && matches!(&card.kind, CardKind::Chat(session) if session.id == answer.chat)
+            })
+        };
+        // A chat that is open here has its own.
+        let held = self.chat_ui.unsent_answers.iter().filter(|answer| {
+            shown(answer)
+                && self
+                    .chat_runtimes()
+                    .all(|runtime| runtime.session.id != answer.chat)
+        });
         let mut answers: Vec<_> = held
             .cloned()
-            .chain(
-                self.chat_ui
-                    .parked
-                    .values()
-                    .chain(open)
-                    .flat_map(|runtime| runtime.unsent_answers()),
-            )
+            .chain(self.chat_runtimes().flat_map(Runtime::unsent_answers))
             .collect();
         // The chats are in no order of their own, and an order that changed
         // would read as another answer to save.
@@ -273,5 +327,60 @@ mod tests {
         snapshot.requests.clear();
         show_chat_snapshot_for_test(&mut app, card, snapshot);
         assert!(app.unsent_text().is_empty());
+    }
+
+    /// Begins both answers to a question of a chat whose composer has a draft.
+    fn begun() -> (Cagents, CardId) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
+        let target = chat_runtime(&app, card).target;
+        ask(&mut app, card, "Before I start", "Two reports");
+        for message in [
+            Action::Choice(target, "1".into(), "report".into(), "second".into()),
+            Action::Field(target, "1".into(), "why".into(), "It has the trace".into()),
+        ] {
+            drop(app.update(Message::ChatUi(message)));
+        }
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Then tidy up"));
+        (app, card)
+    }
+
+    /// The agent moves on without an answer: what was typed goes to the
+    /// message box once it is idle, and a choice means nothing any more.
+    #[test]
+    fn words_typed_for_a_question_that_is_gone_go_to_the_message_box() {
+        let (mut app, card) = begun();
+        for busy in [true, false] {
+            let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.busy = busy;
+            snapshot.requests.clear();
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
+            let (saved, draft) = if busy {
+                (2, "Then tidy up")
+            } else {
+                (0, "It has the trace\nThen tidy up")
+            };
+            assert_eq!(app.unsent_text().answers.len(), saved);
+            assert_eq!(chat_runtime(&app, card).unsent_text().trim_end(), draft);
+        }
+    }
+
+    /// A chat that opens again in its pane has them, under the session that
+    /// goes on with it, and they are saved once meanwhile.
+    #[test]
+    fn answers_begun_outlive_the_runtime_that_held_them() {
+        let (mut app, card) = begun();
+        app.stash_unsent_chat(card);
+        assert_eq!(app.unsent_text().answers.len(), 2);
+
+        let mut next = chat_runtime(&app, card).session.clone();
+        next.id = TerminalId::new();
+        app.stash_for_reopen(card, &next);
+        let held = &app.chat_ui.unsent_answers;
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().all(|answer| answer.chat == next.id));
     }
 }

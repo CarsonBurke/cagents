@@ -3098,6 +3098,7 @@ impl Cagents {
                     }
                     Ok(()) => None,
                 };
+                let result_failed = result.is_err();
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
                         if !pending.followups.is_empty() {
@@ -3121,6 +3122,9 @@ impl Cagents {
                         }
                         if let Some(request) = &pending.request {
                             runtime.answers.retain(|(id, _), _| id != request);
+                            runtime
+                                .saved_answers
+                                .retain(|answer| &answer.request != request);
                         }
                         runtime.refresh();
                         let snapshot = runtime.snapshot.clone();
@@ -3342,6 +3346,11 @@ impl Cagents {
                         None
                     }
                 };
+                if result_failed && let Some(runtime) = self.chat_runtime_mut(target) {
+                    // An answer that didn't go, whose question went meanwhile.
+                    runtime.put_answers_back();
+                    resave |= std::mem::take(&mut runtime.draft_echo_settled);
+                }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
@@ -4743,6 +4752,11 @@ impl Cagents {
                         || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
                     chat::CHECK_AND_CONTINUE.into()
+                } else if let Some(request) = runtime.cut_off_request_beside_draft() {
+                    // Read together with what is there, and sent by the reader.
+                    runtime.prepend_to_draft(&request, Vec::new());
+                    self.persist();
+                    return self.key_goes_to_composer(target.card);
                 } else {
                     return Task::none();
                 };

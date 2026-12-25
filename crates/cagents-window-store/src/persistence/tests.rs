@@ -2211,6 +2211,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             field: "report".into(),
             asked: "Which report?".into(),
             values: vec!["The second".into()],
+            typed: true,
         }],
         chat: None,
         chat_picture: Some("b".repeat(64)),

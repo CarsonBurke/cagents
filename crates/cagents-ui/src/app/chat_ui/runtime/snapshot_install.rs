@@ -574,8 +574,7 @@ impl Runtime {
                 }
             }
         }
-        self.answers
-            .retain(|(id, _), _| snapshot.requests.iter().any(|request| &request.id == id));
+        self.keep_answers_of_gone_questions(&snapshot);
         self.denial_notes
             .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
