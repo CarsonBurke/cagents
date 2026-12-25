@@ -618,9 +618,14 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     // What was said is searched as far as it was read: a client takes
     // `reading` to mean the listing, and waits for that.
     let kept = || KEPT.index.lock().unwrap_or_else(|p| p.into_inner());
-    let before = kept()
-        .as_ref()
-        .and_then(|index| index.heard_before(&search));
+    // Only for a later page: another search can hold the reading for a while.
+    let before = if search.from > 0 {
+        kept()
+            .as_ref()
+            .and_then(|index| index.heard_before(&search))
+    } else {
+        None
+    };
     let heard: Arc<[Heard]> = match before {
         Some(heard) => heard,
         None if search.exact.is_some() => Arc::default(),
