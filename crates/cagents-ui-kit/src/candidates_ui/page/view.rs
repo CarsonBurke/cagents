@@ -11,7 +11,7 @@ use cosmic::{
 
 use super::{
     Action, BACK_ID, COMPOSER_ID, DESTINATION_CONTROL_ID, DISMISS_CONTROL_ID, DRAFT_ID,
-    Destination, FILES_ID, Line, Load, Page, PageTab, STEWARD_CONTROL_ID, UNHEARD,
+    Destination, FILES_ID, Line, Load, Page, PageTab, STEWARD_CONTROL_ID, UNHEARD, hashed,
 };
 use crate::{
     agent::Provider,
@@ -1367,10 +1367,17 @@ impl Page {
                 .wrap(),
         )
         .padding(Padding::from([space::S, space::L]));
-        let keys = self.lines.iter().map(|line| line.key()).collect();
+        let files: Vec<u64> = self
+            .comparison
+            .ready()
+            .into_iter()
+            .flat_map(|comparison| &comparison.files)
+            .map(|entry| hashed(entry.path.as_path()))
+            .collect();
+        let keys = self.lines.iter().map(|line| line.key(&files)).collect();
         let palette = DiffPalette::new(&cosmic::theme::active());
         let lines = &self.lines;
-        let editing_key = self.editing.as_ref().map(|_| Line::Editor.key());
+        let editing_key = self.editing.as_ref().map(|_| Line::Editor.key(&files));
         let list = crate::ui_controls::culled_column(keys, move |index| {
             self.line(lines[index], &palette, context)
         })
@@ -1392,15 +1399,17 @@ impl Page {
             summary.into(),
             design::horizontal_rule(),
             crate::interaction::overflow_fade_y(
-                widget::scrollable(widget::container(body).padding(design::with_vertical_rail(
-                    Padding::from([space::S, space::L]),
-                )))
-                .id(widget::Id::new(FILES_ID))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
+                crate::ui_controls::keep_in_place(
+                    widget::scrollable(widget::container(body).padding(
+                        design::with_vertical_rail(Padding::from([space::S, space::L])),
+                    ))
+                    .id(widget::Id::new(FILES_ID))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                ),
                 design::base,
             ),
         ])
@@ -1694,10 +1703,12 @@ impl Page {
         })
         .width(Length::Fill);
         match row.new_line {
-            Some(line) if !old && !context.modal_open => widget::mouse_area(content)
-                .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(Action::Comment(file, line))
-                .into(),
+            Some(line) if !old && !context.modal_open && !self.outdated.contains(&file) => {
+                widget::mouse_area(content)
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(Action::Comment(file, line))
+                    .into()
+            }
             _ => content.into(),
         }
     }

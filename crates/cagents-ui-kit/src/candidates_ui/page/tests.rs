@@ -28,9 +28,16 @@ fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
     })
 }
 
-/// Answers a read of the changes, then the render of its three-line files.
+/// Answers a read of the changes, then the renders of its three-line files.
 fn show(page: &mut Page, comparison: Arc<git::Comparison>) {
-    for effect in page.update(Action::Compared(Ok(comparison)), true) {
+    let effects = page.update(Action::Compared(Ok(comparison)), true);
+    render(page, effects);
+}
+
+/// Answers the renders `effects` ask for, and those asked for next.
+fn render(page: &mut Page, effects: Vec<Effect>) {
+    let mut effects = std::collections::VecDeque::from(effects);
+    while let Some(effect) = effects.pop_front() {
         let Effect::Render {
             comparison,
             files,
@@ -63,7 +70,7 @@ fn show(page: &mut Page, comparison: Arc<git::Comparison>) {
                 (file, Arc::new(diff))
             })
             .collect();
-        page.update(Action::Rendered(ticket, rendered), true);
+        effects.extend(page.update(Action::Rendered(ticket, rendered), true));
     }
 }
 
@@ -512,4 +519,117 @@ fn filed_by_opens_the_session_the_author_is_in_now() {
             "{effects:?}"
         );
     }
+}
+
+/// The changes stay on screen, where they are read, while the agent commits
+/// and while they are drawn in another theme.
+#[test]
+fn the_changes_stay_in_place_while_they_are_read_again() {
+    use cosmic::iced::{
+        Event, Size,
+        advanced::{clipboard, mouse, widget::operation::scrollable},
+        runtime::{UserInterface, user_interface::Cache},
+        window,
+    };
+
+    // More than are rendered at once, and the reader among the last.
+    let names: Vec<String> = (0..git::DIFF_BATCH + 12)
+        .map(|file| format!("src/f{file:02}.rs"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut page = page_showing(&files);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Some(Cache::new());
+    // Draws the page, scrolled `to` a place, and finds the files on screen.
+    let mut shown = |page: &Page, to: Option<f32>| -> Vec<(String, f64)> {
+        let facts = crate::candidates_ui::Facts::default();
+        let context = view::Context {
+            facts: &facts,
+            unusable: &[],
+            modal_open: false,
+            now_ms: 1_000,
+            local: true,
+            daemon_health: &crate::daemon_health::State::Responsive,
+            steward: None,
+        };
+        let size = Size::new(900.0, 600.0);
+        let cached = cache.take().unwrap();
+        let mut ui = UserInterface::build(page.view(context), size, cached, &mut renderer);
+        let mut settle = |ui: &mut UserInterface<'_, Action, cosmic::Theme, cosmic::Renderer>| {
+            for _ in 0..4 {
+                let _ = ui.update(
+                    &[Event::Window(window::Event::RedrawRequested(
+                        std::time::Instant::now(),
+                    ))],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+            }
+            if let Some(y) = to {
+                let to = scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                };
+                let id = widget::Id::new(FILES_ID);
+                ui.operate(&renderer, &mut scrollable::scroll_to(id, to));
+            }
+        };
+        settle(&mut ui);
+        settle(&mut ui);
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let found = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter_map(|node| {
+                let name = node.node().label()?.strip_prefix("Collapse ")?;
+                let top = node.node().bounds()?.y0;
+                (150.0..600.0)
+                    .contains(&top)
+                    .then(|| (name.to_owned(), top))
+            })
+            .collect();
+        cache = Some(ui.into_cache());
+        found
+    };
+
+    shown(&page, None);
+    shown(&page, Some(2_400.0));
+    let before = shown(&page, None);
+    assert!(before.len() > 1, "{before:?}");
+    assert!(before[0].0.as_str() > "src/f23.rs", "{before:?}");
+    let in_place = |now: Vec<(String, f64)>| {
+        for (name, top) in &before {
+            let now = now.iter().find(|(file, _)| file == name);
+            assert!(
+                now.is_some_and(|(_, now)| (now - top).abs() <= 1.0),
+                "{name} was at {top}, is at {now:?}"
+            );
+        }
+    };
+
+    // A commit adds a file above all of them.
+    let more: Vec<&str> = std::iter::once("README.md").chain(files).collect();
+    let effects = page.update(Action::Compared(Ok(compared("b", &more))), true);
+    in_place(shown(&page, None));
+    // An older diff's lines may not be where a comment would go.
+    page.update(Action::Comment(1, 2), true);
+    assert!(page.editing.is_none());
+    render(&mut page, effects);
+    in_place(shown(&page, None));
+    page.update(Action::Comment(1, 2), true);
+    assert_eq!(
+        editor_beneath(&page),
+        Some((PathBuf::from("src/f00.rs"), 2))
+    );
+    page.update(Action::CancelDraft, true);
+
+    let lines = page.lines.clone();
+    let effects = page.set_theme(SyntaxTheme::Mocha);
+    assert_eq!(page.lines, lines);
+    render(&mut page, effects);
+    in_place(shown(&page, None));
+    assert!(page.outdated.is_empty());
 }
