@@ -459,10 +459,16 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         SettingsField::TerminalFontSize => {
             vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
         }
-        SettingsField::EditorFontSize => {
+        SettingsField::EditorFontSize | SettingsField::ChatFontSize => {
             vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
         }
-        SettingsField::TerminalFontFamily | SettingsField::EditorFontFamily => vec![too_long],
+        SettingsField::InterfaceFontSize => {
+            vec!["big".into(), "9".into(), "23".into(), "NaN".into()]
+        }
+        SettingsField::TerminalFontFamily
+        | SettingsField::EditorFontFamily
+        | SettingsField::InterfaceFontFamily
+        | SettingsField::ChatFontFamily => vec![too_long],
         SettingsField::BrowserSearchUrl => {
             vec!["not-a-url".into(), "https://example.com/search".into()]
         }
@@ -585,6 +591,10 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::BrowserSearchUrl,
         SettingsField::EditorFontFamily,
         SettingsField::EditorFontSize,
+        SettingsField::InterfaceFontFamily,
+        SettingsField::InterfaceFontSize,
+        SettingsField::ChatFontFamily,
+        SettingsField::ChatFontSize,
         SettingsField::TerminalScrollbackMib,
         SettingsField::ManagedWorktreeDirectory,
         SettingsField::NotifyMergedWorktrees,
@@ -1054,4 +1064,46 @@ fn resume_sessions_refusal_uses_chats_and_agents_wording() {
             "Choose whether chats and agents reopen when this computer starts.".to_owned()
         )
     );
+}
+
+#[test]
+fn interface_and_chat_font_size_step_within_bounds_and_reset() {
+    let settings = AppSettings::default();
+    let SettingsDecision::Persist(ui_up) =
+        settings_update(&settings, SettingsField::InterfaceFontSize, "16")
+    else {
+        panic!("stepping interface font size must persist");
+    };
+    assert_eq!(ui_up.interface_font_size, 16.0);
+    assert_eq!(ui_up.chat_font_size(), 17.0);
+    assert!(matches!(
+        settings_update(&ui_up, SettingsField::InterfaceFontSize, "9"),
+        SettingsDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        settings_update(&ui_up, SettingsField::InterfaceFontSize, "23"),
+        SettingsDecision::Invalid(_)
+    ));
+
+    let SettingsDecision::Persist(chat_set) =
+        settings_update(&ui_up, SettingsField::ChatFontSize, "20")
+    else {
+        panic!("explicit chat font size must persist");
+    };
+    assert_eq!(chat_set.chat_font_size, Some(20.0));
+    assert!(matches!(
+        settings_update(&chat_set, SettingsField::ChatFontSize, "7"),
+        SettingsDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        settings_update(&chat_set, SettingsField::ChatFontSize, "41"),
+        SettingsDecision::Invalid(_)
+    ));
+    let SettingsDecision::Persist(chat_reset) =
+        settings_update(&chat_set, SettingsField::ChatFontSize, "")
+    else {
+        panic!("clearing chat font size must persist");
+    };
+    assert_eq!(chat_reset.chat_font_size, None);
+    assert_eq!(chat_reset.chat_font_size(), 17.0);
 }

@@ -2517,7 +2517,7 @@ impl Runtime {
         // ten pixels.
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
-        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
+        let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let selected = self
             .selected_subagent
             .as_ref()
@@ -3621,7 +3621,9 @@ impl Runtime {
         // which counting newlines could not see. The ceiling keeps a very
         // long paste from squeezing the transcript out, past which the editor
         // scrolls as before.
-        let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        let chat_size = design::text_transcript();
+        let composer_line_height = chat_size * 1.4;
+        let composer_ceiling = 12.0 * composer_line_height + 2.0 * COMPOSER_INSET_Y;
         let composer_ceiling = if place.fitted {
             composer_ceiling.min(self.boxed_text_ceiling(pane_height))
         } else {
@@ -3659,7 +3661,8 @@ impl Runtime {
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
-            .size(design::TEXT_PROSE)
+            .font(design::chat_font())
+            .size(chat_size)
             .height(Length::Shrink)
             .max_height(composer_ceiling)
             .padding(composer_editor_padding())

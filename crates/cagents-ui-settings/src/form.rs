@@ -114,6 +114,10 @@ pub enum SettingsField {
     BrowserSearchUrl,
     EditorFontFamily,
     EditorFontSize,
+    InterfaceFontFamily,
+    InterfaceFontSize,
+    ChatFontFamily,
+    ChatFontSize,
     TerminalScrollbackMib,
     ManagedWorktreeDirectory,
     NotifyMergedWorktrees,
@@ -399,6 +403,10 @@ impl SettingsField {
             Self::DiffIgnoreWhitespace => "Ignore whitespace in diffs",
             Self::EditorFontFamily => "Font",
             Self::EditorFontSize => "Font size",
+            Self::InterfaceFontFamily => "Font",
+            Self::InterfaceFontSize => "Font size",
+            Self::ChatFontFamily => "Font",
+            Self::ChatFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
             Self::TerminalScrollOnInput => "Return to the prompt when you type",
@@ -525,6 +533,8 @@ impl SettingsField {
             Self::AccountUsageDisplay | Self::UseProvider(_) => SettingsCategory::Accounts,
             Self::AppTheme
             | Self::UiScale
+            | Self::InterfaceFontFamily
+            | Self::InterfaceFontSize
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
             | Self::SidebarTitles
@@ -559,6 +569,8 @@ impl SettingsField {
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
+            | Self::ChatFontFamily
+            | Self::ChatFontSize
             | Self::ContextUsageDisplay
             | Self::ComposerStatusBar(_)
             | Self::ResetComposerStatusBar
@@ -844,6 +856,10 @@ pub struct SettingsDraft {
     pub(crate) terminal_font_family: String,
     pub(crate) editor_font_family: String,
     pub(crate) editor_font_size: String,
+    pub(crate) interface_font_family: String,
+    pub(crate) interface_font_size: String,
+    pub(crate) chat_font_family: String,
+    pub(crate) chat_font_size: String,
     pub(crate) confirm_multiline_paste: bool,
     pub(crate) browser_search_url: String,
     pub(crate) terminal_scrollback_mib: String,
@@ -917,6 +933,10 @@ impl SettingsDraft {
             SettingsField::BrowserSearchUrl => &typed.browser_search_url,
             SettingsField::EditorFontFamily => &typed.editor_font_family,
             SettingsField::EditorFontSize => &typed.editor_font_size,
+            SettingsField::InterfaceFontFamily => &typed.interface_font_family,
+            SettingsField::InterfaceFontSize => &typed.interface_font_size,
+            SettingsField::ChatFontFamily => &typed.chat_font_family,
+            SettingsField::ChatFontSize => &typed.chat_font_size,
             SettingsField::TerminalScrollbackMib => &typed.terminal_scrollback_mib,
             SettingsField::ManagedWorktreeDirectory => &typed.managed_worktree_directory,
             SettingsField::DefaultColumnFraction => &typed.default_column_fraction,
@@ -1017,6 +1037,13 @@ impl SettingsDraft {
                 .editor_font_size
                 .map(|size| size.to_string())
                 .unwrap_or_default(),
+            interface_font_family: settings.interface_font_family.clone(),
+            interface_font_size: settings.interface_font_size.to_string(),
+            chat_font_family: settings.chat_font_family.clone().unwrap_or_default(),
+            chat_font_size: settings
+                .chat_font_size
+                .map(|size| size.to_string())
+                .unwrap_or_default(),
             terminal_scrollback_mib: settings.terminal_scrollback_mib.to_string(),
             managed_worktree_directory: settings.managed_worktree_directory.clone(),
             notify_merged_worktrees: settings.notify_merged_worktrees,
@@ -1107,6 +1134,10 @@ impl SettingsDraft {
             SettingsField::BrowserSearchUrl => self.browser_search_url = value,
             SettingsField::EditorFontFamily => self.editor_font_family = value,
             SettingsField::EditorFontSize => self.editor_font_size = value,
+            SettingsField::InterfaceFontFamily => self.interface_font_family = value,
+            SettingsField::InterfaceFontSize => self.interface_font_size = value,
+            SettingsField::ChatFontFamily => self.chat_font_family = value,
+            SettingsField::ChatFontSize => self.chat_font_size = value,
             SettingsField::TerminalScrollbackMib => self.terminal_scrollback_mib = value,
             SettingsField::ManagedWorktreeDirectory => self.managed_worktree_directory = value,
             SettingsField::NotifyMergedWorktrees => self.notify_merged_worktrees = value == "true",
@@ -1801,6 +1832,32 @@ pub fn settings_update(
                 value.parse::<f32>().map(|size| next.editor_font_size = Some(size)).map_err(|_| "Enter an editor font size from 8 to 40, or leave it blank to follow the terminal.".to_owned())
             }
         }
+        SettingsField::InterfaceFontFamily => {
+            next.interface_font_family = value.trim().to_owned();
+            Ok(())
+        }
+        SettingsField::InterfaceFontSize => value
+            .parse::<f32>()
+            .map(|size| next.interface_font_size = size)
+            .map_err(|_| "Enter an interface font size from 10 to 22.".to_owned()),
+        SettingsField::ChatFontFamily => {
+            next.chat_font_family = (!value.trim().is_empty()).then(|| value.trim().to_owned());
+            Ok(())
+        }
+        SettingsField::ChatFontSize => {
+            if value.trim().is_empty() {
+                next.chat_font_size = None;
+                Ok(())
+            } else {
+                value
+                    .parse::<f32>()
+                    .map(|size| next.chat_font_size = Some(size))
+                    .map_err(|_| {
+                        "Enter a chat font size from 8 to 40, or leave it blank to follow the interface."
+                            .to_owned()
+                    })
+            }
+        }
         SettingsField::DiffHideUnchanged => value
             .parse::<bool>()
             .map(|enabled| next.diff_hide_unchanged = enabled)
@@ -2091,6 +2148,25 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             format!("{label} must be 8–40, or empty to follow the terminal.")
         }
         SettingsField::EditorFontFamily => format!("{label} must be at most 128 bytes."),
+        SettingsField::InterfaceFontFamily
+            if attempted.interface_font_family.len() > settings::MAX_FONT_FAMILY_BYTES =>
+        {
+            format!(
+                "{label} must be at most {} bytes.",
+                settings::MAX_FONT_FAMILY_BYTES
+            )
+        }
+        SettingsField::InterfaceFontFamily => {
+            format!("{label} must be the name of a font, or empty for the system interface font.")
+        }
+        SettingsField::InterfaceFontSize => format!("{label} must be 10–22 px."),
+        SettingsField::ChatFontFamily => format!(
+            "{label} must be at most {} bytes.",
+            settings::MAX_FONT_FAMILY_BYTES
+        ),
+        SettingsField::ChatFontSize => {
+            format!("{label} must be 8–40 px, or empty to follow the interface.")
+        }
         SettingsField::BrowserSearchUrl => {
             "Enter an address that starts with https:// or http:// and has {query} where the search words go."
                 .to_owned()

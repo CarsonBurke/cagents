@@ -174,29 +174,33 @@ impl Role {
     fn format(self) -> (f32, LineHeight, Font) {
         let absolute = |line: f32| LineHeight::Absolute(Pixels(line));
         match self {
-            Role::Body => (design::TEXT_BODY, absolute(design::LINE_BODY), font()),
-            Role::Transcript => (
-                design::TEXT_TRANSCRIPT,
-                absolute(design::LINE_TRANSCRIPT),
-                font(),
+            Role::Body => (
+                design::text_body(),
+                absolute(design::line_body()),
+                design::interface_font(),
             ),
-            Role::Caption => (design::TEXT_CAPTION, absolute(design::LINE_CAPTION), font()),
+            Role::Transcript => (
+                design::text_transcript(),
+                absolute(design::line_transcript()),
+                design::chat_font(),
+            ),
+            Role::Caption => (
+                design::text_caption(),
+                absolute(design::line_caption()),
+                design::interface_font(),
+            ),
             Role::Heading => (
-                design::TEXT_HEADING,
-                absolute(design::LINE_BODY),
+                design::text_heading(),
+                absolute(design::line_body()),
                 design::heading_font(),
             ),
             Role::Title => (
-                design::TEXT_TITLE,
-                absolute(design::LINE_TITLE),
+                design::text_title(),
+                absolute(design::line_title()),
                 design::title_font(),
             ),
         }
     }
-}
-
-fn font() -> Font {
-    cosmic::font::default()
 }
 
 /// One line of body text; see [`FadeText`].

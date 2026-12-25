@@ -260,8 +260,8 @@ impl Runtime {
         };
         let items = &self.snapshot.items;
         let mut common = self.turn_common_hasher(turn, dark);
-        // The rows keep what they were built with, colours included.
-        prose::inks(&settings.style).hash(&mut common);
+        // The rows keep what they were built with, colours and typography included.
+        prose::appearance(&settings).hash(&mut common);
         // Find reaches an exchange through its first row, whether or not
         // that row is mounted, and so does anything drawn before it.
         // Room for the row's own item too, which is usually all it holds.
@@ -451,7 +451,7 @@ impl Runtime {
         }
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
-        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
+        let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let mut transcript = VirtualRows::new();
         // The preview shows the end of the conversation, which the last few
         // exchanges fill however long it has run.
@@ -519,7 +519,8 @@ impl Runtime {
 
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn find_turn_view_for_test(&self) -> Element<'_, Message> {
-        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let settings =
+            design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
         self.turn_view(&self.turns[0], settings, cosmic::theme::is_dark())
     }
 
@@ -2291,9 +2292,8 @@ impl Runtime {
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
             let text = &prepared.full;
-            let mut settings =
-                design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
-            settings.style.font = iced::Font::default();
+            let settings =
+                design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
             if text.len() > 2048 {
                 let flow = local.presentation.flow.markdown_entry(
                     logical.identity,
@@ -2320,7 +2320,8 @@ impl Runtime {
             }
         } else {
             widget::text(prompt::preview(local.text()).0)
-                .size(design::TEXT_TRANSCRIPT)
+                .font(design::chat_font())
+                .size(design::text_transcript())
                 .into()
         };
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
@@ -2597,9 +2598,8 @@ impl Runtime {
         } else {
             let text = if let Some(prompt) = prepared {
                 let text = prompt.shown(expanded);
-                let mut settings =
-                    design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
-                settings.style.font = iced::Font::default();
+                let settings =
+                    design::markdown_settings(&cosmic::theme::active(), design::text_transcript());
                 if text.len() > 2048 {
                     let flow = self.presentation_cache()[self.cache_key(item)]
                         .flow_cache
@@ -2625,7 +2625,10 @@ impl Runtime {
             } else {
                 // This bounded nonselectable preview cannot certify a full
                 // source/catalog before preparation accepts the current Item.
-                widget::text(fallback).size(design::TEXT_TRANSCRIPT).into()
+                widget::text(fallback)
+                    .font(design::chat_font())
+                    .size(design::text_transcript())
+                    .into()
             };
             if long {
                 widget::column::with_children(vec![
@@ -3231,7 +3234,7 @@ impl Runtime {
         use std::hash::{Hash, Hasher};
         let mut fingerprint = crate::fingerprint::hasher();
         revision.hash(&mut fingerprint);
-        prose::inks(&settings.style).hash(&mut fingerprint);
+        prose::appearance(&settings).hash(&mut fingerprint);
         self.message_copy_source(item)
             .map(|source| (source.cache, source.token, source.revision, source.bytes))
             .hash(&mut fingerprint);
