@@ -2562,17 +2562,22 @@ mod tests {
 
     /// A window that was away when its channel was deleted finds the channel
     /// gone, its running terminal in no view it ever settled, and the daemon's
-    /// word that the terminal was closed with it.
+    /// word that the terminal was closed with it. One the window already kept
+    /// for itself, because an older daemon never said so, stays.
     #[test]
     fn a_window_that_was_away_closes_a_running_terminal_with_its_deleted_channel() {
         use crate::app::workspace_model_sync::{model_channel, test_server};
-        for closed in [true, false] {
+        for (closed, kept_here) in [(true, false), (false, false), (true, true)] {
             let mut fixture = fixture();
             let linked = fixture.linked.path().to_path_buf();
             let pane = running(strip_pane(&linked));
             Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
             let gone = fixture.channel(1, Some(&linked));
-            Arc::make_mut(&mut fixture.app.durable).channels[0].cards = vec![pane.id];
+            let durable = Arc::make_mut(&mut fixture.app.durable);
+            durable.channels[0].cards = vec![pane.id];
+            if kept_here {
+                durable.local_only_cards.insert(pane.id);
+            }
             let (publisher, _requests) = model_channel();
             fixture.app.workspace_model_tx = publisher;
             let model = registry(&fixture);
@@ -2600,8 +2605,8 @@ mod tests {
                     .app
                     .card_state(pane.id)
                     .is_some_and(|card| card.existence.is_open()),
-                !closed,
-                "only a pane somebody closed goes with its channel"
+                !closed || kept_here,
+                "closed: {closed}, kept here: {kept_here}"
             );
         }
     }

@@ -64,13 +64,14 @@ fn a_long_offline_peer_cannot_reseed_panes_after_scope_removal() {
     assert_eq!(registry.subscriber_snapshot().unwrap().1, fenced);
     // Its project coming back takes away the only other word a window that
     // was away would have had of these closes.
-    registry
-        .apply(&ModelEdit::OpenProject {
+    let reopened = registry
+        .apply(&ModelEdit::ReopenProject {
             repository: "/repo".into(),
             name: "repo".into(),
             kind: Default::default(),
         })
         .unwrap();
+    assert!(reopened.changed);
     assert_eq!(registry.subscriber_snapshot().unwrap().1, fenced);
     for pane in &retired {
         let start = registry.pane_chat_start_view(pane.id).unwrap();
