@@ -1873,12 +1873,13 @@ fn enroll_pending_for_start(
         }
         issued
     };
+    registry
+        .register_pending_native_actor_ownership(identity.instance, &identity.record, source, scope)
+        .map_err(SetupError::Unavailable)?;
     if let Some(startup) = startup {
         startup.remember_startup_census(identity, source.clone());
     }
-    registry
-        .register_pending_native_actor_ownership(identity.instance, &identity.record, source, scope)
-        .map_err(SetupError::Unavailable)
+    Ok(())
 }
 
 /// A live installed helper already has a complete durable registration. Read
