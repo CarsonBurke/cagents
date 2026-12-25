@@ -749,6 +749,189 @@ exec /usr/bin/git "$@"
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn a_missing_worktree_folder_is_named_with_what_to_do_about_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, z, oid) = registration_fixture(directory.path());
+        let gone = directory.path().join("it's gone");
+        git(
+            &repository,
+            &[
+                "worktree",
+                "move",
+                y.to_str().unwrap(),
+                gone.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&gone).unwrap();
+        fs::remove_dir_all(&z).unwrap();
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(gone.to_str().unwrap()), "{error}");
+        let quoted = crate::process::shell_quote(gone.to_str().unwrap());
+        assert!(
+            error.contains(&format!("`git worktree remove {quoted}`")),
+            "{error}"
+        );
+        assert!(error.contains("unlock it first"), "{error}");
+        assert!(!error.contains("prune"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        let remove =
+            |path: &Path| git(&repository, &["worktree", "remove", path.to_str().unwrap()]);
+        remove(&gone);
+        // The other missing worktree keeps its record, and is named next.
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(z.to_str().unwrap()), "{error}");
+        remove(&z);
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+    }
+
+    /// Links `checkout`, beside `repository`, and its admin by relative paths,
+    /// as `worktree.useRelativePaths` does. Written here, since Git before
+    /// 2.48 ignores that setting. Returns the admin's `gitdir` file.
+    #[cfg(target_os = "linux")]
+    fn link_relatively(checkout: &Path) -> std::path::PathBuf {
+        let admin = std::path::PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
+        let id = admin.file_name().unwrap().to_str().unwrap();
+        let name = checkout.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: ../repo/.git/worktrees/{id}\n"),
+        )
+        .unwrap();
+        let backlink = admin.join("gitdir");
+        fs::write(&backlink, format!("../../../../{name}/.git\n")).unwrap();
+        backlink
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worktree_with_relative_links_does_not_stop_deleting_another_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, z, oid) = registration_fixture(directory.path());
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let backlink = link_relatively(&y);
+        let healthy = fs::read(&backlink).unwrap();
+        // One that names another worktree is still refused.
+        fs::write(&backlink, "../../../../Z/.git\n").unwrap();
+        let error = delete().unwrap_err().to_string();
+        assert!(!error.contains("git worktree remove"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        fs::write(&backlink, healthy).unwrap();
+        // A missing one is named by its place, not by its link.
+        let gone = directory.path().join("gone");
+        link_relatively(&z);
+        fs::rename(&z, &gone).unwrap();
+        let error = delete().unwrap_err().to_string();
+        let remove = format!("`git worktree remove {}`", z.display());
+        assert!(error.contains(&remove), "{error}");
+        fs::rename(&gone, &z).unwrap();
+
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+        assert_eq!(git(&y, &["symbolic-ref", "HEAD"]), "refs/heads/y");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worktree_that_is_still_there_is_never_advised_to_be_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, _, oid) = registration_fixture(directory.path());
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let admin = std::path::PathBuf::from(git(&y, &["rev-parse", "--absolute-git-dir"]));
+        // It names the folder rather than the `.git` in it.
+        fs::write(admin.join("gitdir"), format!("{}\n", y.display())).unwrap();
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(y.to_str().unwrap()), "{error}");
+        assert!(error.contains("`git worktree repair`"), "{error}");
+        assert!(!error.contains("git worktree remove"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        git(&y, &["worktree", "repair"]);
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_registered_head_guard_starts_no_more_commands_for_more_worktrees() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, _, _) = registration_fixture(directory.path());
+        let guard = |name: &str| {
+            let cancel = CancellationToken::new();
+            let service = crate::repository::RepositoryService::system("git");
+            let mut heads =
+                registered_heads::RegisteredHeads::capture(&service, &repository, &cancel).unwrap();
+            heads.acquire().unwrap();
+            let proof = directory.path().join(name);
+            fs::create_dir(&proof).unwrap();
+            let script = heads.write_proof(&proof).unwrap();
+            (heads, script)
+        };
+        let passes = |script: &Path| Command::new(script).status().unwrap().success();
+        let commands = |script: &Path| {
+            let script = fs::read_to_string(script).unwrap();
+            script.matches("/bin/").count()
+        };
+
+        let (heads, script) = guard("two");
+        assert!(passes(&script));
+        assert!(passes(&script), "it runs twice for one deletion");
+        let two = commands(&script);
+        // It still notices a HEAD that changed, or that became a link.
+        let head =
+            std::path::PathBuf::from(git(&y, &["rev-parse", "--absolute-git-dir"])).join("HEAD");
+        let original = fs::read(&head).unwrap();
+        fs::write(&head, "ref: refs/heads/topic\n").unwrap();
+        assert!(!passes(&script));
+        fs::write(&head, &original).unwrap();
+        assert!(passes(&script));
+        let elsewhere = directory.path().join("HEAD");
+        fs::rename(&head, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &head).unwrap();
+        assert!(!passes(&script));
+        fs::remove_file(&head).unwrap();
+        fs::rename(&elsewhere, &head).unwrap();
+        drop(heads);
+
+        let third = directory.path().join("third");
+        git(
+            &repository,
+            &["worktree", "add", "-qb", "third", third.to_str().unwrap()],
+        );
+        let (_heads, script) = guard("three");
+        assert!(passes(&script));
+        assert_eq!(commands(&script), two);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn registered_head_fences_recheck_at_native_transaction_and_policy_boundary() {
         use std::{
             os::unix::fs::PermissionsExt,

@@ -224,6 +224,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
             | RepositoryAction::StageLines { .. }
             | RepositoryAction::LinesRefused { .. } => Task::none(),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
@@ -392,14 +393,18 @@ impl RepositoryRuntime {
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
+                let mut line = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
-                        Err(FileIoError::DeviceLost(_))
-                            if background && watch.error().is_none() =>
-                        {
+                        Err(FileIoError::DeviceLost(_)) if watch.error().is_none() => {
                             watch.missed();
-                            return Task::none();
+                            if background {
+                                return Task::none();
+                            }
+                            // An open has nothing to show meanwhile and says
+                            // so. Its line waits for the read that follows.
+                            line = self.pending_line.clone();
                         }
                         Err(_) => {}
                     }
@@ -648,6 +653,9 @@ impl RepositoryRuntime {
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
+                if matches!(self.document, DocumentState::Failed { .. }) {
+                    self.pending_line = line;
+                }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
@@ -688,6 +696,10 @@ impl RepositoryRuntime {
             RepositoryAction::FileLoaded { identity, result } => {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
+                }
+                match &result {
+                    Ok(_) => crate::ui_trace::arrived("file shown"),
+                    Err(_) => crate::ui_trace::forget("file shown"),
                 }
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;
@@ -1469,6 +1481,7 @@ impl RepositoryRuntime {
                 device_revision,
                 earlier,
             } => {
+                let mut write_protected = false;
                 if let DocumentState::Editable(document) = &mut self.document
                     && document.active_save.as_ref().is_some_and(|active| {
                         active.id == ticket
@@ -1477,6 +1490,7 @@ impl RepositoryRuntime {
                             && active.snapshot == saved_text
                     })
                 {
+                    write_protected = matches!(result, Err(FileIoError::WriteProtected));
                     match earlier {
                         EarlierSaves::Pending => {}
                         EarlierSaves::Settled { current } => document.settle_unconfirmed(current),
@@ -1494,13 +1508,17 @@ impl RepositoryRuntime {
                         document.device_revision = device_revision;
                     }
                 }
-                self.update_inner(RepositoryAction::SaveFinished {
+                let task = self.update_inner(RepositoryAction::SaveFinished {
                     identity,
                     ticket,
                     revision,
                     saved_text,
                     result,
-                })
+                });
+                if write_protected && let DocumentState::Editable(document) = &mut self.document {
+                    document.write_protection = WriteProtection::Refused;
+                }
+                task
             }
             RepositoryAction::SaveFinished {
                 identity,
@@ -2400,7 +2418,10 @@ impl RepositoryRuntime {
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });
-                self.settle_pending_diff_source();
+                // The number may name another line in the rows on screen.
+                if !self.shows_earlier_rows() {
+                    self.settle_pending_diff_source();
+                }
                 Task::batch([surface, self.restore_visible_scroll()])
             }
             RepositoryAction::RevealDiffTop { card } => {

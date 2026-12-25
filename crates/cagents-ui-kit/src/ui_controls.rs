@@ -116,7 +116,7 @@ pub use pull_request_state::{
     reference_state_words, review_label, review_look, uncommitted_glyph, uncommitted_label,
     unpulled_glyph, unpushed_glyph,
 };
-pub use reserved::{reserved, reserving};
+pub use reserved::{reserved, reserving, reserving_width};
 pub use responsive::responsive;
 pub use segmented::{
     Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,

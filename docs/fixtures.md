@@ -53,7 +53,7 @@ person.
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
-| A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
+| A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile build-server --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts; or ten items in the steward queue | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
@@ -328,7 +328,13 @@ native-evidence scenes.
 
 The screenshots on the website come from
 [`tests/fixtures/website-scene.sh`](../tests/fixtures/website-scene.sh), which
-builds on the sidebar seed. It gives acme-api a channel, **Fix the token
+builds on the `website` workspace profile. That profile's projects, worktrees,
+channels, conversations and pull requests are written out by hand in
+[`scripts/fixture_workspace/scenes.py`](../scripts/fixture_workspace/scenes.py),
+so that each reads as somebody's work; change the pictures' tasks there. Titles
+are at most 45 characters, which the app shows whole.
+
+The scene gives acme-api a channel, **Fix the token
 refresh race**, where a Claude Code chat fixes the race and a Codex chat adds
 its regression test. It also adds a chat on a second Claude Code account in the
 feat-webhook-retries worktree, whose uncommitted `src/api.rs` and `notes.md`
@@ -336,8 +342,18 @@ are the review's and the editor's subject. Every Claude Code and Codex login
 is invented, and their usage and reset times are in
 [`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
 `board` step dates the other worktrees and seeds their pull requests on the
-[offline forge](#an-offline-github), so the Work board has cards in Active,
-Started, In review and Stale.
+[offline forge](#an-offline-github), so the Work board has cards in every
+column. `live` also starts two agents that stay busy for 50 minutes, on
+acme-api's audit export and billing-service's invoice PDFs, and one in
+web-dashboard that waits for its plan's approval, so Active shows agents at
+work and one that needs an answer. Every agent has a worktree of its own: one
+in a project's main checkout would put a card named `main` on the board.
+
+Run `prepare` on the day you take the pictures. The seeded chats date from it,
+while `live` dates the board's cards from the moment it runs. `prepare` and
+`hero-prepare` also write the settings the pictures use: the dark theme, usage
+meters that show what each account has left, and context meters that show what
+a chat has used.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
@@ -390,7 +406,7 @@ WebP dimensions and update the origin if the pane moves.
 | Accounts | Open Accounts beside the conversation after seeding [usage history](../tests/fixtures/account-history.py). Open the account picker in a new chat for the detail. |
 | Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
 | Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
-| Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
+| Worktrees | Open the Worktrees pane beside that chat. For the Work board, see below. |
 | CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. |
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
@@ -420,14 +436,12 @@ beside them. A few things only settle after a step of their own:
 - Reset times count down, so read each account again with
   `scripts/native-evidence cli account info --account ID --refresh` just
   before each accounts shot.
-- Take the Work board in a session of its own, running
-  `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
-  no card's age is counted in minutes, so it reads the same in both frames.
-  Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
-  three hours old and leaves Active. Open the board from the title bar's Work
-  button, wait for the pull requests to load, focus the board and press
-  <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
-  show.
+- Take the Work board after `live`, with its agents at work. Open the board
+  from the title bar's Work button, wait for the pull requests to load, focus
+  the board and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so
+  all five lanes show. Ages there count in minutes, so take the dark and light
+  frames close together. `tests/fixtures/website-scene.sh board` only dates the
+  worktrees, which `live` does too; it starts no agents, so no picture needs it.
 
 To verify that a Claude Code pane keeps its conversation when switched to
 the terminal and back, compare the two revisions with the
@@ -517,15 +531,18 @@ of its own, as a computer someone has worked on for a while has, generate a
 [fixture workspace](fixture-workspace.md) into it with the session stopped:
 
 ```sh
-evidence seed-device fixture-device --profile website --seed 5
+evidence seed-device fixture-device --profile build-server --seed 5
 ```
 
 The device's `home/` then holds the profile's projects and its Claude Code
 and Codex histories, so **Resume chat** in a window on the device
 lists them, read by the device's daemon, and none of this computer's. The
 command replaces only that device, keeps the rest of the fixture, and saves
-the seed, so both sides of a comparison start with the same histories. Use a
-seed other than the fixture's own so the two computers' conversations differ.
+the seed, so both sides of a comparison start with the same histories. The
+`build-server` profile's conversations are its own, unlike the `website`
+profile's. With another profile, use a seed other than the fixture's own, so
+the two computers' conversations differ. Add `--epoch "$(date +%s)"` to date
+them from now rather than from a fixed day.
 
 To exercise **Device files** with 20,000 entries, start a native evidence
 session with `--ui-trace`. Seed the folder once inside that session:
@@ -577,6 +594,25 @@ window is using, also create `drop`: it ends every open connection at once, as
 a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed.
+
+A link that a sleep or a change of network took says nothing: writing
+`devices/fixture-device/silence-open` ends what the connections open at that
+moment carry, for good and without closing them, while later ones work. Write
+it again to silence those too.
+
+To have the app believe the computer slept, write how many seconds to
+`slept-seconds` in the fixture; for another sleep, write a larger number. Only
+the app sees it (`tests/fixtures/slept-clock.c`). The two together are a laptop
+woken to a dead link:
+
+```sh
+evidence env sh -c 'touch "$CAGENTS_EVIDENCE_FIXTURE/devices/fixture-device/silence-open"
+    echo 3600 >"$CAGENTS_EVIDENCE_FIXTURE/slept-seconds"'
+```
+
+Leave `silence-open` out for a link that survived. The kernel's own timers
+don't move, so the app can notice a pretended sleep a few seconds later than a
+real one; measure from the line it logs as it does.
 
 To have SSH turn the connection away for what it can't ask, write what it
 would print to `devices/fixture-device/refuses`, such as `Host key
@@ -730,6 +766,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
 | `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, and what finished each of them for `CagentsIssueStatus`, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
+| `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -760,6 +797,13 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 `gh repo view` and `gh pr`, which read GraphQL, with gh's rate-limit message
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
+
+Each review write is a line of `home/.config/fixture-review-writes.tsv`:
+epoch time, the mutation (`comment` for one posted alone) and what it said,
+with `refused` or `limited` before one GitHub didn't make. To spend the quota
+partway through a review, write a number of seconds to
+`home/.config/fixture-review-limit-after`: the next comment added to a pending
+review is taken, and GraphQL's quota is then spent for that long.
 
 To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
@@ -866,9 +910,10 @@ The pull request browser lists the open seeds in file order, fifty a page, so
 beyond the browser's loaded pages appears under those filters as its own
 request row.
 
-Seeds still cannot support evidence of the review itself. Opening a seeded
-pull request's review asks for its conversation, which the forge answers as
-not found. Like any failed GitHub read, that pauses the app's GitHub refreshes
+A seed supports evidence of the review itself only with `fixtureReviewFiles`,
+as [a fresh review](#a-fresh-review-from-the-offline-forge) has. Without it,
+opening the review asks for its conversation, which the forge answers as not
+found. Like any failed GitHub read, that pauses the app's GitHub refreshes
 for a while. That failure is exactly what
 [an offline cached review](#an-offline-cached-review) needs.
 
@@ -1260,7 +1305,8 @@ server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
 stays working until the form is answered, then says what came back. To ask
 whether an MCP tool may run, as Codex does, give an empty object schema, a
 `"serverName"`, and `"_meta"` such as
-`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -1271,7 +1317,8 @@ entry when none is marked), and reports an effort only when the launch chose
 one. Model and effort overrides sent with later turns are retained when the
 fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
-which models or efforts a live account can use.
+which models or efforts a live account can use. Permissions chosen in the
+chat are retained too, and count over `home/.codex/fixture-permissions.json`.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -1287,14 +1334,22 @@ a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
-capturing anything sent from the composer.
+capturing anything sent from the composer. With `home/.codex/fixture-unread-steers`
+also present, a steer is accepted but not reported, as Codex takes one in only
+after the step under way, so pressing Stop shows what becomes of a message Codex
+never read.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
 publishes its context counts. Without the file the thread is named `Offline
-tool rows`; the sidebar's row is the `Open channel NAME` target that
+tool rows`. A thread that `home/.codex/session_index.jsonl` names, as a seeded
+workspace's are, keeps that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
 prompt with a file attached:
 
@@ -2527,7 +2582,8 @@ EOF'
 
 Every field is optional. `tailscale` set to `null` reports Tailscale as
 installed but not connected, and leaving it out reports it as not installed.
-`listening` set to `false` reports no SSH server, `blocked` lists network
+`listening` set to `false` reports no SSH server, `maybe_blocked` lists those of
+`lan` where the firewall blocks SSH from some addresses, `blocked` lists network
 addresses the firewall blocks SSH on while it allows SSH over Tailscale, and
 `connections` lists the addresses of connected phones. Leave `connections`
 out to show the phones really connected, as when a real phone pairs with the
