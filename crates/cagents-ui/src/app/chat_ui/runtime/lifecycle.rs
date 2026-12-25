@@ -816,11 +816,12 @@ impl Runtime {
     ///
     /// Composer text, attached files, managed image receipts, the messages
     /// waiting for their turn and the answers begun are included in the
-    /// workspace snapshot flushed before the window goes, but a secret among
-    /// them never is. It and an image whose receipt is malformed still need a
-    /// live UI, as does in-flight work: a message on its way out would come
-    /// back as an unsent draft, and the text of one on its way back would be
-    /// lost.
+    /// workspace snapshot flushed before the window goes. For a chat behind
+    /// its terminal, what was typed as an answer is in the draft kept for that
+    /// terminal, and what was chosen is with the other answers. A secret is in
+    /// neither. It and an image whose receipt is malformed still need a live
+    /// UI, as does in-flight work: a message on its way out would come back as
+    /// an unsent draft, and the text of one on its way back would be lost.
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.pending_blocker().or_else(|| {
             if self.send_under_way() {

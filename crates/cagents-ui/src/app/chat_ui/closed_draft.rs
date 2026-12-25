@@ -166,19 +166,36 @@ impl Runtime {
         let target = self.target;
         let revision = self.revision;
         let has_text = self.has_unsent_text();
+        // A choice or a secret can be all that kept the pane, and neither
+        // outlives its question.
+        let kept = if has_text || self.has_unsent_words_or_attachments() {
+            "Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them."
+        } else {
+            "Closed in another window. Your chat is kept here. It has no unsent draft."
+        };
         widget::column::with_children(vec![
-            design::body("Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them.").into(),
+            design::body(kept).into(),
             widget::flex_row(vec![
                 widget::button::custom(design::caption("Copy draft"))
                     .class(crate::ui_controls::control_style(false, None))
-                    .on_press_maybe(self.has_copyable_draft().then(|| Message::ChatUi(Action::CopyClosedDraft(target, revision))))
+                    .on_press_maybe(
+                        self.has_copyable_draft()
+                            .then(|| Message::ChatUi(Action::CopyClosedDraft(target, revision))),
+                    )
                     .into(),
                 widget::button::custom(design::caption("Discard draft text"))
                     .class(crate::ui_controls::control_style(false, None))
-                    .on_press_maybe((has_text && !transitioning && self.draft_is_settled()).then(|| Message::ChatUi(Action::DiscardClosedDraft(target, revision))))
+                    .on_press_maybe(
+                        (has_text && !transitioning && self.draft_is_settled())
+                            .then(|| Message::ChatUi(Action::DiscardClosedDraft(target, revision))),
+                    )
                     .into(),
-            ]).spacing(space::S as u16).into(),
-        ]).spacing(space::S).into()
+            ])
+            .spacing(space::S as u16)
+            .into(),
+        ])
+        .spacing(space::S)
+        .into()
     }
 }
 
@@ -532,6 +549,32 @@ mod tests {
             app.status.as_ref().unwrap().message,
             "Copied draft without an image, notes.txt. Attach them again in the other chat."
         );
+        assert_secret_is_nowhere(&app);
+    }
+
+    /// A choice and a secret keep the pane when another window closes it, and
+    /// go with their question. The pane promises no draft it doesn't have.
+    #[test]
+    fn a_closed_chat_without_a_draft_does_not_say_one_is_kept() {
+        use super::super::unsent_answers::tests::{assert_secret_is_nowhere, begin, type_secret};
+
+        let (mut app, target, channel, _) = fixture("");
+        begin(&mut app, target.card);
+        type_secret(&mut app, target.card);
+        drop(app.update(Message::ChatUi(Action::Field(
+            target,
+            "1".into(),
+            "why".into(),
+            String::new(),
+        ))));
+
+        retire(&mut app, channel, target.card);
+        let state = runtime(&app, target);
+        assert!(state.closed_elsewhere);
+        assert!(!state.has_unsent_text());
+        let text = visible_text(&app, target.card).join("\n");
+        assert!(text.contains("Your chat is kept here."), "{text}");
+        assert!(!text.contains("unsent draft are kept"), "{text}");
         assert_secret_is_nowhere(&app);
     }
 

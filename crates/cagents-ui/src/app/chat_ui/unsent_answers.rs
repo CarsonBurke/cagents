@@ -64,6 +64,15 @@ fn typed_words(answers: impl IntoIterator<Item = UnsentAnswer>) -> Option<(Strin
     (!typed.is_empty()).then(|| (typed.join("\n"), sent))
 }
 
+/// What was chosen in `answer` without what was typed for it, or `None` when
+/// nothing was.
+fn choices_alone(mut answer: UnsentAnswer) -> Option<UnsentAnswer> {
+    if let Some(at) = answer.typed.take().filter(|at| *at < answer.values.len()) {
+        answer.values.remove(at);
+    }
+    (!answer.values.is_empty()).then_some(answer)
+}
+
 impl Runtime {
     /// The answers begun and not sent, with those whose question hasn't come
     /// back yet. A secret is never among them.
@@ -258,13 +267,30 @@ impl Cagents {
         })
     }
 
+    /// The chats behind their terminals, with the terminal each is behind.
+    fn chats_behind_terminals(&self) -> impl Iterator<Item = (TerminalId, &Runtime)> {
+        self.chat_ui
+            .parked
+            .iter()
+            .filter_map(move |(card, runtime)| match &self.card_state(*card)?.kind {
+                CardKind::Terminal(terminal) => Some((terminal.id, &**runtime)),
+                _ => None,
+            })
+    }
+
     /// The answers begun in this window's open chats and not sent. A chat
-    /// behind its terminal has its words in the draft kept for that terminal.
+    /// behind its terminal has its words in the draft kept for that terminal,
+    /// so only its choices are here, under the session a chat made of that
+    /// terminal takes.
     pub(in crate::app) fn unsent_answers(&self) -> Vec<UnsentAnswer> {
         let shown = |answer: &UnsentAnswer| {
             self.durable.cards.iter().any(|card| {
                 card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Chat(session) if session.id == answer.chat)
+                    && match &card.kind {
+                        CardKind::Chat(session) => session.id == answer.chat,
+                        CardKind::Terminal(terminal) => terminal.id == answer.chat,
+                        _ => false,
+                    }
             })
         };
         // A chat that is open here has its own.
@@ -273,10 +299,25 @@ impl Cagents {
                 && self
                     .chat_runtimes()
                     .all(|runtime| runtime.session.id != answer.chat)
+                && self
+                    .chats_behind_terminals()
+                    .all(|(terminal, _)| terminal != answer.chat)
         });
+        let behind = self
+            .chats_behind_terminals()
+            .flat_map(|(terminal, runtime)| {
+                runtime
+                    .unsent_answers()
+                    .filter_map(choices_alone)
+                    .map(move |answer| UnsentAnswer {
+                        chat: terminal,
+                        ..answer
+                    })
+            });
         let mut answers: Vec<_> = held
             .cloned()
             .chain(self.chat_runtimes().flat_map(Runtime::unsent_answers))
+            .chain(behind)
             .collect();
         // The chats are in no order of their own, and an order that changed
         // would read as another answer to save.
@@ -566,8 +607,11 @@ pub(super) mod tests {
         let (mut app, card) = begun_with(Provider::Codex, THREAD);
         switch_to_terminal(&mut app, card);
         assert!(
-            app.unsent_text().answers.is_empty(),
-            "saved with the draft of the terminal, and only there"
+            app.unsent_text()
+                .answers
+                .iter()
+                .all(|answer| answer.typed.is_none() && answer.values == ["second"]),
+            "the words are saved with the draft of the terminal, and only there"
         );
         drop(app.update(Message::ChatUi(Action::Switch(card))));
         assert_eq!(answer(&app, card, "report"), ["second"]);
@@ -578,6 +622,42 @@ pub(super) mod tests {
         );
         assert!(app.durable.kept_chat_drafts.is_empty());
         assert_eq!(app.unsent_text().answers.len(), 2);
+    }
+
+    /// The window closes and opens while the chat is behind its terminal. A
+    /// choice made for a question that is still open is shown again, once the
+    /// terminal is a chat again.
+    #[test]
+    fn an_option_picked_behind_a_terminal_outlives_the_window() {
+        let (mut app, card) = begun_with(Provider::Codex, THREAD);
+        let mut asked = (*chat_runtime(&app, card).snapshot).clone();
+        asked.session_id = Some(THREAD.into());
+        let terminal = switch_to_terminal(&mut app, card);
+        assert_eq!(app.window_close_transient_blocker(), None);
+        let saved = app.persistent_workspace().unsent_text.clone();
+        let [picked] = &saved.answers[..] else {
+            panic!("only the choice is saved here: {:?}", saved.answers);
+        };
+        assert_eq!(picked.chat, terminal);
+        assert_eq!(picked.field, "report");
+        assert_eq!(picked.values, ["second"]);
+
+        // The next window has what was saved, and no chat behind the terminal.
+        app.chat_ui.parked.remove(&card);
+        app.restore_unsent_text(saved.clone());
+        assert_eq!(app.unsent_text(), saved, "kept by each save until then");
+
+        drop(app.workspace.resize_viewport(1_200.0));
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        let ready = ready_message_for_pending_switch(&app, card, asked);
+        drop(app.update(ready));
+        assert_eq!(answer(&app, card, "report"), ["second"]);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "It has the trace\nThen tidy up",
+            "the words come back once, in the message box"
+        );
+        assert_eq!(app.unsent_text().answers, saved.answers);
     }
 
     /// What is saved doesn't hold the window open. A secret is never saved, so
