@@ -29,6 +29,14 @@ const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 #[cfg(test)]
 const REOPENING_WAITS: [u64; 4] = [20; 4];
 
+/// How long, in milliseconds, after one run that was cut off the next goes on.
+/// A computer that has just started would otherwise open every conversation it
+/// was cut off in at once.
+#[cfg(not(test))]
+const BETWEEN_CUT_RUNS: u64 = 5_000;
+#[cfg(test)]
+const BETWEEN_CUT_RUNS: u64 = 20;
+
 /// A run whose conversation could not be opened again yet.
 struct Reopening {
     run: RunId,
@@ -62,6 +70,9 @@ struct Inner {
     /// its conversation. Kept apart from `gates`: reopening adopts the
     /// successor under that gate.
     starts: BTreeMap<AgentId, Weak<Mutex<()>>>,
+    /// When the next run that was cut off may go on, in milliseconds since the
+    /// epoch, where one did.
+    next_cut_run: u64,
     /// The latest runs that went out once their agent's conversation was
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
@@ -141,6 +152,25 @@ impl ExecutionCoordination {
         true
     }
 
+    /// Whether a run that was cut off waits because another has only just gone
+    /// on.
+    pub(in crate::host) fn cut_run_waits(&self, now: u64) -> bool {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A clock that was set back must not keep it waiting.
+        inner
+            .next_cut_run
+            .checked_sub(now)
+            .is_some_and(|left| (1..=BETWEEN_CUT_RUNS).contains(&left))
+    }
+
+    /// A run that was cut off goes on `now`.
+    pub(in crate::host) fn cut_run_goes_on(&self, now: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_cut_run = now.saturating_add(BETWEEN_CUT_RUNS);
+    }
+
     /// The conversation of `agent` is open again, or need not be.
     pub(in crate::host) fn reopening_ended(&self, agent: AgentId) {
         self.0
@@ -150,16 +180,16 @@ impl ExecutionCoordination {
             .remove(&agent);
     }
 
-    /// When the first conversation that could not be opened is tried again,
-    /// leaving out what was already due at `since`: that was tried then, or
-    /// its run is gone.
+    /// When the first conversation that could not be opened is tried again, or
+    /// the next run that was cut off goes on, leaving out what was already due
+    /// at `since`: that was tried then, or its run is gone.
     pub(in crate::host) fn next_reopening(&self, since: u64) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
             .reopenings
             .values()
             .map(|reopening| reopening.due)
+            .chain([inner.next_cut_run])
             .filter(|due| *due > since)
             .min()
     }
@@ -362,6 +392,21 @@ mod tests {
         assert!(coordination.reopening_failed(agent, RunId::new(), now));
         coordination.reopening_ended(agent);
         assert_eq!(coordination.next_reopening(0), None);
+    }
+
+    #[test]
+    fn runs_that_were_cut_off_go_on_one_after_another() {
+        let coordination = super::ExecutionCoordination::default();
+        let gap = super::BETWEEN_CUT_RUNS;
+        let now = 1_000_000;
+        assert!(!coordination.cut_run_waits(now));
+        coordination.cut_run_goes_on(now);
+        assert!(coordination.cut_run_waits(now));
+        assert_eq!(coordination.next_reopening(now), Some(now + gap));
+        assert!(!coordination.cut_run_waits(now + gap));
+        assert_eq!(coordination.next_reopening(now + gap), None);
+        // The clock was set back since.
+        assert!(!coordination.cut_run_waits(1));
     }
 
     #[test]
