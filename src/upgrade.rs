@@ -1482,6 +1482,8 @@ pub mod handoff {
     const ABANDONED_FILE: &str = "daemon-upgrade.abandoned.json";
     /// Before the ID of a later archive, or of the update job it came from.
     const ABANDONED_PREFIX: &str = "daemon-upgrade.abandoned.";
+    #[cfg(any(feature = "host", test))]
+    const LOST_TERMINAL_PREFIX: &str = "daemon-upgrade.lost-terminal.";
 
     #[cfg(any(target_os = "macos", feature = "host", test))]
     fn canonical_id(id: &str) -> bool {
@@ -3008,8 +3010,9 @@ pub mod handoff {
             )
         }
 
-        /// An abandoned checkpoint supplies only saved conversation IDs. One
-        /// unreadable archive leaves the other archives available to the caller.
+        /// An abandoned checkpoint supplies only saved conversation IDs, as does
+        /// one kept because a terminal it carried was lost. One unreadable
+        /// archive leaves the other archives available to the caller.
         #[cfg(any(feature = "host", test))]
         pub fn abandoned_checkpoints(
             &self,
@@ -3020,9 +3023,10 @@ pub mod handoff {
                     .into_iter()
                     .filter_map(|entry| entry.into_string().ok())
                     .filter(|name| {
-                        name.strip_prefix(ABANDONED_PREFIX)
-                            .and_then(|id| id.strip_suffix(".json"))
-                            .is_some_and(canonical_id)
+                        [ABANDONED_PREFIX, LOST_TERMINAL_PREFIX]
+                            .iter()
+                            .filter_map(|prefix| name.strip_prefix(prefix)?.strip_suffix(".json"))
+                            .any(canonical_id)
                     })
                     .collect();
             later.sort_unstable();
@@ -3044,6 +3048,17 @@ pub mod handoff {
         pub fn archive_interrupted_setup(&self) -> Result<PathBuf, String> {
             self.archive_as(&format!(
                 "daemon-upgrade.interrupted-setup.{}.json",
+                uuid::Uuid::new_v4()
+            ))
+        }
+
+        /// Keep the checkpoint of an update that lost a carried terminal, also
+        /// without leaving it replayable. [`Self::abandoned_checkpoints`] reads
+        /// it back for the conversation IDs only it holds.
+        #[cfg(feature = "host")]
+        pub fn archive_lost_terminal(&self) -> Result<PathBuf, String> {
+            self.archive_as(&format!(
+                "{LOST_TERMINAL_PREFIX}{}.json",
                 uuid::Uuid::new_v4()
             ))
         }

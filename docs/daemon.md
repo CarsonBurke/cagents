@@ -675,8 +675,20 @@ the reason when reopened. Each later daemon start tries again to reattach the
 retained holder; the record is cleared once the conversation is reattached or
 explicitly closed, or at the next daemon start after its holder is gone (for
 example after a reboot), when only the log names it for manual recovery from
-provider storage. Failures that concern the checkpoint itself still stop
-startup and keep it replayable.
+provider storage. A carried terminal that ended before its new daemon adopted
+it, because the computer restarted or because its holder and its program are
+both recorded as gone, is not run again: startup goes on without it, archives
+the checkpoint as `daemon-upgrade.lost-terminal.<id>.json`, and its card
+recovers from its saved record. Conversation IDs that only that archive holds
+are saved from it, as from an abandoned update's. Failures that concern the
+checkpoint itself still stop startup and keep it replayable.
+
+A process that can't be read, as when the daemon is out of file descriptors,
+doesn't count as gone. If another user's process now has a dead holder's ID, the
+holder counts as gone, since a holder never changes user. The program it ran may
+have, as `sudo` does. So if another user's process has that program's ID and
+macOS, or Linux with `/proc` mounted `hidepid=1`, won't describe it, the
+terminal is treated as possibly running until that process exits.
 
 An interrupted checkpoint is never blindly replayed. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without

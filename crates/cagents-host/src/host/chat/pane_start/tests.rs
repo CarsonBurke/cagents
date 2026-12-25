@@ -1159,6 +1159,48 @@ fn prepare_omp_resume(host: &SharedHost, source: &Session) -> Result<Session, Pr
     Ok(session)
 }
 
+/// Looking for starts lost with an earlier daemon decides nothing about this
+/// conversation, so failing to look must not refuse it.
+#[test]
+fn a_resume_does_not_need_every_other_start_to_be_readable() {
+    let fixture = Fixture::new();
+    let stopped = stopped_omp_pane(&fixture);
+    let db = rusqlite::Connection::open(fixture._directory.path().join("model.sqlite3")).unwrap();
+    // Another pane's start of this boot, which this version cannot decode.
+    db.execute(
+        "INSERT INTO native_actor_ownerships(actor, ownership) VALUES(?1, ?2)",
+        [
+            uuid::Uuid::new_v4().to_string(),
+            serde_json::json!({
+                "source": {"id": TerminalId::new()},
+                "owner": {"boot": "boot"},
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    assert!(
+        crate::host::agent_execution::registry(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .native_actor_ownerships_in(
+                None,
+                128,
+                crate::host::model::ActorCensus::Boot(&BootId::new("boot")),
+            )
+            .is_err()
+    );
+    let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+    assert_eq!(prepared.launch, stopped.launch);
+
+    let fixture = Fixture::new();
+    let stopped = stopped_omp_pane(&fixture);
+    drop(fixture.host.services().take_execution_registry().unwrap());
+    let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+    assert_eq!(prepared.launch, stopped.launch);
+}
+
 #[test]
 fn raw_fresh_start_reclaims_its_pane_before_or_after_the_prepared_resume_is_refused() {
     for refused_first in [false, true] {
