@@ -83,7 +83,10 @@ use crate::{
     workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
 
-use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound};
+use super::{
+    delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound},
+    taking_up::TakingUp,
+};
 pub(super) mod update;
 
 const EVENT_REPLAY_CAPACITY: usize = 256;
@@ -311,6 +314,7 @@ struct SharedLifecycleInner {
     /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
     parked_update_promotions: AtomicU64,
     startup_recovery: Mutex<Option<String>>,
+    taking_up: TakingUp,
 }
 
 impl Default for SharedLifecycle {
@@ -323,6 +327,7 @@ impl Default for SharedLifecycle {
             #[cfg(target_os = "macos")]
             parked_update_promotions: AtomicU64::new(u64::MAX),
             startup_recovery: Mutex::new(None),
+            taking_up: TakingUp::default(),
         }))
     }
 }
@@ -522,13 +527,37 @@ impl SharedLifecycle {
         }
     }
 
+    /// How far a start that already answers clients has come with the sessions
+    /// it takes up.
+    pub(in crate::host) fn taking_up(&self) -> &TakingUp {
+        &self.0.taking_up
+    }
+
     pub(in crate::host) fn startup_state(&self) -> StartupState {
         let state = self.startup_state_before_publication();
+        if !matches!(state, StartupState::Retained { .. })
+            && let Some(awaiting) = self.taking_up().awaiting()
+        {
+            return StartupState::Restoring { awaiting };
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.publishing_startup() && state == StartupState::Ready {
             return StartupState::Restoring { awaiting: 0 };
         }
         state
+    }
+
+    /// [`Self::startup_state`], as clients are told it. "Ready" says there that
+    /// the services were tried too, so that whoever judges this version can ask
+    /// what it goes without. They start with every session settled, and go by
+    /// that.
+    pub(in crate::host) fn startup_state_for_clients(&self) -> StartupState {
+        match self.startup_state() {
+            StartupState::Ready if !self.taking_up().is_open() => {
+                StartupState::Restoring { awaiting: 0 }
+            }
+            state => state,
+        }
     }
 
     pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
@@ -544,7 +573,8 @@ impl SharedLifecycle {
         if self.publishing_startup() {
             return false;
         }
-        self.startup_ownership_state() == StartupState::Ready
+        self.taking_up().awaiting().is_none()
+            && self.startup_ownership_state() == StartupState::Ready
     }
 
     pub(in crate::host) fn startup_ownership_state(&self) -> StartupState {
