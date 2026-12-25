@@ -497,10 +497,11 @@ Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
 read, and asks for the version once. Then it tags the commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, publishes the draft as a prerelease, which nobody is offered, and starts
-the [canaries](#canaries): a fresh Linux and a fresh Mac machine that update to it
-from GitHub. When both did, it offers the release to everybody and starts the
-next version on main. Each step says how long it took.
+draft, and publishes the draft as a prerelease, which nobody is offered. The
+[canaries](#canaries), a fresh Linux and a fresh Mac machine, start with the tag:
+they set the release before to work meanwhile, and update to this one from
+GitHub once it is published. When both did, it offers the release to everybody
+and starts the next version on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
@@ -509,8 +510,8 @@ next version on main. Each step says how long it took.
   the workflow is run again once by itself.
 - If a canary could not update, it gives the version up, as
   [below](#canaries), and says where the logs are. Canaries that never got a
-  machine or broke off say nothing about the release, so the next `ship` starts
-  them again.
+  machine or broke off say nothing about the release: `ship` starts them once
+  more by itself, and again each time you run it.
 - From a checkout whose release tooling isn't main's, it goes on in a worktree of
   main that it keeps in `.worktrees/ship`.
 
@@ -755,8 +756,9 @@ installed on the host.
 
 The canaries, a Linux computer and a Mac, are the first to take a release from
 GitHub. `ship` has the workflow `release-canary.yml` do it on two fresh machines,
-once main has that workflow, and reads its result, the artifact `canaries` with
-`canaries.json`. By hand, after `publish`, on each of the two:
+once main has that workflow. It starts them with the tag, so they wait for the
+release instead of it for them, and reads their result, the artifact `canaries`
+with `canaries.json`. By hand, after `publish`, on each of the two:
 
 1. Update an installed copy of an earlier release to it by naming it:
    `cagents daemon upgrade --version VERSION`. Nothing offers a prerelease by
