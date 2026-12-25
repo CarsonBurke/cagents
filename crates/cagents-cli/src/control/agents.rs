@@ -3872,7 +3872,7 @@ fn field_flag_value(key: &str) -> String {
     if super::format::shell_word(key) == key {
         format!("{key}=…")
     } else {
-        format!("'{}=…'", key.replace('\'', r"'\''"))
+        super::format::shell_word(&format!("{key}=…"))
     }
 }
 
