@@ -48,7 +48,7 @@ impl PriorOutput {
 /// The folder the shell of `session`, or of the terminal it takes the place
 /// of, was in last, as far as it said so and it can still be entered. `None`
 /// for a command or an agent, which runs again where it ran.
-pub(super) fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
+pub fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
     if !session.launch.is_interactive_shell() {
         return None;
     }

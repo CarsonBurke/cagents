@@ -1291,9 +1291,9 @@ on a branch first.
 A file you discarded in the app can be put back with **Undo** until you close that
 window, and its copy is kept for 7 days. Neither works once the worktree is gone,
 and no snapshot holds the file: **Undo** puts it back only there, and the copy may go
-too. So the plan names such files, and the removal stops and says where the copies are, for
-you to copy what you need. If this can't be read, it stops as well. `--discard` also
-removes the worktree without those files.
+too. So the plan names such files, and the removal stops and says where the copies are,
+for you to copy what you need. If this can't be read, it stops as well. `--discard`
+also removes the worktree without those files.
 
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
@@ -1374,9 +1374,10 @@ A worktree goes only if all of this holds:
   puts the deletion off too
 - it lies in the project's worktree directory, and isn't locked
 - no pane, agent or automation opens in it, even one that is stopped or turned
-  off, and none of your programs on that computer is in it. The pane of a
-  worktree setup doesn't count once its commands finished without an error. If no
-  window was open then, it does until a window has shown that they finished
+  off, and none of your programs on that computer is in it. A terminal opens
+  where its shell was last. The pane of a worktree setup doesn't count once its
+  commands finished without an error. If no window was open then, it does until a
+  window has shown that they finished
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files or ignored files outside folders that tools recreate, other
   than unchanged copies of the main checkout's files, nothing was stashed on its

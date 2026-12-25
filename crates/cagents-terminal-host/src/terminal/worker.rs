@@ -30,6 +30,7 @@ mod visual;
 pub use close_processes::fail_next_census_for_test;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 pub use last_agent::LastAgentHint;
+pub use prior_output::last_directory;
 use pty_reader::Reader;
 use transcript::{TranscriptOptions, TranscriptWriter};
 pub use viewport::ViewportAnchor;

@@ -548,6 +548,50 @@ fn whatever_would_open_in_a_directory_names_it() {
 }
 
 #[test]
+fn a_shell_names_the_directory_it_was_in_last() {
+    use std::io::Write as _;
+
+    let (mut registry, root, repository) = fixture(ProjectKind::Folder);
+    let below = repository.join("visited/src");
+    fs::create_dir_all(&below).unwrap();
+    // It went there through a link.
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&repository, &link).unwrap();
+    let transcript = root.path().join("shell.log");
+    let went = |directory: &Path| {
+        let url = url::Url::from_directory_path(directory).unwrap();
+        crate::secure_file::open_private_append_file(&transcript)
+            .unwrap()
+            .write_all(format!("\x1b]7;{url}\x07$ ").as_bytes())
+            .unwrap();
+    };
+    let mut pane = live_source_pane();
+    let CardKind::Terminal(session) = &mut pane.kind else {
+        unreachable!()
+    };
+    session.transcript_path = Some(transcript.clone());
+    registry
+        .apply_delta(&seed_edit(
+            &worktree(&repository, "beside"),
+            vec![pane],
+            vec![],
+        ))
+        .unwrap();
+    let names = |name: &str| {
+        registry
+            .names_directory(&[&repository.join("unrelated"), &repository.join(name)])
+            .unwrap()
+    };
+    assert!(!names("visited"));
+    went(&link.join("visited/src"));
+    assert!(names("visited"));
+    // A longer name that starts alike is another checkout.
+    assert!(!names("visit"));
+    went(&repository);
+    assert!(!names("visited"));
+}
+
+#[test]
 fn only_a_setup_that_ended_with_success_leaves_its_directory_unnamed() {
     use crate::model::{TerminalContinuity, TerminalExit};
 

@@ -81,7 +81,8 @@ impl Registry {
     /// Whether something saved would open in one of `directories` or below
     /// it: a pane, an agent that isn't closed, or an automation, even one
     /// turned off. Any mention of the path counts, whatever it is there for,
-    /// except in the pane of a finished setup.
+    /// except in the pane of a finished setup. So does the folder a shell was
+    /// in last, where it starts again, though only its transcript names it.
     pub(crate) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
         const PANES: &str = "SELECT p.descriptor_format, p.pending_terminal_start, p.descriptor
             FROM panes p LEFT JOIN view_scopes s ON s.id = p.scope
@@ -108,6 +109,36 @@ impl Registry {
                 .and_then(|mut statement| statement.query_row([directory], |row| row.get(0)))
                 .map_err(|error| error.to_string())?;
             if named || self.shows_pane_in(PANES, directory)? {
+                return Ok(true);
+            }
+        }
+        self.starts_shell_in(directories)
+    }
+
+    /// Whether the shell of a saved pane was last in one of `directories` or
+    /// below it.
+    fn starts_shell_in(&self, directories: &[&Path]) -> Result<bool, String> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT descriptor FROM panes")
+            .map_err(|error| error.to_string())?;
+        let descriptors = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        for descriptor in descriptors {
+            let descriptor = descriptor.map_err(|error| error.to_string())?;
+            let Ok(CardKind::Terminal(session)) = serde_json::from_str(&descriptor) else {
+                continue;
+            };
+            let Some(last) = crate::terminal::last_directory(&session) else {
+                continue;
+            };
+            // A shell can say it as the link it went through.
+            let last = last.canonicalize().unwrap_or(last);
+            if directories
+                .iter()
+                .any(|directory| last.starts_with(directory))
+            {
                 return Ok(true);
             }
         }
