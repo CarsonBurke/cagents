@@ -104,6 +104,11 @@ pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
 
+/// The rendered Markdown shown in the editor's place.
+fn file_preview_id() -> widget::Id {
+    widget::Id::new("device-file-preview")
+}
+
 pub(super) struct State {
     pub open: bool,
     configure: bool,
@@ -1170,8 +1175,14 @@ impl Cagents {
                 crate::workspace_model::repository_display_name(&project.repository, Some(primary))
             })
             .filter(|name| name != &project.name);
-        let records = navigation
+        // A worktree whose folder the device found gone is as removed as one
+        // Git no longer lists, and its channel offers to recreate it. The
+        // record Git keeps says which branch it was on.
+        let (gone, listed) = navigation
             .worktrees
+            .into_iter()
+            .partition::<Vec<_>, _>(crate::device_service::NavigationWorktree::folder_gone);
+        let records = listed
             .into_iter()
             // A non-bare main row still naming the common directory means
             // Git had no checkout location to report. Keep its place in
@@ -1260,6 +1271,14 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        for row in gone {
+            if let Some(branch) = row.branch {
+                let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+                self.channel_ui
+                    .known_branches
+                    .insert(row.path, branch.to_owned());
+            }
+        }
         let github = self.device_checkouts_listed(project_id, records, asked);
         if unread {
             self.device_ui.statuses.wake(project_id);
@@ -1969,6 +1988,11 @@ impl Cagents {
     }
 
     fn device_switch_blocker(&self) -> Option<&'static str> {
+        // Whether to close it all the same is asked first: a switch would
+        // close it without an answer.
+        if self.dialogs.close_save_error.is_some() {
+            return Some("The window you are leaving couldn't be saved.");
+        }
         self.window_close_transient_blocker().or_else(|| {
             self.cards
                 .values()
@@ -2728,6 +2752,8 @@ impl Cagents {
                         &self.device_ui.content.text(),
                         self.settings.syntax_theme(),
                     ));
+                    return iced::widget::operation::focus(file_preview_id())
+                        .map(cosmic::Action::App);
                 }
                 return Task::none();
             }
@@ -4658,21 +4684,23 @@ impl Cagents {
                     &cosmic::theme::active(),
                     self.settings.editor_font_size(),
                 );
-                widget::container(
-                    widget::scrollable(
-                        widget::container(
-                            crate::code_fence::view(&preview.items, settings, &preview.fences)
-                                .map(|uri| Message::Device(Action::Link(uri))),
-                        )
-                        .padding(space::XL)
-                        .max_width(900),
+                let page = widget::scrollable(
+                    widget::container(
+                        crate::code_fence::view(&preview.items, settings, &preview.fences)
+                            .map(|uri| Message::Device(Action::Link(uri))),
                     )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+                    .padding(space::XL)
+                    .max_width(900),
                 )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill);
+                widget::container(crate::ui_controls::keyboard_scroll::keyboard_scroll(
+                    page,
+                    file_preview_id(),
+                ))
                 .class(design::surface(None, [design::RADIUS_S; 4], true))
                 .width(Length::Fill)
                 .height(Length::Fill)

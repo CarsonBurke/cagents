@@ -573,7 +573,8 @@ impl Runtime {
     /// of its own, the work under way: a thought still streaming, or a step
     /// still running. The transcript shows one activity indicator, and it
     /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it.
+    /// card states its own runs in words, so the closing line spins for it, as
+    /// it does for a command being written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -585,6 +586,7 @@ impl Runtime {
                 snapshot.busy
                     && !snapshot.has_later
                     && !self.says_sending()
+                    && !self.turns.last().is_some_and(|turn| turn.writing)
                     && snapshot
                         .items
                         .last()
@@ -1744,6 +1746,7 @@ impl Runtime {
             job,
             key,
             copy: None,
+            primary: None,
         });
         let previous = document.built.as_ref().map(|(_, catalog)| catalog.clone());
         let source = self.selection_source();
@@ -1802,7 +1805,11 @@ impl Runtime {
         let mut document = self.selection_document.borrow_mut();
         let build = document.building.as_mut().expect("cold catalog worker");
         if build.key == key {
-            build.copy = Some(request);
+            let slot = match request.purpose {
+                selection::Purpose::Copy | selection::Purpose::Quote => &mut build.copy,
+                selection::Purpose::Primary => &mut build.primary,
+            };
+            *slot = Some(request);
             return task;
         }
 
@@ -1830,9 +1837,11 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(build.copy.map_or_else(Task::none, |request| {
+        let waiting = [build.copy, build.primary].into_iter().flatten();
+        Some(Task::batch(waiting.map(|request| {
+            let catalog = catalog.clone();
             request.copy(self.target, move || catalog)
-        }))
+        })))
     }
 
     #[cfg(test)]
@@ -3483,6 +3492,21 @@ impl Runtime {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
             None => editor,
         };
+        // An Enter or Escape pressed twice on a card or in a dialog is no
+        // message to send, line to break, turn to stop or send to cancel.
+        let second_press = move |press: &text_editor::KeyPress| {
+            (matches!(
+                completion_key(press),
+                Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+            ) || submit_chord(
+                press,
+                Some(PromptMode::Send),
+                Some(PromptMode::Send),
+                enter_sends,
+            )
+            .is_some())
+                && self.composer_keys_rest()
+        };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -3510,6 +3534,11 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
+                    if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
                     if cancels_send
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -3616,20 +3645,7 @@ impl Runtime {
                             target,
                         ))));
                     }
-                    // An Enter or Escape pressed twice on a card is no
-                    // message to send, line to break or turn to stop.
-                    if (matches!(
-                        completion_key(&press),
-                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
-                    ) || submit_chord(
-                        &press,
-                        Some(PromptMode::Send),
-                        Some(PromptMode::Send),
-                        enter_sends,
-                    )
-                    .is_some())
-                        && self.composer_keys_rest()
-                    {
+                    if second_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3804,6 +3820,7 @@ impl Runtime {
                 })
                 .into()
         };
+        let editor = self.with_field_menu(editor, target, read_only);
         // Commands are reached by typing `/`, which is how every agent surface
         // a user arrives from works and what the composer already answers to.
         // A dropdown listing them duplicated that path in a control that was

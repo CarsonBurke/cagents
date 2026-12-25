@@ -11783,16 +11783,10 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
     }
 }
 
-/// Escape in the message input, which keeps the keyboard while it is read
-/// only during the wait, cancels the send as the Cancel beside it does.
-#[test]
-fn escape_in_the_waiting_message_input_cancels_the_send() {
+/// What Escape in `card`'s message input asks for.
+fn escape_in_message_input(app: &Cagents, card: CardId) -> Vec<Message> {
     use iced::advanced::{clipboard, widget::operation::focusable};
     use iced::runtime::user_interface::{Cache, UserInterface};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    assert!(app.chat_account_move_pending(card));
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         app.chat_view(card),
@@ -11815,7 +11809,40 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
         &mut clipboard::Null,
         &mut messages,
     );
-    drop(ui);
+    messages
+}
+
+/// The Escape that closes a dialog over a waiting send brings the keyboard back
+/// to the message input. Pressed twice, it doesn't cancel the send as well.
+#[test]
+fn a_second_escape_after_a_dialog_leaves_the_waiting_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let cancels = |messages: &[Message]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(_))))
+    };
+    chat_runtime(&app, card).rest_composer_keys();
+    let messages = escape_in_message_input(&app, card);
+    assert!(!cancels(&messages), "{messages:?}");
+
+    chat_runtime(&app, card).composer_rests.set(None);
+    let messages = escape_in_message_input(&app, card);
+    assert!(cancels(&messages), "{messages:?}");
+}
+
+/// Escape in the message input, which keeps the keyboard while it is read
+/// only during the wait, cancels the send as the Cancel beside it does.
+#[test]
+fn escape_in_the_waiting_message_input_cancels_the_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let messages = escape_in_message_input(&app, card);
     assert!(
         messages
             .iter()
@@ -12224,7 +12251,7 @@ fn scrolling_a_subagent_transcript_leaves_the_parents_news_unread() {
     assert!(!app.sidebar_state.has_card_update(card));
 }
 
-pub(super) fn draft_chat_for_provider(app: &mut Cagents, provider: Provider) -> CardId {
+pub(in crate::app) fn draft_chat_for_provider(app: &mut Cagents, provider: Provider) -> CardId {
     draft_chat_in(app, provider, Path::new(FIXTURE_DIRECTORY))
 }
 
@@ -19260,13 +19287,15 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             "the drop ends the hover"
         );
     };
+    app.status = None;
+    app.notices.clear();
     for loading in 1..=2 {
         dropped(&mut app, "file:///fixture/local.txt\r\n");
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), loading);
         assert_eq!(runtime.composer_note(), None);
         assert!(runtime.composer.text().is_empty());
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
     // One past the two that load at once goes in only as far as the device
     // can use it: its link, and no path on this computer.
@@ -22091,7 +22120,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         for _ in 0..100 {
             assert!(runtime.has_connected_saved_history(&runtime.snapshot));
             assert_eq!(
-                runtime.composer_action_rows(false),
+                runtime.composer_action_rows(false, false),
                 vec![(ComposerRow::Attach, true)]
             );
             assert!(!runtime.composer_available(false));
@@ -23756,7 +23785,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
     // Verify enabled controls and zero "Press Resume conversation above" refusals at rest.
     let (app, card, target) = parked_claude_chat();
     let runtime = chat_runtime(&app, card);
-    let rows = runtime.composer_action_rows(false);
+    let rows = runtime.composer_action_rows(false, false);
     for expected in [
         ComposerRow::Attach,
         ComposerRow::Plan,
@@ -23769,7 +23798,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
             "expected {expected:?} enabled while parked, got {rows:?}"
         );
     }
-    assert!(runtime.can_fork(false));
+    assert!(runtime.can_fork(false, false));
     assert!(
         runtime
             .names_matching(side_question::COMMAND, true)
@@ -36712,7 +36741,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     snapshot.capabilities.compact = true;
     // The menu lists its rows in a fixed order; opening it focuses the
     // first one that can be pressed.
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     assert_eq!(
         rows(&app),
         [(ComposerRow::Fork, true), (ComposerRow::Compact, true)]
@@ -36735,7 +36764,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     );
     assert!(
         chat_runtime(&app, card)
-            .composer_action_rows(true)
+            .composer_action_rows(true, false)
             .iter()
             .all(|(_, enabled)| !enabled)
     );
@@ -36812,7 +36841,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     }];
     let entries = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_menu(false)
+            .composer_menu(false, false)
             .into_iter()
             .map(|(entry, enabled)| {
                 let label = match entry {
@@ -36963,7 +36992,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
 #[test]
 fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("composer-plan"));
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     // Providers without a plan mode have no row for it.
     assert!(!rows(&app).iter().any(|(row, _)| *row == ComposerRow::Plan));
 
@@ -37881,7 +37910,7 @@ fn chat_copy_clipboard_action(task: Task<Message>) -> iced::runtime::clipboard::
         })
 }
 
-fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
+pub(super) fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
     let contents = clipboard_text(iced::runtime::Action::Clipboard(
         chat_copy_clipboard_action(task),
     ));
@@ -44861,6 +44890,55 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
     }
 }
 
+/// A window that goes away between a held command and what was written after
+/// it leaves only that to send, whether or not it saved that the command went.
+#[test]
+fn a_held_command_and_what_follows_it_are_each_sent_once() {
+    let goal = "/goal resume";
+    for went in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        let mut said = vec![("u-1", "Start")];
+        show_said(&mut app, card, &said, |_| {});
+        let mut held = held_after(&app, card, "u-1", &[goal, "also run the tests"]);
+        for prompt in &mut held {
+            prompt.unsent = true;
+        }
+        if went {
+            said.push(("u-2", goal));
+        }
+        show_said(&mut app, card, &said, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        app.chat_ui.held_for_update.insert(card, held);
+        drop(app.dispatch_queued(target));
+        let sent = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.sent.clone());
+        let saved = app.persistent_workspace();
+        let left: Vec<_> = saved
+            .chat_update_held
+            .get(&card)
+            .into_iter()
+            .flatten()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if went {
+            assert_eq!(sent.as_deref(), Some("also run the tests"));
+            assert!(left.is_empty());
+        } else {
+            assert_eq!(sent.as_deref(), Some(goal));
+            assert_eq!(saved.chat_unconfirmed[&card][0].text, goal);
+            assert_eq!(left, ["also run the tests"]);
+        }
+    }
+}
+
 /// Held prompts the conversation shows only before the message they were
 /// held behind were not sent: those are earlier messages reading the same.
 /// They go, once.
@@ -45395,7 +45473,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     snapshot.capabilities.branch = true;
     let fork = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_action_rows(false)
+            .composer_action_rows(false, false)
             .into_iter()
             .find(|(row, _)| *row == ComposerRow::Fork)
             .map(|(_, enabled)| enabled)
@@ -45406,7 +45484,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.branch_picker);
     assert!(!runtime.commands.is_idle(), "the fork points are asked for");
-    assert!(!runtime.can_fork(false));
+    assert!(!runtime.can_fork(false, false));
     assert_eq!(fork(&app), Some(false));
     assert_eq!(app.chat_fork_target(card), None);
 }

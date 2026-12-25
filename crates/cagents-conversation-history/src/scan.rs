@@ -14,13 +14,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A record longer than this is skipped: it is tool output or an attachment,
-/// never a name, a prompt worth showing, or a declaration.
-const MAX_LINE_BYTES: usize = 256 * 1024;
-/// As [`MAX_LINE_BYTES`], for reading everything that was said: a prompt may
-/// hold a long paste, or carry pictures.
-#[cfg(feature = "host")]
-const MAX_SAID_BYTES: usize = 32 << 20;
+/// A record longer than this is skipped. A prompt may hold a long paste or
+/// carry pictures, in all up to the 30 MiB that Claude takes in a request.
+const MAX_RECORD_BYTES: usize = 32 << 20;
 /// How much of one part of a message is read.
 const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
@@ -156,7 +152,7 @@ pub fn scan(
         &mut file,
         &mut reader,
         (position, len),
-        (READ_CHUNK, MAX_LINE_BYTES),
+        (READ_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| reader.scan.settled_negative(),
     )?;
@@ -254,7 +250,7 @@ pub(crate) fn listen(
         &mut file,
         &mut reader,
         (from, len),
-        (READ_CHUNK, MAX_SAID_BYTES),
+        (READ_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| reader.scan.settled_negative() || reader.scan.offset - from >= length,
     )?;
@@ -351,17 +347,18 @@ pub(crate) fn read_records<R: Reader>(
 /// prompt usually ends within the first 15 KiB, after a session header,
 /// injected instructions and a file snapshot. A conversation started by a
 /// command can run a few agent turns first; the latest seen ended at 1.5 MiB.
-/// One that starts later than this is left unnamed.
+/// One that starts later than this is left unnamed; one that starts before it
+/// is read to its end, which a picture in it can put far past this.
 pub const HEAD_BYTES: u64 = 2 << 20;
 /// A head read's reads, small because its prompt is usually in the first.
 const HEAD_CHUNK: usize = 64 << 10;
 
 /// The first prompt of the conversation at `path` that `accept` takes, read
-/// from no more than the first `limit` bytes and with the picker's rules for
-/// what the user wrote. Reading stops at that prompt, so a long history costs
-/// no more than a short one. `None` when no prompt in that opening is
-/// accepted, the transcript is not a resumable conversation, the read was
-/// cancelled or the file is missing, unreadable or a link.
+/// from the records that start in the first `limit` bytes and with the
+/// picker's rules for what the user wrote. Reading stops at that prompt, so a
+/// long history costs no more than a short one. `None` when no prompt in that
+/// opening is accepted, the transcript is not a resumable conversation, the
+/// read was cancelled or the file is missing, unreadable or a link.
 pub fn first_prompt<T>(
     provider: Provider,
     path: &Path,
@@ -393,18 +390,19 @@ pub(crate) fn first_prompt_with_images<T>(
     let mut reader = Records::new(provider, path, &mut scan);
     reader.newest_prompt = Some(None);
     let mut accepted = None;
+    let end = limit.saturating_add(MAX_RECORD_BYTES as u64);
     read_records(
         &mut file,
         &mut reader,
-        (0, metadata.len().min(limit)),
-        (HEAD_CHUNK, MAX_LINE_BYTES),
+        (0, metadata.len().min(end)),
+        (HEAD_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| {
             if let Some((prompt, has_image)) = reader.newest_prompt.as_mut().and_then(Option::take)
             {
                 accepted = accept(&prompt, has_image);
             }
-            accepted.is_some() || reader.scan.settled_negative()
+            accepted.is_some() || reader.scan.settled_negative() || reader.scan.offset >= limit
         },
     )?;
     accepted
@@ -1633,6 +1631,71 @@ mod tests {
         assert!(scan(Provider::Claude, &path, None, &AtomicBool::new(true)).is_none());
     }
 
+    /// Claude Code keeps the pictures of a message in its record.
+    #[test]
+    fn a_message_with_a_screenshot_is_read_like_any_other() {
+        let screenshot = |text: &str, bytes: usize| {
+            claude_user(json!([
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(bytes)}},
+                {"type":"text","text":text},
+            ]))
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        write(
+            &path,
+            &[
+                screenshot("Why is this button cut off?", 300 * 1024),
+                claude_reply("Its row is too narrow."),
+                claude_user(json!("Widen it")),
+                screenshot("Now the label wraps", 3 * READ_CHUNK),
+            ],
+        );
+        let scan = read(Provider::Claude, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!((summary.prompts, summary.replies), (3, 1));
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("Why is this button cut off?")
+        );
+        assert_eq!(summary.last_prompt.as_deref(), Some("Now the label wraps"));
+        assert_eq!(
+            summary.asked,
+            "Why is this button cut off?\nWiden it\nNow the label wraps"
+        );
+    }
+
+    /// The message a chat opens with names it, however large its picture is.
+    /// Nothing that starts past the limit is read.
+    #[test]
+    fn a_head_read_finishes_the_record_it_is_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(format!("{ID}.jsonl"));
+        write(
+            &path,
+            &[
+                claude_user(json!([
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(HEAD_BYTES as usize)}},
+                    {"type":"text","text":"Why is this button cut off?"},
+                ])),
+                claude_user(json!("Widen it")),
+            ],
+        );
+        let mut offered = Vec::new();
+        let accepted = first_prompt_with_images(
+            Provider::Claude,
+            &path,
+            HEAD_BYTES,
+            &AtomicBool::new(false),
+            |prompt, has_image| {
+                offered.push((prompt.to_owned(), has_image));
+                None::<()>
+            },
+        );
+        assert!(accepted.is_none());
+        assert_eq!(offered, [("Why is this button cut off?".to_owned(), true)]);
+    }
+
     #[test]
     fn oversized_records_are_skipped_without_losing_later_ones() {
         let directory = tempfile::tempdir().unwrap();
@@ -1641,7 +1704,7 @@ mod tests {
             &path,
             &[
                 claude_user(json!("Question")),
-                claude_reply(&"x".repeat(3 * MAX_LINE_BYTES)),
+                claude_reply(&"x".repeat(MAX_RECORD_BYTES)),
                 claude_reply("Short answer"),
             ],
         );

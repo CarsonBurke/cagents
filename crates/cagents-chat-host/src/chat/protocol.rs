@@ -94,8 +94,7 @@ fn turns_stopped_by_updates() -> HashSet<String> {
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
