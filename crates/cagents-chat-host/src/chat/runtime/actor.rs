@@ -2765,6 +2765,7 @@ impl Actor {
         let mut execution_events = Vec::new();
         let mut interrupted_executions = HashSet::new();
         let mut addresses = Vec::new();
+        let mut cleared_stopping_detail: Option<String> = None;
         let mut frame_contents = if !suppress_current_notification
             && step
                 .events
@@ -2984,6 +2985,11 @@ impl Actor {
                                 | Event::TurnFinished { .. }
                         )
                     {
+                        if let Event::Status { busy: true, detail } = event
+                            && detail != crate::chat::TURN_STOPPING
+                        {
+                            cleared_stopping_detail = Some(detail);
+                        }
                         continue;
                     }
                     let content = matches!(&event, Event::TurnFinished { .. })
@@ -3016,6 +3022,15 @@ impl Actor {
                 busy: false,
                 detail,
             });
+        } else if let Some(detail) = cleared_stopping_detail
+            && self.adapter.held_stop() == HeldStop::Dropped
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stopping()
+        {
+            self.apply(Event::Status { busy: true, detail });
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));

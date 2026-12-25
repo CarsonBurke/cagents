@@ -2308,11 +2308,12 @@ impl Codex {
         }
         if !active {
             self.history_turn = None;
-            if !self.activity.is_busy()
-                && self
-                    .turn_boundary
-                    .current()
-                    .is_none_or(|turn| self.interrupted_turn.as_deref() == Some(turn))
+            if lost_parent
+                || (!self.activity.is_busy()
+                    && self
+                        .turn_boundary
+                        .current()
+                        .is_some_and(|turn| self.interrupted_turn.as_deref() == Some(turn)))
             {
                 self.interrupted_turn = None;
             }
@@ -2321,21 +2322,21 @@ impl Codex {
                 self.held_stop_target = None;
                 self.interrupted = InterruptedTurn::Ended;
             }
-            if lost_parent
-                && matches!(
+            if lost_parent {
+                self.compaction_starting = false;
+                self.queue_starting = false;
+                if matches!(
                     self.held_stop_target,
                     Some(
                         HeldStopTarget::Startup
                             | HeldStopTarget::Compact { .. }
                             | HeldStopTarget::QueueStart { .. }
                     )
-                )
-            {
-                self.compaction_starting = false;
-                self.queue_starting = false;
-                self.held_stop = HeldStop::Dropped;
-                self.held_stop_target = None;
-                self.interrupted = InterruptedTurn::Ended;
+                ) {
+                    self.held_stop = HeldStop::Dropped;
+                    self.held_stop_target = None;
+                    self.interrupted = InterruptedTurn::Ended;
+                }
             }
         }
         self.subagent_waiting = waiting_on_user(status);

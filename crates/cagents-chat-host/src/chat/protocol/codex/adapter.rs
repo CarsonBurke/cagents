@@ -228,6 +228,7 @@ impl Adapter for Codex {
             .ok_or(inactive)?;
         let mut step = Step::default();
         if let Some(turn) = execution.turn.clone() {
+            self.clear_held_stop();
             self.send_interrupt(turn, &mut step)?;
             self.publish_stopping(&mut step);
         } else if self.starting_turn() {
@@ -600,6 +601,7 @@ impl Adapter for Codex {
                 } else {
                     self.interrupted = match self.turn().map(str::to_owned) {
                         Some(turn) => {
+                            self.clear_held_stop();
                             self.send_interrupt(turn.clone(), &mut step)?;
                             self.publish_stopping(&mut step);
                             InterruptedTurn::Named(turn)
@@ -697,6 +699,7 @@ impl Adapter for Codex {
                     Command::StartQueued { id } => {
                         if self.held_stop == HeldStop::Waiting {
                             self.clear_held_stop();
+                            self.publish_stop_cleared(&mut step);
                         }
                         self.queue_starting = false;
                         (
@@ -782,6 +785,7 @@ impl Adapter for Codex {
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
                 if self.held_stop == HeldStop::Waiting {
                     self.clear_held_stop();
+                    self.publish_stop_cleared(&mut step);
                 }
                 self.queue_starting = false;
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
@@ -1062,9 +1066,16 @@ impl Codex {
         let client = uuid::Uuid::new_v4().to_string();
         match mode {
             PromptMode::Send => {
+                let was_stopping = self.stopping();
                 self.clear_held_stop();
                 self.interrupted_turn = None;
                 self.queue_starting = false;
+                if was_stopping && !self.is_child {
+                    step.events.push(Event::Status {
+                        busy: true,
+                        detail: "Waiting for provider turn".into(),
+                    });
+                }
                 let mut params =
                     json!({"threadId":self.thread,"clientUserMessageId":client,"input":input});
                 if self.selection_dirty {

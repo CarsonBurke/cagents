@@ -1175,8 +1175,9 @@ impl Codex {
                         && let Some(HeldStopTarget::Compact { previous_turn }) =
                             self.held_stop_target.clone()
                     {
-                        if let Some(turn_id) =
-                            compact_in_progress.or_else(|| self.turn().map(str::to_owned))
+                        if let Some(turn_id) = compact_in_progress
+                            .or_else(|| self.turn().map(str::to_owned))
+                            .filter(|turn_id| previous_turn.as_deref() != Some(turn_id.as_str()))
                         {
                             self.compaction_starting = false;
                             self.send_held_stop(turn_id, &mut step)?;
@@ -1347,9 +1348,7 @@ impl Codex {
                             step.events.extend(completion.events);
                             step.writes.extend(completion.writes);
                         }
-                    } else if !owns_lifecycle
-                        && (!dropped_held_stop || execution_completion.is_some())
-                    {
+                    } else if !owns_lifecycle {
                         step.suppress_current_notification = true;
                     }
                     if let Some(completed) = execution_completion
@@ -1372,18 +1371,6 @@ impl Codex {
                             .iter()
                             .any(|event| matches!(event, Event::Status { .. }))
                     {
-                        if self.activity.is_busy()
-                            && !step.events.iter().any(|event| {
-                                matches!(
-                                    event,
-                                    Event::Error { .. }
-                                        | Event::TurnFinished { .. }
-                                        | Event::TurnSettled
-                                )
-                            })
-                        {
-                            step.suppress_current_notification = false;
-                        }
                         self.publish_stop_cleared(&mut step);
                     }
                 }
@@ -1431,10 +1418,10 @@ impl Codex {
                             } else {
                                 self.send_held_stop(turn_id, &mut step)?;
                             }
+                        } else if saw_completion || terminal_ids_overflowed {
+                            self.drop_held_stop(true, &mut step);
                         } else if let Some(turn_id) = self.turn().map(str::to_owned) {
                             self.send_held_stop(turn_id, &mut step)?;
-                        } else if saw_completion {
-                            self.drop_held_stop(true, &mut step);
                         } else {
                             self.held_stop_target =
                                 Some(HeldStopTarget::QueueStart { request: None });
@@ -1706,13 +1693,17 @@ impl Codex {
                     activity_revision,
                 } => {
                     if result["thread"].is_object() {
+                        let read_activity = activity_revision
+                            == (self.lifecycle_revision, self.notification_revision);
                         self.thread_state(
                             &result["thread"],
                             name_revision == self.name_revision,
-                            activity_revision
-                                == (self.lifecycle_revision, self.notification_revision),
+                            read_activity,
                             &mut step,
                         )?;
+                        if read_activity {
+                            self.advance_history_binding(activity_revision);
+                        }
                     }
                 }
                 Pending::Unloaded => self.show_unloaded(result, &mut step)?,
@@ -1904,7 +1895,12 @@ impl Codex {
                 }
             }
             "thread/status/changed" if thread.is_some() => {
+                let was_busy = self.activity.is_busy();
+                let previous_binding = (self.lifecycle_revision, self.notification_revision);
                 if self.observe_thread_status(&params["status"], &mut step) {
+                    if was_busy {
+                        self.advance_history_binding(previous_binding);
+                    }
                     step.events.push(Event::Waiting(self.subagent_waiting));
                     step.events.push(
                         self.status_event(self.activity.is_busy(), self.subagent_detail.clone()),
@@ -2212,6 +2208,8 @@ impl Codex {
                             }
                         }
                     }
+                    self.compaction_starting = false;
+                    self.queue_starting = false;
                     if self.interrupted_turn.as_deref() == Some(turn_id) {
                         self.interrupted_turn = None;
                     }
@@ -2220,7 +2218,11 @@ impl Codex {
                         self.interrupted = InterruptedTurn::Ended;
                     }
                     match &self.held_stop_target {
-                        Some(HeldStopTarget::History) => {
+                        Some(
+                            HeldStopTarget::History
+                            | HeldStopTarget::Compact { .. }
+                            | HeldStopTarget::QueueStart { request: None },
+                        ) => {
                             if !current && !self.starting_turn() {
                                 self.observe_scalar_busy(false);
                             }
@@ -2230,14 +2232,6 @@ impl Codex {
                             if !current && !self.starting_turn() {
                                 self.observe_scalar_busy(false);
                             }
-                            self.drop_held_stop(true, &mut step);
-                        }
-                        Some(HeldStopTarget::Compact { .. }) => {
-                            self.compaction_starting = false;
-                            self.drop_held_stop(true, &mut step);
-                        }
-                        Some(HeldStopTarget::QueueStart { request: None }) => {
-                            self.queue_starting = false;
                             self.drop_held_stop(true, &mut step);
                         }
                         _ => {}

@@ -17080,11 +17080,17 @@ fn permissions_no_mode_stands_for_are_known_to_allow_no_more_than_some() {
 }
 
 /// Projects status events from `step` onto `snapshot` using the same
-/// `suppress_current_notification` / `released_reservation` rules `Actor` uses,
-/// so tests verify `Snapshot::stopping()` end to end.
-fn apply_status_step(snapshot: &mut chat::Snapshot, step: &Step) {
+/// `suppress_current_notification` / `released_reservation` / dropped-stop
+/// rules `Actor` uses, so tests verify `Snapshot::stopping()` end to end.
+fn apply_status_step(snapshot: &mut chat::Snapshot, adapter: &Codex, step: &Step) {
+    let mut cleared_stopping_detail = None;
     for event in &step.events {
         if step.suppress_current_notification && matches!(event, Event::Status { .. }) {
+            if let Event::Status { busy: true, detail } = event
+                && detail != chat::TURN_STOPPING
+            {
+                cleared_stopping_detail = Some(detail.clone());
+            }
             continue;
         }
         if let Event::Status { busy, detail } = event {
@@ -17095,6 +17101,12 @@ fn apply_status_step(snapshot: &mut chat::Snapshot, step: &Step) {
     if let Some(detail) = &step.released_reservation {
         snapshot.busy = false;
         snapshot.detail = detail.clone();
+    } else if let Some(detail) = cleared_stopping_detail
+        && adapter.held_stop() == HeldStop::Dropped
+        && snapshot.stopping()
+    {
+        snapshot.busy = true;
+        snapshot.detail = detail;
     }
 }
 
@@ -17132,12 +17144,29 @@ fn unready_resumed_adapter() -> (Codex, Value) {
             "error": {"code": -32601, "message": "Method not found"}
         }))
         .unwrap();
-    let attach_id = attaching
+    let attach_id = if let Some(frame) = attaching
         .writes
         .iter()
         .find(|frame| frame["method"] == "thread/resume")
-        .unwrap()["id"]
-        .clone();
+    {
+        frame["id"].clone()
+    } else {
+        let config_id = attaching
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "config/read")
+            .expect("config/read should be sent before thread/resume")["id"]
+            .clone();
+        let resumed = adapter
+            .receive(json!({"id": config_id, "result": {"config": {}}}))
+            .unwrap();
+        resumed
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .expect("thread/resume should follow config/read")["id"]
+            .clone()
+    };
     assert!(!adapter.ready);
     assert!(!adapter.attached);
     (adapter, attach_id)
@@ -17208,6 +17237,44 @@ fn held_stop_while_not_ready_interrupts_adopted_turn_once() {
             .unwrap();
         assert!(adapter.ready);
         assert!(interrupts_written(&ready).is_empty(), "sent once only");
+    }
+
+    // Also verify `reread()` (`thread/read` answering `active` BEFORE
+    // `thread/turns/list`) keeps `Pending::History` bound so Stop interrupts
+    // the active turn instead of refusing or dropping.
+    {
+        let mut adapter = adapter();
+        let mut reread = Step::default();
+        adapter.reread(&mut reread).unwrap();
+        let read_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/read")
+            .unwrap()["id"]
+            .clone();
+        let history_id = reread
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/turns/list")
+            .unwrap()["id"]
+            .clone();
+        adapter
+            .receive(json!({
+                "id": read_id,
+                "result": {"thread": {"id": "thread-exact", "status": {"type": "active"}, "canAcceptDirectInput": true}}
+            }))
+            .unwrap();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert!(stop.writes.is_empty());
+        assert_eq!(adapter.held_stop(), HeldStop::Waiting);
+        let hydrated = adapter
+            .receive(json!({
+                "id": history_id,
+                "result": {"data": [{"id": "reread-active", "status": "inProgress", "items": []}], "nextCursor": null}
+            }))
+            .unwrap();
+        assert_eq!(interrupts_written(&hydrated), vec!["reread-active"]);
+        assert_eq!(adapter.held_stop(), HeldStop::Sent);
     }
 }
 
@@ -17481,11 +17548,13 @@ fn held_stop_for_queued_start_interrupts_once_and_drops_if_ended_so_next_turn_ru
     }
 
     // Subcase 3: queued start fails, or its turn already completed before the
-    // reply (named or empty `{}`) -> dropped, next turn runs untouched.
+    // reply (named, empty `{}`, or empty `{}` after a newer turn already
+    // started) -> dropped, next turn runs untouched.
     for case in [
         "error",
         "completed_before_named_ack",
         "completed_before_empty_ack",
+        "completed_and_newer_started_before_empty_ack",
     ] {
         let mut adapter = adapter();
         let start = adapter
@@ -17544,6 +17613,36 @@ fn held_stop_for_queued_start_interrupts_once_and_drops_if_ended_so_next_turn_ru
                 assert!(interrupts_written(&ack).is_empty(), "{case}");
                 assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
             }
+            "completed_and_newer_started_before_empty_ack" => {
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "queued-fast-3", "status": "completed", "items": []}}
+                    }))
+                    .unwrap();
+                adapter
+                    .receive(json!({
+                        "method": "turn/started",
+                        "params": {"threadId": "thread-exact", "turn": {"id": "later-already-running", "status": "inProgress", "items": []}}
+                    }))
+                    .unwrap();
+                let ack = adapter
+                    .receive(json!({"id": req_id, "result": {}}))
+                    .unwrap();
+                assert!(
+                    interrupts_written(&ack).is_empty(),
+                    "empty QueueStart reply after completion must never interrupt the newer turn"
+                );
+                assert_eq!(adapter.held_stop(), HeldStop::Dropped, "{case}");
+                assert_eq!(adapter.turn(), Some("later-already-running"));
+                continue;
+            }
             _ => unreachable!(),
         }
 
@@ -17567,7 +17666,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
         let mut snapshot = chat::Snapshot::default();
 
         let stop = adapter.interrupt_by_reader().unwrap();
-        apply_status_step(&mut snapshot, &stop);
+        apply_status_step(&mut snapshot, &adapter, &stop);
         assert!(
             snapshot.stopping(),
             "must show Stopping at once while !ready"
@@ -17581,7 +17680,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
                 }
             }))
             .unwrap();
-        apply_status_step(&mut snapshot, &attached);
+        apply_status_step(&mut snapshot, &adapter, &attached);
         assert!(
             snapshot.stopping(),
             "must stay Stopping while waiting on Pending::History"
@@ -17599,7 +17698,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
                 "params": {"threadId": "thread-exact", "turn": {"id": "old-turn", "status": "completed", "items": []}}
             }))
             .unwrap();
-        apply_status_step(&mut snapshot, &ended);
+        apply_status_step(&mut snapshot, &adapter, &ended);
         assert_eq!(adapter.held_stop(), HeldStop::Dropped);
         assert!(
             !snapshot.stopping(),
@@ -17619,7 +17718,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
         let compact = adapter.command(Command::Compact).unwrap();
         let compact_id = compact.writes[0]["id"].clone();
         let stop = adapter.interrupt_by_reader().unwrap();
-        apply_status_step(&mut snapshot, &stop);
+        apply_status_step(&mut snapshot, &adapter, &stop);
         assert!(
             snapshot.stopping(),
             "must show Stopping at once for compact"
@@ -17628,7 +17727,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
         let ack = adapter
             .receive(json!({"id": compact_id, "result": {}}))
             .unwrap();
-        apply_status_step(&mut snapshot, &ack);
+        apply_status_step(&mut snapshot, &adapter, &ack);
         assert!(snapshot.stopping(), "must stay Stopping across compact ack");
 
         let read_id = ack
@@ -17643,7 +17742,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
                 "result": {"thread": {"id": "thread-exact", "status": {"type": "idle"}, "canAcceptDirectInput": true}}
             }))
             .unwrap();
-        apply_status_step(&mut snapshot, &read_idle);
+        apply_status_step(&mut snapshot, &adapter, &read_idle);
         assert!(
             snapshot.stopping(),
             "reread idle before compact turn starts must not clear Stopping"
@@ -17655,7 +17754,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
                 "params": {"threadId": "thread-exact", "turn": {"id": "compact-1", "status": "completed", "items": []}}
             }))
             .unwrap();
-        apply_status_step(&mut snapshot, &fast_done);
+        apply_status_step(&mut snapshot, &adapter, &fast_done);
         assert_eq!(adapter.held_stop(), HeldStop::Dropped);
         assert!(
             !snapshot.stopping(),
@@ -17675,7 +17774,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
             .unwrap();
         let req_id = start.writes[0]["id"].clone();
         let stop = adapter.interrupt_by_reader().unwrap();
-        apply_status_step(&mut snapshot, &stop);
+        apply_status_step(&mut snapshot, &adapter, &stop);
         assert!(
             snapshot.stopping(),
             "must show Stopping at once for queued start"
@@ -17687,7 +17786,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
                 "error": {"code": -32600, "message": "gone"}
             }))
             .unwrap();
-        apply_status_step(&mut snapshot, &refused);
+        apply_status_step(&mut snapshot, &adapter, &refused);
         assert_eq!(adapter.held_stop(), HeldStop::Dropped);
         assert!(
             !snapshot.stopping(),
@@ -17695,9 +17794,10 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
         );
     }
 
-    // 4. Held Turn stop dropped while a newer turn is already running ->
-    //    clears Stopping while keeping busy=true for the newer turn.
-    {
+    // 4. Held Turn stop dropped (either by late ACK or by RPC error) while a
+    //    newer turn is already running -> clears Stopping while keeping
+    //    busy=true for the newer turn even with `suppress_current_notification`.
+    for reply_is_error in [false, true] {
         let mut adapter = adapter();
         let mut snapshot = chat::Snapshot::default();
 
@@ -17710,7 +17810,7 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
             .unwrap();
         let req_id = sent.writes[0]["id"].clone();
         let stop = adapter.interrupt_by_reader().unwrap();
-        apply_status_step(&mut snapshot, &stop);
+        apply_status_step(&mut snapshot, &adapter, &stop);
         assert!(snapshot.stopping());
 
         for frame in [
@@ -17719,19 +17819,23 @@ fn codex_stop_shows_stopping_at_once_and_clears_on_drop() {
             json!({"method": "turn/started", "params": {"threadId": "thread-exact", "turn": {"id": "later", "status": "inProgress", "items": []}}}),
         ] {
             let step = adapter.receive(frame).unwrap();
-            apply_status_step(&mut snapshot, &step);
+            apply_status_step(&mut snapshot, &adapter, &step);
         }
         assert!(snapshot.stopping());
 
-        let ack = adapter
-            .receive(json!({"id": req_id, "result": {"turn": {"id": "first"}}}))
-            .unwrap();
-        apply_status_step(&mut snapshot, &ack);
+        let reply = if reply_is_error {
+            json!({"id": req_id, "error": {"code": -32600, "message": "stale request"}})
+        } else {
+            json!({"id": req_id, "result": {"turn": {"id": "first"}}})
+        };
+        let settled = adapter.receive(reply).unwrap();
+        assert!(settled.suppress_current_notification);
+        apply_status_step(&mut snapshot, &adapter, &settled);
         assert_eq!(adapter.held_stop(), HeldStop::Dropped);
         assert!(snapshot.busy, "later turn is still running");
         assert!(
             !snapshot.stopping(),
-            "dropping held Stop must clear Stopping even while a newer turn runs"
+            "dropping held Stop (error={reply_is_error}) must clear Stopping while newer turn runs"
         );
     }
 }

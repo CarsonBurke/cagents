@@ -21,7 +21,7 @@ impl Codex {
     }
 
     pub(super) fn publish_released_start(&self, step: &mut Step) {
-        if self.activity.is_busy() {
+        if self.activity.is_busy() || (!self.is_child && self.stopping()) {
             return;
         }
         let detail = || {
@@ -166,6 +166,39 @@ impl Codex {
         self.interrupted = InterruptedTurn::Named(turn);
         self.publish_stopping(step);
         Ok(true)
+    }
+
+    /// Keeps a paired current-page `Pending::History` bound across a scalar
+    /// `active` update that bumped `lifecycle_revision` without any turn
+    /// boundary changing (e.g., `reread()`'s `thread/read` answering before
+    /// `thread/turns/list`, or an `activeFlags` change on the same active turn).
+    pub(super) fn advance_history_binding(&mut self, previous: (u64, u64)) {
+        if !self.activity.is_busy()
+            || self.turn_boundary.current().is_some()
+            || self.starting_turn()
+        {
+            return;
+        }
+        let next = (self.lifecycle_revision, self.notification_revision);
+        if next.1 != previous.1 || next == previous {
+            return;
+        }
+        for pending in self.pending.values_mut() {
+            if let Pending::History {
+                earlier: false,
+                initial_notification_binding,
+                adoption_binding,
+                ..
+            } = pending
+            {
+                if *adoption_binding == Some(previous) {
+                    *adoption_binding = Some(next);
+                }
+                if *initial_notification_binding == Some(previous) {
+                    *initial_notification_binding = Some(next);
+                }
+            }
+        }
     }
 
     pub(super) fn pending_current_history(&self) -> bool {
@@ -1854,12 +1887,11 @@ impl Codex {
     }
     /// Says that the chosen model waits for a turn the reader starts.
     pub(super) fn choice_waits(&self) -> Event {
-        Event::Status {
-            busy: self.activity.is_busy(),
-            detail:
-                "Model/reasoning selection will apply to your next new turn, not the running turn"
-                    .into(),
-        }
+        self.status_event(
+            self.activity.is_busy(),
+            "Model/reasoning selection will apply to your next new turn, not the running turn"
+                .into(),
+        )
     }
     /// Asks for the chosen model and effort in the running turn as well.
     ///
@@ -1929,10 +1961,10 @@ impl Codex {
         self.running_model = Some(model);
         self.running_reasoning = reasoning;
         self.active_model_event(step);
-        step.events.push(Event::Status {
-            busy: true,
-            detail: "The chosen model applies to the rest of this turn".into(),
-        });
+        step.events.push(self.status_event(
+            true,
+            "The chosen model applies to the rest of this turn".into(),
+        ));
     }
     /// What the model picker calls the model `id`.
     pub(super) fn model_label<'a>(&'a self, id: &'a str) -> &'a str {

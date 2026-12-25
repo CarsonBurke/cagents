@@ -672,10 +672,10 @@ impl Codex {
     pub(super) fn change_goal_model(&mut self, step: &mut Step) {
         let settings = self.chosen_settings();
         match self.call(step, "thread/settings/update", settings, Pending::GoalModel) {
-            Ok(()) => step.events.push(Event::Status {
-                busy: self.activity.is_busy(),
-                detail: "Model/reasoning selection will apply from the goal's next turn".into(),
-            }),
+            Ok(()) => step.events.push(self.status_event(
+                self.activity.is_busy(),
+                "Model/reasoning selection will apply from the goal's next turn".into(),
+            )),
             Err(message) => self.goal_keeps_model(&message, step),
         }
     }
