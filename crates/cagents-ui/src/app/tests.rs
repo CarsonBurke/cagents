@@ -20620,8 +20620,8 @@ fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
     }));
     assert!(app.sidebar_state.discard_undo(&sibling).is_some());
     assert_eq!(
-        app.status.as_ref().map(|status| status.message.as_str()),
-        Some("Resolved notes.txt. You can undo it in Changes.")
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
     );
     assert!(
         !app.source_control_mutations
