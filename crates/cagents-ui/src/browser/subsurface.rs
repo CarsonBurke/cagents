@@ -4,7 +4,10 @@
 use std::{
     any::Any,
     ffi::c_void,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -52,6 +55,12 @@ pub trait WaylandSubsurfaceFactory: Send + Sync + 'static {
             BrowserUnavailable::ParentUnavailable,
         ))
     }
+    /// Whether the desktop says nothing of the parent window can be seen, as
+    /// when it is minimized or on another workspace. A window it says nothing
+    /// about counts as seen.
+    fn window_hidden(&self) -> bool {
+        false
+    }
 }
 
 /// A prepared parent's display and surface. Holding it keeps both alive.
@@ -77,6 +86,7 @@ pub struct RawWaylandSubsurfaceFactory {
     parent_surface: usize,
     lifetime_guard: Arc<dyn Any + Send + Sync>,
     host: Mutex<FactoryHost>,
+    window_hidden: AtomicBool,
     probe_span: tracing::Span,
 }
 
@@ -147,8 +157,17 @@ impl RawWaylandSubsurfaceFactory {
             parent_surface: window.surface.as_ptr() as usize,
             lifetime_guard,
             host: Mutex::new(FactoryHost::Uninitialized),
+            window_hidden: AtomicBool::new(false),
             probe_span: tracing::Span::current(),
         })
+    }
+
+    /// Says whether the parent window can be seen. Every pane in it, and any
+    /// opened in it later, stops drawing while it can't.
+    pub fn set_window_hidden(&self, hidden: bool) {
+        if self.window_hidden.swap(hidden, Ordering::AcqRel) != hidden {
+            super::cef::wake();
+        }
     }
 
     pub fn matches_parent(&self, display: RawDisplayHandle, window: RawWindowHandle) -> bool {
@@ -256,6 +275,9 @@ impl WaylandSubsurfaceFactory for RawWaylandSubsurfaceFactory {
             parent: self.parent_surface,
             _host: self.host()?,
         })
+    }
+    fn window_hidden(&self) -> bool {
+        self.window_hidden.load(Ordering::Acquire)
     }
 }
 

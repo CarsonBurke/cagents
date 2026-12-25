@@ -254,6 +254,14 @@ impl State {
     pub(super) fn is_occluded(&self) -> bool {
         self.occluded == Some(true)
     }
+
+    /// Whether the main window's browser pages have nobody to draw for. A
+    /// window with the keyboard can be seen, whatever the platform reported
+    /// last: a page must never stay still in front of the person.
+    #[cfg(target_os = "linux")]
+    pub(super) fn pages_unseen(&self) -> bool {
+        self.is_occluded() && !self.focused
+    }
 }
 
 /// Cached key and next lapse deadline for the per-chat label scan in
@@ -1162,6 +1170,8 @@ impl Cagents {
             self.dictation_unfocused();
         }
         self.refresh_ui.focused = focused;
+        #[cfg(target_os = "linux")]
+        self.tell_browser_window_hidden();
         let now_watching = self.refresh_ui.watching();
         let regained_watching = now_watching && !was_watching;
         if !now_watching {
@@ -1201,6 +1211,8 @@ impl Cagents {
     pub(super) fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
         let was_watching = self.refresh_ui.watching();
         self.refresh_ui.occluded = Some(occluded);
+        #[cfg(target_os = "linux")]
+        self.tell_browser_window_hidden();
         let now_watching = self.refresh_ui.watching();
         if !now_watching {
             self.work_ui.watch_detached();

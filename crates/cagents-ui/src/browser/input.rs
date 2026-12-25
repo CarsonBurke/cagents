@@ -83,7 +83,6 @@ pub(crate) fn iced_key(
     location: keyboard::Location,
     modifiers: keyboard::Modifiers,
     repeat: bool,
-    composing: bool,
 ) -> BrowserInput {
     let key = match key {
         keyboard::Key::Named(named) => format!("{named:?}"),
@@ -102,7 +101,6 @@ pub(crate) fn iced_key(
         },
         modifiers: iced_modifiers(modifiers),
         repeat,
-        composing,
     }
 }
 

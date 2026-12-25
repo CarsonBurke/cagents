@@ -119,18 +119,6 @@ impl<I> Flight<I> {
         self.lost
     }
 
-    pub fn is_in_flight(&self) -> bool {
-        self.in_flight
-    }
-
-    pub fn live_targets(&self) -> usize {
-        self.live_targets
-    }
-
-    pub fn retired_len(&self) -> usize {
-        self.retired.len()
-    }
-
     /// Records a newly created `Target` owned by this device.
     pub fn note_target_created(&mut self) {
         self.live_targets = self.live_targets.saturating_add(1);
@@ -525,7 +513,7 @@ mod tests {
         ));
         gpu.fence = FenceStatus::Pending;
         flight.free(&mut gpu, 10);
-        assert_eq!(flight.retired_len(), 1);
+        assert_eq!(flight.retired.len(), 1);
         assert!(gpu.destroyed.is_empty());
 
         // Now mark the device lost during a later submit (after settling) or directly via lose:
@@ -550,7 +538,7 @@ mod tests {
         // Subsequent target destruction frees immediately rather than queueing.
         flight.destroy_target(&mut gpu, 20);
         assert_eq!(gpu.destroyed, [10, 20]);
-        assert_eq!(flight.retired_len(), 0);
+        assert_eq!(flight.retired.len(), 0);
         assert!(flight.can_reclaim(true));
     }
 
@@ -584,14 +572,14 @@ mod tests {
         ));
         flight.free(&mut gpu, 1);
         flight.free(&mut gpu, 2);
-        assert_eq!(flight.retired_len(), 2);
+        assert_eq!(flight.retired.len(), 2);
 
         gpu.fence = FenceStatus::DeviceLost;
         assert_eq!(flight.ready(&mut gpu), Err(CopyError::Lost));
         assert!(flight.is_lost());
         assert_eq!(gpu.wait_idle_calls, 1);
         assert_eq!(gpu.destroyed, [1, 2]);
-        assert_eq!(flight.retired_len(), 0);
+        assert_eq!(flight.retired.len(), 0);
 
         // 3) DeviceLost during reset_fence
         let mut flight = Flight::default();
@@ -621,7 +609,7 @@ mod tests {
         // Lose the device: still cannot reclaim while live targets exist.
         flight.lose(&mut gpu);
         assert!(!flight.can_reclaim(true));
-        assert_eq!(flight.live_targets(), 3);
+        assert_eq!(flight.live_targets, 3);
 
         flight.destroy_target(&mut gpu, 1);
         flight.destroy_target(&mut gpu, 2);
@@ -655,7 +643,7 @@ mod tests {
             Err(CopyError::Stalled(_))
         ));
         flight.free(&mut gpu, 42);
-        assert_eq!(flight.retired_len(), 1);
+        assert_eq!(flight.retired.len(), 1);
 
         gpu.wait = WaitOutcome::DeviceLost;
         assert!(flight.release_for_drop(&mut gpu, 1));
@@ -677,7 +665,7 @@ mod tests {
         flight.free(&mut gpu, 99);
         assert!(!flight.release_for_drop(&mut gpu, 1));
         assert!(gpu.destroyed.is_empty());
-        assert_eq!(flight.retired_len(), 1);
+        assert_eq!(flight.retired.len(), 1);
     }
 
     #[test]
@@ -695,15 +683,15 @@ mod tests {
             Err(CopyError::Stalled(_))
         ));
         flight.destroy_target(&mut gpu, 7);
-        assert_eq!(flight.live_targets(), 0);
-        assert_eq!(flight.retired_len(), 1);
+        assert_eq!(flight.live_targets, 0);
+        assert_eq!(flight.retired.len(), 1);
         assert!(gpu.destroyed.is_empty());
         assert!(matches!(flight.ready(&mut gpu), Err(CopyError::Stalled(_))));
 
         gpu.fence = FenceStatus::Signalled;
         assert_eq!(flight.ready(&mut gpu), Ok(()));
         assert_eq!(gpu.destroyed, [7]);
-        assert_eq!(flight.retired_len(), 0);
+        assert_eq!(flight.retired.len(), 0);
     }
 
     #[test]
@@ -804,7 +792,7 @@ mod tests {
         ));
         // Retire one image while stalled.
         flight.free(&mut gpu, 10);
-        assert_eq!(flight.retired_len(), 1);
+        assert_eq!(flight.retired.len(), 1);
 
         // Now fence_status observes DeviceLost during destroy_target: both the
         // previously retired image AND the target being destroyed must be freed
@@ -814,7 +802,7 @@ mod tests {
         assert!(flight.is_lost());
         assert_eq!(gpu.wait_idle_calls, 1);
         assert_eq!(gpu.destroyed, [10, 20]);
-        assert_eq!(flight.retired_len(), 0);
+        assert_eq!(flight.retired.len(), 0);
         assert!(flight.can_reclaim(true));
     }
 }

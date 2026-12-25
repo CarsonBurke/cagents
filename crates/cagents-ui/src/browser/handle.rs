@@ -1221,7 +1221,6 @@ mod tests {
             location: super::super::BrowserKeyLocation::Standard,
             modifiers: super::super::BrowserModifiers::default(),
             repeat: false,
-            composing: false,
         }
     }
 
