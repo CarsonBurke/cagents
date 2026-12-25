@@ -234,8 +234,8 @@ const ADMISSION_POLL: Duration = Duration::from_millis(50);
 /// start, plus this allowance for its listener to become ready.
 const ADMISSION_WAIT_ALLOWANCE: Duration = Duration::from_secs(10);
 
-/// The exclusive launch fence, held to admit a daemon or to verify windows
-/// rather than to install an update.
+/// The exclusive launch fence, held to admit a daemon, to let another take its
+/// place or to verify windows rather than to install an update.
 ///
 /// The fence alone cannot say why it is held, and a starting window used to
 /// read every exclusive holder as an update. Each admission therefore also
@@ -245,7 +245,7 @@ const ADMISSION_WAIT_ALLOWANCE: Duration = Duration::from_secs(10);
 /// update; if it cannot, an admission does, and the window waits for it.
 /// Holders that predate the declaration still read as updates.
 #[cfg(any(feature = "host", test))]
-pub(crate) struct AdmissionFence {
+pub struct AdmissionFence {
     // Fields drop in order: the fence is released before its declaration, so
     // a window can never find this admission's fence undeclared.
     _fence: OwnedLock,
@@ -254,7 +254,11 @@ pub(crate) struct AdmissionFence {
 
 #[cfg(any(feature = "host", test))]
 impl AdmissionFence {
-    pub(crate) fn acquire() -> io::Result<Self> {
+    /// # Errors
+    ///
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) while anybody else holds it: an
+    /// update, another admission, or a window for the moment it opens.
+    pub fn acquire() -> io::Result<Self> {
         Self::acquire_in(&runtime_directory()?)
     }
 

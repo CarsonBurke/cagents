@@ -331,6 +331,15 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
     if host.shutdown_state() != ShutdownState::Running {
         return Err(cant("The background service is stopping", true));
     }
+    let underway = |why| Refused {
+        retry: true,
+        ..Refused::because(Refused::UPDATE, why)
+    };
+    // It keeps the next service from starting. This one sees to that itself
+    // before it lets go, but it is no use to begin.
+    if crate::instance::update_in_progress() {
+        return Err(underway("An update is running just now"));
+    }
     host.services()
         .supervisor()
         .replace(program)
@@ -339,10 +348,7 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
                 "The background service can't be replaced while it runs",
                 false,
             ),
-            CantReplace::Underway => Refused {
-                retry: true,
-                ..Refused::because(Refused::UPDATE, "Another version is taking over just now")
-            },
+            CantReplace::Underway => underway("Another version is taking over just now"),
         })
 }
 
