@@ -148,6 +148,11 @@ impl Followed {
         self.look
     }
 
+    /// No look has found it where the last attempt left it.
+    pub(super) fn unseen(&mut self) {
+        self.turn = None;
+    }
+
     /// The next refused attempt is the last.
     pub(super) fn nearly_given_up(&mut self) {
         self.failures = RUN_ATTEMPTS - 1;
@@ -624,8 +629,10 @@ impl Continuations {
             None if wait.run.is_some() => {}
             // The person has already said to go on.
             None if self.pressed(wait.lineage) => {}
-            // An attempt that failed before it asked anything opened it again.
-            None if wait.unsaid.is_some() || self.has_failed(wait.lineage) => {}
+            // An attempt that failed before it asked anything opened it again,
+            // and nobody has begun a turn there since.
+            None if turn.number == 0
+                && (wait.unsaid.is_some() || self.has_failed(wait.lineage)) => {}
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }

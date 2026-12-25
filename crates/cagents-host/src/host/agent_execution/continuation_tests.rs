@@ -2955,6 +2955,53 @@ fn a_move_that_failed_is_made_again() {
     assert_eq!(chat.prompts().len(), 2, "it is asked once");
 }
 
+/// The person can write to it, and have an answer, before the daemon has seen
+/// where a failed move left it. It isn't asked to go on after that.
+#[test]
+fn a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_answered_before_a_failed_move_is_looked_at_is_not_asked").is_some() {
+        return;
+    }
+    let refusal = |accounts: &Accounts| {
+        let home = accounts.other.resolved_home().unwrap();
+        home.join("refuse-start")
+    };
+    let chat = Limited::held("1", |accounts, _| {
+        std::fs::write(refusal(accounts), "").unwrap();
+    });
+    chat.run_out();
+    chat.failed_once();
+    let running = chat.running();
+    let [(reopened, _)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    let courier = chat.continuations();
+    {
+        // Nothing is looked at while another conversation moves.
+        let mut state = courier.continuations().state();
+        state.moving = Some(moving_to(TerminalId::new()));
+        for followed in state.waits.values_mut() {
+            followed.unseen();
+        }
+    }
+    let handle = chat.handle(*reopened);
+    chat.prompt(*reopened, "a message of my own");
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.finished_at().is_some()
+    });
+    assert_eq!(handle.turn_generation(), 1);
+    std::fs::remove_file(refusal(&chat.accounts)).unwrap();
+    courier.continuations().state().moving = None;
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    assert!(!courier.continuations().moving());
+    assert_eq!(chat.starts(&chat.accounts.other), 1, "it stays there");
+    let prompts = chat.prompts();
+    assert_eq!(prompts.len(), 2, "it is asked nothing: {prompts:?}");
+}
+
 /// The person was told when it goes on. An account that has room before then,
 /// and can't run it, doesn't end that.
 #[test]
