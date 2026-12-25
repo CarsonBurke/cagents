@@ -10,8 +10,8 @@ impl Build for Fake {
     fn version(&self) -> &str {
         self.version
     }
-    fn can_send_linux(&self) -> bool {
-        true
+    fn cannot_send_linux(&self) -> Option<&'static str> {
+        None
     }
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
@@ -51,6 +51,7 @@ fn installed(current: &str) -> Remote {
             prefix: "/home/user/.local/share/cagents-install".into(),
             marked: true,
             current: Some(current.into()),
+            current_tree: Some(current.into()),
             has_wanted: false,
             wanted_staged_beside: None,
         }),
@@ -80,7 +81,7 @@ fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
     let mut remote = Remote::parse(concat!(
         "os=Darwin\narch=arm64\nhome=/Users/user\n",
         "prefix=/Users/user/Library/Application Support/cagents-install\n",
-        "marked=1\ncurrent=0.2.3\nsigned_release_updates=1",
+        "marked=1\ncurrent=0.2.3\ncurrent_tree=0.2.3\nsigned_release_updates=1",
     ));
     let desired = Fake {
         version: "0.2.4",
@@ -224,6 +225,53 @@ fn a_build_already_on_the_device_is_not_sent_again() {
             cli: "/home/user/.local/share/cagents-install/current/bin/cagents".into()
         }
     );
+}
+
+#[test]
+fn a_device_that_prepared_its_own_version_is_brought_up_to_date() {
+    let prefix = "/home/user/.local/share/cagents-install";
+    let hashed = |version: &str| {
+        let mut remote = installed(version);
+        remote.installation.as_mut().unwrap().current_tree =
+            Some(format!("{version}-0123456789ab"));
+        remote
+    };
+    assert!(matches!(
+        action(&hashed("0.2.3"), &older()),
+        Action::Install { upgrade: true, .. }
+    ));
+    let refused = refusal(&OURS, &hashed("0.2.5"), &older());
+    assert!(
+        refused.contains("already selects cagents 0.2.5."),
+        "{refused}"
+    );
+    // What was sent there earlier says which folder it was staged beside.
+    let mut staged = hashed("0.2.3");
+    let installation = staged.installation.as_mut().unwrap();
+    installation.has_wanted = true;
+    installation.wanted_staged_beside = installation.current_tree.clone();
+    assert_eq!(
+        action(&staged, &older()),
+        Action::Upgrade {
+            cli: format!("{prefix}/versions/{}/bin/cagents", OURS.version)
+        }
+    );
+    assert_eq!(
+        action(&hashed(OURS.version), &older()),
+        Action::Upgrade {
+            cli: format!("{prefix}/current/bin/cagents")
+        }
+    );
+}
+
+/// The installer answers the same question about the same folders.
+#[test]
+fn the_device_shell_reads_a_version_as_the_installer_does() {
+    let function = |script: &'static str| {
+        let (_, rest) = script.split_once("\ntree_version() {\n").unwrap();
+        rest.split_once("\n}\n").unwrap().0
+    };
+    assert_eq!(function(PROBE), function(INSTALLER));
 }
 
 #[test]
@@ -478,6 +526,7 @@ fn the_device_shell_reports_its_installation() {
             prefix: canonical.to_str().unwrap().into(),
             marked: true,
             current: Some("0.2.4+local.old".into()),
+            current_tree: Some("0.2.4+local.old".into()),
             has_wanted: true,
             wanted_staged_beside: Some("0.2.4+local.old".into()),
         })
@@ -512,6 +561,45 @@ fn the_device_shell_reports_its_installation() {
         }
         assert!(verify_selected_installation(&device, current, report).is_err());
     }
+    // An update the device prepared for itself names its folder after its
+    // list too, and says in the list which version it is.
+    symlink(prefix.join("current/bin/cagents"), bin.join("cagents")).unwrap();
+    let hashed = "0.2.5-0123456789ab-base";
+    fs::create_dir_all(prefix.join("versions").join(hashed).join("bin")).unwrap();
+    fs::copy(
+        &cli,
+        prefix.join("versions").join(hashed).join("bin/cagents"),
+    )
+    .unwrap();
+    fs::remove_file(prefix.join("current")).unwrap();
+    symlink(Path::new("versions").join(hashed), prefix.join("current")).unwrap();
+    let list = prefix
+        .join("versions")
+        .join(hashed)
+        .join(crate::install::LIST_NAME);
+    for (text, version) in [
+        (None, "0.2.5"),
+        (
+            Some(r#"{"schema":1,"product":"cagents","version":"0.2.5+rebuilt","files":[]}"#),
+            "0.2.5+rebuilt",
+        ),
+        (
+            Some("{\n  \"schema\": 1,\n  \"version\": \"0.2.5+pretty\",\n  \"files\": []\n}"),
+            "0.2.5+pretty",
+        ),
+        (Some(r#"{"version":"0.2.5/../../x"}"#), "0.2.5"),
+        (Some(r#"{"version":"0.2.5..x"}"#), "0.2.5"),
+    ] {
+        if let Some(text) = text {
+            fs::write(&list, text).unwrap();
+        }
+        let selected = probe("cagents", &format!("{}:{system}", bin.display()));
+        let installation = selected.installation.as_ref().unwrap();
+        assert_eq!(installation.current.as_deref(), Some(version), "{text:?}");
+        assert_eq!(installation.current_tree.as_deref(), Some(hashed));
+        verify_selected_installation(&device("cagents"), version, selected).unwrap();
+    }
+    fs::remove_file(bin.join("cagents")).unwrap();
     // Nothing installed at all.
     fs::remove_file(prefix.join("current")).unwrap();
     let missing = probe("/nonexistent/cagents", system);
@@ -544,6 +632,7 @@ fn the_archive_is_the_installed_tree_in_release_layout_without_local_markers() {
     fs::write(root.path().join("share/doc/cagents/LICENSE"), "license").unwrap();
     fs::write(root.path().join(STAGED_MARKER), "0.2.4+local.old\n").unwrap();
     fs::write(root.path().join(".deferred-owner.json"), "{}").unwrap();
+    fs::write(root.path().join(crate::install::LIST_NAME), "{}").unwrap();
 
     let mut archive = Vec::new();
     let mut read = Vec::new();
