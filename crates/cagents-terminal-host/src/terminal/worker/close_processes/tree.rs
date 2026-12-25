@@ -59,9 +59,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::{
     CENSUS_UNSTABLE, CloseProcess, FrozenFamily, MAX_FAMILY_PASSES, MAX_PROCESSES, RootIdentity,
     SessionStatus, census_identity_changed, check_deadline, open_target, read_process,
-    same_identity, session_holders, this_daemon,
+    same_identity, spared_from, this_daemon,
 };
-use crate::pinned_process::PinnedProcess;
+use crate::{daemon::hosted_work::Spared, pinned_process::PinnedProcess};
 use std::{
     fs, io,
     time::{Duration, Instant},
@@ -410,8 +410,11 @@ pub(super) struct Walk<'a, P: Procfs> {
     holder_start: u64,
     scope: Scope,
     daemon: libc::pid_t,
-    /// The holders of other sessions, which are never this terminal's jobs.
-    holders: HashSet<(libc::pid_t, u64)>,
+    /// Whether a process is hosted by the daemon rather than this terminal's.
+    spares: Box<dyn Fn(&CloseProcess) -> Option<Spared> + 'a>,
+    /// What the last pass would have called family, but left because it may
+    /// be hosted, and why.
+    pub(super) suspected: Vec<(CloseProcess, &'static str)>,
     /// Relevant zombies the previous pass saw. Their orphans moved before
     /// they died, so before this pass began.
     zombies: HashSet<(libc::pid_t, u64)>,
@@ -437,7 +440,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
             holder_start,
             scope,
             daemon,
-            holders: HashSet::new(),
+            spares: Box::new(|_| None),
+            suspected: Vec::new(),
             zombies: HashSet::new(),
             stopped: HashMap::new(),
             unstoppable: HashSet::new(),
@@ -445,9 +449,9 @@ impl<'a, P: Procfs> Walk<'a, P> {
         }
     }
 
-    /// Leaves out these holders, and with them everything they hold.
-    pub(super) fn sparing(mut self, holders: HashSet<(libc::pid_t, u64)>) -> Self {
-        self.holders = holders;
+    /// Leaves out what `spares` names, and with it everything below it.
+    pub(super) fn sparing(mut self, spares: impl Fn(&CloseProcess) -> Option<Spared> + 'a) -> Self {
+        self.spares = Box::new(spares);
         self
     }
 
@@ -534,6 +538,7 @@ impl<'a, P: Procfs> Walk<'a, P> {
         let mut seen: Vec<Seen> = Vec::new();
         let mut reached = HashSet::from([holder.pid]);
         let mut zombies = HashSet::new();
+        self.suspected.clear();
         let mut admitted = false;
         let mut unclean = false;
         // Whether the session's number is known to still be the root's.
@@ -598,7 +603,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
                 return Ok(Pass::Fallback("the terminal's process tree is too large"));
             }
             for child in children {
-                if child.pid == self.daemon || self.holders.contains(&(child.pid, child.start)) {
+                let spared = (self.spares)(&child);
+                if child.pid == self.daemon || spared == Some(Spared::Known) {
                     // A daemon started from inside the terminal, and the
                     // other sessions it hosts, are never this one's jobs. The
                     // holder adopts those sessions if that daemon dies.
@@ -615,6 +621,13 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     return Ok(Pass::Fallback(
                         "the exited root's session number is no longer held",
                     ));
+                }
+                if let Some(Spared::Suspected(reason)) = spared
+                    && family
+                    && super::process_is_live(&child)
+                {
+                    self.suspected.push((child, reason));
+                    continue;
                 }
                 let leader =
                     !family && child.pid == child.session && child.start >= self.scope.since;
@@ -1000,8 +1013,9 @@ fn capture_family(
         descent: true,
         orphaned: false,
     };
+    let hosted = spared_from(root);
     let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon())
-        .sparing(session_holders()?);
+        .sparing(|process| hosted.spares(&process.identity()));
     walk.baseline(root.process.pid, deadline)?;
     let mut admitted_passes = 0;
     let mut backoff = Backoff::new();
@@ -1011,6 +1025,7 @@ fn capture_family(
         match pass {
             Pass::Clean => {
                 family.confirm_stopped(deadline)?;
+                family.suspected = std::mem::take(&mut walk.suspected);
                 return Ok(Some(family));
             }
             Pass::Admitted => {
@@ -1063,8 +1078,9 @@ fn capture_orphaned_family(
         descent: true,
         orphaned: true,
     };
+    let hosted = spared_from(root);
     let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon())
-        .sparing(session_holders()?);
+        .sparing(|process| hosted.spares(&process.identity()));
     let mut admitted_passes = 0;
     let mut backoff = Backoff::new();
     loop {
@@ -1072,6 +1088,7 @@ fn capture_orphaned_family(
         match walk.pass(deadline, |process| admit(&mut family, process, deadline))? {
             Pass::Clean => {
                 family.confirm_stopped(deadline)?;
+                family.suspected = std::mem::take(&mut walk.suspected);
                 return Ok(Some(family));
             }
             Pass::Admitted => {
@@ -1963,7 +1980,14 @@ mod tests {
         // A record left by a holder whose pid a job of the terminal now has.
         fake.add(600, HOLDER, 600, 1_080, b'S');
         let stopped = RefCell::new(Vec::new());
-        let mut walk = orphaned(&fake).sparing(HashSet::from([(500, 1_060), (600, 900)]));
+        // A job that shows a holder's name, with another below it.
+        fake.add(700, HOLDER, 700, 1_090, b'S');
+        fake.add(710, 700, 700, 1_100, b'S');
+        let mut walk = orphaned(&fake).sparing(|process| match (process.pid, process.start) {
+            (500, 1_060) | (600, 900) => Some(Spared::Known),
+            (700, _) => Some(Spared::Suspected("its name")),
+            _ => None,
+        });
 
         assert_eq!(
             walk.pass(deadline(), stopping(&stopped)),
@@ -1972,6 +1996,12 @@ mod tests {
         assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
         assert_eq!(*stopped.borrow(), [400, 600]);
         assert_eq!(fake.count("threads 500"), 0);
+        let suspected: Vec<_> = walk
+            .suspected
+            .iter()
+            .map(|(process, reason)| (process.pid, *reason))
+            .collect();
+        assert_eq!(suspected, [(700, "its name")]);
     }
 
     #[test]

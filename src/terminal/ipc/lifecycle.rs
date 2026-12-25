@@ -260,8 +260,9 @@ pub enum TerminalCloseResult {
     Active,
     Unknown(String),
     /// The terminal's root exited, but cleanup of lingering processes could not
-    /// be proved so Cagents signalled nothing, or it stopped all but the
-    /// `proved` processes, which another user's rights put beyond its reach.
+    /// be proved so Cagents signalled nothing, or it stopped all but these:
+    /// the `proved` processes, which another user's rights put beyond its
+    /// reach, and others that may be the daemon or hold another session.
     /// The caller may keep the pane or explicitly retire the exited terminal
     /// while leaving them running.
     Unconfirmed {

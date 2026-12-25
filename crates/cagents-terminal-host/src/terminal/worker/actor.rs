@@ -3240,7 +3240,7 @@ impl Worker {
                 self.checked_close_started = true;
                 let left = family
                     .kill(deadline)
-                    .and_then(|()| family.unstoppable_left(deadline));
+                    .and_then(|()| family.left_running(deadline));
                 return CheckedClose::Finished(match left {
                     Ok(processes) if processes.is_empty() => {
                         self.checked_shutdown = true;
@@ -3261,7 +3261,7 @@ impl Worker {
                         order.cleanup_sealed = false;
                         order.handoff = false;
                         TerminalCloseResult::Unconfirmed {
-                            reason: close_processes::UNSTOPPABLE_LEFT.into(),
+                            reason: close_processes::left_reason(&processes),
                             processes,
                         }
                     }

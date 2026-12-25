@@ -11,7 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::pinned_process::PinnedProcess;
+use crate::{
+    daemon::{
+        holder_registry::Process,
+        hosted_work::{HostedWork, Spared, note_left},
+    },
+    pinned_process::PinnedProcess,
+};
 
 #[cfg(target_os = "linux")]
 use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
@@ -78,6 +84,15 @@ pub(super) struct CloseProcess {
     /// has running sibling threads and counts as live work.
     pub threads: u32,
     pub start: u64,
+}
+
+impl CloseProcess {
+    fn identity(&self) -> Process {
+        Process {
+            pid: self.pid,
+            start: self.start,
+        }
+    }
 }
 
 pub(super) const MAX_PINNED_FAMILY: usize = 32;
@@ -322,6 +337,10 @@ pub(super) struct FrozenFamily {
     /// The root had exited before the capture, which holds only its pin:
     /// see [`Self::capture_after_root_exit`].
     root_exited: bool,
+    /// What was left running and out of `targets` because it may be the
+    /// daemon or hold another session, and why. It may also be this
+    /// terminal's work, so a close asks first and names it after.
+    suspected: Vec<(CloseProcess, &'static str)>,
 }
 
 impl FrozenFamily {
@@ -382,14 +401,11 @@ impl FrozenFamily {
         }
         let daemon = this_daemon();
         let daemon_session = read_process(daemon).ok().map(|process| process.session);
-        let holders = session_holders()?;
+        let hosted = spared_from(root);
         let mut family = Self::exited_root(root)?;
         for member in pinned {
             check_deadline(deadline)?;
-            if member.pid == daemon
-                || holders.contains(&(member.pid, member.start))
-                || member.pidfd.exited().unwrap_or(true)
-            {
+            if member.pid == daemon || member.pidfd.exited().unwrap_or(true) {
                 continue;
             }
             if family.targets.iter().skip(1).any(|known| {
@@ -412,6 +428,14 @@ impl FrozenFamily {
             }
             if is_in_daemon_subtree(&current, daemon, daemon_session) {
                 continue;
+            }
+            match hosted.spares(&current.identity()) {
+                Some(Spared::Known) => continue,
+                Some(Spared::Suspected(reason)) => {
+                    family.suspect([(current, reason)]);
+                    continue;
+                }
+                None => {}
             }
             let pidfd = member
                 .pidfd
@@ -463,6 +487,8 @@ impl FrozenFamily {
                 session_held,
                 daemon,
             );
+            let (owned, suspected) = without_hosted(owned, &family.targets, &hosted);
+            family.suspect(suspected);
             let mut settled = true;
             for process in owned {
                 if family
@@ -512,14 +538,14 @@ impl FrozenFamily {
                     if session_held && !held {
                         return false;
                     }
-                    process_family_after_root_exit(
+                    let owned = process_family_after_root_exit(
                         &root.process,
                         current,
                         &family.targets[1..],
                         held,
                         daemon,
-                    )
-                    .len()
+                    );
+                    without_hosted(owned, &family.targets, &hosted).0.len()
                         == family.targets.len() - 1
                 },
             )? {
@@ -574,6 +600,7 @@ impl FrozenFamily {
             }],
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: true,
+            suspected: Vec::new(),
         })
     }
 
@@ -592,6 +619,7 @@ impl FrozenFamily {
             targets: Vec::new(),
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: false,
+            suspected: Vec::new(),
         };
         let pidfd = root.pidfd.try_clone().map_err(|error| error.to_string())?;
         let root = Self::stop(current, pidfd, deadline)?
@@ -609,6 +637,7 @@ impl FrozenFamily {
         deadline: Instant,
         mut read_census: impl FnMut(Instant, Option<&ProcessCensus>) -> Result<ProcessCensus, String>,
     ) -> Result<Self, String> {
+        let hosted = spared_from(root);
         let mut family = Self::freeze_root(root, deadline)?;
         #[cfg(target_os = "linux")]
         let mut previous: Option<ProcessCensus> = None;
@@ -627,6 +656,8 @@ impl FrozenFamily {
                 &family.targets,
                 this_daemon(),
             );
+            let (owned, suspected) = without_hosted(owned, &family.targets, &hosted);
+            family.suspect(suspected);
             let mut settled = true;
             for process in owned {
                 if family
@@ -688,8 +719,9 @@ impl FrozenFamily {
                 deadline,
                 |current| {
                     // The session check alone cannot classify detached descendants.
-                    process_family(&root.process, current, &family.targets, this_daemon()).len()
-                        == family.targets.len()
+                    let owned =
+                        process_family(&root.process, current, &family.targets, this_daemon());
+                    without_hosted(owned, &family.targets, &hosted).0.len() == family.targets.len()
                 },
             )? {
                 // A burst of unrelated forks can span several fast roster
@@ -840,12 +872,26 @@ impl FrozenFamily {
         });
     }
 
+    /// Adds to [`Self::suspected`] what it doesn't have yet.
+    fn suspect(&mut self, found: impl IntoIterator<Item = (CloseProcess, &'static str)>) {
+        for (process, reason) in found {
+            if !self
+                .suspected
+                .iter()
+                .any(|(known, _)| known.identity() == process.identity())
+            {
+                self.suspected.push((process, reason));
+            }
+        }
+    }
+
     pub(super) fn has_jobs(&self) -> bool {
-        self.targets.iter().skip(1).any(FrozenProcess::is_job)
+        !self.suspected.is_empty() || self.targets.iter().skip(1).any(FrozenProcess::is_job)
     }
 
     pub(super) fn only_agent_tree(&self, agent: libc::pid_t) -> bool {
-        only_agent_tree(self.targets.iter().map(|target| &target.identity), agent)
+        self.suspected.is_empty()
+            && only_agent_tree(self.targets.iter().map(|target| &target.identity), agent)
     }
 
     pub(super) fn kill(&mut self, deadline: Instant) -> Result<(), String> {
@@ -906,10 +952,18 @@ impl FrozenFamily {
             .any(|target| target.unstoppable && !target.pidfd.exited().unwrap_or(false))
     }
 
-    /// The members this user may not signal that still run at `deadline`.
-    /// Once the root is killed, the kernel hangs up the foreground group,
-    /// which ends most of them.
-    pub(super) fn unstoppable_left(
+    /// The suspects that still run.
+    fn suspected_left(&self) -> impl Iterator<Item = &(CloseProcess, &'static str)> {
+        self.suspected.iter().filter(|(process, _)| {
+            read_process(process.pid)
+                .is_ok_and(|current| current.start == process.start && process_is_live(&current))
+        })
+    }
+
+    /// The members this user may not signal that still run at `deadline`, and
+    /// what was left for being suspected. Once the root is killed, the kernel
+    /// hangs up the foreground group, which ends most of the former.
+    pub(super) fn left_running(
         &self,
         deadline: Instant,
     ) -> Result<Vec<crate::terminal::ipc::LostProcess>, String> {
@@ -923,14 +977,21 @@ impl FrozenFamily {
                 left.push(lost_process(&target.identity, true));
             }
         }
+        left.extend(
+            self.suspected_left()
+                .map(|(process, _)| lost_process(process, false)),
+        );
         left.truncate(MAX_UNCONFIRMED_PROCESSES);
         Ok(left)
     }
 
     /// Kills every member that still runs. One this user may not signal is
-    /// left, and [`Self::unstoppable_left`] tells whether it outlives the
+    /// left, and [`Self::left_running`] tells whether it outlives the
     /// others.
     pub(super) fn kill_survivors(&mut self) -> Result<(), String> {
+        for (process, reason) in self.suspected_left() {
+            note_left(process.pid, reason);
+        }
         let mut failure = None;
         // Checked close holds stopped targets; ordinary shutdown retains the
         // same handles across its graceful wait. Only survivors receive KILL.
@@ -1468,9 +1529,16 @@ pub(super) fn session_status(
 
 const MAX_UNCONFIRMED_PROCESSES: usize = 16;
 
-/// Why a close is unconfirmed while a member no signal reaches runs on.
-pub(super) const UNSTOPPABLE_LEFT: &str =
-    "Some of what this terminal runs belongs to another user, so Cagents can't stop it";
+/// Why a close is unconfirmed while what [`FrozenFamily::left_running`] names
+/// runs on.
+pub(super) fn left_reason(left: &[crate::terminal::ipc::LostProcess]) -> String {
+    if left.iter().all(|process| process.proved) {
+        "Some of what this terminal runs belongs to another user, so Cagents can't stop it"
+    } else {
+        "Some of what this terminal runs may be the Cagents daemon or another session, so Cagents won't stop it"
+    }
+    .into()
+}
 
 /// Read-only snapshot of live non-daemon processes currently occupying
 /// `session`, returned to the UI when exited-root cleanup cannot be proved so
@@ -1942,18 +2010,50 @@ fn this_daemon() -> libc::pid_t {
     unsafe { libc::getpid() }
 }
 
-/// The holders of this daemon's sessions, each by pid and start time. One
-/// whose daemon was started from inside a terminal and then died is adopted
-/// by that terminal's holder, but it and all it holds are no job of that
-/// terminal.
-fn session_holders() -> Result<std::collections::HashSet<(libc::pid_t, u64)>, String> {
-    let holders = crate::daemon::hosted_work::holders().map_err(|error| {
-        format!("Cannot tell this terminal's jobs from other sessions: {error}")
-    })?;
-    Ok(holders
-        .into_iter()
-        .map(|holder| (holder.pid, holder.start))
-        .collect())
+/// What must outlive the terminal of `root`: the daemon and other sessions.
+/// The holder of one whose daemon was started from inside a terminal and then
+/// died is adopted by that terminal's holder, but it and all it holds are no
+/// job of that terminal.
+fn spared_from(root: &RootIdentity) -> HostedWork {
+    HostedWork::read().besides(root.process.identity())
+}
+
+/// `owned` without what is `hosted` and what runs below it, and those of them
+/// that are only suspected. A member already among `targets` stays.
+fn without_hosted(
+    mut owned: Vec<CloseProcess>,
+    targets: &[FrozenProcess],
+    hosted: &HostedWork,
+) -> (Vec<CloseProcess>, Vec<(CloseProcess, &'static str)>) {
+    let mut left = std::collections::HashSet::new();
+    let mut suspected = Vec::new();
+    let is_target = |process: &CloseProcess| {
+        targets
+            .iter()
+            .any(|target| target.identity.identity() == process.identity())
+    };
+    for process in owned.iter().filter(|process| !is_target(process)) {
+        match hosted.spares(&process.identity()) {
+            Some(Spared::Suspected(_)) if !process_is_live(process) => continue,
+            Some(Spared::Suspected(reason)) => suspected.push((process.clone(), reason)),
+            Some(Spared::Known) => {}
+            None => continue,
+        }
+        left.insert(process.pid);
+    }
+    while !left.is_empty() {
+        let before = left.len();
+        for process in owned.iter().filter(|process| !is_target(process)) {
+            if left.contains(&process.parent) {
+                left.insert(process.pid);
+            }
+        }
+        if left.len() == before {
+            owned.retain(|process| !left.contains(&process.pid));
+            break;
+        }
+    }
+    (owned, suspected)
 }
 
 /// A daemon started from inside a terminal (for example by a CLI that found
@@ -2721,6 +2821,7 @@ mod tests {
             ],
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: false,
+            suspected: Vec::new(),
         };
         assert!(family.only_agent_tree(11));
         family.targets.push(target(13, 10));
@@ -2768,6 +2869,7 @@ mod tests {
                 .collect(),
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: false,
+            suspected: Vec::new(),
         };
         assert!(!frozen(std::slice::from_ref(&helper)).has_jobs());
         assert!(frozen(&[helper.clone(), job.clone()]).has_jobs());
@@ -3118,14 +3220,14 @@ mod tests {
         family.kill(deadline).unwrap();
         wait_child_state(&running, libc::WEXITED | libc::WNOWAIT);
         wait_child_state(&ordinary, libc::WEXITED | libc::WNOWAIT);
-        let left = family.unstoppable_left(Instant::now()).unwrap();
+        let left = family.left_running(Instant::now()).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].process.pid, refusing.0.id() as libc::pid_t);
         assert!(left[0].proved);
 
         refusing.0.kill().unwrap();
         refusing.0.wait().unwrap();
-        assert!(family.unstoppable_left(deadline).unwrap().is_empty());
+        assert!(family.left_running(deadline).unwrap().is_empty());
         family.release_reaped();
         assert_eq!(family.targets.len(), 2);
         refuse_signals_for_test(None);
@@ -3352,6 +3454,7 @@ mod tests {
             ],
             root_kill_receipt: Arc::new(Mutex::new(false)),
             root_exited: true,
+            suspected: Vec::new(),
         };
         assert!(
             family.has_jobs(),

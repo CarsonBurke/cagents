@@ -216,19 +216,6 @@ impl HostedWork {
     }
 }
 
-/// The holders of this daemon's sessions, and of any an earlier daemon left,
-/// with the root of each that has died. Another instance keeps its own
-/// runtime directory, so none of its are here.
-pub fn holders() -> io::Result<Vec<Process>> {
-    let registered = match RuntimePaths::discover() {
-        Ok(paths) => holder_registry::holders(&paths.directory)?,
-        Err(PlatformError::MissingRuntimeDirectory) => return Ok(Vec::new()),
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    let orphaned = registered.orphaned.into_iter().map(|record| record.root);
-    Ok(registered.holders.into_iter().chain(orphaned).collect())
-}
-
 /// The session `pid` is in, while it can be read.
 fn session(pid: i32) -> Option<i32> {
     // SAFETY: getsid takes a scalar pid and no pointers.
