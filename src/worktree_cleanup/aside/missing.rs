@@ -184,7 +184,7 @@ impl Taken {
 
     /// Where the record is until it is deleted.
     pub(super) fn stored(&self) -> PathBuf {
-        records(&self.common).join(format!("{}.admin", self.id))
+        records(&self.common).join(format!("{}{ADMIN}", self.id))
     }
 
     fn path(&self) -> &Path {
@@ -270,7 +270,7 @@ impl Taken {
         {
             return Err(error);
         }
-        carry(&self.stored(), admin).map_err(|(error, _)| error)?;
+        carry_back(&self.stored(), admin).map_err(|(error, _)| error)?;
         sync_directory(&Root::open(worktrees)?)
     }
 }
@@ -289,9 +289,36 @@ impl Drop for Taken {
 
 /// Moves the directory `from`, with an error that comes with where it is then.
 pub(super) fn carry(from: &Path, to: &Path) -> Result<(), (io::Error, Whereabouts)> {
+    carry_by(from, to, || fs::rename(from, to))
+}
+
+/// [`carry`], replacing nothing. A plain rename would replace the empty
+/// directory with which Git begins to make a worktree.
+pub(super) fn carry_back(from: &Path, to: &Path) -> Result<(), (io::Error, Whereabouts)> {
+    carry_by(from, to, || {
+        let ((source, name), (target, new_name)) = (place(from)?, place(to)?);
+        match fs_safety::rename_new_between(&source, &name, &target, &new_name) {
+            // Git takes a name by making a directory of it. While this one is
+            // there, it uses another.
+            Err(error) if error.lacks_exclusive_rename() => {
+                fs::create_dir(to)?;
+                fs::rename(from, to).inspect_err(|_| {
+                    let _ = fs::remove_dir(to);
+                })
+            }
+            renamed => renamed.map_err(io::Error::other),
+        }
+    })
+}
+
+fn carry_by(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce() -> io::Result<()>,
+) -> Result<(), (io::Error, Whereabouts)> {
     let made = |place: &Path| look(place).map(|found| found.as_ref().map(Made::of));
     let before = made(from).ok().flatten();
-    let Err(error) = fs::rename(from, to) else {
+    let Err(error) = rename() else {
         return Ok(());
     };
     // Over a network, the answer alone can get lost.

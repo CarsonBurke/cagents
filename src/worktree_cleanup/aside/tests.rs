@@ -1,5 +1,5 @@
 use super::{
-    missing::{Taken, carry},
+    missing::{Taken, carry, carry_back},
     *,
 };
 use crate::worktree_cleanup::{
@@ -366,6 +366,96 @@ fn a_removal_an_older_daemon_decided_is_ended() {
     });
     recover(&fixture.repository);
     fixture.assert_gone();
+}
+
+/// Unlocked by a person, it is theirs to keep locked.
+#[test]
+fn a_decided_removal_waits_while_someone_else_locks_the_worktree() {
+    isolated!("a_decided_removal_waits_while_someone_else_locks_the_worktree");
+    let fixture = Fixture::new();
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+    });
+    fixture.git(&["worktree", "unlock", "linked"]);
+    fixture.git(&["worktree", "lock", "--reason", "mine", "linked"]);
+    recover_now(&fixture.repository);
+    let admin = fixture.common.join("worktrees/linked");
+    assert_eq!(
+        fs::read_to_string(admin.join("locked")).unwrap().trim_end(),
+        "mine"
+    );
+    assert!(admin.join("index").exists() && aside.join("notes.txt").exists());
+
+    fixture.git(&["worktree", "unlock", "linked"]);
+    recover_now(&fixture.repository);
+    fixture.assert_gone();
+}
+
+/// An older daemon doesn't know of Git's directory beside the record it ends.
+#[test]
+fn what_an_older_daemon_leaves_of_a_removal_goes_unless_it_is_anothers() {
+    isolated!("what_an_older_daemon_leaves_of_a_removal_goes_unless_it_is_anothers");
+    let fixture = Fixture::new();
+    let mut paths = None;
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        assert!(removal.retire().unwrap());
+        let record = records(&fixture.common).join(removal.id.to_string());
+        paths = Some((removal.stored_admin(), record));
+    });
+    let (stored, record) = paths.unwrap();
+    fs::remove_dir_all(aside).unwrap();
+    let written = fs::read(&record).unwrap();
+    for ended in [&record, &fixture.common.join("refs/heads/feature.lock")] {
+        fs::remove_file(ended).unwrap();
+    }
+
+    let lock = fs::read(stored.join("locked")).unwrap();
+    for other in [None, Some("mine\n")] {
+        fs::remove_file(stored.join("locked")).unwrap();
+        if let Some(other) = other {
+            fs::write(stored.join("locked"), other).unwrap();
+        }
+        recover_now(&fixture.repository);
+        assert!(stored.join("HEAD").exists(), "{other:?}");
+        fs::write(stored.join("locked"), &lock).unwrap();
+    }
+    // While its record or a note is there, that says what becomes of it.
+    let id = record.file_name().unwrap().to_str().unwrap();
+    let note = record.with_file_name(format!("{id}{}", missing::NOTE));
+    for name in [&record, &note] {
+        fs::write(name, &written).unwrap();
+        clear_unrecorded(&fixture.common, id.parse().unwrap()).unwrap();
+        assert!(stored.join("HEAD").exists(), "{}", name.display());
+        fs::remove_file(name).unwrap();
+    }
+    recover_now(&fixture.repository);
+    assert!(!stored.exists());
+    fixture.assert_gone();
+}
+
+/// It is how Git begins to make a worktree of that name.
+#[test]
+fn a_record_that_goes_back_replaces_no_empty_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (stored, admin) = (root.path().join("stored"), root.path().join("linked"));
+    fs::create_dir(&stored).unwrap();
+    fs::write(stored.join("HEAD"), "kept").unwrap();
+    let goes_back = || {
+        fs::create_dir(&admin).unwrap();
+        let (_, whereabouts) = carry_back(&stored, &admin).unwrap_err();
+        assert_eq!(whereabouts, Whereabouts::Kept);
+        assert!(stored.join("HEAD").exists() && is_free(&admin.join("HEAD")));
+        fs::remove_dir(&admin).unwrap();
+        carry_back(&stored, &admin).unwrap();
+        assert!(admin.join("HEAD").exists() && is_free(&stored));
+        fs::rename(&admin, &stored).unwrap();
+    };
+    goes_back();
+    let _fault = fs_safety::fixture_no_exclusive_rename();
+    goes_back();
 }
 
 #[test]

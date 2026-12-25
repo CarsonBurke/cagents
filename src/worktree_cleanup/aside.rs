@@ -52,6 +52,9 @@ const UNCHECKED: &[u8] = b"unused\n";
 /// The removals that could not be ended, and when that was last tried.
 static LEFT: Mutex<BTreeMap<uuid::Uuid, Instant>> = Mutex::new(BTreeMap::new());
 const RETRY: Duration = Duration::from_secs(5 * 60);
+/// Ends the name under which Git's directory for a worktree is stored while it
+/// is deleted, after the id of the record that says so.
+const ADMIN: &str = ".admin";
 
 fn leave(id: uuid::Uuid) {
     LEFT.lock()
@@ -554,8 +557,7 @@ impl Removal {
     }
 
     fn reason(&self) -> String {
-        let doing = if self.record.being_made { MADE } else { HELD };
-        format!("{doing} ({})\n", self.id)
+        lock_reason(if self.record.being_made { MADE } else { HELD }, self.id)
     }
 
     fn holds(&self) -> io::Result<bool> {
@@ -703,12 +705,7 @@ impl Removal {
             Ok(Some(found)) if Made::of(&found) == self.record.made => {}
             // The name went to another worktree since it was looked at.
             Ok(Some(_)) => {
-                let returned = if is_free(admin) {
-                    missing::carry(&stored, admin).map_err(|(error, _)| error)
-                } else {
-                    Err(io::Error::other("something else is there"))
-                };
-                return returned.map_err(|error| {
+                return missing::carry_back(&stored, admin).map_err(|(error, _)| {
                     let error = format!(
                         "Git's record of a later worktree is in {} and couldn't be put back to {}: {error}",
                         stored.display(),
@@ -783,7 +780,7 @@ impl Removal {
     /// after all, is moved in one step, so that its lock is there for as long
     /// as it is.
     fn stored_admin(&self) -> PathBuf {
-        records(&self.common).join(format!("{}.admin", self.id))
+        records(&self.common).join(format!("{}{ADMIN}", self.id))
     }
 
     /// Whether there is nothing left to delete.
@@ -819,6 +816,11 @@ impl Removal {
         }
         self.keep = false;
     }
+}
+
+/// What the lock on a worktree says while the record `id` is about it.
+fn lock_reason(doing: &str, id: uuid::Uuid) -> String {
+    format!("{doing} ({id})\n")
 }
 
 /// What is at `path`, if anything. An error leaves that open.
@@ -1194,19 +1196,21 @@ fn recover_those(project: &Path, due: impl Fn(uuid::Uuid) -> bool) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let note = name.strip_suffix(missing::NOTE);
-        let Ok(id) = uuid::Uuid::try_parse(note.unwrap_or(name)) else {
+        let (name, end): (_, fn(&Path, uuid::Uuid) -> io::Result<()>) =
+            if let Some(name) = name.strip_suffix(missing::NOTE) {
+                (name, missing::resume)
+            } else if let Some(name) = name.strip_suffix(ADMIN) {
+                (name, clear_unrecorded)
+            } else {
+                (name, resume)
+            };
+        let Ok(id) = uuid::Uuid::try_parse(name) else {
             continue;
         };
         if !due(id) {
             continue;
         }
-        let ended = if note.is_some() {
-            missing::resume(&common, id)
-        } else {
-            resume(&common, id)
-        };
-        if let Err(error) = ended {
+        if let Err(error) = end(&common, id) {
             leave(id);
             tracing::warn!(record = %entry.path().display(), %error, "an interrupted worktree removal was left as it is; the daemon tries again later");
         }
@@ -1278,6 +1282,40 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     } else {
         removal.undo(&path)
     }
+}
+
+/// Deletes Git's directory for a worktree that was to go, if the record `id`
+/// is gone. A daemon that doesn't know of the directory ends the record alone.
+///
+/// The lock of that very record in it says whose it is: it is only moved there
+/// once the files go. Without that lock it could be a later worktree's, or one
+/// to put back, and stays.
+fn clear_unrecorded(common: &Path, id: uuid::Uuid) -> io::Result<()> {
+    let records = records(common);
+    // Such a record only goes after the directory, so this has to come first.
+    if ![id.to_string(), format!("{id}{}", missing::NOTE)]
+        .iter()
+        .all(|record| is_free(&records.join(record)))
+    {
+        return Ok(());
+    }
+    let stored = records.join(format!("{id}{ADMIN}"));
+    if !look(&stored)?.is_some_and(|found| found.is_dir()) {
+        return Ok(());
+    }
+    let lock = match fs::read(stored.join("locked")) {
+        Err(error) if is_absent(&error) => return Ok(()),
+        lock => lock?,
+    };
+    if ![HELD, MADE]
+        .iter()
+        .any(|doing| lock == lock_reason(doing, id).as_bytes())
+    {
+        return Ok(());
+    }
+    remove_tree(&stored)?;
+    tracing::info!(path = %stored.display(), "deleted what Git kept of a worktree whose removal an older daemon ended");
+    Ok(())
 }
 
 impl Removal {
@@ -1461,6 +1499,14 @@ impl Removal {
             if crate::workspace_model::names_checkout(self.admin(), path)
                 && (is_free(path) || !self.is_back(path)?)
             {
+                // Someone unlocked it and has locked it for a reason of their
+                // own since.
+                if !is_free(&self.mark()) && !self.holds()? {
+                    return Err(io::Error::other(format!(
+                        "the worktree at {} has been locked",
+                        path.display()
+                    )));
+                }
                 self.store_admin().map_err(|(error, _)| error)?;
             }
         }
