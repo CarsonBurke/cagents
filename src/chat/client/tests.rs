@@ -1250,10 +1250,9 @@ fn a_move_without_an_answer_is_told_from_one_that_was_refused() {
     }
 }
 
-/// A move whose answer was lost is found by the conversation it opened, once
-/// that has. A process that hasn't opened it, or has ended, isn't it.
-#[test]
-fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
+/// A conversation that ran on an account with a home of its own, and the
+/// session that takes it over on another.
+fn moved_conversation() -> (Session, Session) {
     let mut source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
     source.launch.provider = crate::agent::Provider::Codex;
     let mut replacement = source.account_successor();
@@ -1262,37 +1261,58 @@ fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
         .recipe
         .environment
         .insert("CODEX_HOME".into(), "/alternate-account".into());
-    let shown = |session_id: Option<&str>, exited| Snapshot {
-        session_id: session_id.map(Into::into),
+    (source, replacement)
+}
+
+/// A move whose answer was lost is found by the conversation it opened, once
+/// that has. A process shows the ID it was launched with from the start, so
+/// one that is still opening the conversation, or failed to, isn't it.
+#[test]
+fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
+    let (source, replacement) = moved_conversation();
+    let successor = replacement.id;
+    let shown = |ready, exited| Snapshot {
+        session_id: Some(CONVERSATION.into()),
+        ready,
         exited,
         ..Snapshot::default()
     };
-    let mut looks = VecDeque::from([
+    let looks = Arc::new(Mutex::new(VecDeque::from([
         None,
-        Some(shown(None, false)),
-        Some(shown(Some(CONVERSATION), true)),
-        Some(shown(Some(CONVERSATION), false)),
-    ]);
+        Some(shown(false, false)),
+        Some(shown(false, true)),
+        Some(shown(true, true)),
+        Some(shown(true, false)),
+    ])));
     let given = Arc::new(AtomicBool::new(false));
-    let mut look = || {
-        assert!(!given.load(Ordering::Acquire));
-        match looks.pop_front().expect("it was found before") {
-            Some(snapshot) => Ok((
-                ClientHandle::fixture(replacement.clone(), snapshot),
-                Arc::clone(&given),
-            )),
-            None => Err(StartFailure::retry("not hosted")),
+    let look = {
+        let (looks, given) = (Arc::clone(&looks), Arc::clone(&given));
+        move || {
+            assert!(!given.load(Ordering::Acquire));
+            let shown = looks.lock().unwrap().pop_front();
+            match shown.expect("it was found before") {
+                Some(snapshot) => Ok((
+                    ClientHandle::fixture(replacement.clone(), snapshot),
+                    Arc::clone(&given),
+                )),
+                None => Err(StartFailure::retry("not hosted")),
+            }
         }
     };
     let pause = Duration::from_millis(1);
     let until = Instant::now() + Duration::from_secs(60);
-    let found = find_moved(&source, until, pause, &mut look).expect("it moved");
-    assert_eq!(found.session().id, replacement.id);
+    let found = find_moved(&source, until, pause, || false, look).expect("it moved");
+    assert_eq!(found.session().id, successor);
     assert!(given.load(Ordering::Acquire), "the window hears of it");
+    assert!(looks.lock().unwrap().is_empty(), "it took an earlier one");
 
-    let nowhere = find_moved(&source, Instant::now(), pause, || {
-        Err(StartFailure::retry("not hosted"))
-    });
+    let nowhere = find_moved(
+        &source,
+        Instant::now(),
+        pause,
+        || false,
+        || Err(StartFailure::retry("not hosted")),
+    );
     assert!(nowhere.is_none());
     let failure = |unanswered| MoveFailure {
         failure: StartFailure::retry("the daemon did not answer within 70 s"),
@@ -1307,6 +1327,73 @@ fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
         failure(false).of_switch().recovery,
         super::super::Recovery::Retry
     );
+}
+
+/// A look that a daemon never answers, which ends only once the sender goes.
+fn unanswered_look() -> (
+    std::sync::mpsc::Sender<()>,
+    impl Fn() -> Look + Send + Sync + 'static,
+) {
+    let (hung, answer) = std::sync::mpsc::channel::<()>();
+    let answer = Mutex::new(answer);
+    let look = move || {
+        let _ = answer.lock().unwrap().recv();
+        Err(StartFailure::retry("the daemon did not answer within 70 s"))
+    };
+    (hung, look)
+}
+
+/// One look can wait more than a minute for a daemon that hangs. The search
+/// ends when it is due to all the same.
+#[test]
+fn a_look_nobody_answers_does_not_outlast_the_search() {
+    let (source, _) = moved_conversation();
+    let (hung, look) = unanswered_look();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let until = Instant::now() + Duration::from_millis(50);
+        let found = find_moved(&source, until, Duration::from_millis(1), || false, look);
+        let _ = done.send((found.is_some(), Instant::now() >= until));
+    });
+    let answer = ended.recv_timeout(Duration::from_secs(10));
+    drop(hung);
+    assert_eq!(answer, Ok((false, true)), "the search waited for the look");
+}
+
+/// Taking the send back ends the search, during a look and between two.
+#[test]
+fn cancelling_the_send_ends_the_search_for_its_conversation() {
+    for during_a_look in [true, false] {
+        let (source, _) = moved_conversation();
+        let (hung, unanswered) = unanswered_look();
+        let (looking, looked) = std::sync::mpsc::channel();
+        let cancel = SwitchCancel::default();
+        let withdrawn = cancel.clone();
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let hour = Duration::from_secs(3600);
+            let found = find_moved(
+                &source,
+                Instant::now() + 2 * hour,
+                hour,
+                || withdrawn.cancelled(),
+                move || {
+                    let _ = looking.send(());
+                    if during_a_look {
+                        unanswered()
+                    } else {
+                        Err(StartFailure::retry("not hosted"))
+                    }
+                },
+            );
+            let _ = done.send(found.is_some());
+        });
+        looked.recv_timeout(Duration::from_secs(10)).unwrap();
+        cancel.cancel();
+        let answer = ended.recv_timeout(Duration::from_secs(10));
+        drop(hung);
+        assert_eq!(answer, Ok(false), "during a look: {during_a_look}");
+    }
 }
 
 fn outdated_switch() -> StartFailure {

@@ -59,6 +59,8 @@ const _: () = assert!(super::ACCOUNT_SWITCH_LIMIT.as_secs() + 15 <= CHAT_ATTACH_
 const LOST_MOVE: Duration = Duration::from_secs(10);
 /// How often to look for it.
 const LOST_MOVE_LOOK: Duration = Duration::from_secs(1);
+/// How soon the search ends once the person takes the send back.
+const LOST_MOVE_CANCEL: Duration = Duration::from_millis(100);
 /// How often one send asks for its account switch while what the conversation
 /// shows keeps going out of date.
 const SWITCH_ASKS: usize = 4;
@@ -209,20 +211,58 @@ impl MoveFailure {
     }
 }
 
-/// Looks until `until` for the conversation `source` named, which `attach`
-/// attaches where it went on. The daemon hosts its new process before that
-/// has opened the conversation, and closes one that doesn't.
+/// What one look for a moved conversation attached, and whether the window has
+/// been given it.
+type Look = Result<(ClientHandle, Arc<AtomicBool>), StartFailure>;
+
+/// Looks until `until`, or until `cancelled`, for the conversation `source`
+/// named, which `attach` attaches where it went on. The daemon hosts its new
+/// process before that has opened the conversation, and closes one that
+/// doesn't. Such a process already shows the ID it was launched with, so only
+/// being ready says that it has.
+///
+/// One look can wait for a daemon that hangs far longer than this may, so each
+/// has a thread of its own. The last one is left to end by itself, and what it
+/// attaches is dropped with it.
 fn find_moved(
     source: &Session,
     until: Instant,
     pause: Duration,
-    mut attach: impl FnMut() -> Result<(ClientHandle, Arc<AtomicBool>), StartFailure>,
+    cancelled: impl Fn() -> bool,
+    attach: impl Fn() -> Look + Send + Sync + 'static,
 ) -> Option<ClientHandle> {
+    use crossbeam_channel::RecvTimeoutError;
+
+    let attach = Arc::new(attach);
     loop {
-        match attach() {
-            Ok((handle, given)) => {
+        let (attached, look) = crossbeam_channel::bounded(1);
+        let attach = Arc::clone(&attach);
+        let started = thread::Builder::new()
+            .name("cagents-moved-chat".into())
+            .spawn(move || {
+                let _ = attached.send(attach());
+            });
+        if let Err(error) = started {
+            tracing::debug!(%error, "could not look for a conversation on its new account");
+        }
+        let found = loop {
+            if cancelled() {
+                return None;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            match look.recv_timeout(left.min(LOST_MOVE_CANCEL)) {
+                Ok(found) => break Some(found),
+                // It never started, or panicked.
+                Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        match found {
+            Some(Ok((handle, given))) => {
                 let shown = handle.snapshot();
-                if !shown.exited
+                if shown.ready
+                    && !shown.exited
                     && shown.session_id == source.launch.session_id
                     && super::is_account_recovery(source, &handle.session())
                 {
@@ -230,14 +270,22 @@ fn find_moved(
                     return Some(handle);
                 }
             }
-            Err(failure) => {
+            Some(Err(failure)) => {
                 tracing::debug!(reason = %failure.message, "the conversation isn't on its new account yet");
             }
+            None => {}
         }
-        if Instant::now() + pause >= until {
+        let next = Instant::now() + pause;
+        if next >= until {
             return None;
         }
-        thread::sleep(pause);
+        while Instant::now() < next {
+            if cancelled() {
+                return None;
+            }
+            let left = next.saturating_duration_since(Instant::now());
+            thread::sleep(left.min(LOST_MOVE_CANCEL));
+        }
     }
 }
 
@@ -1835,6 +1883,7 @@ impl ClientHandle {
         wake: &Arc<dyn Fn(Wake) + Send + Sync>,
     ) -> Result<Self, MoveFailure> {
         let asked = Cell::new(None);
+        let cancel = automatic.as_ref().map(|(_, cancel)| cancel.clone());
         let answer = {
             let wake = Arc::clone(wake);
             Self::connect_on(
@@ -1866,10 +1915,12 @@ impl ClientHandle {
         };
         tracing::warn!(chat = %replacement.id, reason = %failure.message, "an account switch went unanswered; looking for the conversation it moves");
         let until = (asked + CHAT_ATTACH_TIMEOUT).max(Instant::now() + LOST_MOVE);
-        find_moved(&source, until, LOST_MOVE_LOOK, || {
+        let cancelled = || cancel.as_ref().is_some_and(SwitchCancel::cancelled);
+        let wake = Arc::clone(wake);
+        find_moved(&source, until, LOST_MOVE_LOOK, cancelled, move || {
             // The window hears only of the connection it is given.
             let given = Arc::new(AtomicBool::new(false));
-            let (wake, told) = (Arc::clone(wake), Arc::clone(&given));
+            let (wake, told) = (Arc::clone(&wake), Arc::clone(&given));
             let handle = Self::connect_on(
                 endpoint,
                 chat_stream(endpoint, Intent::RestoreExisting)?,

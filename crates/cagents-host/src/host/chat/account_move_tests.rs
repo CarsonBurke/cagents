@@ -643,6 +643,37 @@ fn nothing_else_opens_a_conversation_between_its_accounts() {
     chat.assert_moved(response);
 }
 
+/// A window whose answer was lost looks for the conversation on its new
+/// account. Until the move has ended, the process there may still be closed
+/// again, and lacks the settings the conversation had.
+#[test]
+fn a_moved_conversation_is_attached_only_once_its_move_has_ended() {
+    let chat = AccountMove::new(false);
+    let host = Arc::clone(&chat.host);
+    let mut moved = chat.replacement.clone();
+    moved.proof = chat.source.proof.clone();
+    let (response, steps) = chat.run(move |step| {
+        if step != Reached::Confirming {
+            return;
+        }
+        host.lock().unwrap().register_client(2);
+        let session = moved.clone();
+        let refused = process(&host, 2, ClientRequest::ChatAttach { session }).unwrap_err();
+        assert!(refused.retryable, "{refused:?}");
+        assert!(
+            refused.message.contains("ownership is changing"),
+            "{refused:?}"
+        );
+    });
+    assert_eq!(steps, STEPS);
+    let Ok(ServerResponse::ChatAttached { session, .. }) = &response else {
+        panic!("the conversation was not opened on the other account")
+    };
+    let session = session.clone();
+    process(&chat.host, 1, ClientRequest::ChatAttach { session }).unwrap();
+    chat.assert_moved(response);
+}
+
 /// An update hands every conversation over as it finds it. One between its two
 /// processes is neither running nor stopped, so the update asks again.
 #[test]

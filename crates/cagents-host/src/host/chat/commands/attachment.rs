@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Whether `id` is still being opened. A conversation changing accounts is
+/// until the move has ended: its process is closed again if it doesn't open
+/// the conversation, and has yet to be given the settings it had.
+fn changes_owner(state: &HostState, id: TerminalId) -> bool {
+    state.chat_spawning.contains_key(&id) || state.account_moves.values().any(|moved| *moved == id)
+}
+
 pub(super) fn attach(
     host: &SharedHost,
     client: ClientId,
@@ -32,7 +39,7 @@ pub(super) fn attach(
     let stopped_launch = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(session.proof.as_ref(), state.proof())?;
-        if state.chat_spawning.contains_key(&session.id) {
+        if changes_owner(&state, session.id) {
             return Err(retryable_unavailable(
                 "Native chat ownership is changing; retry its normal attach after the transition finishes",
             ));
@@ -48,7 +55,7 @@ pub(super) fn attach(
     }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(session.proof.as_ref(), state.proof())?;
-    if state.chat_spawning.contains_key(&session.id) {
+    if changes_owner(&state, session.id) {
         return Err(retryable_unavailable(
             "Native chat ownership is changing; retry its normal attach after the transition finishes",
         ));

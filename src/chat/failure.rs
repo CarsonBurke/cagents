@@ -1393,9 +1393,9 @@ delivery_outcomes! {
     refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon was busy finishing something else, so it couldn't move the conversation to another account.",
         "Send again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
-    /// the connection but never answered it, and the conversation goes on
-    /// where it was. The daemon may be hung, which the daemon health banner
-    /// reports with its own restart.
+    /// the connection but never answered it, and as far as is known the
+    /// conversation stayed on its account; the daemon may be hung, which the
+    /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
         "Send again, or restart the daemon if this keeps happening.";
     /// A send that needed an automatic account switch, when no daemon could
