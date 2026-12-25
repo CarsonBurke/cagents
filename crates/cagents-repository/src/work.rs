@@ -341,7 +341,7 @@ impl RemovalPlan {
             } => {
                 let mut losses = Vec::new();
                 if *uncommitted {
-                    losses.push("changes that are in no landing target");
+                    losses.push("changes that landed nowhere");
                 }
                 if *unreachable {
                     losses.push("commits no branch or tag holds");

@@ -11,6 +11,7 @@ use cagents::work::{
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
     holders::{Contributor, Holders, SendBack},
 };
+use cagents::worktree_content::Verdict;
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
@@ -686,7 +687,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(&removed),
+        human: removed_human(&removed, &plan.inspection.verdict),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -832,14 +833,21 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal did. The snapshot is in that device's repository alone, so
-/// the command to restore it names the device.
-fn removed_human(removed: &Removed) -> String {
+/// What a removal did to a worktree of which its plan gave this `verdict`. The
+/// snapshot is in that device's repository alone, so the command to restore it
+/// names the device.
+fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         let refname = &snapshot.refname;
+        // No plan names the others, which are kept unasked.
+        let held = if matches!(verdict, Verdict::Unsaved { .. }) {
+            "Unsaved work is"
+        } else {
+            "Commits it had moved away from are"
+        };
         lines.push(format!(
-            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            "{held} in {refname}; bring the worktree back with `{} work restore {}`",
             super::format::program(),
             refname.rsplit('/').next().unwrap_or(refname),
         ));

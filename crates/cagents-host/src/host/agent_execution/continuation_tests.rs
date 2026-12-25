@@ -1298,6 +1298,34 @@ fn a_message_from_another_session_waits_for_usage_after_a_reboot() {
     assert!(prompts[2].contains(&mail.body), "{prompts:?}");
 }
 
+/// Where nobody knows when usage is back, each look at the accounts puts off
+/// when the conversation gives up, but not how long messages wait for it.
+#[test]
+fn messages_wait_a_day_at_most_for_a_reset_nobody_knows() {
+    if isolated("host::agent_execution::continuation::tests::messages_wait_a_day_at_most_for_a_reset_nobody_knows").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    // Nothing looks at the accounts from here on.
+    chat.courier = None;
+    let hour = 60 * 60 * 1000;
+    for (stopped_ms, held) in [(now() - hour, true), (now() - 25 * hour, false)] {
+        chat.change_wait(|wait| {
+            wait.stopped_ms = stopped_ms;
+            let waits_for = wait.waits_for.as_mut().unwrap();
+            waits_for.until_ms = None;
+            waits_for.seen_ms = now();
+        });
+        let wait = chat.wait().unwrap();
+        let until = with_registry(&chat.host, |registry| {
+            Ok(waits_for_usage_until(registry, wait.lineage, now()))
+        });
+        let day_after = stopped_ms + 24 * hour;
+        assert_eq!(until, Ok(held.then_some(day_after)));
+        assert!(!waits::overdue(&wait, now()), "it still goes on by itself");
+    }
+}
+
 /// Once the person has the conversation stay stopped, nothing goes before the
 /// message.
 #[test]

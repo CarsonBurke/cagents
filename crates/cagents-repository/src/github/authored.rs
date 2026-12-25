@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles baseRepository{isFork defaultBranchRef{name}}";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
@@ -429,6 +429,9 @@ mod tests {
         merged["additions"] = 14.into();
         merged["deletions"] = 5.into();
         merged["changedFiles"] = 4.into();
+        // Whether it merged into a fork, which is not the project.
+        merged["baseRepository"] =
+            serde_json::json!({"isFork": true, "defaultBranchRef": {"name": "trunk"}});
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
             "open": open_page_with_nodes(vec![checked, unchecked], None),
@@ -494,6 +497,10 @@ mod tests {
             ),
             (Some(14), Some(5), Some(4))
         );
+        assert_eq!(listing.all[0].base_repository, None);
+        let base = listing.all[1].base_repository.as_ref().unwrap();
+        assert!(base.is_fork);
+        assert_eq!(base.default_branch_ref.as_ref().unwrap().name, "trunk");
         assert_eq!(
             (
                 listing.all[0].merged_at.as_deref(),
@@ -518,11 +525,10 @@ mod tests {
         );
         assert!(arguments.contains(&format!("openLimit={OPEN_PAGE}")));
         assert!(arguments.contains(&"allLimit=100".to_owned()));
-        assert!(
-            arguments
-                .iter()
-                .any(|argument| argument.contains("updatedAt mergedAt closedAt url"))
-        );
+        assert!(arguments.iter().any(
+            |argument| argument.contains("updatedAt mergedAt closedAt url")
+                && argument.contains("baseRepository{isFork defaultBranchRef{name}}")
+        ));
     }
 
     /// Answers each request with the next response, recording the requests,

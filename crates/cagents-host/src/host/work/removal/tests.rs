@@ -232,7 +232,7 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         handle.clearing_plan(&fixture.host, &request).unwrap().stays
     };
     assert_eq!(stays("landed"), None);
-    assert!(stays("feature").unwrap().contains("no landing target"));
+    assert!(stays("feature").unwrap().contains("landed nowhere"));
 
     std::fs::create_dir(landed.join("build")).unwrap();
     std::fs::write(landed.join("build/output"), "generated\n").unwrap();
@@ -261,7 +261,24 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         stays("landed").as_deref(),
         Some("it has changes stashed on its branch")
     );
+    // Another branch at the same commit has nothing to do with it.
+    let feature = fixture.repository.join(".worktrees/feature");
     git(&landed, &["stash", "drop", "-q"]);
+    git(&feature, &["stash", "push", "-q", "-u"]);
+    git(&landed, &["reset", "-q", "--hard", "feature"]);
+    git(&landed, &["reset", "-q", "--hard", "main"]);
+    assert_ne!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    // Its name gone, the commits the worktree was at tell.
+    git(&feature, &["branch", "-m", "feature", "renamed"]);
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    git(&feature, &["branch", "-m", "renamed", "feature"]);
+    git(&feature, &["stash", "drop", "-q"]);
     // A scan may have seen the unsaved file, which counts as recent work.
     fixture.refresh();
     assert_eq!(stays("landed"), None);
@@ -279,6 +296,121 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         "{refusal}"
     );
     assert_eq!(stays("landed"), None);
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn work_that_landed_in_a_fork_alone_stays() {
+    let Some(root) = isolated("work_that_landed_in_a_fork_alone_stays") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let repository = fixture.repository.as_path();
+    let landed = repository.join(".worktrees/landed");
+    git(
+        &landed,
+        &["commit", "-q", "--allow-empty", "-m", "a feature"],
+    );
+    fixture.refresh();
+    let handle = fixture.service.handle();
+    // The poll that finds no remotes yet is the last for minutes.
+    let (shared, waited) = handle
+        .0
+        .updated
+        .wait_timeout_while(
+            handle.shared(),
+            std::time::Duration::from_secs(30),
+            |shared| shared.projects[repository].forge != crate::work::Forge::NotGitHub,
+        )
+        .unwrap();
+    drop(shared);
+    assert!(!waited.timed_out(), "the fixture was never polled");
+
+    let head = git(&landed, &["rev-parse", "HEAD"]);
+    for (remote, owner, tip) in [
+        ("origin", "person", head.as_str()),
+        ("upstream", "acme", "main"),
+    ] {
+        let address = format!("https://github.example/{owner}/app.git");
+        git(repository, &["remote", "add", remote, &address]);
+        let main = format!("refs/remotes/{remote}/main");
+        git(repository, &["update-ref", &main, tip]);
+    }
+    let set_default = |remote: &str| {
+        let name = format!("refs/remotes/{remote}/HEAD");
+        let main = format!("refs/remotes/{remote}/main");
+        git(repository, &["symbolic-ref", &name, &main]);
+    };
+    // Why it stays when its pull request merged into the repository of `owner`.
+    let stays = |owner: &str, base: serde_json::Value| {
+        let key = |owner: &str| {
+            crate::github::GitHubRepoKey::new("github.example", None, owner, "app").unwrap()
+        };
+        let pull_request = serde_json::json!({
+            "number": 7, "title": "A feature", "state": "MERGED", "isDraft": false,
+            "headRefName": "landed", "headRefOid": head,
+            "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "person"},
+            "baseRefName": "main", "baseRepository": base,
+            "updatedAt": "2026-10-01T00:00:00Z",
+            "url": format!("https://github.example/{owner}/app/pull/7")
+        });
+        let snapshot = super::super::forge::Snapshot {
+            repository: key(owner),
+            remotes: vec![key("person"), key("acme")],
+            pull_requests: vec![serde_json::from_value(pull_request).unwrap()],
+            others: std::collections::BTreeMap::new(),
+            read: None,
+            others_read: std::collections::BTreeMap::new(),
+            validator: None,
+        };
+        handle
+            .shared()
+            .projects
+            .get_mut(repository)
+            .unwrap()
+            .snapshot = Some(Arc::new(snapshot));
+        let subject = handle
+            .subject(&fixture.host, &Scope::All, "landed")
+            .unwrap();
+        let (_, stays) = handle
+            .clearing_plan_of(&fixture.host, &subject, &CancellationToken::new())
+            .unwrap();
+        match stays {
+            Some(Stays::Lasting(reason)) => Some(reason),
+            // Its commit was made just now, which is all that is in the way.
+            Some(Stays::Passing(_)) | None => None,
+            Some(Stays::Until(_)) => unreachable!("only the automatic deletion says so"),
+        }
+    };
+    let project = |is_fork: bool, default: &str| serde_json::json!({"isFork": is_fork, "defaultBranchRef": {"name": default}});
+
+    // The person's fork is `origin`, and Git takes its main for the default.
+    set_default("origin");
+    assert_eq!(
+        stays("person", project(true, "main")).unwrap(),
+        "its pull request merged into person/app, which is a fork"
+    );
+    let unknown = stays("acme", serde_json::Value::Null).unwrap();
+    assert!(unknown.contains("isn't known yet"), "{unknown}");
+    assert_eq!(stays("acme", project(false, "main")), None);
+    let other = stays("acme", project(false, "next")).unwrap();
+    assert!(other.contains("can't be told"), "{other}");
+    std::fs::write(landed.join("note"), "a person's\n").unwrap();
+    assert!(stays("acme", project(false, "main")).is_some());
+    std::fs::remove_file(landed.join("note")).unwrap();
+
+    set_default("upstream");
+    assert_eq!(stays("acme", project(false, "main")), None);
+    // The other way round, the fork is `upstream`.
+    assert!(
+        stays("acme", project(true, "main"))
+            .unwrap()
+            .contains("which is a fork")
+    );
+
+    // One remote leaves nothing to tell apart.
+    git(repository, &["remote", "remove", "origin"]);
+    assert_eq!(stays("acme", serde_json::Value::Null), None);
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -305,6 +437,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let judged = std::cell::Cell::new(0);
     // The daemon stops at this judgement, if it comes to that.
     let stops_at = std::cell::Cell::new(None);
+    // How long nobody has been there.
+    let passed = std::cell::Cell::new(std::time::Duration::ZERO);
     let remove = |allowed: usize| {
         judged.set(0);
         let cancellation = CancellationToken::new();
@@ -319,19 +453,14 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
             }
             Ok(())
         };
-        handle.remove_finished(&fixture.host, &card, &landed, still, &cancellation)
-    };
-    // As if nobody had been there for two days.
-    let age = || {
-        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
-        let times = std::fs::FileTimes::new().set_modified(then);
-        let entries = std::fs::read_dir(&landed).unwrap();
-        for path in entries
-            .map(|entry| entry.unwrap().path())
-            .chain([landed.clone()])
-        {
-            std::fs::File::open(path).unwrap().set_times(times).unwrap();
-        }
+        handle.remove_finished(
+            &fixture.host,
+            &card,
+            &landed,
+            std::time::SystemTime::now() + passed.get(),
+            still,
+            &cancellation,
+        )
     };
     let stays = |allowed, why: &str| {
         let error = remove(allowed).unwrap_err();
@@ -340,17 +469,21 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         error
     };
 
-    stays(2, "changed within the last day");
-    age();
+    let error = stays(3, "changed within the last day");
+    assert!(matches!(error, Stays::Until(_)));
+    passed.set(std::time::Duration::from_secs(48 * 60 * 60));
     stays(0, "no longer allowed");
     // Turned off while the worktree was being read.
     let error = stays(1, "no longer allowed");
-    assert!(matches!(error, Stays::Passing(_)));
+    assert!(matches!(error, Stays::Lasting(_)));
     assert_eq!(judged.get(), 2);
+    // Pinned while it was read once more, right before it would go.
+    stays(2, "no longer allowed");
+    assert_eq!(judged.get(), 3);
     // The daemon stops before the worktree is read, and after.
-    for judgement in [1, 2] {
+    for judgement in [1, 2, 3] {
         stops_at.set(Some(judgement));
-        stays(2, "");
+        stays(3, "");
         assert_eq!(judged.get(), judgement);
     }
     stops_at.set(None);
@@ -363,25 +496,46 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         [landed.to_str().unwrap()],
     )
     .unwrap();
-    stays(2, "an agent");
+    stays(3, "an agent");
     db.execute("DELETE FROM agents WHERE id='fixture'", [])
         .unwrap();
 
     let note = landed.join("note");
     std::fs::write(&note, "a person's\n").unwrap();
-    age();
-    let error = stays(2, "would lose");
+    let error = stays(3, "would lose");
     assert!(matches!(error, Stays::Lasting(_)));
     std::fs::remove_file(&note).unwrap();
-    age();
+    // A scan may have seen it, and taken it for work done just now.
+    fixture.refresh();
+    // Only a person who looks may let a folder go for its name alone.
+    let build = landed.join("build");
+    std::fs::create_dir(&build).unwrap();
+    std::fs::write(build.join("poster"), "a person's\n").unwrap();
+    let error = stays(3, "nothing shows that a tool made build/");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(build.join("CACHEDIR.TAG"), "").unwrap();
+    std::fs::write(build.join("notes.md"), "a person's\n").unwrap();
+    stays(3, "build/notes.md may be somebody's own file");
+    // Which folders are disposable in this clone, somebody decided.
+    let disposable = "cagents.cleanupDisposableDirectories";
+    let config = |arguments: &[&str]| {
+        let mut command = vec!["config", "--local"];
+        command.extend(arguments);
+        git(&fixture.repository, &command)
+    };
+    config(&[disposable, r#"["build"]"#]);
+    stays(2, "no longer allowed");
+    config(&["--unset", disposable]);
+    std::fs::remove_file(build.join("notes.md")).unwrap();
 
     // Only the log of this worktree's HEAD knows this commit, and goes with it.
     git(&landed, &["switch", "-q", "--detach"]);
     git(&landed, &["commit", "-q", "--allow-empty", "-m", "an idea"]);
     let idea = git(&landed, &["rev-parse", "HEAD"]);
     git(&landed, &["switch", "-q", "landed"]);
-    age();
-    let error = stays(2, "on no branch or tag");
+    // A scan in between saw no branch in it.
+    fixture.refresh();
+    let error = stays(3, "on no branch or tag");
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
@@ -390,11 +544,11 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let log = state.with_file_name("deleted-worktrees.log");
     assert!(!log.exists());
     std::fs::create_dir_all(&log).unwrap();
-    stays(2, "can't be written down");
+    stays(3, "can't be written down");
     std::fs::remove_dir(&log).unwrap();
 
     let head = git(&landed, &["rev-parse", "HEAD"]);
-    let removed = remove(2).unwrap();
+    let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
     let log = std::fs::read_to_string(log).unwrap();
     assert!(
@@ -411,6 +565,49 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         &fixture.repository,
         &["rev-parse", "--verify", "refs/heads/landed"],
     );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
+    let Some(root) = isolated("a_write_in_an_ignored_folder_after_the_check_stops_it") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let output = landed.join("build/output");
+    std::fs::create_dir(landed.join("build")).unwrap();
+    std::fs::write(&output, "one\n").unwrap();
+    let handle = fixture.service.handle();
+    let subject = handle
+        .subject(&fixture.host, &Scope::All, "landed")
+        .unwrap();
+    let removal = Removal {
+        scope: Scope::All,
+        item: "landed".into(),
+        token: fixture.plan("landed").inspection.token.unwrap(),
+        keep: Keep::Nothing,
+        delete_branch: false,
+    };
+    let cancellation = CancellationToken::new();
+    let remove = |meanwhile: &dyn Fn()| {
+        let allows = || -> Result<_, String> {
+            let found = crate::worktree_cleanup::survey(&landed)?;
+            meanwhile();
+            Ok(found)
+        };
+        let care = Care::Unattended {
+            allows: &allows,
+            begins: &|| Ok(()),
+            cancellation: &cancellation,
+        };
+        handle.remove_judged(&fixture.host, &subject, &removal, care)
+    };
+    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
+    assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    remove(&|| ()).unwrap();
+    assert!(!landed.exists());
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -583,7 +780,16 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
         .token
         .unwrap();
     let mut taken = None;
-    let mut confirm = || confirm_content(&request, &reviewed, true, &mut taken, &cancellation);
+    let mut confirm = || {
+        confirm_content(
+            &request,
+            &reviewed,
+            Keep::Snapshot,
+            true,
+            &mut taken,
+            &cancellation,
+        )
+    };
     confirm().unwrap();
     std::fs::write(feature.join("late"), "written since\n").unwrap();
     assert!(matches!(confirm(), Err(ContentError::Changed)));
@@ -644,6 +850,63 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     assert_eq!(snapshots[0].worktree.as_deref(), Some(feature.as_path()));
     assert!(snapshots[0].subject.starts_with("WIP on feature: "));
     assert!(snapshots[0].created_at_unix_ms.is_some());
+}
+
+/// No plan names them, so they are kept unasked unless all is to be discarded.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn commits_a_landed_worktree_moved_away_from_are_kept_unless_discarded() {
+    let Some(root) =
+        isolated("commits_a_landed_worktree_moved_away_from_are_kept_unless_discarded")
+    else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    for keep in [Keep::Nothing, Keep::Discard] {
+        git(&landed, &["checkout", "-q", "--detach"]);
+        let message = format!("{keep:?}");
+        git(
+            &landed,
+            &["commit", "-q", "--allow-empty", "-m", message.as_str()],
+        );
+        let detached = git(&landed, &["rev-parse", "HEAD"]);
+        git(&landed, &["checkout", "-q", "landed"]);
+        fixture.refresh();
+        let plan = fixture.plan("landed");
+        assert_eq!(plan.inspection.verdict, Verdict::Landed);
+        let token = plan.inspection.token.unwrap();
+        if keep == Keep::Nothing {
+            // One that fails leaves no snapshot of what is still there.
+            let lock = fixture.repository.join(".git/config.lock");
+            std::fs::write(&lock, "").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            assert!(error.contains("Another Git operation"), "{error}");
+            assert!(!error.contains(SNAPSHOT_REFS), "{error}");
+            assert_eq!(git(&landed, &["for-each-ref", SNAPSHOT_REFS]), "");
+
+            let log = fixture.repository.join(".git/worktrees/landed/logs/HEAD");
+            let whole = std::fs::read(&log).unwrap();
+            std::fs::write(&log, "damaged\n").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::write(&log, whole).unwrap();
+            assert!(error.contains("without anything unsaved in it"), "{error}");
+        }
+        let removed = fixture.remove("landed", &token, keep, false).unwrap();
+        assert!(!landed.exists());
+        if keep == Keep::Discard {
+            assert_eq!(removed.snapshot, None);
+            continue;
+        }
+        let kept = format!("{}^2^@", removed.snapshot.unwrap().refname);
+        let kept = git(&fixture.repository, &["rev-parse", &kept]);
+        assert!(kept.lines().any(|commit| commit == detached), "{kept}");
+        git(
+            &fixture.repository,
+            &["worktree", "add", "-q", ".worktrees/landed", "landed"],
+        );
+    }
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.

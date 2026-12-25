@@ -1459,6 +1459,19 @@ impl Runtime {
 }
 
 impl Cagents {
+    /// Whether a chat, shown, parked or being replaced, holds something of
+    /// this computer that its device hasn't received.
+    pub(in crate::app) fn chats_owe_device(&self) -> bool {
+        let shown = self.cards.values().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some(runtime),
+            _ => None,
+        });
+        !self.chat_ui.unsent_attachments.is_empty()
+            || shown
+                .chain(self.chat_ui.parked.values())
+                .any(|runtime| runtime.attachment_inserts.owes_device())
+    }
+
     fn handle_attachment_drop(
         &mut self,
         target: Target,

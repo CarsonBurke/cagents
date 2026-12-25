@@ -459,6 +459,15 @@ enum ProjectEntryKind {
     Choose,
     Browse,
     CreatedWorktree,
+    /// Asked to be deleted by a name the window did not list yet.
+    DeletedWorktree,
+}
+
+impl ProjectEntryKind {
+    /// Whether it is one worktree's own path rather than a folder in one.
+    const fn is_worktree(self) -> bool {
+        matches!(self, Self::CreatedWorktree | Self::DeletedWorktree)
+    }
 }
 
 struct ProjectEntry {
@@ -932,9 +941,7 @@ impl Cagents {
             .device_ui
             .entering
             .as_ref()
-            .filter(|entry| {
-                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
-            })
+            .filter(|entry| entry.repository == repository && !entry.kind.is_worktree())
             .map(|entry| &entry.path)
             .or_else(|| project.and_then(|project| project.primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
@@ -1309,27 +1316,37 @@ impl Cagents {
             .held_registry
             .is_some_and(|registry| registry != self.workspace_model.identity)
         {
+            let deleting = entry.kind == ProjectEntryKind::DeletedWorktree;
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Your projects changed meanwhile. Open the project again.",
+                if deleting {
+                    "Your projects changed meanwhile. Delete the worktree again."
+                } else {
+                    "Your projects changed meanwhile. Open the project again."
+                },
             ));
             return Task::none();
         }
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.kind == ProjectEntryKind::CreatedWorktree || project.primary.is_some())
+                && (entry.kind.is_worktree() || project.primary.is_some())
         }) else {
             return Task::none();
         };
-        let checkout_available = project.worktrees.iter().any(|worktree| {
-            if entry.kind == ProjectEntryKind::CreatedWorktree {
-                worktree.path == entry.path
-            } else {
-                entry.path.starts_with(&worktree.path)
-            }
-        });
+        let project_id = project.id;
+        let checkout = project
+            .worktrees
+            .iter()
+            .find(|worktree| {
+                if entry.kind.is_worktree() {
+                    worktree.path == entry.path
+                } else {
+                    entry.path.starts_with(&worktree.path)
+                }
+            })
+            .map(|worktree| worktree.id);
         if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
             // The checkouts are listed already. Only the entry waits, so a
             // dialog opened since the choice keeps the window, and the
@@ -1354,19 +1371,32 @@ impl Cagents {
         if entry.kind == ProjectEntryKind::Browse {
             return Task::none();
         }
-        if !checkout_available {
+        let Some(checkout) = checkout else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if entry.kind == ProjectEntryKind::CreatedWorktree {
-                    "The device no longer lists this worktree."
-                } else {
-                    "The device could not find a checkout for the selected folder."
+                match entry.kind {
+                    ProjectEntryKind::CreatedWorktree => {
+                        "The device no longer lists this worktree."
+                    }
+                    ProjectEntryKind::DeletedWorktree => {
+                        "The device lists no worktree with this name in the project."
+                    }
+                    ProjectEntryKind::Choose | ProjectEntryKind::Browse => {
+                        "The device could not find a checkout for the selected folder."
+                    }
                 },
             ));
             return Task::none();
-        }
+        };
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
+        }
+        if entry.kind == ProjectEntryKind::DeletedWorktree {
+            return self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(checkout),
+                command: sidebar::ProjectCommand::Delete,
+            });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
             return self
@@ -1386,7 +1416,7 @@ impl Cagents {
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path)
+        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1403,13 +1433,18 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path)
+            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
         }
     }
 
-    /// Reads the project again and opens its new worktree at `path` once the
-    /// device lists it.
-    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
+    /// Reads the project again and, once the device lists its worktree at
+    /// `path`, opens it or asks about deleting it.
+    fn enter_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        kind: ProjectEntryKind,
+    ) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
             .then_some(self.workspace_model.identity);
@@ -1421,14 +1456,14 @@ impl Cagents {
         else {
             return Task::none();
         };
-        // Its listing predates the new worktree: the entry waits for the read
+        // Its listing predates the worktree: the entry waits for the read
         // below, not for one already on its way.
         project.reloading = true;
         let repository = project.repository.clone();
         self.device_ui.entering = Some(ProjectEntry {
             repository: repository.clone(),
             path,
-            kind: ProjectEntryKind::CreatedWorktree,
+            kind,
             held_registry,
         });
         self.repository_load_task(repository, Some(project_id), false)
@@ -1496,22 +1531,52 @@ impl Cagents {
         self.enter_chosen_device_project()
     }
 
-    /// The sidebar checkout Device worktrees names `name` in the project
-    /// whose main checkout it is browsing, if the window shows one.
-    fn device_checkout_named(&self, name: &str) -> Option<(ProjectId, crate::model::WorktreeId)> {
-        let directory = &self.device_ui.directory;
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder
-                || worktree_ui::project_main_checkout(project) != *directory
-            {
-                return None;
-            }
-            project.worktrees.iter().find_map(|worktree| {
-                (project_ui::device_worktree_name(directory, &worktree.path).as_deref()
-                    == Some(name.trim()))
-                .then_some((project.id, worktree.id))
-            })
-        })
+    /// Asks about deleting the worktree Device worktrees names `name`, in the
+    /// dialog its row's Delete opens, which says what would be lost and closes
+    /// its panes and sessions with it. One the window doesn't list yet is read
+    /// from the device first.
+    fn delete_named_device_worktree(&mut self, name: &str) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        if self.device_ui.dirty() {
+            self.device_ui.notice =
+                Some("Save or discard the open file before deleting a worktree.".into());
+            return Task::none();
+        }
+        let name = name.trim();
+        if let Err(error) = crate::device_service::worktree_name(name) {
+            self.device_ui.notice = Some(error);
+            return Task::none();
+        }
+        let main = &self.device_ui.directory;
+        let Some(project) = self.sidebar_model.projects.iter().find(|project| {
+            project.kind != ProjectKind::Folder
+                && worktree_ui::project_main_checkout(project) == *main
+        }) else {
+            self.device_ui.notice = Some(
+                "To delete a worktree, first open its repository's main folder as a project. \
+                 cagents can then show what deleting it would lose."
+                    .into(),
+            );
+            return Task::none();
+        };
+        let project_id = project.id;
+        let path = main.join(".worktrees").join(name);
+        let listed = project
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.path == path)
+            .map(|worktree| worktree.id);
+        drop(self.update_device(Action::Close));
+        match listed {
+            Some(worktree_id) => self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(worktree_id),
+                command: sidebar::ProjectCommand::Delete,
+            }),
+            None => self.enter_device_worktree(project_id, path, ProjectEntryKind::DeletedWorktree),
+        }
     }
 
     /// Opens the device's dialog for a worktree on a new branch from `source`.
@@ -2729,27 +2794,8 @@ impl Cagents {
                     },
                 })
             }
-            Action::Git(GitOperation::RemoveWorktree { ref name })
-                if self.device_checkout_named(name).is_some() =>
-            {
-                if self.refuse_workspace_write() {
-                    return Task::none();
-                }
-                let (project_id, worktree_id) =
-                    self.device_checkout_named(name).expect("checked above");
-                // A checkout this window shows is deleted as its row's Delete
-                // does it, so its panes and sessions close with it.
-                if self.device_ui.dirty() {
-                    self.device_ui.notice =
-                        Some("Save or discard the open file before deleting a worktree.".into());
-                    return Task::none();
-                }
-                drop(self.update_device(Action::Close));
-                return self.handle_project_action(project_ui::Action::Command {
-                    project_id,
-                    worktree_id: Some(worktree_id),
-                    command: sidebar::ProjectCommand::Delete,
-                });
+            Action::Git(GitOperation::RemoveWorktree { name }) => {
+                return self.delete_named_device_worktree(&name);
             }
             Action::Git(operation) => Some(Operation::Git {
                 root: self.device_ui.directory.clone(),
@@ -3046,7 +3092,11 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        let enter = self.enter_device_worktree(source.project_id, path);
+                        let enter = self.enter_device_worktree(
+                            source.project_id,
+                            path,
+                            ProjectEntryKind::CreatedWorktree,
+                        );
                         return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
@@ -3064,8 +3114,7 @@ impl Cagents {
                             pending,
                             Some(Operation::Git {
                                 operation: GitOperation::Worktrees
-                                    | GitOperation::CreateWorktree { .. }
-                                    | GitOperation::RemoveWorktree { .. },
+                                    | GitOperation::CreateWorktree { .. },
                                 ..
                             })
                         ) {
@@ -3357,9 +3406,7 @@ impl Cagents {
                 self.device_ui.commit_message_edited = false;
             }
             self.device_ui.panel = match operation {
-                GitOperation::Worktrees
-                | GitOperation::CreateWorktree { .. }
-                | GitOperation::RemoveWorktree { .. } => Panel::Worktrees,
+                GitOperation::Worktrees | GitOperation::CreateWorktree { .. } => Panel::Worktrees,
                 GitOperation::CreateWorktreeFromBranch { .. }
                 | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
                 _ => Panel::Changes,
@@ -4311,7 +4358,7 @@ impl Cagents {
                     ),
                     icon(
                         Icon::Minus,
-                        "Remove clean worktree",
+                        "Delete worktree",
                         Action::Git(GitOperation::RemoveWorktree {
                             name: state.worktree_name.clone(),
                         }),

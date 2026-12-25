@@ -82,6 +82,7 @@ pub(super) fn delete(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    negotiated: Capabilities,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::host::work::removal::deletion;
     use crate::worktree_deletion::{Reply, Request};
@@ -115,7 +116,7 @@ pub(super) fn delete(
     let outcome = match request {
         Request::Review { repository, path } => {
             deletion::review(host, client_id, &repository, &path)
-                .map(|review| Reply::Reviewed(Box::new(review)))
+                .map(|review| Reply::Reviewed(Box::new(review.readable_by(negotiated))))
         }
         Request::Delete(confirmed) => {
             let outcome = deletion::delete(host, client_id, &confirmed);

@@ -1,7 +1,7 @@
 //! Git remote records and branch-name validation shared with GitHub.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,19 +16,11 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-fn folder_note(missing: &bool) -> &'static str {
-    if *missing {
-        ", but that folder is gone. `git worktree prune` frees the branch"
-    } else {
-        ""
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{branch} is already checked out at {}{}", .path.display(), folder_note(.missing))]
+    #[error("{}", Self::branch_checked_out(.branch, &.path.to_string_lossy(), .path, *.missing))]
     BranchCheckedOut {
         branch: String,
         path: PathBuf,
@@ -73,6 +65,24 @@ pub enum ValidationError {
     ForeignTrackingRef { remote: String, reference: String },
     #[error("{0} names no ref on a remote")]
     NotARemoteSideRef(String),
+}
+
+impl ValidationError {
+    /// What [`Self::BranchCheckedOut`] says, with the worktree at `path` written
+    /// as `shown`. A command to run names it in full.
+    pub fn branch_checked_out(branch: &str, shown: &str, path: &Path, missing: bool) -> String {
+        let place = format!("{branch} is already checked out at {shown}");
+        if !missing {
+            return place;
+        }
+        // Names the one worktree: `git worktree prune` would also forget others
+        // whose folders are missing, such as those on a drive that isn't
+        // mounted.
+        format!(
+            "{place}, but that folder is gone. `git worktree remove {}` frees the branch",
+            crate::process::shell_quote(&path.to_string_lossy())
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -80,6 +80,9 @@ fn the_daemon_is_asked_when_the_setting_comes_into_view() {
     let terminal = app.durable.cards[0].id;
     let shown = |app: &Cagents| app.settings_ui.staying_worktrees.shown;
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+    app.workspace.resize_viewport(2400.0);
+    app.workspace.native_scroll(0.0, 2400.0);
+    drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Terminal)));
     assert_eq!(shown(&app), None, "on another page");
     drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Projects)));
     assert_eq!(shown(&app), Some(true));

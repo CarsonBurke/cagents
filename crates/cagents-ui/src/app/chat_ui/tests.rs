@@ -8324,7 +8324,7 @@ fn typing_for_a_lost_pane_does_nothing_to_the_candidates_in_its_place() {
             KeyPress::character("a"),
             KeyPress::character("c"),
             KeyPress::character("t"),
-            KeyPress::named(Named::Space),
+            KeyPress::character(" "),
             KeyPress::named(Named::Enter),
         ] {
             if on_tab {
@@ -16114,6 +16114,39 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert!(runtime.attachment_inserts.unsent.is_none());
     assert_eq!(runtime.composer.text(), "Look at this ");
     assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// While a device window has yet to send something of this computer, wherever
+/// the chat it is for went, it holds back the deletion of worktrees here.
+#[test]
+fn a_device_window_holds_what_it_has_yet_to_send() {
+    if !on_fixture_device("a_device_window_holds_what_it_has_yet_to_send") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    assert!(!app.holds_local_files());
+    let _job = waiting_device_paste(&mut app, target);
+    assert!(app.holds_local_files(), "it is on its way");
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+        panic!("chat fixture");
+    };
+    assert!(!app.holds_local_files());
+    app.chat_ui.parked.insert(card, runtime);
+    assert!(app.holds_local_files(), "its chat is parked");
+    let runtime = app.chat_ui.parked.remove(&card).unwrap();
+    app.chat_ui
+        .unsent_attachments
+        .insert(card, runtime.attachment_inserts.left_unsent().unwrap());
+    assert!(app.holds_local_files(), "its chat is being replaced");
+    app.chat_ui.unsent_attachments.clear();
+    app.cards.insert(card, CardRuntime::Chat(runtime));
+
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    assert!(app.holds_local_files(), "it is kept to be sent again");
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    assert!(!app.holds_local_files());
 }
 
 /// One image can fail while another is still on its way. Both are said, and

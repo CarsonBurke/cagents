@@ -6,25 +6,36 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+mod generated;
+mod landing;
 pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
 pub(super) use clearing::Stays;
+pub(super) use generated::handmade;
+pub(super) use landing::several_repositories;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
+    worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
     worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
+pub(super) const CHANGED: &str =
+    "The worktree changed since its removal plan; review the new plan and retry";
 /// Removal reads and deletes branches by their UTF-8 name, so it refuses one
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
+
+/// What the way out costs when the commits a worktree moved away from can't be
+/// kept.
+const DISCARDING: &str = "removes it without them and without anything unsaved in it. To keep \
+     that, commit it on a branch first.";
 
 /// A card's worktree, with what its content is judged against.
 pub(super) struct Subject {
@@ -40,9 +51,9 @@ pub(super) enum Care<'a> {
     Accepted,
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git's own check for changed and untracked files has to
-    /// agree.
+    /// agree. It goes only while all in it is as this found it.
     Unattended {
-        allows: &'a dyn Fn() -> Result<(), String>,
+        allows: &'a dyn Fn() -> Result<Survey, String>,
         /// The last word before its files start to go, which nothing stops
         /// then.
         begins: &'a dyn Fn() -> Result<(), String>,
@@ -82,7 +93,7 @@ impl Handle {
         removal: &Removal,
         care: Care<'_>,
     ) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey};
+        use crate::worktree_cleanup::{FencedTarget, remove_fenced, survey_unless};
         let request = &subject.request;
         let cancellation = match care {
             Care::Accepted => &self.0.cancellation,
@@ -96,9 +107,10 @@ impl Handle {
         }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
-        if let Care::Unattended { allows, .. } = care {
-            allows()?;
-        }
+        let allowed = match care {
+            Care::Accepted => None,
+            Care::Unattended { allows, .. } => Some(allows()?),
+        };
         let inspection =
             analysis::inspect(request, cancellation).map_err(|error| error.to_string())?;
         if inspection.token.as_deref() != Some(removal.token.as_str()) {
@@ -122,19 +134,33 @@ impl Handle {
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
-            WindowPolicy::AllowNone,
-            |_| reservation.ensure_unoccupied(host),
+            || reservation.ensure_unoccupied(host),
             || {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
-                    checked = Ok(survey(&request.path)?);
-                    let save = keep == Keep::Snapshot;
-                    confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
-                        .map_err(|error| match error {
-                            ContentError::Changed => CHANGED.into(),
-                            error => error.to_string(),
-                        })
+                    let found =
+                        survey_unless(&request.path, std::time::SystemTime::now(), cancellation)?;
+                    // The token doesn't bind what is in ignored folders.
+                    if allowed.is_some_and(|allowed| allowed != found) {
+                        return Err(WRITTEN_MEANWHILE.into());
+                    }
+                    checked = Ok(found);
+                    confirm_content(
+                        request,
+                        &removal.token,
+                        keep,
+                        !removal.delete_branch,
+                        &mut snapshot,
+                        cancellation,
+                    )
+                    .map_err(|error| match error {
+                        ContentError::Changed => CHANGED.into(),
+                        ContentError::Abandoned(_) if matches!(care, Care::Accepted) => {
+                            format!("{error}. `--discard` {DISCARDING}")
+                        }
+                        error => error.to_string(),
+                    })
                 })?;
                 if let Care::Unattended { begins, .. } = care {
                     begins()?;
@@ -145,9 +171,14 @@ impl Handle {
             matches!(care, Care::Accepted),
         );
         if let Err(error) = removed {
+            // What stopped it may be that the daemon is about to stop.
+            let cancellation = &CancellationToken::new();
+            let snapshot = snapshot.filter(|snapshot| {
+                keep == Keep::Snapshot || !forget_in(&request.path, snapshot, cancellation)
+            });
             return Err(match snapshot {
                 Some(snapshot) => format!(
-                    "{}. Its unsaved work is also saved in {}",
+                    "{}. What it held is also saved in {}",
                     error.trim_end_matches('.'),
                     snapshot.refname
                 ),
@@ -271,14 +302,27 @@ impl Handle {
                 .map(|pull_request| {
                     (
                         pull_request.number,
+                        snapshot.repository.clone(),
                         pull_request.base_ref_name.clone(),
                         pull_request.head_ref_oid.clone(),
                     )
                 })
         });
         let (merged_pull_request, targets, merged_head) = match merged {
-            Some((number, base, head)) => {
-                (Some(number), remote_branches(&path, &base)?, Some(head))
+            Some((number, repository, base, head)) => {
+                let mut targets = remote_branches(&path, &base)?;
+                // It merged into one repository, so another remote's branch of
+                // the same name, such as a fork's, doesn't have it by that.
+                if targets.len() > 1 {
+                    let remotes = landing::Remotes::of(&path, &self.0.cancellation)?;
+                    if targets
+                        .iter()
+                        .any(|target| remotes.hold(target, &repository))
+                    {
+                        targets.retain(|target| remotes.hold(target, &repository));
+                    }
+                }
+                (Some(number), targets, Some(head))
             }
             None => (None, Vec::new(), None),
         };
@@ -307,24 +351,60 @@ impl Handle {
 }
 
 /// Confirms under the removal's locks that the worktree still matches
-/// `token`, saving its unsaved content in `taken` as it does when `save` asks,
+/// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
+/// Commits only the worktree's own log still reaches are saved too, unless
+/// they are to be discarded, since no plan names them.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
-    save: bool,
+    keep: Keep,
+    branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
-    if save && taken.is_none() {
-        *taken = Some(analysis::snapshot(request, token, cancellation)?);
-        return Ok(());
+    if taken.is_none() && keep != Keep::Discard {
+        let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
+        if keep == Keep::Snapshot || !abandoned.is_empty() {
+            *taken = Some(analysis::snapshot(
+                request,
+                token,
+                &abandoned,
+                cancellation,
+            )?);
+            return Ok(());
+        }
     }
     let inspection = analysis::inspect_again(request, taken.as_ref(), cancellation)?;
     if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
     Ok(())
+}
+
+/// [`analysis::abandoned`] for the worktree at `path`.
+fn abandoned_in(
+    path: &Path,
+    branch_stays: bool,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, ContentError> {
+    let git = crate::project_location::git_directories(path)
+        .ok_or_else(|| ContentError::Abandoned("its Git directory can't be read".into()))?;
+    analysis::abandoned(path, &git.common, &git.private, branch_stays, cancellation)
+}
+
+/// [`analysis::forget`] for the worktree at `path`, if it is still there with
+/// Git's record of it.
+fn forget_in(
+    path: &Path,
+    snapshot: &worktree_content::Snapshot,
+    cancellation: &CancellationToken,
+) -> bool {
+    crate::project_location::git_directories(path).is_some_and(|git| {
+        crate::workspace_model::registered_linked_worktree(&git.common, path)
+            .is_some_and(|admin| admin == git.private)
+            && analysis::forget(path, &git.private, snapshot, cancellation)
+    })
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

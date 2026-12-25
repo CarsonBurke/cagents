@@ -2749,7 +2749,11 @@ impl Application for Editor {
             let listed = self.sidebar_mounted()
                 && tab.git
                 && self.sidebar_panel == WorktreePanel::PullRequests;
-            if !listed && let Some(left) = tab.review.left_draft_notice(self.modal_open()) {
+            if !listed
+                && let Some(left) = tab
+                    .review
+                    .left_draft_notice(self.modal_open(), tab.runtime.comment_room())
+            {
                 editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
             }
             let locations = language::location_rows(tab);
@@ -2871,8 +2875,13 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
-                            .map(move |action| Message::PullRequestReview(id, action)),
+                        review_panel(
+                            &tab.review,
+                            self.modal_open(),
+                            tab.runtime.comment_room(),
+                            &self.shortcuts.chords(),
+                        )
+                        .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,
                     )

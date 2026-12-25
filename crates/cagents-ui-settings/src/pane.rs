@@ -105,7 +105,7 @@ pub struct UpdateSummary {
     /// its release notes and the command to copy.
     pub installer: Option<(String, String)>,
     /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
+    pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
 }
 
@@ -425,34 +425,57 @@ fn toggle<'a>(
     })
 }
 
-/// What stands beneath the switch that has finished worktrees deleted: why some
-/// are still there. `on` is this computer's switch. A device follows its own,
-/// so a window that works with one names it.
-fn staying_worktrees<'a>(context: &SettingsContext<'a>, on: bool) -> Option<Element<'a, Action>> {
-    let StayingWorktrees { staying, open } = context.staying_worktrees?;
-    let place = context
-        .device
-        .map(|device| format!(" on {device}"))
-        .unwrap_or_default();
+/// What to say of the finished worktrees that are still there, and a line for
+/// each if there are any. `on` is this computer's switch. A device follows its
+/// own, so a window that works with one names it.
+fn staying_text(
+    staying: &Staying,
+    device: Option<&str>,
+    on: bool,
+) -> Option<(String, Vec<String>)> {
+    if device.is_none() && !on {
+        return None;
+    }
+    let place = device.map_or_else(String::new, |device| format!(" on {device}"));
     let left = match staying {
-        _ if context.device.is_none() && !on => return None,
-        Staying::Off if context.device.is_some() => return None,
+        Staying::Off if device.is_some() => return None,
         // Off to a daemon that hasn't read the switch since it was turned on.
         Staying::Off | Staying::NotLooked => {
             let unlooked = format!("cagents hasn’t looked for finished worktrees{place} yet.");
-            return Some(design::description(unlooked).into());
+            return Some((unlooked, Vec::new()));
         }
-        Staying::Left(left) if left.is_empty() => return None,
         Staying::Left(left) => left,
     };
     let count = match left.len() {
-        1 => "1 finished worktree stays".to_owned(),
-        count => format!("{count} finished worktrees stay"),
+        0 => return None,
+        1 => format!("1 finished worktree stays{place}"),
+        count => format!("{count} finished worktrees stay{place}"),
     };
-    let mut lines: Vec<Element<'a, Action>> = vec![
+    Some((count, left.iter().map(staying_line).collect()))
+}
+
+/// A worktree by its branch, or by its folder where that names its card, and
+/// its reason on one line.
+fn staying_line(staying: &StayingWorktree) -> String {
+    let path = std::path::Path::new(&staying.item);
+    let name = match path.file_name() {
+        Some(folder) if path.is_absolute() => folder.to_string_lossy().into_owned(),
+        _ => staying.item.clone(),
+    };
+    let reason = staying.reason.as_deref().unwrap_or("not checked yet");
+    let reason: Vec<&str> = reason.split_whitespace().collect();
+    format!("{name}: {}", reason.join(" "))
+}
+
+/// [`staying_text`] as it stands beneath the switch, folded unless `open`.
+fn staying_worktrees<'a>((count, lines): (String, Vec<String>), open: bool) -> Element<'a, Action> {
+    if lines.is_empty() {
+        return design::description(count).into();
+    }
+    let mut rows: Vec<Element<'a, Action>> = vec![
         ui_controls::button::disclosure(
-            format!("Show why {count}{place}"),
-            format!("Hide why {count}{place}"),
+            format!("Show why {count}"),
+            format!("Hide why {count}"),
             open,
         )
         .outdent()
@@ -461,27 +484,14 @@ fn staying_worktrees<'a>(context: &SettingsContext<'a>, on: bool) -> Option<Elem
         .into(),
     ];
     if open {
-        for staying in left {
-            lines.push(design::description(staying_line(staying)).into());
+        for line in lines {
+            rows.push(design::description(line).into());
         }
     }
-    Some(
-        widget::column::with_children(lines)
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .into(),
-    )
-}
-
-/// A worktree by its branch, or by its folder where that names its card.
-fn staying_line(staying: &StayingWorktree) -> String {
-    let path = std::path::Path::new(&staying.item);
-    let name = path
-        .file_name()
-        .filter(|_| path.is_absolute())
-        .map_or(Cow::from(&staying.item), |name| name.to_string_lossy());
-    let reason = staying.reason.as_deref().unwrap_or("not checked yet");
-    format!("{name}: {reason}")
+    widget::column::with_children(rows)
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Whether chats trust projects, and the projects answered for one by one.
@@ -874,7 +884,7 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match updates.apply_blocker {
+                match &updates.apply_blocker {
                     Some(reason) => format!("{} {reason}", updates.detail),
                     None => updates.detail.clone(),
                 },
@@ -1097,7 +1107,11 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.delete_finished_worktrees,
                         )
                         .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
-                        .beneath(staying_worktrees(context, draft.delete_finished_worktrees))
+                        .beneath(context.staying_worktrees.and_then(|shown| {
+                            let on = draft.delete_finished_worktrees;
+                            let text = staying_text(shown.staying, context.device, on)?;
+                            Some(staying_worktrees(text, shown.open))
+                        }))
                     }))
                     .collect(),
                 ),
@@ -3386,41 +3400,39 @@ mod keyboard_table_tests {
     /// device's own, which the window's switch doesn't set.
     #[test]
     fn finished_worktrees_that_stay_are_explained_beneath_their_switch() {
-        let invalid = HashMap::new();
-        let shown = |device: Option<&'static str>, on: bool, staying: &Staying| {
-            let mut context = test_context(&invalid, DictationSettings::default());
-            context.device = device;
-            context.staying_worktrees = Some(StayingWorktrees {
-                staying,
-                open: false,
-            });
-            staying_worktrees(&context, on).is_some()
-        };
         let staying = |item: &str, reason: Option<&str>| StayingWorktree {
             project: "/project/.git".into(),
             item: item.into(),
             reason: reason.map(str::to_owned),
         };
-        let left = Staying::Left(vec![staying("fix/login", Some("it is locked"))]);
-        let none = Staying::Left(Vec::new());
-        for device in [None, Some("studio")] {
-            assert!(shown(device, true, &left));
-            assert!(shown(device, true, &Staying::NotLooked));
-            assert!(!shown(device, true, &none));
-        }
-        assert!(!shown(None, false, &left));
-        assert!(shown(None, true, &Staying::Off), "turned on just now");
-        assert!(shown(Some("studio"), false, &left));
-        assert!(!shown(Some("studio"), true, &Staying::Off));
+        let one = Staying::Left(vec![staying("fix/login", Some("it is locked"))]);
+        let two = Staying::Left(vec![
+            staying("fix/login", Some("it can't be read:\n  no")),
+            staying("/project/.worktrees/again", None),
+        ]);
+        let said = |staying: &Staying, device: Option<&str>, on: bool| {
+            staying_text(staying, device, on).map(|(text, lines)| (text, lines.join("; ")))
+        };
+        let text = |text: &str, lines: &str| Some((text.to_owned(), lines.to_owned()));
 
         assert_eq!(
-            staying_line(&staying("fix/login", Some("it is locked"))),
-            "fix/login: it is locked"
+            said(&one, None, true),
+            text("1 finished worktree stays", "fix/login: it is locked")
         );
         assert_eq!(
-            staying_line(&staying("/project/.worktrees/again", None)),
-            "again: not checked yet"
+            said(&two, Some("studio"), false),
+            text(
+                "2 finished worktrees stay on studio",
+                "fix/login: it can't be read: no; again: not checked yet"
+            )
         );
+        assert_eq!(said(&one, None, false), None);
+        assert_eq!(said(&Staying::Left(Vec::new()), None, true), None);
+        let unlooked = "cagents hasn’t looked for finished worktrees yet.";
+        assert_eq!(said(&Staying::NotLooked, None, true), text(unlooked, ""));
+        // Turned on just now.
+        assert_eq!(said(&Staying::Off, None, true), text(unlooked, ""));
+        assert_eq!(said(&Staying::Off, Some("studio"), true), None);
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers

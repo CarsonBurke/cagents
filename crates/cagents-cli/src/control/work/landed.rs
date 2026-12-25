@@ -23,6 +23,8 @@ struct Sorted {
     /// Those of both that the daemon leaves for a reason not said above, with
     /// the setting to delete finished worktrees on. `None` if it is off.
     left_by_setting: Option<Vec<Kept>>,
+    /// Why the daemon's reasons couldn't be read.
+    left_by_setting_error: Option<String>,
 }
 
 /// What a run removed, and what it was asked to remove but didn't.
@@ -94,6 +96,7 @@ fn sort(
         clear: Vec::new(),
         kept,
         left_by_setting: None,
+        left_by_setting_error: None,
     };
     let total = ask.len();
     for (position, (item, name)) in ask.into_iter().enumerate() {
@@ -229,10 +232,16 @@ pub(super) fn remove(
     )?;
     if arguments.dry_run
         && let Some(project) = project
-        // An aside, so the plan is shown without it if this fails.
-        && let Ok(Some(staying)) = daemon.client.staying_worktrees(BOARD_TIMEOUT)
     {
-        sorted.left_by_setting = left_by_setting(&sorted, &project, staying);
+        // An aside, so the plan is still shown if this fails.
+        match daemon.client.staying_worktrees(BOARD_TIMEOUT) {
+            Ok(Some(staying)) => {
+                sorted.left_by_setting = left_by_setting(&sorted, &project, staying);
+            }
+            // From before there were reasons to ask for.
+            Ok(None) => {}
+            Err(error) => sorted.left_by_setting_error = Some(protocol_error(error).message),
+        }
     }
     // Each removal asks on a connection of its own.
     drop(daemon);
@@ -303,7 +312,7 @@ impl Daemon {
     }
 }
 
-/// Removes one worktree by its plan. It never saves or discards anything: a
+/// Removes one worktree by its plan. It asks to save or discard nothing: a
 /// worktree that holds unsaved work by now is refused.
 fn removal(plan: &RemovalPlan, scope: Scope, delete_branch: bool) -> Option<Removal> {
     Some(Removal {
@@ -365,6 +374,7 @@ fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool
             "plans": sorted.clear,
             "kept": sorted.kept,
             "left_by_setting": sorted.left_by_setting,
+            "left_by_setting_error": sorted.left_by_setting_error,
             "removed": ran.map(|_| &cleared.removed),
             "failed": cleared.failed,
             "untried": cleared.untried,
@@ -411,6 +421,12 @@ fn sorted_human(sorted: &Sorted) -> String {
         "left alone although \"Delete finished worktrees\" is on:",
         sorted.left_by_setting.as_deref().unwrap_or_default(),
     ));
+    if let Some(error) = &sorted.left_by_setting_error {
+        sections.push(format!(
+            "Couldn't read what \"Delete finished worktrees\" leaves alone, and why: {}",
+            super::super::format::plain(error)
+        ));
+    }
     sections.join("\n\n")
 }
 
@@ -461,6 +477,17 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
         sections.push(format!(
             "Branches kept although their worktrees are gone:\n{}",
             kept_branches.join("\n")
+        ));
+    }
+    let saved = cleared
+        .removed
+        .iter()
+        .filter(|removed| removed.snapshot.is_some())
+        .count();
+    if saved > 0 {
+        sections.push(format!(
+            "Commits that {} had moved away from are kept. `{program} work snapshots` lists where.",
+            worktrees(saved)
         ));
     }
     if let Some(failed) = kept_human("couldn't be removed:", &cleared.failed) {

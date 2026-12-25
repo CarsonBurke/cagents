@@ -221,6 +221,21 @@ fn one_refused_removal_leaves_the_others_to_go() {
     );
 }
 
+#[test]
+fn commits_that_were_moved_away_from_are_said_to_be_kept() {
+    let (_, mut cleared) = run("none", false);
+    cleared.removed[1].snapshot = Some(cagents::worktree_content::Snapshot {
+        refname: "refs/cagents/snapshots/1-abc".into(),
+        oid: "abc".into(),
+    });
+    assert_eq!(
+        cleared_human(&Sorted::default(), &cleared, "cagents", true),
+        "Removed 3 worktrees.\n\n\
+         Commits that 1 worktree had moved away from are kept. \
+         `cagents work snapshots` lists where."
+    );
+}
+
 /// The reasons are only pointed to where they weren't shown.
 #[test]
 fn what_stays_is_explained_once() {
@@ -330,6 +345,17 @@ fn a_dry_run_says_what_else_keeps_the_daemon_from_deleting() {
          pinned: you pinned its card on the Work board\n  \
          other: it is locked"
     ));
+
+    let sorted = Sorted {
+        left_by_setting_error: Some("no answer\nin time".into()),
+        ..Sorted::default()
+    };
+    assert_eq!(
+        sorted_human(&sorted),
+        "No landed worktree can be removed without losing anything.\n\n\
+         Couldn't read what \"Delete finished worktrees\" leaves alone, and why: \
+         no answer in time"
+    );
 }
 
 /// Nothing that saves, discards or names one worktree applies to all of them.

@@ -123,9 +123,21 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
-            ValidationError::BranchCheckedOut { path, missing, .. } => Self {
+            ValidationError::BranchCheckedOut {
+                branch,
+                path,
+                missing,
+            } => Self {
                 existing: (!missing).then(|| path.clone()),
-                ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
+                ..Self::at(
+                    WorktreeField::Branch,
+                    punctuated(&ValidationError::branch_checked_out(
+                        branch,
+                        &super::display_path(path),
+                        path,
+                        *missing,
+                    )),
+                )
             },
             ValidationError::InvalidBase(detail) => Self::at(
                 WorktreeField::Base,
@@ -179,7 +191,7 @@ fn invalid_value(detail: &str, typed: &str, noun: &str) -> String {
 }
 
 /// A message ending as a sentence does.
-fn punctuated(message: &str) -> String {
+pub(super) fn punctuated(message: &str) -> String {
     let mut message = message.trim().to_owned();
     if !message.is_empty() && !message.ends_with(['.', '!', '?']) {
         message.push('.');
@@ -1149,6 +1161,8 @@ impl Cagents {
                     || {
                         design::caption(format!(
                             "Default parent: {}. Relative paths start at the repository root.",
+                            // Whole, as it may be typed into the field above,
+                            // where ~ would be a folder of that name.
                             dialog
                                 .default_parent
                                 .as_deref()
@@ -2223,6 +2237,106 @@ mod tests {
         assert!(app.worktree_operations.contains_key(&retry));
     }
 
+    /// The messages of the notices the status bar still says.
+    fn answers(app: &Cagents) -> Vec<String> {
+        app.notices
+            .answers()
+            .map(|entry| entry.notice.message.clone())
+            .collect()
+    }
+
+    /// The notices whose key is of a creation.
+    fn creation_notices(app: &Cagents) -> usize {
+        app.notices
+            .recent()
+            .filter(|entry| matches!(entry.notice.key, Some(NoticeKey::WorktreeCreate(_))))
+            .count()
+    }
+
+    /// The row of a failed creation can be out of sight, so a notice names the
+    /// branch and the reason, and leads back to what was typed. It goes once
+    /// that is created again.
+    #[test]
+    fn a_failed_creation_is_told_wherever_the_person_is() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let draft = WorktreeDraft::branch("feature/one");
+        let _ = app.start_worktree_operation(project, request(id), Some(draft.clone()));
+        assert_eq!(creation_notices(&app), 0);
+        not_created(
+            &mut app,
+            id,
+            "Preparing worktree\nfatal: the disk is full\n\nwhile writing",
+        );
+
+        assert_eq!(
+            answers(&app),
+            ["Couldn't create a worktree for feature/one: fatal: the disk is full."]
+        );
+        let entry = app.notices.answers().next().unwrap();
+        assert_eq!(
+            entry.notice.details.as_deref(),
+            Some("Preparing worktree\nwhile writing")
+        );
+        assert_eq!(entry.notice.severity, NoticeSeverity::Error);
+        assert_eq!(app.logged_actions(entry).len(), 1);
+
+        let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
+        assert_eq!(dialog(&app).draft, draft);
+        let _ = app.update(Message::SubmitWorktree);
+        assert_eq!(creation_notices(&app), 1, "nothing was created again yet");
+        let retry = resolution(&app);
+        let _ = app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id: retry,
+            result: Ok(Box::new(request(retry))),
+        });
+        assert_eq!(creation_notices(&app), 0);
+    }
+
+    /// The Worktrees pane's row says the reason too: once it was read there
+    /// the status bar stops, and Notices keeps it until the row is dismissed.
+    #[test]
+    fn a_failed_creation_read_on_its_row_leaves_the_status_bar() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let _ = app.start_worktree_operation(
+            project,
+            request(id),
+            Some(WorktreeDraft::branch("feature/one")),
+        );
+        not_created(&mut app, id, "network");
+        drop(app.update_worktrees_ui(crate::worktrees_ui::Action::CreationReasonShown(id)));
+        assert_eq!(answers(&app), Vec::<String>::new());
+        assert_eq!(creation_notices(&app), 1);
+
+        let _ = app.dismiss_worktree_operation(id);
+        assert_eq!(creation_notices(&app), 0);
+    }
+
+    #[test]
+    fn a_cancelled_creation_raises_no_notice() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::CancelDialog);
+        let id = OperationId::new();
+        let _ = app.start_worktree_operation(
+            project,
+            request(id),
+            Some(WorktreeDraft::branch("feature/one")),
+        );
+        let _ = app.cancel_worktree_operation(id);
+        not_created(&mut app, id, "termination requested before Git");
+        assert_eq!(creation_notices(&app), 0);
+    }
+
     /// Only a creation the journal settled as not created is offered back:
     /// any other ending may have left something behind.
     #[test]
@@ -2239,6 +2353,12 @@ mod tests {
         );
         let _ = app.finish_worktree_operation(id, 1, Err("worker lost".into()));
         assert!(!app.sidebar_model.projects[0].operations[0].reopenable);
+        let entry = app.notices.answers().next().unwrap();
+        assert_eq!(
+            entry.notice.message,
+            "Couldn't confirm that a worktree for feature/one was created: worker lost."
+        );
+        assert!(app.logged_actions(entry).is_empty());
         let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
         assert!(app.dialogs.worktree.is_none());
     }
@@ -2307,7 +2427,35 @@ mod tests {
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo, but that folder is gone. `git worktree prune` frees the branch."
+            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` frees the branch."
+        );
+        let quoted = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: "/my work/it's".into(),
+            missing: true,
+        };
+        assert!(
+            read(quoted, &typed)
+                .message
+                .ends_with(r"`git worktree remove '/my work/it'\''s'` frees the branch.")
+        );
+        // The place is written as elsewhere in the app, but a command is to be
+        // pasted, where a quoted ~ would mean nothing.
+        let home = crate::ui_controls::home_folder().expect("tests run with a home directory");
+        let path = home.join("my work");
+        let at_home = ValidationError::BranchCheckedOut {
+            branch: "main".into(),
+            path: path.clone(),
+            missing: true,
+        };
+        let message = read(at_home, &typed).message;
+        assert!(
+            message.starts_with("main is already checked out at ~/my work, but"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("remove '{}'`", path.display())),
+            "{message}"
         );
         assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);
@@ -2901,7 +3049,7 @@ mod tests {
                 })
                 .await
                 .expect("failed creation reducer settles finitely");
-                assert!(!fixture.app.has_active_worktree_operations());
+                assert!(fixture.app.running_worktree_creation().is_none());
                 assert_eq!(
                     fixture.app.worktree_operations[&operation].reopenable_draft(),
                     Some(&draft)
@@ -3244,7 +3392,7 @@ mod tests {
 
         // It goes on there: closing this window neither waits for it nor
         // stops it.
-        assert!(!app.has_active_worktree_operations());
+        assert!(app.running_worktree_creation().is_none());
         let generation = 1;
         drop(app.update(Message::DeviceWorktreeLost {
             operation,
