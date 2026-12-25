@@ -1,0 +1,488 @@
+//! `/goal` as Codex's app-server runs it: typed calls on the thread, not text
+//! for the model. The rows it writes are the ones other providers' goals get.
+
+use super::*;
+
+const COMMAND: &str = "goal";
+/// Codex refuses a longer objective.
+const MAX_OBJECTIVE: usize = 4_000;
+const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
+
+pub(super) fn listed() -> chat::SlashCommand {
+    chat::SlashCommand {
+        name: COMMAND.into(),
+        description: "Give Codex a goal to keep working on; also pause, resume, clear".into(),
+    }
+}
+
+/// What follows `/goal`, when `text` is that command.
+pub(super) fn arguments(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, arguments) = rest.split_at(end);
+    name.eq_ignore_ascii_case(COMMAND)
+        .then(|| arguments.trim_start())
+}
+
+#[derive(Clone)]
+enum Call {
+    Get,
+    Clear,
+    Set(String),
+    Status(&'static str),
+}
+
+impl Call {
+    /// Whether it sets Codex to work on the goal.
+    fn starts(&self) -> bool {
+        matches!(self, Self::Set(_) | Self::Status("active"))
+    }
+}
+
+/// One typed `/goal`, until Codex answers it.
+#[derive(Clone)]
+pub(super) struct Request {
+    typed: String,
+    /// The request the composer's answer is tied to: the first one sent.
+    asked: Option<String>,
+    /// The model chosen for the next turn goes first, or the goal's turn
+    /// misses it.
+    model_first: bool,
+    /// A stop came while the model was being set, so the goal stays unsent.
+    stopped: bool,
+    call: Call,
+    /// The goal as it was. Codex reports nothing when a call leaves it so.
+    before: Option<Goal>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Goal {
+    objective: String,
+    status: String,
+}
+
+/// The goal in a Codex frame, `null` where there is none.
+fn goal(value: &Value) -> Option<Goal> {
+    let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    value.is_object().then(|| Goal {
+        objective: text("objective"),
+        status: text("status"),
+    })
+}
+
+/// The thread's goal as Codex's notifications last told it. An answer can
+/// overtake the notifications of the changes before it, so it isn't read here.
+#[derive(Default)]
+pub(super) struct Goals {
+    /// Whether Codex has said anything yet, "no goal" included.
+    heard: bool,
+    current: Option<Goal>,
+    /// The objective a `/goal` here gave, until Codex reports the change.
+    asked: Option<String>,
+    /// A `/goal` here sets Codex to work, which it has yet to report.
+    starting: bool,
+    /// Rows that arrived before the answer to the `/goal` that caused them.
+    held: Vec<Event>,
+}
+
+impl Goals {
+    /// A thread just started has no goal, and Codex sends no snapshot for it.
+    pub(super) fn fresh(&mut self) {
+        *self = Self {
+            heard: true,
+            ..Self::default()
+        };
+    }
+
+    fn is(&self, status: &str) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|goal| goal.status == status)
+    }
+
+    /// Whether Codex would start another turn for the goal by itself.
+    fn goes_on(&self) -> bool {
+        self.is("active") || self.starting
+    }
+
+    /// Takes the goal Codex reports and returns the row that tells it. Usage
+    /// updates change nothing a row says.
+    fn observe(&mut self, next: Option<Goal>) -> Option<String> {
+        let opening = !std::mem::replace(&mut self.heard, true);
+        let before = std::mem::replace(&mut self.current, next);
+        if before == self.current {
+            return None;
+        }
+        let asked = self.asked.take();
+        self.starting = false;
+        let Some(goal) = &self.current else {
+            return Some("Goal cleared.".into());
+        };
+        if opening && goal.status == "complete" {
+            return None;
+        }
+        Some(match before {
+            _ if goal.status == "active" && asked.as_ref() == Some(&goal.objective) => {
+                "Goal set. Codex will keep working on it.".into()
+            }
+            Some(before) if before.objective == goal.objective => changed(&goal.status).into(),
+            _ => told(goal),
+        })
+    }
+}
+
+fn told(goal: &Goal) -> String {
+    let state = match goal.status.as_str() {
+        "active" => "under way",
+        "paused" => "paused",
+        "blocked" => "blocked",
+        "usageLimited" => "stopped by a usage limit",
+        "budgetLimited" => "stopped by its token budget",
+        "complete" => "done",
+        _ => "set",
+    };
+    format!("Goal {state}: {}", goal.objective)
+}
+
+fn changed(status: &str) -> &'static str {
+    match status {
+        "active" => "Goal resumed.",
+        "paused" => "Goal paused. Send /goal resume to carry on.",
+        "blocked" => {
+            "Goal blocked: Codex can't get further by itself. Send /goal resume to try again."
+        }
+        "usageLimited" => {
+            "Goal stopped by a usage limit. Send /goal resume once this account has usage again, or the whole goal after moving to another."
+        }
+        "budgetLimited" => "Goal stopped: it used up its token budget.",
+        "complete" => "Goal done.",
+        _ => "Goal updated.",
+    }
+}
+
+fn reason(error: &Value) -> &str {
+    error["message"].as_str().unwrap_or("no reason given")
+}
+
+fn has_no_goal(error: &Value) -> bool {
+    reason(error).ends_with("no goal exists")
+}
+
+fn refusal(error: &Value) -> String {
+    if error["code"] == -32601 {
+        "This version of Codex has no goals. Update Codex to use /goal.".into()
+    } else if reason(error).contains("goals feature is disabled") {
+        "Goals are turned off in this account's Codex settings.".into()
+    } else if has_no_goal(error) {
+        NO_GOAL.into()
+    } else {
+        format!("{}{}", chat::CODEX_REFUSED_PREFIX, reason(error))
+    }
+}
+
+fn not_paused(reason: &str) -> Event {
+    Event::Error {
+        message: format!("Codex couldn't pause the goal, so it may start working again: {reason}"),
+        fatal: false,
+    }
+}
+
+impl Codex {
+    fn goal_unanswered(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Goal(_)))
+    }
+
+    /// Runs a typed `/goal`. It needs no idle thread: like Codex's terminal,
+    /// it acts on the goal beside whatever turn is under way.
+    pub(super) fn goal_command(
+        &mut self,
+        typed: &str,
+        attachments: &[Attachment],
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if !self.direct_input {
+            return Err("This Codex thread does not accept direct input".into());
+        }
+        if !attachments.is_empty() {
+            return Err(
+                "A goal can't carry attachments. Name the files in the goal instead.".into(),
+            );
+        }
+        if self.goal_unanswered() {
+            return Err(
+                "Codex is still answering the last /goal. Send this again in a moment.".into(),
+            );
+        }
+        let arguments = arguments(typed).ok_or("Not a /goal command")?;
+        let call = match arguments.to_ascii_lowercase().as_str() {
+            "" => Call::Get,
+            "clear" => Call::Clear,
+            "pause" | "resume" if self.goals.is("complete") => {
+                return Err("That goal is done. Send /goal followed by a new one.".into());
+            }
+            "pause" => Call::Status("paused"),
+            "resume" => Call::Status("active"),
+            "edit" => return Err("Send /goal followed by the whole goal to replace it.".into()),
+            _ if arguments.chars().count() > MAX_OBJECTIVE => {
+                return Err("A goal can be at most 4,000 characters. \
+                    Put the detail in a file and name it in the goal."
+                    .into());
+            }
+            _ => Call::Set(arguments.to_owned()),
+        };
+        let request = Request {
+            typed: typed.trim().to_owned(),
+            asked: None,
+            model_first: self.selection_dirty && call.starts(),
+            stopped: false,
+            call,
+            before: self.goals.current.clone(),
+        };
+        let id = self.goal_call(request, step)?;
+        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
+        Ok(())
+    }
+
+    fn goal_call(&mut self, request: Request, step: &mut Step) -> Result<String, String> {
+        let thread = &self.thread;
+        let mut asked = self.goals.asked.clone();
+        let starts = !request.model_first && request.call.starts();
+        let (method, params) = if request.model_first {
+            (
+                "thread/settings/update",
+                json!({"threadId":thread,"model":self.selected,"effort":self.reasoning}),
+            )
+        } else {
+            match &request.call {
+                Call::Get => ("thread/goal/get", json!({"threadId":thread})),
+                Call::Clear => (
+                    "thread/goal/clear",
+                    json!({"threadId":thread,"origin":"user"}),
+                ),
+                Call::Set(objective) => {
+                    asked = Some(objective.clone());
+                    // An explicit null drops an earlier goal's budget.
+                    (
+                        "thread/goal/set",
+                        json!({"threadId":thread,"objective":objective,"status":"active",
+                            "tokenBudget":null,"origin":"user"}),
+                    )
+                }
+                Call::Status(status) => (
+                    "thread/goal/set",
+                    json!({"threadId":thread,"status":status,"origin":"user"}),
+                ),
+            }
+        };
+        // Evidence that the goal had finished no longer holds.
+        self.idle_retirement.refresh_goal();
+        self.call(step, method, params, Pending::Goal(request))?;
+        self.goals.asked = asked;
+        self.goals.starting |= starts;
+        sent_request(step, method)
+    }
+
+    pub(super) fn goal_answered(
+        &mut self,
+        mut request: Request,
+        frame: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let asked = match request.asked.take() {
+            Some(asked) => asked,
+            None => string(frame, "id")?.to_owned(),
+        };
+        let result = if let Some(error) = frame.get("error") {
+            Err(refusal(error))
+        } else if request.stopped {
+            Err("Stopped before Codex had the goal. Send it again when you want it.".into())
+        } else if request.model_first {
+            request.model_first = false;
+            request.asked = Some(asked.clone());
+            match self.goal_call(request.clone(), step) {
+                Ok(_) => return Ok(()),
+                Err(message) => Err(message),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(message) = &result {
+            self.goals.asked = None;
+            self.goals.starting = false;
+            step.events.push(Event::Error {
+                message: message.clone(),
+                fatal: false,
+            });
+        } else {
+            let answer = &frame["result"];
+            let now = goal(&answer["goal"]);
+            let note = match &request.call {
+                Call::Get => Some(now.as_ref().map_or_else(|| NO_GOAL.to_owned(), told)),
+                Call::Clear => (answer["cleared"] != true).then(|| NO_GOAL.to_owned()),
+                Call::Set(_) | Call::Status(_) if now == request.before => {
+                    self.goals.asked = None;
+                    self.goals.starting = false;
+                    now.as_ref().map(told)
+                }
+                Call::Set(_) | Call::Status(_) => None,
+            };
+            // The typed row settles the composer's copy, as a sent message's
+            // does.
+            step.events.push(Event::Item(Item {
+                id: format!("codex-goal:{asked}:{}", uuid::Uuid::new_v4()),
+                role: Role::User,
+                content: ItemContent::Text {
+                    text: request.typed,
+                    thinking: false,
+                    phase: Phase::Final,
+                },
+                started_at: None,
+                at: None,
+            }));
+            step.events.extend(note.map(session_notice));
+        }
+        step.events.append(&mut self.goals.held);
+        // The actor may have taken this for the start of a turn, and none need
+        // follow.
+        step.events
+            .push(self.activity.status(self.subagent_detail.clone()));
+        step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+            request: asked,
+            result,
+        });
+        Ok(())
+    }
+
+    /// A goal as Codex reports it: on resume, and whenever anyone, the model
+    /// included, changes it. The opening row keeps its ID, so reopening the
+    /// chat adds no second one.
+    pub(super) fn goal_reported(&mut self, value: &Value, step: &mut Step) {
+        let opening = !self.goals.heard;
+        let Some(text) = self.goals.observe(goal(value)) else {
+            return;
+        };
+        let mut event = session_notice(text);
+        if opening && let Event::Item(item) = &mut event {
+            item.id = format!(
+                "codex-goal:{}:{}",
+                value["createdAt"],
+                value["status"].as_str().unwrap_or_default()
+            );
+        }
+        if self.goal_unanswered() {
+            self.goals.held.push(event);
+        } else {
+            step.events.push(event);
+        }
+    }
+
+    /// Keeps back a goal whose model Codex is still setting.
+    fn withhold_goal(&mut self) -> bool {
+        let waiting = self.pending.values_mut().find_map(|pending| match pending {
+            Pending::Goal(request) if request.model_first => Some(request),
+            _ => None,
+        });
+        if let Some(request) = waiting {
+            request.stopped = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// An interrupt that also pauses an active goal, or Codex would start its
+    /// next turn at once. Closing the chat sends [`Command::Interrupt`]
+    /// itself, and leaves the goal to go on when the chat reopens.
+    pub(super) fn stop_with_goal(
+        &mut self,
+        stopped: Result<Step, String>,
+        origin: &'static str,
+    ) -> Result<Step, String> {
+        let withheld = self.withhold_goal();
+        if !self.ready || !(withheld || self.goals.goes_on()) {
+            return stopped;
+        }
+        // Between two of the goal's turns there is none to interrupt, and
+        // the goal is all there is to stop.
+        let between = self.turn().is_none() && !self.starting_turn();
+        let mut step = match stopped {
+            Err(_) if between => Step::default(),
+            stopped => stopped?,
+        };
+        if !self.goals.goes_on() {
+            return Ok(step);
+        }
+        let turn = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "turn/interrupt")
+            .and_then(|frame| frame["params"]["turnId"].as_str())
+            .map(str::to_owned);
+        if between {
+            self.stop_queue();
+        }
+        self.idle_retirement.refresh_goal();
+        let mut pause = Step::default();
+        let paused = self.call(
+            &mut pause,
+            "thread/goal/set",
+            json!({"threadId":self.thread,"status":"paused","origin":origin}),
+            Pending::GoalStop {
+                turn,
+                held: self.held_stop == HeldStop::Waiting,
+            },
+        );
+        match paused {
+            Ok(()) => {
+                // Codex takes them in order, so the interrupted turn finds
+                // the goal paused.
+                pause.writes.append(&mut step.writes);
+                step.writes = pause.writes;
+            }
+            Err(message) if between => return Err(message),
+            // The interrupt still goes.
+            Err(message) => step.events.push(not_paused(&message)),
+        }
+        Ok(step)
+    }
+
+    /// Codex's answer to a stop's pause. The row comes with its notification.
+    pub(super) fn goal_stop_answered(
+        &mut self,
+        interrupted: Option<&str>,
+        held: bool,
+        frame: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        match frame.get("error") {
+            // The goal had begun another turn before cagents heard of it. A
+            // held stop goes to its turn by itself. It is the same stop, so a
+            // message queued since still goes after it.
+            None if !held && self.turn().is_some() && self.turn() != interrupted => {
+                let params = json!({"threadId":self.thread,"turnId":self.turn()});
+                self.call(step, "turn/interrupt", params, Pending::Other)?;
+            }
+            None => {}
+            // It ended before the stop reached it, so nothing goes on.
+            Some(error) if has_no_goal(error) => {}
+            Some(error) => step.events.push(not_paused(reason(error))),
+        }
+        if !self.activity.is_busy() {
+            self.read_stopped_queue(step);
+            if interrupted.is_some()
+                && let Some(stopped) = &self.stopped
+                && stopped.written.is_empty()
+            {
+                // The turn ended before the stop reached it, and Codex goes on
+                // to its queue.
+                self.stopped = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

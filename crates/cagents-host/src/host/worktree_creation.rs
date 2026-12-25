@@ -298,6 +298,17 @@ impl Creations {
         }
     }
 
+    /// Lists the setup of what `operation` created as waiting again, since the
+    /// window that took it left before it could hear which commands to run.
+    /// Preparing it once more copies only what is missing.
+    pub(in crate::host) fn return_setup(&self, operation: OperationId) {
+        if let Some(Creation::Finished { setup_waits, .. }) =
+            lock(&self.creations).get_mut(&operation)
+        {
+            *setup_waits = true;
+        }
+    }
+
     /// How `operation` is going. A window that asks about one that isn't here
     /// is told so, and it stays that way.
     fn progress(&self, operation: OperationId) -> Progress {
@@ -589,14 +600,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(waits(&creations).is_empty());
-        if let Some(Creation::Finished { setup_waits, .. }) =
-            lock(&creations.creations).get_mut(&operation)
-        {
-            *setup_waits = true;
-        }
+        creations.return_setup(operation);
         assert_eq!(waits(&creations), [(operation, true)]);
         assert!(creations.take_setup(operation));
         assert!(!creations.take_setup(operation));
+        assert!(waits(&creations).is_empty());
+        // That window left before it heard what to run.
+        creations.return_setup(operation);
+        assert_eq!(waits(&creations), [(operation, true)]);
+        assert!(creations.take_setup(operation));
         assert!(waits(&creations).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
     }

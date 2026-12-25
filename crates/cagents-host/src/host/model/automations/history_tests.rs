@@ -1448,8 +1448,9 @@ fn terminal_prelaunch_failure_and_dispatch_cancellation_prune_newly_eligible_his
         assert_eq!(history_count(&registry, automation.id), 501);
         if cancel_at_dispatch {
             let current = registry.automation(automation.id).unwrap();
+            let enabled = enable_fixture(&mut registry, &current);
             registry
-                .set_automation_enabled(automation.id, current.revision, None, false, 600)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 600)
                 .unwrap();
             assert!(!registry.claim_agent_dispatch(&accepted, 601).unwrap());
         } else {

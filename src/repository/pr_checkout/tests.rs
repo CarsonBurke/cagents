@@ -800,6 +800,56 @@ fn hidden_submodule_edits_refuse_checkout_advance_without_changing_display_prefe
     }
 }
 
+#[test]
+fn a_submodule_the_pr_replaces_with_a_file_keeps_its_repository() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_submodule_the_pr_replaces_with_a_file_keeps_its_repository)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    // A repository added in place keeps its history in its own folder.
+    let child = fixture.root.join("module");
+    fs::create_dir(&child).unwrap();
+    run_git(&child, &["init", "--initial-branch=main"]);
+    fs::write(child.join("tracked"), "child\n").unwrap();
+    run_git(&child, &["add", "tracked"]);
+    run_git(&child, &["commit", "-qm", "child"]);
+    fs::write(
+        fixture.root.join(".gitmodules"),
+        "[submodule \"module\"]\n\tpath = module\n\turl = ./module\n",
+    )
+    .unwrap();
+    run_git(&fixture.root, &["add", ".gitmodules", "module"]);
+    run_git(&fixture.root, &["commit", "-qm", "add child"]);
+    run_git(&fixture.root, &["push", "origin", "feature"]);
+    let original = git_text(&fixture.root, &["rev-parse", "HEAD"]);
+    let new = fixture.advance(|root| {
+        run_git(root, &["rm", "-q", "module"]);
+        fs::write(root.join("module"), "a file\n").unwrap();
+    });
+    let request = fixture.request(new.clone());
+
+    let failure = fixture.apply(&fixture.prepare(&request)).unwrap_err();
+    assert_eq!(failure.kind, PrCheckoutFailureKind::Refused, "{failure:?}");
+    assert!(
+        failure.detail.contains("replaces the submodule module"),
+        "{failure:?}"
+    );
+    assert_eq!(git_text(&fixture.root, &["rev-parse", "HEAD"]), original);
+    assert!(child.join(".git").is_dir());
+
+    let moved = fixture.temporary.path().join("moved");
+    fs::rename(&child, &moved).unwrap();
+    fs::create_dir(&child).unwrap();
+    let verified = fixture.apply(&fixture.prepare(&request)).unwrap();
+    assert_eq!(verified.head(), &new);
+    assert_eq!(fs::read(&child).unwrap(), b"a file\n");
+    assert!(moved.join(".git").is_dir());
+}
+
 // Both the root and intermediate repository deliberately hide child changes.
 // Only an explicit status in the selected populated leaf can observe them.
 fn hidden_nested_checkout(fixture: &Fixture, linked: bool) -> (PathBuf, PathBuf) {
