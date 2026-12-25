@@ -5112,6 +5112,29 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
 /// who pages back to it.
 #[test]
 fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
+    ask_for_a_page_put_off(|handle| {
+        handle.command(Command::LoadEarlier).unwrap();
+        until(handle, |snapshot| snapshot.items.len() == 2);
+    });
+}
+
+/// Someone waits for what a search asks for, however long it takes to read.
+#[test]
+fn a_search_has_a_page_read_that_its_adapter_puts_off() {
+    ask_for_a_page_put_off(|handle| {
+        // As a search does that came to the oldest row: a page put off is no
+        // failed one, so it needs no retry.
+        let store = || handle.0.store.lock().unwrap();
+        let earlier = store().earlier_for_find(true, false);
+        assert_eq!(earlier, crate::chat::find::Earlier::Loading);
+        handle.check_update_readiness().unwrap();
+        until(handle, |_| !store().has_provider_earlier());
+    });
+}
+
+/// Opens a conversation whose earlier page its adapter puts off, sees that
+/// the window doesn't ask for it, and has `ask` do so.
+fn ask_for_a_page_put_off(ask: impl FnOnce(&LocalHandle)) {
     struct Long(Arc<std::sync::atomic::AtomicUsize>);
     impl Adapter for Long {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -5176,8 +5199,8 @@ fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
         assert_eq!(window.items.len(), 1);
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    handle.command(Command::LoadEarlier).unwrap();
-    until(&handle, |snapshot| snapshot.items.len() == 2);
+    ask(&handle);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
     handle.close().unwrap();
 }
 
