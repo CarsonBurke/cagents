@@ -30,7 +30,7 @@ impl Adapter for Codex {
             && !self.selection_dirty
             && self.queue_available
             && !self.queue_stale
-            && self.pending.is_empty()
+            && !self.awaits_answer()
             && self.requests.is_empty()
             && self.execution.is_none()
     }
@@ -51,7 +51,7 @@ impl Adapter for Codex {
             || !self.idle_retirement.policy_confirmed()
             || self.idle_retirement.goal_finished
             || self.selection_dirty
-            || !self.pending.is_empty()
+            || self.awaits_answer()
             || !self.direct_input
         {
             return Ok(None);
@@ -226,7 +226,16 @@ impl Adapter for Codex {
     fn stop_unconfirmed(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+            .any(|pending| matches!(pending, Pending::GoalStop { until: Some(_), .. }))
+            || self.unwanted_turn_runs()
+    }
+
+    fn outcome_deadline(&self) -> Option<std::time::Instant> {
+        self.goal_stop_deadline()
+    }
+
+    fn expire_outcome(&mut self, now: std::time::Instant) -> Option<Step> {
+        self.give_up_goal_stop(now)
     }
 
     fn compacting(&self) -> bool {
@@ -401,6 +410,7 @@ impl Adapter for Codex {
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
             Command::Interrupt => {
+                self.goals.keep_turn();
                 match self.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
@@ -519,6 +529,7 @@ impl Adapter for Codex {
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
+                if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
                 self.compaction_starting = true;
@@ -603,6 +614,14 @@ impl Adapter for Codex {
 const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
 
 impl Codex {
+    /// Whether an answer from Codex is still waited for. One to a stop that was
+    /// given up may never come.
+    fn awaits_answer(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| !matches!(pending, Pending::GoalStop { until: None, .. }))
+    }
+
     fn send_prompt(
         &mut self,
         text: String,
@@ -674,6 +693,7 @@ impl Codex {
                 )?;
                 let request = sent_request(step, "turn/start")?;
                 self.submissions.sent(client, request.clone(), input);
+                self.goals.turn_prompted();
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
