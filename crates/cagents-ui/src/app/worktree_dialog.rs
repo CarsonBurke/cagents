@@ -1317,7 +1317,7 @@ impl Cagents {
                 let (repository, project) = (dialog.repository.clone(), dialog.project_id);
                 Task::batch([
                     WorktreeField::Branch.focus(),
-                    self.repository_load_task(repository, Some(project), false),
+                    self.relist_worktrees(project, repository, None),
                 ])
             }
             Err(reason) => {

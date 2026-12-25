@@ -202,7 +202,8 @@ impl Cagents {
     }
 
     /// Records the branch of each worktree `project_id` lists, for the
-    /// channel whose worktree is later removed.
+    /// channel whose worktree is later removed. Every read of a project's
+    /// worktrees ends here.
     pub(in crate::app) fn remember_worktree_branches(&mut self, project_id: ProjectId) {
         let Some(project) = self.sidebar_model.project(project_id) else {
             return;
@@ -213,9 +214,13 @@ impl Cagents {
                 self.channel_ui.known_branches.remove(&worktree.path);
             } else if let Some(branch) = &worktree.branch {
                 let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-                self.channel_ui
-                    .known_branches
-                    .insert(worktree.path.clone(), branch.to_owned());
+                let known = &mut self.channel_ui.known_branches;
+                if known
+                    .get(&worktree.path)
+                    .is_none_or(|known| known != branch)
+                {
+                    known.insert(worktree.path.clone(), branch.to_owned());
+                }
             }
         }
     }

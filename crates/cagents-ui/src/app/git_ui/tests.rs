@@ -754,6 +754,54 @@ fn a_worktree_gone_from_the_listing_is_closed_unless_the_application_deleted_it(
     assert!(!closed[0].existence.is_open());
 }
 
+/// A branch switched to in a pane is the one Recreate and the deletion of
+/// the channel name once the worktree is gone, not the one it was made on.
+#[test]
+fn a_removed_worktree_is_remembered_on_the_branch_it_was_switched_to() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let linked = root.join("linked");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &["worktree", "add", "-b", "made", linked.to_str().unwrap()],
+    );
+    let (mut app, project) = catalog_app(&snapshot);
+    let project = project.id;
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: channel,
+            project_id: project,
+            title: "Reporting".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.clone()),
+        });
+    let read = |app: &mut Cagents| {
+        let action = finished_read(app, project);
+        drop(app.update_git(action));
+    };
+    read(&mut app);
+    assert_eq!(app.missing_checkout(channel), None, "still listed");
+
+    git(&linked, &["switch", "-c", "switched"]);
+    read(&mut app);
+    git(
+        &main,
+        &["worktree", "remove", "--force", linked.to_str().unwrap()],
+    );
+    read(&mut app);
+
+    let missing = app.missing_checkout(channel).expect("missing");
+    assert_eq!(missing.branch.as_deref(), Some("switched"));
+}
+
 #[test]
 fn stale_local_completion_cannot_resurrect_a_closed_project() {
     let directory = tempfile::tempdir().unwrap();
@@ -1399,6 +1447,260 @@ fn a_new_worktree_reads_only_itself() {
         "the existing checkout keeps the status it had"
     );
     assert!(updated.worktrees[1].1.is_some(), "the new one is read");
+}
+
+/// A window on a project whose main checkout shows one edit, which has been
+/// undone since: only another read of it would take the mark away. A clean
+/// worktree is beside it.
+struct Marked {
+    app: Cagents,
+    project: ProjectId,
+    repository: PathBuf,
+    main: PathBuf,
+    main_id: WorktreeId,
+    linked: PathBuf,
+    linked_id: WorktreeId,
+    _directory: tempfile::TempDir,
+}
+
+impl Marked {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let main = root.join("main");
+        let linked = root.join("linked");
+        let snapshot = fixture(&main);
+        let main_id = snapshot.worktrees[0].0.id;
+        git(
+            &main,
+            &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+        );
+        fs::write(main.join("tracked.txt"), "edited\n").unwrap();
+        let (snapshot, _) = read_local(
+            ProjectId::new(),
+            snapshot,
+            git_watch::Change {
+                worktrees: [main_id].into(),
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap();
+        fs::write(main.join("tracked.txt"), "original\n").unwrap();
+        let linked_id = snapshot
+            .worktrees
+            .iter()
+            .find(|(record, _)| record.path == linked)
+            .unwrap()
+            .0
+            .id;
+        let (app, project) = catalog_app(&snapshot);
+        let marked = Self {
+            app,
+            project: project.id,
+            repository: project.repository,
+            main,
+            main_id,
+            linked,
+            linked_id,
+            _directory: directory,
+        };
+        assert_eq!(marked.edits(), Some(1));
+        marked
+    }
+
+    /// The edits the main checkout's row shows; `None` while it shows no marks.
+    fn edits(&self) -> Option<u32> {
+        self.app
+            .sidebar_model
+            .project(self.project)
+            .unwrap()
+            .worktrees
+            .iter()
+            .find(|row| row.id == self.main_id)
+            .unwrap()
+            .dirty
+            .as_ref()
+            .map(|dirty| dirty.unstaged)
+    }
+
+    fn rows(&self) -> Vec<&Path> {
+        self.app
+            .sidebar_model
+            .project(self.project)
+            .unwrap()
+            .worktrees
+            .iter()
+            .map(|row| row.path.as_path())
+            .collect()
+    }
+
+    fn entry(&self) -> &Entry {
+        &self.app.refresh_ui.git.entries[&self.project]
+    }
+
+    fn answer(&mut self, result: Result<Box<LocalRead>, String>) {
+        drop(self.app.update_git(Action::Read {
+            project: self.project,
+            generation: 1,
+            result,
+        }));
+    }
+
+    /// Does the read under way, and delivers what it came to.
+    fn finish_read(&mut self) {
+        let entry = self.entry();
+        assert!(entry.cancellation.is_some(), "a read is under way");
+        let read = read_local(
+            self.project,
+            entry.snapshot.clone(),
+            entry.reading.clone(),
+            CancellationToken::default(),
+        )
+        .unwrap();
+        self.answer(Ok(Box::new(read.into())));
+    }
+
+    /// Removes the linked worktree as its deletion here does, up to the
+    /// listing that follows.
+    fn delete_linked(&mut self) {
+        let target = self
+            .app
+            .project_target(self.project, Some(self.linked_id))
+            .unwrap();
+        let capture = Box::new(self.app.capture_worktree_removal(&target));
+        git(
+            &self.main,
+            &["worktree", "remove", self.linked.to_str().unwrap()],
+        );
+        drop(self.app.handle_project_action(project_ui::Action::Deleted {
+            target,
+            capture,
+            result: Ok(Box::default()),
+        }));
+    }
+}
+
+/// Deleting a worktree and making one list the worktrees again and read the
+/// status of the new one. No other row loses its marks for it, and the
+/// project isn't loaded anew.
+#[test]
+fn making_or_deleting_a_worktree_reads_no_other_ones_status() {
+    let mut window = Marked::new();
+    let main_read = window.entry().read_at(window.main_id);
+
+    window.delete_linked();
+    assert_eq!(window.edits(), Some(1));
+    assert!(window.entry().reading.topology);
+    window.finish_read();
+    assert_eq!(window.rows(), [window.main.as_path()]);
+    assert_eq!(window.edits(), Some(1));
+
+    let made = window.main.with_file_name("made");
+    git(
+        &window.main,
+        &["worktree", "add", "-b", "made", made.to_str().unwrap()],
+    );
+    let worktree = RepositoryService::system("git")
+        .list_worktrees(&window.repository, &CancellationToken::default())
+        .unwrap()
+        .into_iter()
+        .find(|record| record.path == made)
+        .unwrap();
+    let made_id = worktree.id;
+    drop(window.app.update(Message::WorktreeCreated {
+        project_id: window.project,
+        repository: window.repository.clone(),
+        worktree,
+        warnings: Vec::new(),
+        resumes: None,
+    }));
+    assert_eq!(window.edits(), Some(1));
+    window.finish_read();
+    assert_eq!(window.rows(), [window.main.as_path(), made.as_path()]);
+    assert!(
+        window.entry().read_at(made_id).is_some(),
+        "the new one is read"
+    );
+
+    assert_eq!(window.edits(), Some(1));
+    assert_eq!(window.entry().read_at(window.main_id), main_read);
+    assert_eq!(
+        window.app.repository_load.generations[&window.project], 1,
+        "nothing loaded the project"
+    );
+}
+
+/// A read begun before a worktree was deleted still lists it. Its answer is
+/// dropped, and what it was to read is read with the new list.
+#[test]
+fn a_read_from_before_a_deletion_does_not_bring_the_worktree_back() {
+    let mut window = Marked::new();
+    let before = window.entry().snapshot.clone();
+    window.app.refresh_ui.git.changed(
+        window.project,
+        git_watch::Change {
+            worktrees: [window.main_id].into(),
+            ..Default::default()
+        },
+    );
+    drop(window.app.start_git_reads());
+    let early = window.entry().cancellation.clone().unwrap();
+
+    window.delete_linked();
+    assert!(early.is_cancelled());
+    window.answer(Ok(Box::new((before, None).into())));
+    assert_eq!(window.rows(), [window.main.as_path()]);
+    assert_eq!(window.edits(), Some(1));
+
+    window.finish_read();
+    assert_eq!(window.rows(), [window.main.as_path()]);
+    assert_eq!(window.edits(), Some(0), "the undone edit was still read");
+}
+
+/// A listing that fails leaves every row as it is, and is owed until one
+/// succeeds.
+#[test]
+fn a_failed_listing_after_a_deletion_keeps_the_marks_and_is_tried_again() {
+    let mut window = Marked::new();
+    window.delete_linked();
+    window.answer(Err("temporary Git error".into()));
+    assert_eq!(window.rows(), [window.main.as_path()]);
+    assert_eq!(window.edits(), Some(1));
+
+    let later = Instant::now() + FALLBACK_INTERVAL;
+    let due = window.app.refresh_ui.git.due(&HashSet::new(), later);
+    assert!(due.iter().any(|(_, change)| change.topology));
+
+    // A read that comes sooner, for another reason, lists them too.
+    window.app.refresh_ui.git.changed(
+        window.project,
+        git_watch::Change {
+            worktrees: [window.main_id].into(),
+            ..Default::default()
+        },
+    );
+    drop(window.app.start_git_reads());
+    assert!(window.entry().reading.topology);
+    window.finish_read();
+    assert_eq!(window.edits(), Some(0));
+    assert!(window.entry().read_failure.is_none());
+}
+
+/// With no listing held, such as while the project loads, only a load can say
+/// what is there.
+#[test]
+fn a_change_to_the_worktrees_of_an_unread_project_loads_it() {
+    let mut window = Marked::new();
+    window.app.refresh_ui.git.forget(window.project);
+    let repository = window.repository.clone();
+    drop(
+        window
+            .app
+            .relist_worktrees(window.project, repository, None),
+    );
+    assert!(window.app.repository_load.generations[&window.project] > 1);
 }
 
 #[test]
