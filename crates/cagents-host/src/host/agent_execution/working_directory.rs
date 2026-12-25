@@ -98,7 +98,10 @@ pub(in crate::host) fn ensure_in_project(
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The target project is not open".into());
+        return Err(format!(
+            "The target project is not open. `cagents project open {}` opens it",
+            crate::workspace_model::primary_checkout(repository).display()
+        ));
     }
     let containing = crate::project_location::place_among(directory, projects).project;
     if containing.as_deref() != Some(repository) {
@@ -489,9 +492,13 @@ mod tests {
             Ok(())
         );
 
+        let closed = root.join("closed");
         assert_eq!(
-            ensure_in_project(&checkout, &root.join("closed"), &as_git).unwrap_err(),
-            "The target project is not open"
+            ensure_in_project(&checkout, &closed, &as_git).unwrap_err(),
+            format!(
+                "The target project is not open. `cagents project open {}` opens it",
+                closed.display()
+            )
         );
     }
 }
