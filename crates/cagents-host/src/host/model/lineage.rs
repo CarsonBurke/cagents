@@ -832,7 +832,7 @@ fn exact_predecessors(
     Ok((Some(lineage), predecessors))
 }
 
-fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
+pub(super) fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
     db.query_row(
         "SELECT lineage FROM session_lineages WHERE session_id = ?1",
         [session.to_string()],
