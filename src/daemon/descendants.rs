@@ -645,17 +645,22 @@ impl Tracker {
         failure.map_or(Ok(!live), Err)
     }
 
+    /// Stops until nothing known is left, retrying what could not be read or
+    /// signalled until `timeout`.
     pub fn stop_known(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
-        while !self.stop()? {
+        loop {
+            let stopped = self.stop();
+            if matches!(stopped, Ok(true)) {
+                return Ok(());
+            }
             if Instant::now() >= deadline {
-                return Err(io::Error::other(
-                    "known provider descendants are still stopping",
-                ));
+                return Err(stopped.err().unwrap_or_else(|| {
+                    io::Error::other("known provider descendants are still stopping")
+                }));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 
     pub fn mark_incomplete(&mut self) {
