@@ -680,6 +680,16 @@ class Scenario:
             return [latest, *reversed(self.earlier)]
         return [latest]
 
+    @staticmethod
+    def _page(turns, asked):
+        """As many of `turns`, newest first, as `asked` has room for, after
+        the one its cursor names: Codex never sends a whole thread at once."""
+        cursor, limit = asked.get("cursor"), asked.get("limit")
+        begin = next((at for at, turn in enumerate(turns, 1) if turn["id"] == cursor), 0) if cursor else 0
+        page = turns[begin:begin + limit if limit else None]
+        more = begin + len(page) < len(turns)
+        return {"data": page, "nextCursor": page[-1]["id"] if more else None}
+
     def _child_state(self, item):
         """A parent tool's history cannot overwrite its child's actual outcome."""
         item = copy.deepcopy(item)
@@ -1164,8 +1174,9 @@ class Scenario:
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
-                      "initialTurnsPage": {"data": self._main_turns(codex_home, latest) if thread == self.thread
-                                           else [latest] if latest else [], "nextCursor": None}}
+                      "initialTurnsPage": self._page(
+                          self._main_turns(codex_home, latest) if thread == self.thread
+                          else [latest] if latest else [], params.get("initialTurnsPage") or {})}
             if adopted_idle:
                 self._store(thread, {**latest, "status": "completed"})
                 after = [{"method": "thread/status/changed", "params": {
@@ -1308,7 +1319,7 @@ class Scenario:
             turns = list(reversed(self.child_turns.get(thread, []))) or (
                 self._main_turns(codex_home, latest) if thread == self.thread
                 else [latest] if latest else [])
-            result = {"data": turns, "nextCursor": None}
+            result = self._page(turns, params)
         elif method == "thread/prediction/request":
             # Prediction is optional; a successful request can produce no next
             # prompt. Keep the response and its notification on the real wire.
