@@ -317,11 +317,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
             .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
         cancellation,
     );
+    let checked_out = branches
+        .iter()
+        .map(|(_, branch)| branch.as_str())
+        .collect::<Vec<_>>();
     let (remotes, mut availability) = match service.remotes(worktree, cancellation) {
         Ok(remotes) => (
             Some(remotes.iter().map(|remote| remote.name.clone()).collect()),
             github
-                .read_repository(worktree, &remotes, revalidate, cancellation)
+                .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
                 .availability,
         ),
         Err(error) => (
