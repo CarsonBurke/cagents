@@ -1016,6 +1016,54 @@ pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionE
     )?)
 }
 
+/// Notes that nobody had asked `run` to stop, where that wasn't known.
+#[cfg(target_os = "linux")]
+pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
+    db.execute(
+        "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",
+        params![run.to_string(), STOP_NOT_KNOWN],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// See [`Registry::choose_agent_mode`].
+pub(super) fn choose_mode(
+    db: &Connection,
+    agent: AgentId,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
+        params![agent.to_string(), mode],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Adds `turn`, what the turn that `run` was `cut` off in said and used, to what
+/// the run reports once it ends.
+fn count_turn(db: &Connection, run: &Run, cut: Stopped, turn: ResultSummary) -> Result<(), String> {
+    let provider = read_agent(db, run.agent)?.spec.provider;
+    let diagnostic = cut.result.diagnostic.clone();
+    let trouble = cut.trouble;
+    let prompt_key = cut.prompt_key.clone();
+    let mut result = cut.followed_by(provider, turn);
+    result.diagnostic = diagnostic;
+    result.bound();
+    db.execute(
+        "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
+        params![
+            run.id.to_string(),
+            encode_left(result, trouble, prompt_key)?,
+            CUT_COUNTED
+        ],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Why `agent`'s automation keeps the run it has from going on by itself, if
 /// it does.
 fn why_over(db: &Connection, agent: &Agent) -> Result<Option<&'static str>, ExecutionError> {
@@ -1529,34 +1577,20 @@ impl Registry {
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let provider = read_agent(&tx, run.agent)?.spec.provider;
-        let diagnostic = cut.result.diagnostic.clone();
-        let trouble = cut.trouble;
-        let prompt_key = cut.prompt_key.clone();
-        let mut result = cut.followed_by(provider, turn);
-        result.diagnostic = diagnostic;
-        result.bound();
-        tx.execute(
-            "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
-            params![
-                run.id.to_string(),
-                encode_left(result, trouble, prompt_key)?,
-                CUT_COUNTED
-            ],
-        )
-        .map_err(|error| error.to_string())?;
+        count_turn(&tx, &run, cut, turn)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
 
-    /// Ends `run` with the answer its provider saved for the turn `key`, which
-    /// it was thought to be cut off in: its process outlived the daemon, or
-    /// completed the turn as the daemon went, so there is nothing to go on
-    /// with. Not once the run went on or had that turn counted. Whether it did.
+    /// Ends `run` in `state` with what its provider saved of the turn `key`,
+    /// which it was thought to be cut off in: its process outlived the daemon,
+    /// or ended the turn as the daemon went, so there is nothing to go on with.
+    /// Not once the run went on or had that turn counted. Whether it did.
     pub(in crate::host) fn finish_cut_turn(
         &mut self,
         run: RunId,
         key: &str,
+        state: State,
         turn: ResultSummary,
         now_ms: u64,
     ) -> Result<bool, String> {
@@ -1564,18 +1598,22 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
+        let Some(cut) = stopped(&tx, run)?.filter(|stopped| stopped.cut && !stopped.counted) else {
             return Ok(false);
-        }
+        };
         let run = super::read_agent_run(&tx, run)?;
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let answered = super::Update::Finished {
-            state: State::Succeeded,
-            result: turn,
+        let result = if state == State::Succeeded {
+            turn
+        } else {
+            // Without an answer it ends with [what was counted](Stopped::end).
+            count_turn(&tx, &run, cut, turn)?;
+            ResultSummary::default()
         };
-        super::apply_run_update(&tx, run, answered, now_ms, super::Settler::Daemon)?;
+        let ended = super::Update::Finished { state, result };
+        super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -1710,14 +1748,7 @@ impl Registry {
         agent: AgentId,
         mode: Option<&str>,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
-                 ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
-                params![agent.to_string(), mode],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        choose_mode(&self.db, agent, mode)
     }
 
     /// The only process `run` goes on in, where it goes on past a usage limit.

@@ -939,11 +939,11 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     registry.interrupt_unproven_agent_runs(5).unwrap();
     let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
     let answer = said("Done.", 0, 0);
-    let other = registry.finish_cut_turn(run, "another turn", answer.clone(), 6);
+    let other = registry.finish_cut_turn(run, "another turn", State::Succeeded, answer.clone(), 6);
     assert!(!other.unwrap());
     assert!(
         registry
-            .finish_cut_turn(run, &key, answer.clone(), 6)
+            .finish_cut_turn(run, &key, State::Succeeded, answer.clone(), 6)
             .unwrap()
     );
     let ended = registry.agent_run(run).unwrap();
@@ -951,7 +951,33 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     assert_eq!(ended.result.text, "Done.");
     assert_eq!(ended.result.diagnostic, None);
     assert!(stopped(&registry.db, run).unwrap().is_none());
-    assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 7)
+            .unwrap()
+    );
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Somebody stopped the turn as its daemon went, so the run ends with what it
+/// had done until then.
+#[test]
+fn a_run_whose_cut_turn_was_stopped_ends_with_what_it_did() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let turn = said("Read the code.", 100, 10);
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, State::Cancelled, turn, 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Read the code.");
+    let used = &ended.result.usage;
+    assert_eq!((used.input_tokens, used.output_tokens), (100, 10));
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
@@ -965,7 +991,11 @@ fn a_run_that_went_on_does_not_end_with_the_turn_before() {
     assert!(claim(&mut registry, run, 6));
     start(&mut registry, run, 7);
     let answer = said("Done.", 0, 0);
-    assert!(!registry.finish_cut_turn(run, &key, answer, 8).unwrap());
+    assert!(
+        !registry
+            .finish_cut_turn(run, &key, State::Succeeded, answer, 8)
+            .unwrap()
+    );
     assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
 }
 
@@ -1764,6 +1794,60 @@ fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
         registry.agent_chosen_mode(went_on.agent).unwrap(),
         Some("plan".into())
     );
+}
+
+/// It noted of a Codex agent that works on without that daemon that nobody was
+/// seen stopping it. Its turn is known by when it was asked for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
+    for noted in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        let key = "UPDATE agent_runs SET record =
+                       json_set(record, '$.provider_key', 'codex-request:cagents-10')
+                   WHERE id = ?1";
+        registry.db.execute(key, [run.to_string()]).unwrap();
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if noted {
+            for stayed in [TerminalId::new(), chat] {
+                registry
+                    .follow_codex_that_stayed(stayed, Some("plan"), 5)
+                    .unwrap();
+            }
+        }
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        let after = registry.agent_run(run).unwrap();
+        let turn = registry.uncounted_cut_turn(run).unwrap();
+        let mode = registry.agent_chosen_mode(after.agent).unwrap();
+        if noted {
+            let asked_ms = after.started_ms.unwrap();
+            assert_eq!(after.state, State::Accepted);
+            assert_eq!(turn, Some(format!("codex-asked:{asked_ms}:5")));
+            assert_eq!(mode.as_deref(), Some("plan"));
+        } else {
+            assert_eq!(after.state, State::Interrupted);
+            assert_eq!((turn, mode), (None, None));
+        }
+    }
+}
+
+/// A turn that Codex has a name for keeps it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_turn_that_has_a_name_is_not_told_by_its_time() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    let before = registry.agent_run(run).unwrap();
+    registry
+        .follow_codex_that_stayed(chat, Some("plan"), 5)
+        .unwrap();
+    assert_eq!(registry.agent_run(run).unwrap(), before);
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.
