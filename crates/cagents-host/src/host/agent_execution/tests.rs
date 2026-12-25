@@ -2415,7 +2415,8 @@ fn a_stopped_run_takes_its_subagents_with_it() {
         &store,
         accepted.run.id,
         State::Cancelled,
-        "Stopped".into()
+        "Stopped".into(),
+        None,
     ));
     std::fs::write(root.join("courier-release"), "").unwrap();
     let hang_guard = Instant::now() + Duration::from_secs(60);
@@ -5593,9 +5594,15 @@ fn failed_dispatch_announces_its_settlement_exactly_once() {
         .unwrap();
     let watcher = model_watcher(&host);
     let before = registry.lock().unwrap().execution_sequence().unwrap();
-    finish_failure(&host, accepted.run.id, State::Failed, "fixture".into());
+    finish_failure(
+        &host,
+        accepted.run.id,
+        State::Failed,
+        "fixture".into(),
+        None,
+    );
     // Repeating a failure for a settled run records nothing and stays silent.
-    finish_failure(&host, accepted.run.id, State::Failed, "again".into());
+    finish_failure(&host, accepted.run.id, State::Failed, "again".into(), None);
     watcher.close_after_drain();
     let edges = std::iter::from_fn(|| watcher.pop())
         .filter_map(|queued| match queued.into_message() {
@@ -12146,6 +12153,7 @@ fn an_interrupting_prompt_without_a_slot_stops_nothing() {
             run,
             State::Cancelled,
             "fixture".into(),
+            None,
         ));
     }
     std::fs::write(root.join("resume-result"), "").unwrap();

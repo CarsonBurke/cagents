@@ -9,6 +9,17 @@ pub(super) struct UpgradeRestart<'a> {
 /// The reader's window can't offer the choice, so this says how to get it.
 pub(super) const PROJECT_NOT_CHOSEN: &str = "This chat needs a project before it can start, and this window is too old to offer one. Reopen cagents, then choose its project. Nothing was started.";
 
+pub(in crate::host) struct LaunchFence<'a> {
+    pub(in crate::host) agent: crate::model::AgentId,
+    pub(in crate::host) run: crate::model::RunId,
+    pub(in crate::host) claim: &'a mut super::super::model::PreLaunchClaim,
+}
+
+pub(in crate::host) enum StartExecutionError {
+    Superseded,
+    Failed(ProtocolError),
+}
+
 pub(super) fn start_with_execution(
     host: &SharedHost,
     client: ClientId,
@@ -21,8 +32,42 @@ pub(super) fn start_with_execution(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
 ) -> Result<ServerResponse, ProtocolError> {
+    start_with_execution_fenced(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        None,
+    )
+    .map_err(|error| match error {
+        StartExecutionError::Failed(error) => error,
+        StartExecutionError::Superseded => {
+            unreachable!("unfenced start cannot report a superseded claim")
+        }
+    })
+}
+
+pub(super) fn start_with_execution_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<ServerResponse, StartExecutionError> {
     let id = session.id;
-    let start = start_publishing(
+    let start = start_publishing_fenced(
         host,
         client,
         session,
@@ -35,10 +80,13 @@ pub(super) fn start_with_execution(
         pane,
         None,
         None,
+        launch_fence,
     )?;
     // Keep the startup reservation while clearing its receipt. A provider can
     // exit immediately after attachment, and the pane may then be replaced.
-    let (response, _published) = start.into_response(host)?;
+    let (response, _published) = start
+        .into_response(host)
+        .map_err(StartExecutionError::Failed)?;
     finish_start(host, id, &response);
     Ok(response)
 }
@@ -74,6 +122,77 @@ impl StartPublication {
 pub(super) fn start_publishing(
     host: &SharedHost,
     client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+) -> Result<StartPublication, ProtocolError> {
+    let mut superseded = false;
+    start_publishing_inner(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        reconnect,
+        direct_resume,
+        None,
+        &mut superseded,
+    )
+}
+
+pub(super) fn start_publishing_fenced(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    source: Option<HostSessionProof>,
+    terminate_source: bool,
+    selection: Option<PendingBinding>,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    execution: Option<Arc<chat::protocol::ExecutionContext>>,
+    upgrade_restart: Option<UpgradeRestart<'_>>,
+    pane: Option<crate::terminal_ipc::PaneChatStart>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
+    direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    launch_fence: Option<LaunchFence<'_>>,
+) -> Result<StartPublication, StartExecutionError> {
+    let mut superseded = false;
+    let result = start_publishing_inner(
+        host,
+        client,
+        session,
+        source,
+        terminate_source,
+        selection,
+        execution_environment,
+        execution,
+        upgrade_restart,
+        pane,
+        reconnect,
+        direct_resume,
+        launch_fence,
+        &mut superseded,
+    );
+    if superseded {
+        return Err(StartExecutionError::Superseded);
+    }
+    result.map_err(StartExecutionError::Failed)
+}
+
+fn start_publishing_inner(
+    host: &SharedHost,
+    client: ClientId,
     mut session: Session,
     source: Option<HostSessionProof>,
     terminate_source: bool,
@@ -84,6 +203,8 @@ pub(super) fn start_publishing(
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Reconnect>,
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
+    launch_fence: Option<LaunchFence<'_>>,
+    superseded: &mut bool,
 ) -> Result<StartPublication, ProtocolError> {
     // Only a window from before this marker sends such a draft: it shows the
     // placeholder folder as if it were the chat's project.
@@ -1172,6 +1293,7 @@ pub(super) fn start_publishing(
             reconnect.stop_previous()?;
         }
         let delegated_source = session.clone();
+        let mut authority_registered = false;
         // Capability is transient process context, never a public launch
         // recipe. A fresh provider may delegate only as its real session.
         if !matches!(
@@ -1187,6 +1309,7 @@ pub(super) fn start_publishing(
                     session.clone(),
                 ))
                 .map_err(retryable_unavailable)?;
+            authority_registered = true;
             if let Some(token) = authority.token() {
                 spec.environment
                     .insert(crate::agent_execution::AUTHORITY_ENV.into(), token.into());
@@ -1342,6 +1465,40 @@ pub(super) fn start_publishing(
                 session.launch.provider,
                 &session.launch.recipe,
             );
+        if let Some(fence) = launch_fence {
+            let registry =
+                super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+            let marked = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mark_agent_launch_spawning(fence.agent, fence.run, fence.claim)
+                .map_err(retryable_unavailable)?;
+            if marked == super::super::model::ClaimCas::Superseded {
+                managed_startup = None;
+                if remote && let Some(context) = execution.as_ref() {
+                    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                    if state
+                        .native_actor_startups
+                        .get(&id)
+                        .is_some_and(|pending| pending.matches_owner(&startup_source, context))
+                    {
+                        state.native_actor_startups.remove(&id);
+                    }
+                }
+                if authority_registered {
+                    let _ = registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retire_agent_authority(&crate::agent_execution::HostedSession::Chat(
+                            delegated_source.clone(),
+                        ));
+                }
+                *superseded = true;
+                return Err(retryable_unavailable(
+                    "Agent launch claim was superseded before spawning",
+                ));
+            }
+        }
         let handle = if remote {
             // The helper creates and owns the sole live reducer and Store, so
             // it is told of the row that only `initial` here has.

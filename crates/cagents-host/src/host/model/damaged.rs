@@ -138,7 +138,8 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE agent_runs SET state = 'interrupted', revision = revision + 1,
              record = json_set(record, '$.state', 'Interrupted', '$.revision', revision + 1,
-                 '$.finished_ms', ?1, '$.result.diagnostic', ?2)
+                 '$.finished_ms', ?1, '$.result.diagnostic', ?2),
+             request = json_remove(request, '$.pre_launch_claim')
          WHERE state IN ('accepted', 'running', 'waiting')",
         (now_ms, ENDED),
     )?;

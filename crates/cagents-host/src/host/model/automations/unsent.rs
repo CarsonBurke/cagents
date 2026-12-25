@@ -27,11 +27,13 @@ impl Registry {
     /// Takes back the dispatch of a run that could not start for `why`,
     /// before its prompt was sent, for its scheduler to try again. False
     /// where the run is not an automation's to try again: it did start, its
-    /// agent was closed or taken over, or its automation changed.
+    /// agent was closed or taken over, its automation changed, or a newer
+    /// daemon already superseded the caller's expected revision/claim.
     pub(in crate::host) fn take_back_unsent_automation_run(
         &mut self,
         run: &Run,
         why: &str,
+        expected: Option<(u64, Option<uuid::Uuid>)>,
     ) -> Result<bool, String> {
         if run.state != State::Accepted
             || run.started_ms.is_some()
@@ -43,6 +45,20 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let current = super::super::execution::read_agent_run_in(&tx, run.id)?;
+        if current.state != State::Accepted || current.started_ms.is_some() {
+            return Ok(false);
+        }
+        if let Some((expected_rev, expected_claim)) = expected
+            && !super::super::execution::run_matches_expected_in(
+                &tx,
+                run.id,
+                expected_rev,
+                expected_claim,
+            )?
+        {
+            return Ok(false);
+        }
         let Some(mut firing) = firing_of(&tx, run.id)? else {
             return Ok(false);
         };
@@ -60,6 +76,11 @@ impl Registry {
         }
         tx.execute(
             "DELETE FROM agent_dispatches WHERE run=?1",
+            [run.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs SET request=json_remove(request,'$.pre_launch_claim') WHERE id=?1",
             [run.id.to_string()],
         )
         .map_err(|error| error.to_string())?;
