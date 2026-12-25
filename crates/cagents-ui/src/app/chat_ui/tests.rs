@@ -24358,6 +24358,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(

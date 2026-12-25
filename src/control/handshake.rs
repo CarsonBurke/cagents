@@ -29,8 +29,19 @@ use super::{
 
 impl ControlClient {
     /// Connect and complete a proof-pinning handshake with no expected proof.
+    /// In a window whose daemon went away a moment ago, this waits for the one
+    /// that takes its place.
     pub fn connect(socket_path: &Path) -> Result<Self, ControlError> {
-        Self::connect_observing_socket(socket_path, |_| Ok(()))
+        let connected = Self::connect_observing_socket(socket_path, |_| Ok(()));
+        #[cfg(feature = "ui")]
+        if connected
+            .as_ref()
+            .is_err_and(ControlError::is_daemon_changing)
+            && crate::daemon_health::outwait_absence(socket_path)
+        {
+            return Self::connect_observing_socket(socket_path, |_| Ok(()));
+        }
+        connected
     }
 
     /// Connect and complete the handshake by `deadline`, for a caller that
@@ -208,7 +219,7 @@ impl ControlClient {
 
     /// The primary's device, or any other device's bridge, gets the remote
     /// budget.
-    fn handshake_timeout(remote: bool) -> Duration {
+    pub(super) fn handshake_timeout(remote: bool) -> Duration {
         if remote || crate::device::is_remote() {
             REMOTE_HANDSHAKE_TIMEOUT
         } else {
@@ -355,6 +366,7 @@ impl ControlClient {
             terminal_streams: BTreeSet::new(),
             device_peer: None,
             attachment: None,
+            redial: None,
             #[cfg(feature = "ui")]
             given_up: None,
         })

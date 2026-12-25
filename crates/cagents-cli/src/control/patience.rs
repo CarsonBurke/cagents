@@ -4,7 +4,7 @@
 //! runs, messages and proposals.
 
 use super::*;
-use cagents::control::REMOTE_HANDSHAKE_TIMEOUT;
+use cagents::control::{Pauses, Redial};
 
 /// How long a wait goes on with no daemon to ask. An update replaces it
 /// within about a minute, or longer where its chats are slow to close. After
@@ -14,21 +14,9 @@ const ABSENCE: Duration = Duration::from_secs(5 * 60);
 /// over. An update replaces it within about a minute, and the shells agents
 /// run commands in often end them after two.
 #[cfg(not(test))]
-const CHANGE: Duration = Duration::from_secs(90);
+pub(super) const CHANGE: Duration = Duration::from_secs(90);
 #[cfg(test)]
-const CHANGE: Duration = Duration::from_secs(3);
-/// The pause before each attempt to reach the daemon that takes over.
-const RETRY: Duration = Duration::from_millis(500);
-
-fn reconnect_daemon(until: Instant) -> Result<ControlClient, ControlError> {
-    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
-    let handshake = if cagents::device::is_remote() {
-        REMOTE_HANDSHAKE_TIMEOUT
-    } else {
-        io_timeout()
-    };
-    ControlClient::connect_before(&socket, until.min(Instant::now() + handshake))
-}
+pub(super) const CHANGE: Duration = Duration::from_secs(3);
 
 /// Asks `question`, and asks it again of the daemon that takes over whenever
 /// the one `client` reached is stopping or gone, or has yet to finish taking
@@ -44,29 +32,24 @@ pub(super) fn patiently<T>(
     deadline: Option<Instant>,
     question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
-    ask(
-        client,
-        deadline,
-        Patience {
-            absence: ABSENCE,
-            retry: RETRY,
-        },
-        reconnect_daemon,
-        question,
-    )
+    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
+    client.repeated_by(&socket, |client, redial| {
+        ask(
+            client,
+            deadline,
+            ABSENCE,
+            |until| redial.connect(until),
+            question,
+        )
+    })
 }
 
 /// Connects to the daemon, waiting for one that is stopping or taking over,
 /// until `deadline` or [`ABSENCE`]. Starts no daemon on this computer.
 pub(super) fn connect_before(deadline: Instant) -> Result<ControlClient, ControlError> {
-    connect_with(
-        Some(deadline),
-        Patience {
-            absence: ABSENCE,
-            retry: RETRY,
-        },
-        reconnect_daemon,
-    )
+    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
+    let redial = Redial::to(&socket);
+    connect_with(Some(deadline), ABSENCE, |until| redial.connect(until))
 }
 
 /// [`patiently`] for a change the daemon makes once however often it is asked,
@@ -78,16 +61,10 @@ pub(super) fn repeating<T>(
     patiently(client, Some(Instant::now() + CHANGE), change)
 }
 
-#[derive(Clone, Copy)]
-struct Patience {
-    absence: Duration,
-    retry: Duration,
-}
-
 fn ask<T>(
     client: &mut ControlClient,
     deadline: Option<Instant>,
-    patience: Patience,
+    absence: Duration,
     mut reconnect: impl FnMut(Instant) -> Result<ControlClient, ControlError>,
     mut question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
@@ -95,32 +72,9 @@ fn ask<T>(
         Err(error) if error.is_daemon_changing() => error,
         answered => return answered,
     };
-    let given_up = Instant::now() + patience.absence;
-    let until = deadline.map_or(given_up, |deadline| deadline.min(given_up));
+    let mut search = Search::begin(deadline, absence);
     loop {
-        thread::sleep(
-            patience
-                .retry
-                .min(until.saturating_duration_since(Instant::now())),
-        );
-        let now = Instant::now();
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            return Err(cagents::terminal::ipc::FrameError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the background service was away when the wait ended",
-            ))
-            .into());
-        }
-        if now >= given_up {
-            return Err(lost);
-        }
-        match reconnect(until) {
-            Ok(connected) => *client = connected,
-            // No later attempt could speak to it either.
-            Err(error @ ControlError::UnsupportedVersion { .. }) => return Err(error),
-            // It isn't up yet, or not ready to answer.
-            Err(_) => continue,
-        }
+        *client = search.next(lost, &mut reconnect)?;
         match question(client) {
             Err(error) if error.is_daemon_changing() => lost = error,
             answered => return answered,
@@ -130,37 +84,67 @@ fn ask<T>(
 
 fn connect_with(
     deadline: Option<Instant>,
-    patience: Patience,
+    absence: Duration,
     mut reconnect: impl FnMut(Instant) -> Result<ControlClient, ControlError>,
 ) -> Result<ControlClient, ControlError> {
-    let given_up = Instant::now() + patience.absence;
-    let until = deadline.map_or(given_up, |deadline| deadline.min(given_up));
-    let mut lost = match reconnect(until) {
-        Ok(connected) => return Ok(connected),
-        Err(error) if error.is_daemon_changing() || is_timeout_error(&error) => error,
-        Err(error) => return Err(error),
-    };
-    loop {
-        thread::sleep(
-            patience
-                .retry
-                .min(until.saturating_duration_since(Instant::now())),
-        );
-        let now = Instant::now();
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            return Err(cagents::terminal::ipc::FrameError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the background service was away when the wait ended",
-            ))
-            .into());
+    let mut search = Search::begin(deadline, absence);
+    match reconnect(search.until()) {
+        Err(error) if error.is_daemon_changing() || is_timeout_error(&error) => {
+            search.next(error, &mut reconnect)
         }
-        if now >= given_up {
-            return Err(lost);
+        connected => connected,
+    }
+}
+
+/// Looking for the daemon that takes over.
+struct Search {
+    deadline: Option<Instant>,
+    given_up: Instant,
+    pauses: Pauses,
+}
+
+impl Search {
+    fn begin(deadline: Option<Instant>, absence: Duration) -> Self {
+        Self {
+            deadline,
+            given_up: Instant::now() + absence,
+            pauses: Pauses::begin(),
         }
-        match reconnect(until) {
-            Ok(connected) => return Ok(connected),
-            Err(error @ ControlError::UnsupportedVersion { .. }) => return Err(error),
-            Err(error) => lost = error,
+    }
+
+    fn until(&self) -> Instant {
+        self.deadline
+            .map_or(self.given_up, |deadline| deadline.min(self.given_up))
+    }
+
+    /// A connection to the next daemon that takes one. Without one in time,
+    /// `lost` says what became of the last.
+    fn next(
+        &mut self,
+        lost: ControlError,
+        reconnect: &mut impl FnMut(Instant) -> Result<ControlClient, ControlError>,
+    ) -> Result<ControlClient, ControlError> {
+        let until = self.until();
+        loop {
+            self.pauses.pause(until);
+            let now = Instant::now();
+            if self.deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(cagents::terminal::ipc::FrameError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the background service was away when the wait ended",
+                ))
+                .into());
+            }
+            if now >= self.given_up {
+                return Err(lost);
+            }
+            match reconnect(until) {
+                // No later attempt could speak to it either.
+                Err(error @ ControlError::UnsupportedVersion { .. }) => return Err(error),
+                // It isn't up yet, or not ready to answer.
+                Err(_) => {}
+                connected => return connected,
+            }
         }
     }
 }
@@ -173,10 +157,7 @@ mod tests {
         terminal::ipc::ProtocolError,
     };
 
-    const QUICK: Patience = Patience {
-        absence: Duration::from_secs(30),
-        retry: Duration::from_millis(1),
-    };
+    const LONG: Duration = Duration::from_secs(30);
 
     fn respond(stream: &mut UnixStream, message: ServerMessage) {
         let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
@@ -265,7 +246,7 @@ mod tests {
         let reply = ask(
             &mut client,
             Some(Instant::now() + Duration::from_secs(30)),
-            QUICK,
+            LONG,
             |_| attempts.pop().unwrap(),
             list,
         );
@@ -279,7 +260,7 @@ mod tests {
         let refusal = ask(
             &mut client,
             None,
-            QUICK,
+            LONG,
             |_| panic!("the daemon is there"),
             list,
         );
@@ -300,16 +281,12 @@ mod tests {
         let timed_out = ask(
             &mut daemon(None),
             Some(Instant::now() + short),
-            QUICK,
+            LONG,
             |_| Err(absent()),
             list,
         );
         assert!(is_timeout_error(&timed_out.unwrap_err()));
-        let brief = Patience {
-            absence: short,
-            ..QUICK
-        };
-        let lost = ask(&mut daemon(None), None, brief, |_| Err(absent()), list).unwrap_err();
+        let lost = ask(&mut daemon(None), None, short, |_| Err(absent()), list).unwrap_err();
         assert!(lost.is_daemon_changing(), "{lost:?}");
         assert!(!is_timeout_error(&lost));
     }
@@ -319,7 +296,7 @@ mod tests {
         let refusal = ask(
             &mut daemon(None),
             None,
-            QUICK,
+            LONG,
             |_| {
                 Err(ControlError::UnsupportedVersion {
                     actual: PROTOCOL_VERSION + 1,
@@ -340,7 +317,7 @@ mod tests {
         let mut attempts = vec![Ok(daemon(None)), Err(reply_timeout()), Err(absent())];
         let connected = connect_with(
             Some(Instant::now() + Duration::from_secs(30)),
-            QUICK,
+            LONG,
             |_| attempts.pop().unwrap(),
         );
         assert!(connected.is_ok());
@@ -348,7 +325,7 @@ mod tests {
 
         let incompatible = connect_with(
             Some(Instant::now() + Duration::from_secs(30)),
-            QUICK,
+            LONG,
             |_| {
                 Err(ControlError::UnsupportedVersion {
                     actual: PROTOCOL_VERSION + 1,
@@ -360,10 +337,19 @@ mod tests {
 
         let timed_out = connect_with(
             Some(Instant::now() + Duration::from_millis(20)),
-            QUICK,
+            LONG,
             |_| Err(absent()),
         )
         .unwrap_err();
         assert!(is_timeout_error(&timed_out));
+    }
+
+    #[test]
+    fn a_change_that_may_have_been_made_says_so() {
+        let error = protocol_error(ControlError::Unacknowledged(Box::new(
+            ControlError::ConnectionClosed,
+        )));
+        assert_eq!(error.kind, "connection");
+        assert!(error.message.contains("may have been done"), "{error:?}");
     }
 }

@@ -51,11 +51,17 @@ impl Transport for Connection<'_> {
             .map_err(request_error);
         }
         let client = self.client()?;
-        // A session's command starts no daemon, so what a key keeps from
-        // happening twice is asked again of the one that takes over.
-        if scoped && deadline.is_none() && has_key(&request) {
+        // What a key keeps from happening twice is asked again of the daemon
+        // that takes over. A session's command starts none, so it looks longer.
+        if deadline.is_none() && has_key(&request) {
             let mut lost = false;
-            let answer = super::patience::repeating(client, |client| {
+            let search = if scoped {
+                super::patience::CHANGE
+            } else {
+                TAKEOVER
+            };
+            let until = Some(Instant::now() + search);
+            let answer = super::patience::patiently(client, until, |client| {
                 let sent = client.command_before(authority.clone(), request.clone(), None);
                 lost |= sent
                     .as_ref()
