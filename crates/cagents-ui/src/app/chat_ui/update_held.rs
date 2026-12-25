@@ -10,10 +10,10 @@
 //! where the conversation stood when it was held: the reader's last message
 //! in it then. A reopened window looks after that message, and in the
 //! provider's own queue, for the prompts as they are sent, together and in
-//! order; finding them there, it lets them go. Where the same words are there
-//! and may be these, they wait for the reader. Where nothing tells, they go
-//! only if the window that saved them knew them unsent: one that sends them
-//! saves that they are gone first.
+//! order, but a command by itself; finding them there, it lets them go. Where
+//! the same words are there and may be these, they wait for the reader. Where
+//! nothing tells, they go only if the window that saved them knew them unsent:
+//! one that sends them saves that they are gone first.
 //!
 //! They were written before anything written in the reopened window, so
 //! they are queued ahead of it, unless some of that is already on its way.
@@ -331,17 +331,13 @@ impl Runtime {
         target: Target,
         snapshot: &Snapshot,
     ) -> Settled {
-        if !self
-            .followups
-            .iter()
-            .any(|followup| followup.restored == Some(Restored::Unchecked))
-        {
+        if self.next_unchecked(snapshot).is_empty() {
             self.restored_wait = None;
             return Settled::Unchanged;
         }
         let arrival = self.restored_arrival(snapshot);
         if arrival == Arrival::Arrived {
-            return self.finish_restored_prompts(arrival);
+            return self.finish_restored_prompts(arrival, snapshot);
         }
         // A device window asks the device, whose history it is; one that
         // couldn't say waits for the conversation to show them instead.
@@ -409,19 +405,24 @@ impl Runtime {
                 }));
             }
         }
-        self.finish_restored_prompts(arrival)
+        self.finish_restored_prompts(arrival, snapshot)
+    }
+
+    /// The restored prompts yet to be looked for that go next, as one prompt.
+    /// Those after them are looked for once these went.
+    fn next_unchecked(&self, snapshot: &Snapshot) -> Vec<&Followup> {
+        let mut next = self.next_followups(snapshot);
+        next.retain(|followup| followup.restored == Some(Restored::Unchecked));
+        next
     }
 
     /// What to look for in the saved conversation, where `snapshot` leaves
     /// something to look for: prompts held at a place unknown here may be
     /// anywhere in it, which only a view of the whole of it rules out.
     fn restored_history_batch(&self, snapshot: &Snapshot) -> Option<HistoryBatch> {
-        let restored = self
-            .followups
-            .iter()
-            .filter(|followup| followup.restored == Some(Restored::Unchecked));
+        let restored = self.next_unchecked(snapshot);
         let anchors = restored
-            .clone()
+            .iter()
             .map(|followup| {
                 followup
                     .anchor
@@ -437,13 +438,13 @@ impl Runtime {
         {
             return None;
         }
-        let (text, attachments) = combine_followups(restored.clone());
+        let (text, attachments) = combine_followups(restored.iter().copied());
         let text = text.trim_matches('\n').to_owned();
         if text.is_empty() || !attachments.is_empty() {
             return None;
         }
         Some(HistoryBatch {
-            ids: restored.map(|followup| followup.id).collect(),
+            ids: restored.iter().map(|followup| followup.id).collect(),
             anchors,
             placed,
             text,
@@ -487,7 +488,7 @@ impl Runtime {
         };
         match arrival {
             Arrival::Arrived | Arrival::Missing | Arrival::Unclear | Arrival::Untold => {
-                self.finish_restored_prompts(arrival);
+                self.finish_restored_prompts(arrival, &latest);
                 Some(arrival == Arrival::Arrived)
             }
             Arrival::NotShown => {
@@ -500,17 +501,26 @@ impl Runtime {
         }
     }
 
-    fn finish_restored_prompts(&mut self, arrival: Arrival) -> Settled {
+    /// Settles the prompts looked for in `snapshot`. Prompts go in order, so
+    /// where these didn't, neither did those after them, and where that isn't
+    /// known the reader decides on all.
+    fn finish_restored_prompts(&mut self, arrival: Arrival, snapshot: &Snapshot) -> Settled {
         self.restored_wait = None;
+        let next = self.next_unchecked(snapshot);
         if arrival == Arrival::Arrived {
+            let ids: Vec<u64> = next.iter().map(|followup| followup.id).collect();
             self.followups
-                .retain(|followup| followup.restored != Some(Restored::Unchecked));
+                .retain(|followup| !ids.contains(&followup.id));
             let _ = self.present();
             return Settled::Dropped;
         }
+        // A provider's history can leave out a command it ran.
+        let command = next
+            .first()
+            .is_some_and(|followup| is_command(&followup.text, snapshot));
         let missing = match arrival {
-            Arrival::Missing => true,
-            Arrival::Untold | Arrival::NotShown => self
+            Arrival::Missing if !command => true,
+            Arrival::Missing | Arrival::Untold | Arrival::NotShown => self
                 .followups
                 .iter()
                 .filter(|followup| followup.restored == Some(Restored::Unchecked))
@@ -530,14 +540,10 @@ impl Runtime {
         Settled::Unchanged
     }
 
-    /// Whether `snapshot` shows the unchecked restored prompts already sent,
-    /// as the one prompt they go as, after where each was held.
+    /// Whether `snapshot` shows the unchecked restored prompts that go next
+    /// already sent, as the one prompt they go as, after where each was held.
     fn restored_arrival(&self, snapshot: &Snapshot) -> Arrival {
-        let restored: Vec<&Followup> = self
-            .followups
-            .iter()
-            .filter(|followup| followup.restored == Some(Restored::Unchecked))
-            .collect();
+        let restored = self.next_unchecked(snapshot);
         let (text, attachments) = combine_followups(restored.iter().copied());
         let text = text.trim_matches('\n');
         // Held in this conversation, at a place that was known.

@@ -1141,6 +1141,30 @@ impl Runtime {
             .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
+    /// Those of [`Self::going_followups`] that go next, as one prompt: a
+    /// command by itself, or else all before the next command.
+    pub(super) fn next_followups(&self, snapshot: &Snapshot) -> Vec<&Followup> {
+        let mut going = self.going_followups();
+        let Some(first) = going.next() else {
+            return Vec::new();
+        };
+        let mut next = vec![first];
+        if !is_command(&first.text, snapshot) {
+            next.extend(going.take_while(|followup| !is_command(&followup.text, snapshot)));
+        }
+        next
+    }
+
+    /// Whether a command is among several messages held here, which the
+    /// composer would make one message of.
+    pub(super) fn holds_command_among_others(&self) -> bool {
+        self.followups.len() > 1
+            && self
+                .followups
+                .iter()
+                .any(|followup| is_command(&followup.text, &self.snapshot))
+    }
+
     /// Whether what this window holds waits for its account to have usage
     /// again, or for the conversation to move to one that has. The turn these
     /// messages follow would only fail them there.

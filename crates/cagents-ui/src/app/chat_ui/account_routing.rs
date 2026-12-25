@@ -35,6 +35,8 @@ impl Runtime {
         {
             // Queued, it is a message. From the composer it would be a command.
             Some("The first queued message is a command. Take it back to send it by itself.")
+        } else if self.holds_command_among_others() {
+            Some("One of the queued messages is a command. Take it back to send it by itself.")
         } else {
             None
         }

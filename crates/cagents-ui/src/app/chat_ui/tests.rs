@@ -43122,6 +43122,55 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
     }
 }
 
+/// A window that goes away between a held command and what was written after
+/// it leaves only that to send, whether or not it saved that the command went.
+#[test]
+fn a_held_command_and_what_follows_it_are_each_sent_once() {
+    let goal = "/goal resume";
+    for went in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        let mut said = vec![("u-1", "Start")];
+        show_said(&mut app, card, &said, |_| {});
+        let mut held = held_after(&app, card, "u-1", &[goal, "also run the tests"]);
+        for prompt in &mut held {
+            prompt.unsent = true;
+        }
+        if went {
+            said.push(("u-2", goal));
+        }
+        show_said(&mut app, card, &said, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        app.chat_ui.held_for_update.insert(card, held);
+        drop(app.dispatch_queued(target));
+        let sent = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.sent.clone());
+        let saved = app.persistent_workspace();
+        let left: Vec<_> = saved
+            .chat_update_held
+            .get(&card)
+            .into_iter()
+            .flatten()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if went {
+            assert_eq!(sent.as_deref(), Some("also run the tests"));
+            assert!(left.is_empty());
+        } else {
+            assert_eq!(sent.as_deref(), Some(goal));
+            assert_eq!(saved.chat_unconfirmed[&card][0].text, goal);
+            assert_eq!(left, ["also run the tests"]);
+        }
+    }
+}
+
 /// Held prompts the conversation shows only before the message they were
 /// held behind were not sent: those are earlier messages reading the same.
 /// They go, once.

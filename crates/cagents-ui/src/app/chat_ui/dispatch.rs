@@ -3227,7 +3227,16 @@ impl Cagents {
                             }
                         } else {
                             let later = runtime.commands.withdraw_messages();
-                            runtime.take_back_lined_up(later);
+                            if later.is_empty()
+                                && !pending.followups.is_empty()
+                                && runtime.holds_command_among_others()
+                            {
+                                runtime.followups_stopped = true;
+                                draft_start::hold_followups_with_note(runtime, &error);
+                                let _ = runtime.present();
+                            } else {
+                                runtime.take_back_lined_up(later);
+                            }
                         }
                         if let Some(outgoing) = pending.outgoing.take() {
                             runtime.restore_refused_omp_prompt(
@@ -3311,6 +3320,17 @@ impl Cagents {
                                 messages.extend(runtime.commands.withdraw_messages());
                                 runtime.take_back_lined_up(messages);
                                 runtime.prepare_local_prompt();
+                                resave = true;
+                            }
+                            // In the composer they would be one message, and
+                            // so another command than was written.
+                            (None, _)
+                                if !pending.followups.is_empty()
+                                    && runtime.holds_command_among_others() =>
+                            {
+                                runtime.followups_stopped = true;
+                                draft_start::hold_followups_with_note(runtime, &error);
+                                let _ = runtime.present();
                                 resave = true;
                             }
                             (None, _) if !pending.followups.is_empty() => {

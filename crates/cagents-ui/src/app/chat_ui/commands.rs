@@ -4475,6 +4475,80 @@ mod tests {
         }
     }
 
+    const GOAL: &str = "/goal resume";
+
+    /// [`holding_for_the_next_turn`] with a provider that has `/goal`.
+    fn holding_a_goal(held: &[&str]) -> (Cagents, CardId) {
+        let (mut app, card, _) = holding_for_the_next_turn(held);
+        publish(&mut app, card, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        (app, card)
+    }
+
+    fn held_texts(app: &Cagents, card: CardId) -> Vec<&str> {
+        chat_runtime(app, card)
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect()
+    }
+
+    /// Joined with what was written around it, a command would take that for
+    /// its arguments or be read as words.
+    #[test]
+    fn a_held_command_goes_by_itself_in_its_turn() {
+        let (mut app, card) = holding_a_goal(&[
+            "Check the logs",
+            "and the build",
+            GOAL,
+            "also run the tests",
+        ]);
+        end_turn(&mut app, card, "Ready");
+        let turns = [
+            ("Check the logs\nand the build", 2),
+            (GOAL, 1),
+            ("also run the tests", 0),
+        ];
+        for (sent, left) in turns {
+            assert_eq!(going(chat_runtime(&app, card)), Some(sent));
+            settle(&mut app, card, Ok(()));
+            assert_eq!(held_texts(&app, card).len(), left);
+            assert!(
+                chat_runtime(&app, card).commands.in_flight().is_none(),
+                "the rest waits for the turn of {sent:?}"
+            );
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                snapshot.items.push(user_text(&format!("u-{left}"), sent));
+            });
+            end_turn(&mut app, card, "Ready");
+        }
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    }
+
+    /// The composer would make one message of a refused command and what
+    /// waits behind it, and so another command.
+    #[test]
+    fn a_refused_held_command_keeps_what_waits_behind_it_apart() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Err("No goal is set.".into()));
+        // Nothing goes until the reader says so.
+        publish(&mut app, card, |_| {});
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups_wait_for_reader());
+        assert!(runtime.composer.text().trim().is_empty());
+        assert_eq!(held_texts(&app, card), [GOAL, "also run the tests"]);
+    }
+
     /// Stop means nothing written before it starts work: what the window
     /// held for the next turn comes back above the draft, with its files, in
     /// the order written, and the end of the turn sends none of it.
