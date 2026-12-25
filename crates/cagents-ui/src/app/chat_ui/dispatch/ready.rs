@@ -714,6 +714,9 @@ impl Cagents {
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
                 self.chat_ui.explicit_starts.remove(&target.card);
+                if account_source.is_some() {
+                    self.chat_ui.terminal_origin_cards.remove(&target.card);
+                }
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
                 if account_source.is_some()
                     || resumed_source.is_some()
