@@ -10,6 +10,26 @@ use super::{ChangeKind, Choice, FileChange, Request, RequestKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+/// What a card notes on a request Codex marks as one a person has to decide.
+pub const PERSON_DECIDES: &str = "Managed checkpoint: a person has to decide each time.";
+/// What a card says of a Codex request of a kind this version doesn't know.
+pub const UNKNOWN_KIND: &str = "This version of cagents doesn\u{2019}t know this kind of request.";
+/// What an answer says of itself when this version doesn't know what it does.
+pub const UNKNOWN_ANSWER: &str = "This version of cagents doesn\u{2019}t know this answer.";
+/// What the answers to a Codex command that allow or refuse it alone are
+/// called: their IDs are their places in Codex's list.
+pub const ALLOW_ONCE: &str = "Allow once";
+pub const DENY: &str = "Deny";
+pub const DENY_AND_STOP: &str = "Deny and stop the turn";
+/// What a card says when Codex would change a file in a way this version
+/// doesn't know.
+pub const UNKNOWN_CHANGE: &str =
+    "This version of cagents doesn\u{2019}t know what Codex would do to a file here.";
+/// What accepting a file change does when Codex asks for a folder with it.
+/// Its protocol leaves open which answers grant the folder, so any that
+/// accepts is taken to, for as long as the chat is open.
+pub const ACCEPTS_FOLDER: &str = "Codex may keep writing in that folder until this chat closes.";
+
 /// The parts of what an approval asks. The request's description still says
 /// all of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +89,10 @@ pub const FOLDER_OF_SUBAGENT: &str = "A subagent can run this in a folder of its
 /// nobody reads this much in a card.
 pub const MAX_CARRIED_PATCH: usize = 256 * 1024;
 
+/// Said, on the card and at both ends of the description, of a request that
+/// was cut to what the conversation's state can hold.
+pub const TOO_LONG: &str = "This is too long to show in full here.";
+
 /// Why a card can't draw a file's change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undrawn {
@@ -114,6 +138,15 @@ impl Subject {
     /// allowing it the main answer.
     pub fn is_whole(&self) -> bool {
         self.unshown.is_empty() && self.changes.iter().all(|change| change.undrawn().is_none())
+    }
+
+    /// Whether the request says that a person has to answer it: Codex marks it
+    /// so, or this version doesn't know what kind of thing Codex asks for.
+    pub fn is_for_a_person(&self) -> bool {
+        self.notes.iter().any(|note| note == PERSON_DECIDES)
+            || [UNKNOWN_KIND, UNKNOWN_CHANGE]
+                .iter()
+                .any(|said| self.unshown.contains(said))
     }
 
     /// Whether what the parts leave out can be read in [`whole`](Self::whole):
@@ -196,6 +229,74 @@ impl Request {
             (Some(subject), _) => subject.is_whole(),
             (None, kind) => kind != RequestKind::Approval,
         }
+    }
+
+    /// Whether the whole request is the person's to answer, so neither an
+    /// automation nor another agent may, not even to refuse it: one that
+    /// [says so](Subject::is_for_a_person), and an approval with no way to
+    /// allow it that lasts for that request alone. Read from what the request
+    /// says, since a chat's helper can be older than this daemon; the
+    /// conversation also checks its provider's own reading.
+    pub fn only_a_person_answers(&self) -> bool {
+        let subject = self.subject.as_ref();
+        if subject.is_some_and(|subject| subject.is_for_a_person()) {
+            return true;
+        }
+        self.kind == RequestKind::Approval
+            && !self.actions.iter().any(|choice| {
+                self.answers_alone(&choice.id) && self.declined_by(choice) == Some(false)
+            })
+    }
+
+    /// Whether `choice`, one of this request's actions, turns it down, as its
+    /// provider reads that action. `None` when the request doesn't say: it is
+    /// then neither a refusal nor a yes, and the person's to choose.
+    pub fn declined_by(&self, choice: &Choice) -> Option<bool> {
+        let id = choice.id.as_str();
+        match self.kind {
+            RequestKind::Plan => return Some(super::plan_approval_mode(id).is_none()),
+            RequestKind::Question | RequestKind::Consent => return Some(super::declines(id)),
+            RequestKind::Approval => {}
+        }
+        // An ACP agent's option IDs are opaque, even when they collide with a
+        // known ID, so what the adapter said of the option comes first.
+        match choice.description.as_str() {
+            super::ACP_REJECT_ONCE_DESCRIPTION => return Some(true),
+            super::ACP_ALLOW_ONCE_DESCRIPTION => return Some(false),
+            UNKNOWN_ANSWER => return None,
+            _ => {}
+        }
+        if let Some(subject) = &self.subject {
+            if subject.refuses.as_deref() == Some(id) {
+                return Some(true);
+            }
+            if subject.allows.as_deref() == Some(id) {
+                return Some(false);
+            }
+        }
+        // Codex's own decisions are known by their places in its list, so
+        // what the adapter called them says what they are.
+        if id.starts_with("decision-") {
+            return match choice.label.as_str() {
+                DENY | DENY_AND_STOP => Some(true),
+                ALLOW_ONCE => Some(false),
+                _ => None,
+            };
+        }
+        if super::declines(id) {
+            return Some(true);
+        }
+        matches!(id, "allow" | "accept").then_some(false)
+    }
+
+    /// Whether the description, which is all that some read, is only part of
+    /// the request.
+    pub fn is_cut(&self) -> bool {
+        self.description.starts_with(TOO_LONG)
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|subject| subject.changes.iter().any(|change| change.patch_too_large))
     }
 
     /// The answers in the order a card gives them: the narrowest yes, then

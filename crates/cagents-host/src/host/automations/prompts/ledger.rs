@@ -7,10 +7,11 @@
 //! seen, and each owner has at most one turn, a firing, at a time. What is
 //! settled is settled for every owner: no prompt is decided twice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
+use super::written::Shown;
 use crate::{
     automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
     chat,
@@ -49,6 +50,23 @@ struct Tracked {
     own_failures: usize,
     /// Whether a turn has worked since the last of them.
     others_decided: bool,
+    /// How often its session couldn't be read to begin one.
+    unread: usize,
+    /// Whether it was already given back by [`Ledger::decide_anew`], for
+    /// each [`Why`].
+    decided_anew: BTreeSet<Why>,
+    /// What its automation was shown before it first was.
+    shown: Option<Shown>,
+}
+
+/// Why a prompt is decided again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Why {
+    /// The person wrote or took a message back, or the session couldn't be
+    /// read to tell.
+    Person,
+    /// Someone else wrote, or nobody known to be the person.
+    Other,
 }
 
 /// One firing deciding some of its automation's prompts.
@@ -58,6 +76,8 @@ pub(super) struct Turn {
     /// Each prompt with how the reply names it, as it was when the turn
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
+    /// What each prompt's session had said by then.
+    pub(super) shown: BTreeMap<Key, Shown>,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.
@@ -214,6 +234,9 @@ impl Ledger {
                 failed_ms: 0,
                 own_failures: 0,
                 others_decided: false,
+                unread: 0,
+                decided_anew: BTreeSet::new(),
+                shown: None,
             });
         }
         newly_settled
@@ -346,6 +369,48 @@ impl Ledger {
         true
     }
 
+    /// Gives a prompt back to its automation to decide on what its session
+    /// says now, as when the person wrote there since the automation was
+    /// `shown` it. Only once for each `why`, so that it doesn't go round while
+    /// they keep writing: false after that, or when it no longer waits on a
+    /// turn.
+    pub(super) fn decide_anew(
+        &mut self,
+        key: &Key,
+        request: &chat::Request,
+        shown: Shown,
+        why: Why,
+    ) -> bool {
+        if !self.is_current(key, request) {
+            return false;
+        }
+        let tracked = self.prompts.get_mut(key).expect("current");
+        if !tracked.decided_anew.insert(why) {
+            return false;
+        }
+        tracked.shown.get_or_insert(shown);
+        tracked.reviewing = false;
+        true
+    }
+
+    /// What the automation was shown with a prompt it is to decide again,
+    /// before it first was: the next turn has to hold what came since.
+    pub(super) fn shown(&self, key: &Key) -> Option<Shown> {
+        self.prompts.get(key)?.shown.clone()
+    }
+
+    /// As [`Self::retry`], for a prompt whose session couldn't be read. False
+    /// too once it couldn't be after the longest wait: that rarely mends.
+    pub(super) fn retry_unread(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
+        if let Some(tracked) = self.prompts.get_mut(key) {
+            tracked.unread += 1;
+            if tracked.unread > RETRY_AFTER_MS.len() {
+                return false;
+            }
+        }
+        self.retry(key, request, now_ms)
+    }
+
     /// Gives a prompt whose turn hung, failed or could not be started back to
     /// its automation, to decide alone after a while. False when it no longer
     /// waits, or reached [`MAX_OWN_FAILURES`].
@@ -456,15 +521,15 @@ impl Ledger {
 
     /// Every prompt a turn is deciding now.
     pub(super) fn deciding(&self) -> Vec<PromptRef> {
-        self.shown(|tracked| tracked.reviewing)
+        self.which(|tracked| tracked.reviewing)
     }
 
     /// Every prompt a failed turn gave back that waits to be tried again.
     pub(super) fn retrying(&self) -> Vec<PromptRef> {
-        self.shown(|tracked| !tracked.reviewing && tracked.failures > 0)
+        self.which(|tracked| !tracked.reviewing && tracked.failures > 0)
     }
 
-    fn shown(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
+    fn which(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
         self.prompts
             .iter()
             .filter(|(_, tracked)| which(tracked))

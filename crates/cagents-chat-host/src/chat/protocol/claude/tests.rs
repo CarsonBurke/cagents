@@ -4957,6 +4957,54 @@ fn cancelled_and_unsupported_interactive_requests_are_never_generically_answered
     assert!(dialog.writes.is_empty());
 }
 
+/// Whether an answer lasts is said only for a request that is pending and an
+/// answer it offers.
+#[test]
+fn an_answer_is_read_only_for_a_pending_request_that_offers_it() {
+    let mut adapter = Claude::default();
+    let mut bash = approval("bash", "Bash", json!({"command":"git push origin feature"}));
+    bash["request"]["permission_suggestions"] = json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git push origin feature"}]}]);
+    let asked = requested(&adapter.receive(bash).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+    let unknown = Request {
+        id: "another-request".into(),
+        ..asked
+    };
+    assert_eq!(adapter.only_a_person_answers(&unknown), None);
+
+    let plan = plan_request("plan", json!({"plan": "# Plan"}));
+    let asked = requested(&adapter.receive(plan).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+
+    adapter
+        .receive(json!({"type":"control_request","request_id":"form","request":{
+            "subtype":"elicitation","mcp_server_name":"forms","message":"Name?",
+            "mode":"form","requested_schema":{"type":"object","properties":{"name":{"type":"string"}}}}}))
+        .unwrap();
+    for (request, action, lasts) in [
+        ("bash", "allow", Some(false)),
+        ("bash", "deny", Some(false)),
+        ("bash", "allow_session", Some(true)),
+        ("bash", "accept", None),
+        ("another-request", "allow", None),
+        ("plan", "deny", Some(false)),
+        ("plan", "allow", None),
+        ("plan", "approve:another-mode", None),
+        ("form", "accept", Some(false)),
+        ("form", "allow", None),
+    ] {
+        assert_eq!(
+            adapter.answer_lasts(request, action),
+            lasts,
+            "{request} {action}"
+        );
+    }
+    adapter
+        .answer("bash".into(), "allow".into(), vec![])
+        .unwrap();
+    assert_eq!(adapter.answer_lasts("bash", "allow"), None);
+}
+
 fn plan_request(id: &str, input: Value) -> Value {
     let mut request = approval(id, "ExitPlanMode", input);
     request["request"]["requires_user_interaction"] = json!(true);

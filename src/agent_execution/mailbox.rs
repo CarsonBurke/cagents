@@ -1502,7 +1502,6 @@ pub fn may_need_receipt(item: &crate::chat::Item) -> bool {
 }
 
 /// Whether `text` opens as a frame does, whatever follows.
-#[cfg(feature = "host")]
 pub fn opens_as_frame(text: &str) -> bool {
     text.starts_with(OPENING)
 }

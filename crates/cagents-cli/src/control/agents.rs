@@ -2012,15 +2012,33 @@ pub(super) fn execute_with_context(
         } => {
             let agent = session.agent(&agent)?;
             let answers = answers(&fields)?;
-            let requests = requests_reply(session.call(Operation::Control {
+            // The ID alone wouldn't say what was answered.
+            let title = if super::human_output() {
+                session
+                    .call(Operation::Requests(agent))
+                    .and_then(requests_reply)
+                    .ok()
+                    .and_then(|asked| asked.into_iter().find(|asked| asked.id == request))
+                    .map(|asked| asked.title)
+            } else {
+                None
+            };
+            let answered = session.call(Operation::Control {
                 agent,
                 command: Control::Answer {
                     request_id: request.clone(),
                     action: action.clone(),
                     answers,
                 },
-            })?)?;
-            let mut human = format!("Answered {request} with {action}");
+            });
+            let requests = match answered {
+                Ok(reply) => requests_reply(reply)?,
+                Err(error) => {
+                    let handles = session.handles_about(agent, None);
+                    return Err(unanswered(error, &handles.name(agent)));
+                }
+            };
+            let mut human = answered_line(title.as_deref(), &request, &action);
             if !requests.is_empty() {
                 human.push_str("\n\n");
                 human.push_str(&requests_lines(
@@ -3169,7 +3187,13 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));
+                if !field.choices_only {
+                    line.push_str(", or an answer of your own");
+                }
                 line.push_str(if field.multiple { "; repeatable)" } else { ")" });
+            }
+            if field.secret {
+                line.push_str(" (secret, and this command shows what you type)");
             }
             lines.push(line);
         }
@@ -3192,6 +3216,27 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         "answers it",
     )]));
     printable_lines(&lines.join("\n"))
+}
+
+/// Says which prompt was answered, by its title where that is known.
+fn answered_line(title: Option<&str>, request: &str, action: &str) -> String {
+    match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("Answered \"{}\" with {action}", printable(title)),
+        None => format!("Answered {request} with {action}"),
+    }
+}
+
+/// A refused answer to `agent`, saying how to read what it asks now when the
+/// prompt it was for is gone.
+fn unanswered(mut error: AppError, agent: &str) -> AppError {
+    if error.message.contains(cagents::chat::PROMPT_GONE) {
+        error.message.push_str("\n\n");
+        error.message.push_str(&super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks now",
+        )]));
+    }
+    error
 }
 
 /// What a request asks, as a terminal may print it. A model or a file it

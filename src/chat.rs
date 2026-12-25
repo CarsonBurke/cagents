@@ -4,6 +4,8 @@ use crate::agent::{ActivityState, Provider, background::Background};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+pub mod asked;
+pub mod captions;
 pub mod claude_login;
 pub mod command_reading;
 pub mod compose;
@@ -30,6 +32,7 @@ pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
+pub mod quotation;
 mod read_only;
 pub mod readable;
 mod request_answer;
@@ -127,8 +130,9 @@ pub const ALLOW_TOOL_IN_CHAT: &str = "accept-in-chat";
 pub const ALLOW_TOOL_ALWAYS: &str = "accept-remember";
 
 /// Whether `choice` is a decision Codex offers with terms, so it does more
-/// than answer its request. Codex's decisions are numbered, and only one with
-/// terms is described; one this version can't read has no other sign of it.
+/// than answer its request, or one this version doesn't know. Codex's
+/// decisions are numbered, and only those are described; one this version
+/// can't read has no other sign of it.
 pub fn decides_with_terms(choice: &Choice) -> bool {
     choice.id.starts_with("decision-") && !choice.description.is_empty()
 }
@@ -1412,6 +1416,13 @@ pub struct Snapshot {
     pub ready: bool,
     #[serde(default)]
     pub queued_messages: Vec<QueuedMessage>,
+    /// What was sent and not yet read that [`Self::queued_messages`] doesn't
+    /// list, which no reader is shown. Kept off every wire: the daemon asks
+    /// for it with a conversation's newest messages.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub unread_prompts: UnreadPrompts,
     /// How the provider answered recent requests to remove a queued message,
     /// oldest first. A message leaving `queued_messages` does not say whether
     /// it was removed or delivered; this does.
@@ -1620,6 +1631,23 @@ impl Serialize for QueueDelivery {
         };
         serializer.serialize_unit_variant("QueueDelivery", delivery as u32, name)
     }
+}
+
+/// The messages the person sent into the running turn that its provider has
+/// yet to say it read, besides those in its queue.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum UnreadPrompts {
+    /// Nothing says: the conversation's helper predates the question, or its
+    /// provider's adapter has no answer.
+    #[default]
+    Unsaid,
+    /// The adapter joined the turn under way, so there may be some that it
+    /// never saw.
+    Lost,
+    /// These, oldest first, with an attachment for each picture.
+    Known(Vec<QueuedMessage>),
 }
 
 /// The provider's answer to a request to remove a queued message.
@@ -2811,11 +2839,14 @@ pub struct ReviewedAnswer {
     pub expires_at_ms: u64,
 }
 
+/// Why an answer was refused: no prompt waits under the id it was read by.
+/// An id names one prompt as it was asked, so another in its place has its own.
+pub const PROMPT_GONE: &str = "That prompt is no longer waiting: it was answered, withdrawn or changed after you read it. Nothing was answered. Read what the chat asks now.";
 /// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
 /// as it was read.
 pub const REVIEW_SUPERSEDED: &str = "The request was already answered or has changed";
-/// Why a [`ReviewedAnswer`] was refused: its action grants or refuses more
-/// than this one request, which only the person may do.
+/// Why an answer that isn't the person's own was refused: its action grants
+/// or refuses more than this one request, which only the person may do.
 pub const REVIEW_LASTING: &str = "Only the person can give a lasting permission";
 /// Why a [`ReviewedAnswer`] was refused: the provider reads its action the
 /// other way from [`ReviewedAnswer::declines`], so its note would mislabel
@@ -2824,6 +2855,9 @@ pub const REVIEW_DECLINES_OTHERWISE: &str = "The provider reads this answer the 
 /// Why a [`ReviewedAnswer`] was refused: it reached the session after its
 /// sender stopped waiting for it.
 pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too late";
+/// Why an answer that isn't the person's own was refused: its request is
+/// theirs alone; see [`Request::only_a_person_answers`].
+pub const PERSON_ONLY: &str = "Only a person can answer this request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.
@@ -3436,6 +3470,16 @@ pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
         ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
     };
     format!("{notice}\n\n{why}{ended}")
+}
+
+/// How the message opens that a window sends a conversation, once its reader
+/// asks for it, to pick up the work an update stopped.
+pub const RESUME_STOPPED_WORK: &str = "cagents was updated while you were working, and the update stopped work that was still under way here:";
+
+/// Whether cagents worded the prompt that opens with `text`, whoever had it
+/// sent.
+fn worded_by_cagents(text: &str) -> bool {
+    internal_notice(text).is_some() || text.trim_start().starts_with(RESUME_STOPPED_WORK)
 }
 
 /// The line a reader sees for a prompt of cagents' own, and the words it
@@ -4862,7 +4906,11 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
     if message.is_empty() || name.strip_prefix('/')? != message {
         return None;
     }
-    let arguments = element("<command-args>", "</command-args>")?;
+    // The last end, since the arguments may quote one.
+    let (arguments, rest) = rest
+        .trim_start()
+        .strip_prefix("<command-args>")?
+        .rsplit_once("</command-args>")?;
     Some((name, arguments, rest))
 }
 
@@ -4901,7 +4949,7 @@ impl OpeningTitle {
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
-        if text.is_empty() || mailbox_prompt(text) || internal_notice(text).is_some() {
+        if text.is_empty() || mailbox_prompt(text) || worded_by_cagents(text) {
             return None;
         }
         let title = crate::workspace_model::request_title_with_images(text, has_image)

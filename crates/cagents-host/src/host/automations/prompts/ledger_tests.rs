@@ -56,6 +56,7 @@ fn start_at(ledger: &mut Ledger, owner: Uuid, now_ms: u64) -> Turn {
     let turn = Turn {
         firing: Uuid::new_v4(),
         prompts,
+        shown: BTreeMap::new(),
     };
     ledger.begin(owner, turn.clone(), now_ms);
     turn
@@ -82,6 +83,36 @@ fn the_persons_answer_first_drops_the_automations() {
     // An answered prompt is not reported as left for the person.
     assert!(ledger.observe(nothing(), none(), 7_000).is_empty());
     assert!(!ledger.is_active());
+}
+
+#[test]
+fn a_prompt_goes_back_to_be_decided_anew_only_once() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let shown = || to_a([(session, prompt.clone())]);
+    let mut ledger = Ledger::default();
+    ledger.observe(shown(), none(), 0);
+    let turn = start(&mut ledger, A);
+    let (_, key, expected) = &turn.prompts[0];
+    ledger.end_turn(A);
+    assert!(ledger.decide_anew(key, expected, Shown::default(), Why::Person));
+    assert!(
+        !ledger.decide_anew(key, expected, Shown::default(), Why::Person),
+        "it waits on no turn"
+    );
+    assert!(ledger.is_active());
+
+    // A failed run in between, or another look at the sessions, gives it no
+    // further chance.
+    start(&mut ledger, A);
+    ledger.end_turn(A);
+    assert!(ledger.retry(key, expected, 0));
+    ledger.observe(shown(), none(), 1_000);
+    let later = 60 * 60 * 1000;
+    assert_eq!(start_at(&mut ledger, A, later).prompts.len(), 1);
+    ledger.end_turn(A);
+    assert!(!ledger.decide_anew(key, expected, Shown::default(), Why::Person));
+    assert_eq!(ledger.claim(key, expected, later), Claim::Current);
 }
 
 #[test]
@@ -673,4 +704,38 @@ fn a_prompt_keeps_the_automation_it_went_to_first() {
     ledger.observe(vec![(B, session, prompt.clone())], none(), 1_000);
     assert_eq!(due_for(&ledger, A).len(), 1);
     assert!(due_for(&ledger, B).is_empty());
+}
+
+/// What someone else wrote sends a prompt back once, whether or not what the
+/// person wrote did.
+#[test]
+fn a_prompt_goes_back_once_for_the_person_and_once_for_others() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, request("r1", "Push"))]), none(), 0);
+    let mut anew = |why| {
+        let turn = start(&mut ledger, A);
+        ledger.end_turn(A);
+        let (_, key, expected) = &turn.prompts[0];
+        ledger.decide_anew(key, expected, Shown::default(), why)
+    };
+    assert!(anew(Why::Other));
+    assert!(anew(Why::Person));
+    assert!(!anew(Why::Other));
+}
+
+/// A session that can't be read is tried after each wait, and then left for
+/// the person.
+#[test]
+fn a_prompt_whose_session_stays_unreadable_is_given_up() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let key = (session, prompt.id.clone());
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
+    for _ in RETRY_AFTER_MS {
+        assert!(ledger.retry_unread(&key, &prompt, 0));
+    }
+    assert!(!ledger.retry_unread(&key, &prompt, 0));
+    assert!(ledger.settle(&key, &prompt, 0));
 }

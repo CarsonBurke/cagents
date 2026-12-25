@@ -1168,6 +1168,8 @@ struct PendingRequest {
     frame: Value,
     actions: BTreeMap<String, Value>,
     kind: RequestKind,
+    /// See [`chat::Subject::is_for_a_person`].
+    for_a_person: bool,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
     for evidence in [
@@ -2623,8 +2625,12 @@ fn parse_item_with_windows(
                     // whether because a later Codex introduced it or because
                     // the part never stated one. Showing the payload keeps the
                     // user's own input in the transcript, where rejecting it
-                    // would end the session that received it.
-                    _ => items.push(text(part_id, content.to_string(), false, Role::User)),
+                    // would end the session that received it. It is marked as
+                    // quoted, since what it holds may not be their words.
+                    _ => {
+                        let shown = chat::quotation::words(&content.to_string());
+                        items.push(text(part_id, shown.unwrap_or_default(), false, Role::User));
+                    }
                 }
             }
             items

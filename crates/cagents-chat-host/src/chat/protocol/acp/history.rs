@@ -17,7 +17,7 @@ const MAX_BYTES: usize = 24 * 1024 * 1024;
 /// A single replayed message keeps no more than this of its text.
 const MAX_TEXT: usize = 4 * 1024 * 1024;
 
-pub(super) const TRUNCATED_ID: &str = "acp-history-truncated";
+pub(super) const TRUNCATED_ID: &str = crate::chat::asked::EARLIER_LEFT_OUT;
 
 #[derive(Default)]
 pub(super) struct Replay {

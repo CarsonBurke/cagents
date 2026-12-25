@@ -178,23 +178,37 @@ impl Adapter for Codex {
         }
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        let Some(request) = self.requests.get(request_id) else {
-            return false;
-        };
-        let Some(choice) = request.actions.get(action) else {
-            return false;
-        };
-        match request.kind {
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let request = self.requests.get(request_id)?;
+        let choice = request.actions.get(action)?;
+        Some(match request.kind {
             // Only a plain decision for this one request; any other, such as
             // one for the session or one amending a policy, lasts.
-            RequestKind::Decision => {
-                !matches!(choice.as_str(), Some("accept" | "decline" | "cancel"))
-            }
-            RequestKind::Permissions => choice["scope"] != "turn",
+            RequestKind::Decision => match choice.as_str() {
+                // Codex's protocol leaves open which answers grant a folder.
+                Some("accept") => !request.frame["params"]["grantRoot"].is_null(),
+                Some("decline" | "cancel") => false,
+                _ => true,
+            },
+            // A grant lasts for the turn at least.
+            RequestKind::Permissions => action != "deny",
             RequestKind::Elicitation => terms::persistence(action).is_some(),
             RequestKind::Questions => false,
+        })
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        let retained = self.requests.get(&request.id)?;
+        let mut allows_once = false;
+        for choice in &request.actions {
+            let lasts = self.answer_lasts(&request.id, &choice.id)?;
+            allows_once |= !lasts && !self.answer_declines(&request.id, &choice.id);
         }
+        let approval = matches!(
+            retained.kind,
+            RequestKind::Decision | RequestKind::Permissions
+        );
+        Some(retained.for_a_person || (approval && !allows_once))
     }
 
     /// A command approval reads as `Run: <command>`, whole when it asks
@@ -277,6 +291,16 @@ impl Adapter for Codex {
         self.compaction_item.as_ref().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
         })
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // A server that outlives its client goes on with a turn, and asks its
+        // questions again, though what was steered into it is known no more.
+        let unnamed = self.activity.is_busy() && self.turn().is_none() && !self.starting_turn();
+        if self.adopted_parent_turn() || unnamed {
+            return chat::UnreadPrompts::Lost;
+        }
+        chat::UnreadPrompts::Known(self.submissions.unread())
     }
 
     fn courier_steers(&self) -> bool {

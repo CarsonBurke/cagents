@@ -1442,15 +1442,61 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // One says when its choices aren't the only answers, and what is secret.
+    let field = |id: &str, choices_only, secret| Field {
+        id: id.into(),
+        label: String::new(),
+        description: String::new(),
+        choices: if secret {
+            vec![]
+        } else {
+            vec![choice("pg", "", ""), choice("sqlite", "", "")]
+        },
+        multiple: false,
+        secret,
+        initial: String::new(),
+        choices_only,
+    };
+    let form = Request {
+        kind: RequestKind::Question,
+        fields: vec![
+            field("database", false, false),
+            field("engine", true, false),
+            field("password", false, true),
+        ],
+        ..request.clone()
+    };
+    let text = requests_lines(agent, &[form], Handles::default());
+    assert!(
+        text.contains(
+            "\n  --field database=… (one of pg, sqlite, or an answer of your own)\
+             \n  --field engine=… (one of pg, sqlite)\
+             \n  --field password=… (secret, and this command shows what you type)\n"
+        ),
+        "{text}"
+    );
+
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,
         title: "File change approval".into(),
         description: "/work/a.rs\n\n```diff\n+\tlet a = 1;\u{1b}[2K\u{202e}\n```".into(),
         fields: vec![],
+        actions: vec![choice(
+            "accept",
+            "Allow this folder in this chat",
+            cagents::chat::subject::ACCEPTS_FOLDER,
+        )],
         ..request
     };
     let text = requests_lines(agent, &[patch], Handles::default());
+    assert!(
+        text.contains(
+            "\n    accept  Allow this folder in this chat: Codex may keep writing in that folder \
+             until this chat closes.\n"
+        ),
+        "{text}"
+    );
     assert!(
         text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
         "{text}"
@@ -1958,6 +2004,30 @@ fn follow_ups_and_controls_take_handles_positionally() {
     assert!(
         matches!(parse(&["interrupt", "1a2b"]), AgentCommand::Interrupt { agent, including_subagents: false } if agent == "1a2b")
     );
+}
+
+#[test]
+fn an_answer_names_its_prompt_and_a_refused_one_says_how_to_read_the_next() {
+    assert_eq!(
+        answered_line(Some("Claude: Bash\u{1b}[2J"), "r0f", "allow"),
+        "Answered \"Claude: Bash\\u{1b}[2J\" with allow"
+    );
+    for untitled in [None, Some(" ")] {
+        assert_eq!(
+            answered_line(untitled, "r0f", "allow"),
+            "Answered r0f with allow"
+        );
+    }
+    let gone = unanswered(AppError::new("agent", cagents::chat::PROMPT_GONE), "1a2b");
+    assert!(gone.message.starts_with(cagents::chat::PROMPT_GONE));
+    assert!(
+        gone.message
+            .ends_with(" agent requests 1a2b` lists what it asks now"),
+        "{}",
+        gone.message
+    );
+    let other = unanswered(AppError::new("agent", "Try again"), "1a2b");
+    assert_eq!(other.message, "Try again");
 }
 
 #[test]

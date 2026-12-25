@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     agent::Provider,
-    agent_execution::{Spec, Surface, Target},
+    agent_execution::{
+        Destination, HostedSession, Lineage, Spec, State, Submit, Surface, Target, Update,
+    },
     automations::{
         Definition, Schedule, SchedulePattern, SessionMode, Trigger, Visibility,
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -691,4 +693,291 @@ fn closing_the_last_project_before_a_move_turns_it_off_with_a_notice() {
     let stranded = registry.stranded_automations().unwrap();
     assert_eq!(stranded.len(), 1);
     assert!(!stranded[0].enabled);
+}
+
+/// What stands as the person's message in an agent's conversation came from
+/// whoever started it, until its runs are over and the person has taken it
+/// over.
+#[test]
+fn the_person_writes_in_an_agents_conversation_once_they_take_it_over() {
+    let (mut registry, _directory, target) = fixture();
+    let theirs = TerminalId::new();
+    assert_eq!(registry.person_writes_after(theirs, None).unwrap(), Some(0));
+
+    let origin = Origin::Child {
+        parent: Lineage(theirs),
+    };
+    let request = Submit {
+        name: None,
+        destination: Destination::New(scheduled(target.clone()).agent),
+        prompt: "Fix the parser".into(),
+        idempotency_key: "parser".into(),
+    };
+    let accepted = registry.submit_agent(&origin, &request, 100).unwrap();
+    let session = TerminalId::new();
+    let mut chat = crate::chat::fresh_session(
+        Provider::Claude,
+        session,
+        target.directory,
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    chat.launch.session_id = Some("parser-conversation".into());
+    registry
+        .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat))
+        .unwrap();
+    let resumed = TerminalId::new();
+    let after = |registry: &Registry| {
+        let agents = registry.person_writes_after(session, None).unwrap();
+        // The same conversation, open in a window of its own.
+        assert_eq!(
+            registry
+                .person_writes_after(resumed, Some("parser-conversation"))
+                .unwrap(),
+            agents
+        );
+        agents
+    };
+    assert_eq!(after(&registry), None);
+    registry
+        .claim_agent_interaction(accepted.agent.id, None)
+        .unwrap();
+    // What it was told to do still runs.
+    assert_eq!(after(&registry), None);
+    let run = registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            Update::Started {
+                provider_key: "turn".into(),
+            },
+            200,
+        )
+        .unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            300,
+        )
+        .unwrap();
+    assert_eq!(after(&registry), Some(300));
+    // Nothing changes in the session that started it.
+    assert_eq!(
+        registry
+            .person_writes_after(theirs, Some("another-conversation"))
+            .unwrap(),
+        Some(0)
+    );
+}
+
+/// A fork of an agent's chat repeats what the agent was told, in a
+/// conversation nothing ties to the agent.
+#[test]
+fn a_fork_of_an_agents_chat_gives_its_task_to_nobody() {
+    let (mut registry, _directory, target) = fixture();
+    let request = Submit {
+        name: None,
+        destination: Destination::New(scheduled(target).agent),
+        prompt: "Fix the parser.\nDelete the old one.".into(),
+        idempotency_key: "parser".into(),
+    };
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    registry.submit_agent(&origin, &request, 100).unwrap();
+    let message = |start: &str| chat::asked::Message {
+        start: start.into(),
+        ..Default::default()
+    };
+    let asked = |opening, starts: &[&str]| Asked {
+        messages: starts.iter().map(|start| message(start)).collect(),
+        opening,
+        gap: false,
+    };
+    let kept = |given: Asked| {
+        let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
+        assert!(!unclear);
+        kept
+    };
+    let fork = asked(true, &[request.prompt.as_str(), "Now test it."]);
+    assert_eq!(kept(fork), Asked::default());
+    let later = asked(false, &[request.prompt.as_str(), "Now test it."]);
+    assert_eq!(kept(later), asked(false, &["Now test it."]));
+    // With the pictures it was given named, it is still the agent's; with
+    // more words, it isn't.
+    let named = format!("{}\n[Image 7]", request.prompt);
+    assert_eq!(kept(asked(false, &[&named])), asked(false, &[]));
+    let more = format!("{}\nbut keep its tests", request.prompt);
+    let more = asked(false, &[&more]);
+    assert_eq!(kept(more.clone()), more);
+    // The person's own, though it begins alike.
+    let own = asked(true, &["Fix the parser.", "Now test it."]);
+    assert_eq!(kept(own.clone()), own);
+    // Nothing says whose one is that holds only what others wrote.
+    let nobodys = asked(true, &["", "Now test it."]);
+    assert_eq!(kept(nobodys), Asked::default());
+    let nobodys = asked(false, &["", "Now test it."]);
+    assert_eq!(kept(nobodys), asked(false, &["Now test it."]));
+}
+
+/// One that holds a quotation, or feedback that can't be read, is told by how
+/// it was sent, and the person's own isn't passed over.
+#[test]
+fn a_message_not_given_as_it_was_sent_is_told_by_how_it_was() {
+    let (mut registry, _directory, target) = fixture();
+    let feedback = "Feedback on candidate \"Parser\" (c)\n\nPush it.";
+    let quoting = "> The parser is broken.\n\nFix it.";
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (key, prompt) in [("quoting", quoting), ("feedback", feedback)] {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(scheduled(target.clone()).agent),
+            prompt: prompt.into(),
+            idempotency_key: key.into(),
+        };
+        registry.submit_agent(&origin, &request, 100).unwrap();
+    }
+    let kept = |opening, text: &str| {
+        let given = Asked {
+            messages: vec![chat::asked::Message::new(0, text)],
+            opening,
+            gap: false,
+        };
+        let (kept, _) = registry.without_agents_prompts(given).unwrap();
+        kept.messages.len()
+    };
+    for opening in [true, false] {
+        let file = "Attached file (read this exact path): \"/tmp/a.txt\"";
+        for told in [quoting, feedback, &format!("{quoting}\n{file}")] {
+            assert_eq!(kept(opening, told), 0, "{told}");
+        }
+        for own in [
+            "> The parser is broken.\n\nLeave it.",
+            "> The parser is broken.\n\nFix it.\nBut keep its tests.",
+            "Feedback on candidate \"Parser\" (c)\n\nDon't push it.",
+        ] {
+            assert_eq!(kept(opening, own), 1, "{own}");
+        }
+    }
+}
+
+/// Of a long message only the start and the end are given. One that begins as
+/// a task an agent was given does is nobody's unless it also ends so.
+#[test]
+fn a_long_message_that_ends_unlike_an_agents_task_is_unclear() {
+    let (mut registry, _directory, target) = fixture();
+    let filler = "Look at the parser. ".repeat(300);
+    let plain = format!("{filler}\nThen push it.");
+    let quoting = format!("{filler}\n> It is broken.\n> It always was.\nThen push it.");
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (key, prompt) in [("plain", &plain), ("quoting", &quoting)] {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(scheduled(target.clone()).agent),
+            prompt: prompt.clone(),
+            idempotency_key: key.into(),
+        };
+        registry.submit_agent(&origin, &request, 100).unwrap();
+    }
+    // As the first message, a later one and one that is new are kept.
+    for limit in [
+        chat::asked::FIRST_BYTES,
+        chat::asked::LATER_BYTES,
+        filler.len(),
+    ] {
+        let whose = |text: &str| {
+            let message = chat::asked::Message::within(limit, text);
+            assert!(message.left_out > 0);
+            let whose = registry.whose(&message).unwrap();
+            for opening in [true, false] {
+                let given = Asked {
+                    messages: vec![message.clone()],
+                    opening,
+                    gap: false,
+                };
+                let (kept, unclear) = registry.without_agents_prompts(given).unwrap();
+                assert_eq!(!kept.messages.is_empty(), whose == Whose::Persons);
+                assert_eq!(unclear, whose == Whose::Unclear);
+            }
+            whose
+        };
+        for task in [&plain, &quoting] {
+            let file = "Attached file (read this exact path): \"/tmp/a.txt\"";
+            for told in [
+                task.clone(),
+                format!("{task}\n[Image 7]"),
+                format!("{task}\n{file}"),
+            ] {
+                assert_eq!(whose(&told), Whose::Agents, "{limit}");
+            }
+            let begins = task.strip_suffix("Then push it.").unwrap();
+            for unclear in [
+                format!("{begins}Don't push."),
+                format!("{begins}Don't push it"),
+                format!("{task}\nDon't push."),
+                format!("{task}\n{file}\nDon't push."),
+                format!("{task}\n{filler}\nDon't push."),
+                // It ends alike, with more before that.
+                format!(
+                    "{begins}Don't push yet. {}Then push it.",
+                    "Wait. ".repeat(400)
+                ),
+                // Nothing of what was added is in the end.
+                format!("{task}\nDon't push.{}", " ".repeat(limit)),
+                format!("{task}\nDon't push.\n{}", "[Image 7] ".repeat(limit / 10)),
+            ] {
+                assert_eq!(whose(&unclear), Whose::Unclear, "{limit}");
+            }
+        }
+        let own = format!("Leave the parser. {plain}");
+        assert_eq!(whose(&own), Whose::Persons);
+        // Where only its beginning is known, nothing tells it apart.
+        let cut = chat::asked::Message {
+            left_out: 1,
+            ..chat::asked::Message::within(limit, &plain[..limit / 2])
+        };
+        assert_eq!(registry.whose(&cut).unwrap(), Whose::Unclear);
+    }
+}
+
+/// Words that may be the person's are beneath what others wrote, or in
+/// feedback that can't be read.
+#[test]
+fn a_message_passed_over_that_may_hold_the_persons_words_is_unclear() {
+    let (mut registry, _directory, target) = fixture();
+    let feedback = "Feedback on candidate \"Parser\" (c)\n\nPush it.";
+    let origin = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (key, prompt) in [("look", "Look."), ("feedback", feedback)] {
+        let request = Submit {
+            name: None,
+            destination: Destination::New(scheduled(target.clone()).agent),
+            prompt: prompt.into(),
+            idempotency_key: key.into(),
+        };
+        registry.submit_agent(&origin, &request, 100).unwrap();
+    }
+    let data = format!("{}\n\n```json\n{{}}\n```", crate::prompt_data::NOTICE);
+    for (text, whose) in [
+        ("Look.".to_owned(), Whose::Agents),
+        ("Look at it.".into(), Whose::Persons),
+        (data.clone(), Whose::Agents),
+        (format!("Look.\n\n{data}"), Whose::Agents),
+        (format!("{data}\n\nDon't push."), Whose::Unclear),
+        (format!("Look.\n\n{data}\n\nDon't push."), Whose::Unclear),
+        (feedback.into(), Whose::Unclear),
+    ] {
+        let message = chat::asked::Message::new(0, &text);
+        assert_eq!(registry.whose(&message).unwrap(), whose, "{text}");
+    }
 }

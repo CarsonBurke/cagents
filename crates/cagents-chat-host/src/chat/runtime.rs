@@ -51,6 +51,7 @@ use process::{
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
+mod request_ids;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
@@ -282,6 +283,8 @@ impl IdleClose {
 struct AnswerGuard {
     late: &'static str,
     lasting: &'static str,
+    /// Whether the person gives it, as only they may answer some requests.
+    by_person: bool,
 }
 
 enum ActorCommand {
@@ -289,6 +292,7 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
         effects: Arc<AtomicU8>,
     },
     /// Boxed: rare, and several times the size of every other command.
@@ -302,6 +306,10 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// An agent gave this answer, or someone the daemon can't tell from
+        /// one, so it may only answer that request alone, and not one that
+        /// only a person may answer.
+        by_agent: bool,
     },
     /// Courier input must not pass over a request arriving after its scan,
     /// and arrives only as its entry says.
@@ -1181,6 +1189,9 @@ struct Actor {
     login_recovery: Option<String>,
     /// What was too large for a waiting request to carry.
     change_files: change_file::ChangeFiles,
+    /// The ids the provider's requests are shown and answered under. The
+    /// adapter knows only the provider's own.
+    request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,

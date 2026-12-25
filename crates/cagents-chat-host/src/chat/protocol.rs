@@ -1156,6 +1156,12 @@ pub trait Adapter: Send {
     fn compacting(&self) -> bool {
         false
     }
+    /// The messages the person sent into the running turn that the provider
+    /// has yet to record. Another agent's are left out, as is what the queue
+    /// it reports holds. Read after each step.
+    fn unread_prompts(&self) -> super::UnreadPrompts {
+        super::UnreadPrompts::Unsaid
+    }
     /// Whether the courier may steer a message into the running turn now: the
     /// provider either takes it into the turn as it is sent, or says whether
     /// it took it (see [`Self::courier_steer_pending`]) before the courier
@@ -1206,12 +1212,25 @@ pub trait Adapter: Send {
     }
     /// Whether this exact pending answer grants or refuses more than this
     /// one request, as a choice remembered for the session or later does.
-    /// Providers with opaque action IDs must inspect their retained decision.
-    fn answer_lasts(&self, _request_id: &str, action: &str) -> bool {
-        matches!(
-            action,
-            "allow_session" | "acceptForSession" | "grant-session"
-        )
+    /// Read from the retained request: `None` for a request that isn't
+    /// pending or an action it doesn't offer, which nobody but the person may
+    /// then give. A provider that says nothing here has no agent answer it.
+    fn answer_lasts(&self, _request_id: &str, _action: &str) -> Option<bool> {
+        None
+    }
+    /// Whether this pending request is the person's alone to answer, whichever
+    /// way: an approval with no way to allow it that lasts for that request
+    /// alone, as this provider reads its answers. Providers that mark requests
+    /// for a person add those. `None` for a request this provider doesn't know
+    /// as it is shown, which is never taken for one anybody may answer. See
+    /// [`crate::chat::Request::only_a_person_answers`].
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        let mut allows_once = false;
+        for choice in &request.actions {
+            let lasts = self.answer_lasts(&request.id, &choice.id)?;
+            allows_once |= !lasts && !self.answer_declines(&request.id, &choice.id);
+        }
+        Some(request.kind == crate::chat::RequestKind::Approval && !allows_once)
     }
     /// How this provider reads one action of a pending request when it is
     /// offered as a one-tap answer: a plain allow, a plain refusal, or
@@ -1223,7 +1242,7 @@ pub trait Adapter: Send {
         request: &crate::chat::Request,
         action: &str,
     ) -> Option<crate::chat::PlainAnswer> {
-        if self.answer_lasts(&request.id, action) {
+        if self.answer_lasts(&request.id, action) == Some(true) {
             return None;
         }
         request.plain_answer_by_id(action)

@@ -228,7 +228,14 @@ mod steward {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(prompt, format!("Review branch-{turn} (none), soft"));
+            assert!(
+                prompt.starts_with("Review <branch> (none), soft\n\n"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("\"branch\": \"branch-{turn}\"")),
+                "{prompt}"
+            );
             // The same item isn't started twice, nor another beside it.
             assert!(!queue.claim(&next).unwrap().created);
             assert!(!queue.registry.stewards().unwrap()[0].has_room);

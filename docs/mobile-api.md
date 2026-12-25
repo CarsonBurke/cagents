@@ -412,7 +412,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
 | `message.outcome` | `key`, `service` | Asks what became of a message sent with that `key`. Needs `message_keys`. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `conversation.compact` | `session` | Summarises the history to free context. |
-| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
+| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request by the `id` the conversation shows it with. A request the agent changes, or asks again after a restart, gets a new `id`; an answer to the old one is `not_found` and answers nothing. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |

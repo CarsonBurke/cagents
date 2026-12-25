@@ -160,6 +160,7 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   permission-follows-switch  let it proceed without asking only when the
                   process was launched with --dangerously-skip-permissions,
                   without reading its settings
+  permission-lasts  ask permission with no way to allow it only once
   organisation-account  ask before the edit even with that switch or setting,
                   unless the session's mode is accept-edits
   launches        when this file exists, each Antigravity process appends
@@ -1278,15 +1279,18 @@ class Agent:
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")
             return "end_turn"
+        options = [
+            {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
+        ]
+        if marked("permission-lasts"):
+            del options[0]
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"toolCallId": edit, "title": "Edit config.toml", "kind": "edit",
                          "status": "pending", "content": diff},
-            "options": [
-                {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
-                {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
-                {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
-            ]})
+            "options": options})
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
         if outcome.get("outcome") == "selected" and outcome.get("optionId", "").startswith("proceed"):

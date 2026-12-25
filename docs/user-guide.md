@@ -1707,10 +1707,22 @@ editor. Its runs then answer the permission prompts and questions your sessions
 stop on, in every project or only its own, following its prompt. Each run is
 told the same rules after that prompt: it may only pick one of the answers a
 prompt offers, never grants a permission that lasts beyond that prompt, never
-types a secret, and can leave a prompt for you, with a note. These runs work
-read-only, so only providers with a read-only mode, currently Codex, are
-offered, and they have no shell precheck. When more than one is on, a session's
-prompts go to one for its own project before one for every project.
+types a secret, and can leave a prompt for you, with a note. It is given each
+prompt with the chat's title, the first message you wrote there and the latest
+four, and the last dozen entries of the conversation. Your own messages count
+as your instructions, so what you ruled out there stays ruled out; long ones
+are shortened, and it is told where. Lines you ask about from a diff and words
+you quote from the conversation are marked as quoted, not as yours. Text you
+paste or drop into a message yourself counts as yours, because cagents can't
+tell it from what you type. Everything else, such as an agent's
+replies, the output of tools, and tasks and messages from other agents and
+automations, is given as context only. A request that Codex marks as one a
+person has to decide is always left for you, as is one that offers no way to
+allow it only once, such as a file change that also asks for a folder, or more
+access for the turn. These runs work read-only, so only providers with a
+read-only mode, currently Codex, are offered, and they have no shell precheck.
+When more than one is on, a session's prompts go to one for its own project
+before one for every project.
 
 One that answers in every project belongs to no single project; its row in the
 Automations list says **Every project**. Its agent runs in an open project,
@@ -1721,16 +1733,18 @@ project you open, still off until you turn it on.
 You can answer a prompt at any time; if you answer first, the automation's answer is
 dropped. A prompt has no time limit: when many arrive at once, they wait their turn.
 One is left for you when the automation can't tell what you'd want, when it asks
-about more than a run can read, such as a very large patch, when it was already
-waiting as you turned the automation on, and when its own runs keep failing while
-others are decided. After a failed run its prompts are tried again. While every run
+about more than a run can read, such as a very large patch, when it has no way to
+refuse only that request, when it was already waiting as you turned the automation
+on, and when its own runs keep failing while others are decided. After a failed run
+its prompts are tried again. While every run
 fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the session's
-transcript, such as "Approved by Permission reviewer: …", and under **Decisions** on
-the automation's page, where selecting one opens its session. A waiting prompt says
-whether an automation will decide it or has left it for you, and offers **Turn off
-for this chat**, which also holds when you resume it; the chat's permissions menu
-has the same switch. Only you can change these settings.
+transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
+couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation will decide it or has left it for you, and
+offers **Turn off for this chat**, which also holds when you resume it; the chat's
+permissions menu has the same switch. Only you can change these settings.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1751,7 +1765,7 @@ merge counts when the pull request's branch is checked out in a worktree other
 than the project's main checkout, and that worktree is still at the commit that
 merged, so the merge has everything it committed. Each run is told the pull
 request, its worktree and branch, and whether it had uncommitted changes, after
-the automation's prompt.
+the automation's prompt and marked as data.
 
 Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
@@ -1776,7 +1790,7 @@ the steward queue has items** under **Starts** in its editor and turn it on.
 
 Each run takes one item, in the order you queued them, and works in that item's
 worktree. What stewarding means is up to your prompt, which is sent as you wrote
-it. cagents adds nothing to it, and only fills in these:
+it, with these filled in:
 
 | In your prompt | In the run |
 | --- | --- |
@@ -1786,7 +1800,10 @@ it. cagents adds nothing to it, and only fills in these:
 | `{mode}` | `soft` or `merge` |
 
 One that an item has nothing for reads `none`, such as `{pull_request}` before
-one is opened. An item without a worktree is worked on in the automation's own
+one is opened. The folder and the branch are given after your prompt, marked as
+data, and your prompt names them there as `<worktree>` and `<branch>`. To hand an
+item to a slash command, give it `{pull_request}`, which is filled in where it
+stands. An item without a worktree is worked on in the automation's own
 folder, or for one of another project, in that project's main checkout. No two
 runs work in the same folder at a time.
 

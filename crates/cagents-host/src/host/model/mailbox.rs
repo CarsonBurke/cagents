@@ -1339,6 +1339,36 @@ impl Registry {
         select_messages(&self.db, recipient, session, query)
     }
 
+    /// The messages [`Self::post_exact_user_message`] last left for
+    /// `session`, oldest first, each with when it was given to it.
+    pub(crate) fn exact_user_messages(
+        &self,
+        lineage: Lineage,
+        session: TerminalId,
+    ) -> Result<Vec<(Message, Option<u64>)>, String> {
+        let mut messages = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS}, settled_ms FROM messages
+                 WHERE recipient_lineage = ?1 AND exact_recipient = ?2
+                 ORDER BY created_ms DESC, rowid DESC LIMIT ?3"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map(
+                        params![lineage.to_string(), session.to_string(), RECENT as i64],
+                        |row| {
+                            let settled: Option<i64> = row.get(12)?;
+                            Ok((message(row)?, settled.map(|ms| ms as u64)))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// Atomically validates the whole receipt against its recipient before
     /// marking its messages read, pending or handed to a conversation, as
     /// [`Self::read_messages`] does. Already read or pruned IDs are harmless.
@@ -1500,6 +1530,13 @@ mod tests {
         };
         assert_eq!(ids(exact), [feedback.id, ordinary.id]);
         assert_eq!(ids(successor), [ordinary.id]);
+        // Only the person's own client leaves one that way.
+        let theirs = |session| store.exact_user_messages(lineage, session).unwrap();
+        let [(left, None)] = <[_; 1]>::try_from(theirs(exact)).unwrap() else {
+            panic!("it was given to no session yet");
+        };
+        assert_eq!((left.id, left.state), (feedback.id, State::Pending));
+        assert!(theirs(successor).is_empty());
         assert!(
             store
                 .deliver_messages(&[feedback.id], successor, 3, uuid::Uuid::new_v4())

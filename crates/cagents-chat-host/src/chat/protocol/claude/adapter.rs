@@ -867,8 +867,26 @@ impl Adapter for Claude {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let raw = self.pending.get(request_id)?;
+        let offered = if string(&raw["request"], "subtype") == "elicitation" {
+            matches!(action, "accept" | "decline" | "cancel")
+        } else if plan::is_plan(raw) {
+            // The mode a plan is approved into is limited where the agent's
+            // own mode is known.
+            action == chat::DENY || plan::offers(raw, action)
+        } else {
+            matches!(action, "allow" | "allow_session") || action == chat::DENY
+        };
+        offered.then_some(action == "allow_session")
+    }
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
     }
 
     /// Claude Code reports a compaction, its own or `/compact`'s, by its

@@ -2413,6 +2413,8 @@ fn an_adopted_turn_keeps_awaiting_its_outcome_after_scalar_idle() {
         json!({"id":"adopted","status":"inProgress","items":[]}),
     ));
     assert!(live.parent_turn_active);
+    // What an earlier client steered into it is not known, unlike none.
+    assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
 
     let receive = |adapter: &mut Codex, method, params| {
         adapter
@@ -2435,6 +2437,8 @@ fn an_adopted_turn_keeps_awaiting_its_outcome_after_scalar_idle() {
     assert!(!live.turn_awaits_outcome);
     live.apply_step(receive(&mut adapter, "turn/completed", completion));
     assert_eq!(live.completions.len(), 1);
+    let none = chat::UnreadPrompts::Known(Vec::new());
+    assert_eq!(adapter.unread_prompts(), none);
 }
 
 #[test]
@@ -9791,6 +9795,12 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
         fn answer_declines(&self, id: &str, action: &str) -> bool {
             self.adapter.answer_declines(id, action)
         }
+        fn answer_lasts(&self, id: &str, action: &str) -> Option<bool> {
+            self.adapter.answer_lasts(id, action)
+        }
+        fn only_a_person_answers(&self, request: &chat::Request) -> Option<bool> {
+            self.adapter.only_a_person_answers(request)
+        }
         fn command(&mut self, command: Command) -> Result<Step, String> {
             let mut step = self.adapter.command(command)?;
             self.writes.lock().unwrap().append(&mut step.writes);
@@ -9833,7 +9843,6 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
             .unwrap();
         assert!(completed.events.iter().any(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded }} if *actual == run)));
-        let id = rpc_id(&json!("pending")).unwrap();
         let decline_index = decisions
             .as_array()
             .unwrap()
@@ -9881,7 +9890,10 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
             |_| {},
         )
         .unwrap();
-        // Command delivery is serialized after the initial snapshot.
+        // The conversation names the request itself, once the first step is in.
+        let id = crate::test_timing::wait_for("the request to be shown", || {
+            handle.requests().first().map(|request| request.id.clone())
+        });
         let answer = |action: String| Command::Answer {
             request_id: id.clone(),
             action,
@@ -9895,8 +9907,10 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
         );
         assert!(writes.lock().unwrap().is_empty());
         std::fs::remove_dir(&cwd).unwrap();
-        assert!(
-            handle.command(answer(accept)).is_err(),
+        let unapproved = handle.command(answer(accept)).unwrap_err();
+        assert_ne!(
+            unapproved,
+            chat::PROMPT_GONE,
             "authorization still requires its approved directory"
         );
         handle.decline_answer(answer(decline.clone())).unwrap();
@@ -12210,11 +12224,11 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
         assert!(!action.description.is_empty());
         // Only the person allows more than the call asked about.
         assert!(!crate::automations::prompts::may_choose(&request, action));
-        assert!(adapter.answer_lasts(&request.id, &action.id));
+        assert_eq!(adapter.answer_lasts(&request.id, &action.id), Some(true));
         assert!(!adapter.answer_declines(&request.id, &action.id));
         assert_eq!(adapter.plain_answer(&request, &action.id), None);
     }
-    assert!(!adapter.answer_lasts(&request.id, "accept"));
+    assert_eq!(adapter.answer_lasts(&request.id, "accept"), Some(false));
 
     // Codex names the server, whatever the server's own words say.
     assert!(
@@ -14082,7 +14096,11 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
         "accepting may grant the folder"
     );
     for (id, label, says) in [
-        ("accept", "Allow once", "leave to write in that folder"),
+        (
+            "accept",
+            "Allow this folder in this chat",
+            "Codex may keep writing in that folder until this chat closes.",
+        ),
         (
             "acceptForSession",
             "Allow in this chat",
@@ -14125,6 +14143,16 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
 /// Asks to make `changes`, with `more` in the request, and returns it.
 fn asks_to_change(changes: Value, more: Value) -> chat::Request {
     let mut codex = adapter();
+    let request = change_asked(&mut codex, changes, more);
+    // Codex and what the request says agree on whose it is to answer.
+    assert_eq!(
+        codex.only_a_person_answers(&request),
+        Some(request.only_a_person_answers())
+    );
+    request
+}
+
+fn change_asked(codex: &mut Codex, changes: Value, more: Value) -> chat::Request {
     codex
         .receive(
             json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
@@ -14164,6 +14192,7 @@ fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit
     );
     assert_eq!(subject.literal, "symlink: /work/b\n-> /etc/passwd");
     assert!(!subject.unshown.is_empty() && request.main_answer().is_none());
+    assert!(request.only_a_person_answers());
     for said in [
         "Tidy up\n",
         &subject.unshown,
@@ -14288,6 +14317,69 @@ fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() 
         file_change_asked(&mut codex, "child-exact", &item("later"), json!({})),
         shown
     );
+}
+
+#[test]
+fn a_reviewers_verdict_is_the_decision_codex_reads_never_its_position() {
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
+    let asked = || {
+        let mut codex = adapter();
+        let request = codex
+            .receive(
+                json!({"id": 1, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "thread-exact", "turnId": "turn", "itemId": "item",
+                "command": "cargo fetch", "cwd": "/work/shop", "availableDecisions": [
+                    "decline",
+                    {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}},
+                    "accept",
+                    "cancel",
+                    "denyForever",
+                    {"denyAndReport": {}},
+                ]}}),
+            )
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        (codex, request)
+    };
+    for (action, decided) in [
+        ("decision-0", Some((Outcome::Denied, "decline"))),
+        ("decision-1", None),
+        ("decision-2", Some((Outcome::Approved, "accept"))),
+        ("decision-3", Some((Outcome::Denied, "cancel"))),
+        ("decision-4", None),
+        ("decision-5", None),
+    ] {
+        let (mut codex, request) = asked();
+        assert!(!request.only_a_person_answers());
+        let verdict = Verdict {
+            reference: "P1".into(),
+            decision: VerdictKind::Answer,
+            action: Some(action.into()),
+            answers: Vec::new(),
+            reason: "It downloads code.".into(),
+        };
+        let resolution = resolve(&request, &verdict);
+        let Some((outcome, sent)) = decided else {
+            assert!(resolution.is_err(), "{action}: {resolution:?}");
+            assert!(!request.answers_alone(action), "{action}");
+            continue;
+        };
+        let resolution = resolution.unwrap();
+        assert_eq!(resolution.outcome, outcome, "{action}");
+        assert_eq!(resolution.reason, "It downloads code.");
+        assert_eq!(
+            codex.answer_declines(&request.id, action),
+            outcome == Outcome::Denied
+        );
+        let step = codex.command(resolution.answer.unwrap()).unwrap();
+        assert_eq!(step.writes[0]["result"]["decision"], sent);
+    }
 }
 
 #[test]
@@ -14515,6 +14607,104 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     };
     assert_eq!(codex.plain_answer(&gone, "accept"), None);
     assert_eq!(codex.approval_line(&gone), None);
+}
+
+#[test]
+fn a_reviewers_answer_is_the_one_codex_reads_whatever_decisions_it_lists() {
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, may_choose, resolve};
+    let rule = json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}});
+    let network = |action: &str| {
+        json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+            "host": "example.test", "action": action}}})
+    };
+    // Each list, with the decisions that refuse and whether it may be allowed.
+    for (decisions, refusals, allowed) in [
+        (None, vec!["cancel", "decline"], true),
+        (Some(json!(["accept", "decline"])), vec!["decline"], true),
+        (Some(json!(["cancel", "accept"])), vec!["cancel"], true),
+        (
+            Some(json!(["accept", rule, "cancel"])),
+            vec!["cancel"],
+            true,
+        ),
+        (
+            Some(json!(["decline", rule, "accept", "cancel"])),
+            vec!["decline", "cancel"],
+            true,
+        ),
+        (
+            Some(json!([
+                "accept",
+                "acceptForSession",
+                network("allow"),
+                network("deny"),
+                "cancel"
+            ])),
+            vec!["cancel"],
+            true,
+        ),
+        (Some(json!(["accept"])), vec![], false),
+        (Some(json!(["accept", network("deny")])), vec![], false),
+    ] {
+        let ask = || {
+            let mut codex = adapter();
+            let mut params = json!({"threadId": "thread-exact", "turnId": "turn",
+                "itemId": "item", "command": "cargo fetch", "cwd": "/work/shop"});
+            if let Some(decisions) = &decisions {
+                params["availableDecisions"] = decisions.clone();
+            }
+            let step = codex
+                .receive(
+                    json!({"id": 1, "method": "item/commandExecution/requestApproval",
+                    "params": params}),
+                )
+                .unwrap();
+            let request = step.events.iter().find_map(|event| match event {
+                Event::Request(request) => Some(request.clone()),
+                _ => None,
+            });
+            (codex, request.unwrap())
+        };
+        let (_, request) = ask();
+        let mut refused = Vec::new();
+        for action in request
+            .actions
+            .iter()
+            .filter(|action| may_choose(&request, action))
+        {
+            let resolution = resolve(
+                &request,
+                &Verdict {
+                    reference: "P1".into(),
+                    decision: VerdictKind::Answer,
+                    action: Some(action.id.clone()),
+                    answers: Vec::new(),
+                    reason: "Test verdict".into(),
+                },
+            )
+            .unwrap();
+            let (mut codex, _) = ask();
+            let declines = codex.answer_declines(&request.id, &action.id);
+            let Some(answer) = resolution.answer else {
+                assert_eq!(resolution.outcome, Outcome::Deferred);
+                assert!(!declines && !allowed, "{decisions:?}: {action:?}");
+                continue;
+            };
+            assert_eq!(
+                resolution.outcome == Outcome::Denied,
+                declines,
+                "{decisions:?}: {action:?}"
+            );
+            let sent = codex.command(answer).unwrap().writes[0]["result"]["decision"].clone();
+            if declines {
+                refused.push(sent);
+            } else {
+                assert!(allowed, "{decisions:?}: {action:?}");
+                assert_eq!(sent, "accept");
+            }
+        }
+        assert_eq!(refused, refusals, "{decisions:?}");
+    }
 }
 
 #[test]
