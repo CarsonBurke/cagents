@@ -501,9 +501,11 @@ again on every request, so a session whose mode is lowered loses this at once.
 
 An agent it acts on this way isn't taken over: it keeps its owner and its
 owner's controls. One it gives a wider mode or more allowed rules than a
-limited owner may have takes no more prompts or answers from that owner, whose
-waiting prompts end unsent, until the person chooses its mode or the owner has
-Full permission too.
+limited owner may have, by choosing them or by answering what the agent asks,
+takes no more prompts or answers from that owner, whose waiting prompts end
+unsent. That lasts until the person chooses its mode or the owner has Full
+permission too; where only its mode was wider, it also ends once an agent
+chooses one the owner may give.
 
 Each such change is written to the daemon log with the agent's lineage, and a
 request that names an authority must carry the session's own, so commands,
