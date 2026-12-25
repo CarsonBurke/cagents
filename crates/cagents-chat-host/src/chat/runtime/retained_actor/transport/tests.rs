@@ -577,6 +577,37 @@ fn an_ordinary_close_leaves_what_the_provider_leaves() {
     assert!(!children::exists(work.detached) && !children::exists(work.left));
 }
 
+/// An agent's `cagents` command starts the daemon when none runs.
+#[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
+#[test]
+fn stopping_everything_spares_the_daemon_and_the_sessions_it_hosts() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    use crate::daemon::owned_children::test_support as children;
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    // SAFETY: this isolated process runs only this test.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", root.path()) };
+    let hosted = crate::daemon::hosted_work::test_support::daemon_and_holder();
+    let mut provider = children::provider_with_detached_work(root.path())
+        .spawn()
+        .unwrap();
+    let work = children::detached_work(root.path());
+    unsafe { libc::kill(-(provider.id() as i32), libc::SIGKILL) };
+    provider.wait().unwrap();
+    reap_orphans(DetachedWork::Stop, false).unwrap();
+    assert!(!children::exists(work.detached) && !children::exists(work.left));
+    for mut process in hosted {
+        assert!(
+            children::alive(process.id() as i32),
+            "a hosted process was killed"
+        );
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+}
+
 thread_local! {
     static INSPECT_SOURCES_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -2675,6 +2706,21 @@ fn conditional_idle_close_keeps_provider_owned_queued_input() {
         .unwrap_err();
     assert!(refused.contains("queued messages"), "{refused}");
     assert!(!actor.is_completed());
+}
+
+/// The caller learns at once that nobody answered, and whoever keeps the chat
+/// reserved lets input in only once the helper can't act on the request.
+#[test]
+fn an_unanswered_retirement_returns_before_its_request_expires() {
+    let actor = RemoteActor::fixture();
+    let mut unconfirmed = actor
+        .try_retire_idle_provider(0, DetachedWork::Spare)
+        .unwrap_err();
+    assert!(!actor.retirement_unconfirmed());
+    let (_, expires) = unconfirmed.pending.as_mut().unwrap();
+    *expires = Instant::now();
+    unconfirmed.wait();
+    assert!(actor.retirement_unconfirmed());
 }
 
 #[test]

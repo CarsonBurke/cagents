@@ -420,7 +420,8 @@ impl OrphanSweep {
 /// Only after the actor's ChildGuard has joined: no competing provider reaper
 /// remains. A child PID cannot be recycled until this sole reaper consumes it.
 /// Ends what the provider left under this helper as `detached` decides:
-/// - `Stop` stops every child and returns once none remain;
+/// - `Stop` stops every child but the daemon and the sessions it hosts, which
+///   a provider's command may have started, and returns once no other remains;
 /// - `Spare` reaps the children that have exited and signals none, as a
 ///   terminal leaves what an exited CLI left running. The provider itself is
 ///   gone: the actor's ChildGuard has stopped and reaped it.
@@ -434,46 +435,40 @@ pub(super) fn reap_orphans(detached: DetachedWork, cleanup_proved: bool) -> Resu
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        #[cfg(target_os = "linux")]
-        let children =
-            std::fs::read_to_string(format!("/proc/self/task/{}/children", std::process::id()))
-                .map_err(|error| error.to_string())?;
-        #[cfg(target_os = "linux")]
-        let children = children
-            .split_whitespace()
-            .filter_map(|pid| pid.parse::<i32>().ok());
-        #[cfg(target_os = "macos")]
-        let children =
-            crate::daemon::owned_children::direct_children().map_err(|error| error.to_string())?;
-        for pid in children {
-            // SAFETY: this helper is now the sole reaper. A child in its
-            // wait set cannot have its PID reused until this helper reaps it.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-        loop {
+        // This helper is now the sole reaper of its children.
+        let left = crate::daemon::hosted_work::kill_other_children();
+        let mut ended = loop {
             match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
                 pid if pid > 0 => continue,
-                0 => break,
+                0 => break false,
                 _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) => {
-                    #[cfg(target_os = "macos")]
-                    if !cleanup_proved {
-                        return Err("The provider stopped, but macOS could not confirm cleanup of detached processes".into());
-                    }
-                    return Ok(());
+                    break true;
                 }
                 _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {
                     continue;
                 }
                 _ => return Err(std::io::Error::last_os_error().to_string()),
             }
+        };
+        if !ended && let Ok(left) = &left {
+            ended = crate::daemon::hosted_work::only_children_left(left)
+                .map_err(|error| error.to_string())?;
+        }
+        if ended {
+            #[cfg(target_os = "macos")]
+            if !cleanup_proved {
+                return Err("The provider stopped, but macOS could not confirm cleanup of detached processes".into());
+            }
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(
-                "Retained actor descendants have not finished cleanup; ownership is retained"
-                    .into(),
-            );
+            return Err(match left {
+                Ok(_) => {
+                    "Retained actor descendants have not finished cleanup; ownership is retained"
+                        .into()
+                }
+                Err(error) => error.to_string(),
+            });
         }
         thread::sleep(Duration::from_millis(10));
     }

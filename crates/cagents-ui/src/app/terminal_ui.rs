@@ -91,6 +91,25 @@ mod tests {
         assert!(!find.truncated);
     }
 
+    #[test]
+    fn closing_find_stops_a_search_still_running() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        let (handle, next_search) =
+            cagents_terminal_client::HostedTerminalHandle::queued_searches_for_test(
+                TerminalId::new(),
+            );
+        app.cards.insert(card, CardRuntime::Terminal(handle.into()));
+        drop(app.handle_terminal_find(Action::Open(card)));
+        drop(app.handle_terminal_find(Action::Query(card, "needle".into())));
+        let running = std::iter::from_fn(&next_search).last().unwrap();
+        assert_eq!(running.1, "needle");
+        drop(app.handle_terminal_find(Action::Close(card)));
+        let (request, query) = next_search().expect("closing supersedes the search");
+        assert_ne!(request, running.0);
+        assert!(query.is_empty());
+    }
+
     /// The terminal's menu is the native menu's rows, not accent text
     /// buttons that hug their labels (#3442): each row is as wide as the
     /// menu, Copy waits for a selection, and a link adds its own actions.
@@ -1625,6 +1644,10 @@ impl Cagents {
                 find.open = false;
                 find.focused = false;
                 find.forget_place();
+                // A newer search stops one still reading a long history, which
+                // holds up the terminal's output and input until it ends.
+                find.request = find.request.wrapping_add(1);
+                let _ = handle.search(find.request, String::new(), false);
                 return iced::widget::operation::focus(workspace_widget::card_focus_id(card))
                     .map(cosmic::Action::App);
             }

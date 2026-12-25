@@ -789,7 +789,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed, typing_lost) = {
+        let (proof, worker, collected, clear, resumed, typing_lost, paste_held) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -803,15 +803,21 @@ impl Cagents {
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
                 handle.take_typing_lost(),
+                handle.take_paste_held(),
             )
         };
-        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        if (typing_lost || paste_held)
+            && self.ended_terminal(card).is_none()
+            && !self.terminal_close_pending(card)
         {
             // Recorded, not set as the status: the failure that lost it may
             // be told in this same update.
             let pane = self.terminal_notice_pane(card);
-            self.notices
-                .record(terminal_notices::typing_lost_notice(card, &pane));
+            self.notices.record(if paste_held {
+                terminal_notices::paste_held_notice(card, &pane)
+            } else {
+                terminal_notices::typing_lost_notice(card, &pane)
+            });
         }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
@@ -1211,6 +1217,11 @@ impl Cagents {
                 {
                     session.current_url = url;
                     durable_changed = true;
+                }
+                // The person may have gone somewhere in a pane that stood in
+                // blank only until they did.
+                if self.settle_stand_in(id) {
+                    tasks.push(cosmic::task::message(Message::LifecycleSweep));
                 }
                 // The site is the page's saved name. An address reported
                 // again also replaces a page's title an earlier build saved.
