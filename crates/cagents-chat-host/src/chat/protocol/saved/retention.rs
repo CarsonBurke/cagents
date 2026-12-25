@@ -4,9 +4,10 @@
 //! sessions after 90 days. Reopening renews that window. The budget counts
 //! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
-    ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, Source, data_root,
-    fs_safety, io_error, legacy_temp_name, lock, lock_name, locks, private_file, publish,
-    publish_accessed, read_bytes, read_source, require_owned, root, same_inode, system_relative,
+    ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, STOPPED_COMMANDS,
+    Source, data_root, fs_safety, io_error, is_session_id, legacy_temp_name, lock, lock_name,
+    locks, private_file, publish, publish_accessed, read_bytes, read_source, require_owned, root,
+    same_inode, system_relative,
 };
 use crate::{
     agent::claude::TranscriptPresence,
@@ -170,6 +171,7 @@ impl HostedTranscriptSessions {
     fn contains(&self, conversation: &Conversation) -> bool {
         match conversation.provider {
             Provider::Claude => self.claude.contains(&conversation.name),
+            Provider::Codex => self.codex.contains(&conversation.name),
             Provider::Antigravity => conversation.scopes.iter().any(|scope| match &scope.source {
                 Some(Source::Antigravity { session, .. }) => self.antigravity.contains(session),
                 _ => {
@@ -218,16 +220,13 @@ impl Usage {
 enum Provider {
     Claude,
     Antigravity,
+    Codex,
 }
 
 impl Provider {
     fn valid_scope(self, scope: &str) -> bool {
         match self {
-            Self::Claude => {
-                scope.len() == 36
-                    && uuid::Uuid::try_parse(scope).is_ok()
-                    && !scope.bytes().any(|byte| byte.is_ascii_uppercase())
-            }
+            Self::Claude | Self::Codex => is_session_id(scope),
             Self::Antigravity => {
                 scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit())
             }
@@ -240,6 +239,7 @@ impl Provider {
         let home = match (self, source) {
             (Self::Claude, Source::Claude { config, .. }) => config,
             (Self::Antigravity, Source::Antigravity { home, .. }) => home,
+            (Self::Codex, Source::Codex { home }) => home,
             _ => return Unknown,
         };
         let Ok(home) = system_relative(home) else {
@@ -280,6 +280,18 @@ impl Provider {
                         Missing
                     }
                     _ => Unknown,
+                }
+            }
+            // A thread can move to another account's home, or be compressed,
+            // so one that isn't found may not be gone.
+            Source::Codex { home } => {
+                if crate::agent::codex_rollout(home, name)
+                    .or_else(|_| crate::agent::codex_archived_rollout(home, name))
+                    .is_ok()
+                {
+                    Present
+                } else {
+                    Unknown
                 }
             }
         }
@@ -785,6 +797,7 @@ fn prune<G>(
         (BLOCKED_CALLS, Provider::Claude),
         (STOP_MARKERS, Provider::Claude),
         (QUESTIONS, Provider::Antigravity),
+        (STOPPED_COMMANDS, Provider::Codex),
     ] {
         let Ok(kind) = open_kind(&root, kind_name) else {
             continue;
