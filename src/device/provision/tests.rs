@@ -1042,6 +1042,7 @@ fn session(root: &Path, answer: &str) -> Session {
         name: "build-host".into(),
         _directory: tempfile::tempdir_in(root).unwrap(),
         control: None,
+        update: Arc::default(),
         fake_ssh: Some(fake),
     }
 }
@@ -1107,4 +1108,232 @@ fn a_device_is_asked_through_its_own_cagents() {
             .look("/opt/cagents")
             .is_err()
     );
+}
+
+/// Runs `$remote` in a home of its own, as the device's login shell would.
+const AS_THE_DEVICE: &str = r#"HOME=$(dirname "$0")/home; export HOME; unset XDG_CACHE_HOME
+mkdir -p "$HOME"; exec sh -c "$remote""#;
+
+fn controlled(root: &Path, answer: &str) -> (Session, Arc<Control>) {
+    let session = session(root, answer);
+    let control = session.update.clone();
+    (session, control)
+}
+
+/// An installed build to send: one file larger than a pipe holds.
+fn local_build(root: &Path) -> Local {
+    let build = root.join("build");
+    fs::create_dir_all(build.join("bin")).unwrap();
+    let mut noise = Vec::new();
+    let mut seed = 1u32;
+    while noise.len() < 4 << 20 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        noise.push((seed >> 24) as u8);
+    }
+    fs::write(build.join("bin/cagents"), noise).unwrap();
+    Local {
+        version: OURS.version.into(),
+        root: build,
+    }
+}
+
+fn staging_folders(root: &Path) -> usize {
+    fs::read_dir(root.join("home/.cache/cagents")).map_or(0, Iterator::count)
+}
+
+#[test]
+fn exactly_one_of_cancelling_and_the_handover_wins() {
+    let control = Control::default();
+    assert_eq!(control.cancel(), Cancelling::Stopping);
+    assert!(control.commit().is_err());
+    assert!(control.cancelled().is_some());
+
+    let control = Control::default();
+    control.commit().unwrap();
+    assert_eq!(control.cancel(), Cancelling::TooLate);
+    assert_eq!(control.cancelled(), None);
+    control.check().unwrap();
+
+    // Whatever the order they come in, they agree on which it was.
+    for _ in 0..200 {
+        let control = Control::default();
+        let start = std::sync::Barrier::new(2);
+        let (cancelled, committed) = std::thread::scope(|scope| {
+            let cancelling = scope.spawn(|| {
+                start.wait();
+                control.cancel()
+            });
+            start.wait();
+            let committed = control.commit().is_ok();
+            (cancelling.join().unwrap(), committed)
+        });
+        assert_eq!(cancelled == Cancelling::TooLate, committed);
+        assert_eq!(control.cancelled().is_none(), committed);
+    }
+}
+
+#[test]
+fn a_cancellation_ends_a_check_that_hangs() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(root.path(), "echo up >&2; exec sleep 60");
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while control.progress().command.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(control.cancel(), Cancelling::Stopping);
+        });
+        assert!(session.script("true").is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+    // Nothing more is asked of the device.
+    assert!(session.script("true").is_err());
+    let cancelled = control.cancelled().unwrap();
+    assert_eq!(cancelled, Cancelled::default());
+    assert_eq!(
+        cancelled.describe("rr"),
+        "Update cancelled. Nothing changed on rr."
+    );
+}
+
+/// The device's end reads nothing, so the write itself is what hangs. The
+/// folder still goes, and nothing is installed.
+#[test]
+fn a_cancellation_ends_a_stalled_send_and_removes_its_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(
+        root.path(),
+        &format!("case $remote in *'cat > '*) exec sleep 60 ;; esac\n{AS_THE_DEVICE}"),
+    );
+    let local = local_build(root.path());
+    let started = Instant::now();
+    let mut steps = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Once the folder is there, the next command is the send.
+            while staging_folders(root.path()) == 0 || control.progress().command.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(control.cancel(), Cancelling::Stopping);
+        });
+        let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+            steps.push(matches!(step, Step::Installing));
+        });
+        assert!(sent.is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(!steps.contains(&true), "it was never unpacked");
+    assert_eq!(staging_folders(root.path()), 0);
+    assert_eq!(control.cancelled(), Some(Cancelled::default()));
+}
+
+#[test]
+fn a_folder_that_could_not_be_removed_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(
+        root.path(),
+        &format!("case $remote in 'rm -rf'*) exit 255 ;; esac\n{AS_THE_DEVICE}"),
+    );
+    let local = local_build(root.path());
+    let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+        if matches!(step, Step::Sending { .. }) {
+            control.cancel();
+        }
+    });
+    assert!(sent.is_err());
+    assert_eq!(staging_folders(root.path()), 1);
+    let cancelled = control.cancelled().unwrap();
+    assert!(!cancelled.unpacked);
+    let left = cancelled.left.clone().unwrap();
+    assert!(Path::new(&left).is_dir(), "{left}");
+    let said = cancelled.describe("rr");
+    assert!(
+        said.contains(&left) && !said.contains("Nothing changed"),
+        "{said}"
+    );
+
+    // A link that has stalled is given up on.
+    let stalled = self::session(root.path(), "exec sleep 60");
+    let started = Instant::now();
+    assert!(!stalled.remove(&left, Duration::from_millis(100)));
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// The installer finishes what it began, and the update stops after it.
+#[test]
+fn cancelling_while_it_unpacks_waits_for_the_installer() {
+    let root = tempfile::tempdir().unwrap();
+    let unpacked = root.path().join("unpacked");
+    // The installer is the only command given its script on standard input
+    // that names the archive.
+    let (session, control) = controlled(
+        root.path(),
+        &format!(
+            "if [ \"$remote\" = 'sh -s' ]; then\n\
+             script=$(cat)\n\
+             case $script in CAGENTS_ARCHIVE=*) touch '{}'; exit 0 ;; esac\n\
+             remote=$script\nfi\n{AS_THE_DEVICE}",
+            unpacked.display()
+        ),
+    );
+    let local = local_build(root.path());
+    let mut asked = None;
+    let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+        if matches!(step, Step::Installing) {
+            asked = Some(control.cancel());
+        }
+    });
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(asked, Some(Cancelling::OnceUnpacked));
+    assert!(unpacked.exists());
+    assert_eq!(staging_folders(root.path()), 0);
+    assert!(control.commit().is_err(), "it is never handed over");
+    let cancelled = control.cancelled().unwrap();
+    assert_eq!(
+        cancelled.describe("rr"),
+        "Update cancelled. rr still runs its old version."
+    );
+}
+
+/// A first install is in use once unpacked, so it can't be cancelled by then.
+#[test]
+fn a_first_install_is_committed_before_it_is_unpacked() {
+    let root = tempfile::tempdir().unwrap();
+    let answer = format!(
+        "if [ \"$remote\" = 'sh -s' ]; then\n\
+         script=$(cat)\n\
+         case $script in CAGENTS_ARCHIVE=*) touch \"$(dirname \"$0\")/unpacked\"; exit 0 ;; esac\n\
+         remote=$script\nfi\n{AS_THE_DEVICE}"
+    );
+    let local = local_build(root.path());
+    let (session, control) = controlled(root.path(), &answer);
+    let mut steps = Vec::new();
+    session
+        .upload_and_stage(&local, "/opt/cagents", true, &mut |step| match step {
+            Step::Committed => steps.push(("committed", control.cancel())),
+            Step::Installing => steps.push(("installing", control.cancel())),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(
+        steps,
+        [
+            ("committed", Cancelling::TooLate),
+            ("installing", Cancelling::TooLate)
+        ]
+    );
+    assert!(root.path().join("unpacked").exists());
+
+    // Cancelled while sending, it is never unpacked.
+    fs::remove_file(root.path().join("unpacked")).unwrap();
+    let (session, control) = controlled(root.path(), &answer);
+    let sent = session.upload_and_stage(&local, "/opt/cagents", true, &mut |step| {
+        if matches!(step, Step::Sending { .. }) {
+            control.cancel();
+        }
+    });
+    assert!(sent.is_err());
+    assert!(!root.path().join("unpacked").exists());
+    assert_eq!(staging_folders(root.path()), 0);
 }
