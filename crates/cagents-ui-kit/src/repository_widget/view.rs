@@ -934,7 +934,7 @@ pub(super) fn conflict_strip<'a>(
     let within = conflicts.at(line);
     let said = match (within, count, conflicts.broken.first()) {
         (Some(index), ..) => format!("Conflict {} of {count}", index + 1),
-        (None, 0, None) => "No conflicts left in this file".to_owned(),
+        (None, 0, None) => "No conflict markers in this file".to_owned(),
         (None, 0, Some(broken)) => format!(
             "Line {} has a conflict marker without its counterpart. Edit it by hand.",
             broken + 1

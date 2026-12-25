@@ -467,6 +467,13 @@ there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
+A file in conflict shows who changed it on each side. **Keep this version** takes one
+side's whole file and marks it resolved; **Undo** in the panel brings the conflict
+back. **Resolve in the file** opens the text at its first conflict instead. Above it
+you keep one side's lines or both for the conflict the caret is in, and `Alt+J` and
+`Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
+takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
+
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
 the first one there is to review.
