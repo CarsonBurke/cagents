@@ -497,8 +497,7 @@ pub fn try_writing(path: &Path) -> Result<(), String> {
     let failed = |error: rusqlite::Error| error.to_string();
     let mut ledger = Ledger::at(path, unrepaired)?;
     let (chat, other) = (TerminalId::new(), TerminalId::new());
-    let (first, second) = (DeliveryKey::new_v4(), DeliveryKey::new_v4());
-    let keys = [Key(chat, first), Key(chat, second), Key(other, first)];
+    let keys = [chat, chat, other].map(|chat| Key(chat, DeliveryKey::new_v4()));
     let refused = Rejection::Refused(DELIVERY_NOT_SENT.into());
     for outcome in [Err(refused), Ok(())] {
         for key in keys {
@@ -510,7 +509,7 @@ pub fn try_writing(path: &Path) -> Result<(), String> {
             }
         }
         for key in keys {
-            ledger.save_outcome(key, &outcome).map_err(failed)?;
+            ledger.save_outcome(key.1, &outcome).map_err(failed)?;
         }
     }
     for key in keys {

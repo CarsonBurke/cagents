@@ -408,7 +408,7 @@ pub(super) fn start_terminal_view_owned_reserved(
     shared: &SharedHost,
     client_id: ClientId,
     mut session: TerminalSession,
-    options: TerminalSpawnOptions,
+    mut options: TerminalSpawnOptions,
     mut execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
     paired: bool,
     adoption: Option<std::path::PathBuf>,
@@ -450,6 +450,12 @@ pub(super) fn start_terminal_view_owned_reserved(
     }
     validate_launch(&session)?;
     validate_spawn_options(&options)?;
+    if adoption.is_some() && client_id == 0 {
+        // Daemon-internal adoption has no presenting UI client yet; start the
+        // worker and its client-0 publication hidden so it neither allocates
+        // render state nor bounces Visible -> Hidden before detach(0).
+        options.initially_visible = false;
+    }
     // Chat and recovery control connections only carry acknowledgement of
     // ownership. Their windows attach separately to get presentation.
     let subscriber = (subscribe && execution_environment.is_none()).then_some(client_id);
