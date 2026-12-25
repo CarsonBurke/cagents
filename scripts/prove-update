@@ -151,8 +151,12 @@ def conversation_issues(entries, prompts):
     return issues
 
 
-# How long an installer that comes in the middle of a switch takes.
+# How long an installer that comes in the middle of a switch takes, unless --installer says so.
 INSTALLER_SECONDS = 2.0
+# How long a service may take to have the next version ready. It tries that out first, in three rounds of 180 s at most.
+OFFER_SECONDS = 600.0
+# How long an update somebody pressed for may take once no installer is in its way any more.
+AFTER_INSTALLER_MS = 5000
 
 # How far into a switch something is killed: up to so many seconds after each moment of it.
 MOMENTS = {
@@ -378,10 +382,11 @@ class Striker(threading.Thread):
 class Installer(threading.Thread):
     """Another installer that comes in the middle of a switch and keeps every service from starting for a while."""
 
-    def __init__(self, fence, begun, delay):
+    def __init__(self, fence, begun, delay, seconds):
         super().__init__(daemon=True)
-        self.fence, self.begun, self.delay = fence, begun, delay
+        self.fence, self.begun, self.delay, self.seconds = fence, begun, delay, seconds
         self.stopped = threading.Event()
+        self.at_work = threading.Event()
         self.since = self.until = None  # when it had the fence
 
     def run(self):
@@ -395,7 +400,8 @@ class Installer(threading.Thread):
                     time.sleep(0.002)
                     continue
                 self.since = time.monotonic()
-                self.stopped.wait(INSTALLER_SECONDS)
+                self.at_work.set()
+                self.stopped.wait(self.seconds)
                 self.until = time.monotonic()
                 return
 
@@ -415,7 +421,7 @@ class Installer(threading.Thread):
 
     def __exit__(self, *_):
         if self.until is None and self.begun.is_set():
-            self.join(timeout=INSTALLER_SECONDS + 5.0)
+            self.join(timeout=self.seconds + 5.0)
         self.stopped.set()
         self.begun.set()
         self.join(timeout=5.0)
@@ -777,6 +783,7 @@ class Proof(torture.TortureRun):
         options.kills = len(self.route) - 1
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
+        self.patience += options.installer or 0.0
         self.legs = []
         self.held = {}  # chat -> token of the turn that spans the switch
         self.modes = {}  # chat -> the permission mode it was changed to
@@ -1081,7 +1088,10 @@ class Proof(torture.TortureRun):
                                    UNASKED_MOMENTS if quiet else MOMENTS)
         begun = threading.Event()
         trace = self.trace(leg) if self.options.flushes else None
-        installer = Installer(self.fence(), begun, self.rng.uniform(0.0, 0.5)) if self.options.installer else None
+        installer = None
+        if self.options.installer:
+            delay = self.rng.uniform(0.0, 0.5) if self.asks_itself else 0.0
+            installer = Installer(self.fence(), begun, delay, self.options.installer)
         said = (self.root / "service.log").stat().st_size if self.options.steps else 0
         with (trace or nullcontext(), nullcontext() if quiet else Traffic(self, leg["leg"]) as traffic,
               Watch(self.socket_path, asks=not quiet) as watch, installer or nullcontext(),
@@ -1090,6 +1100,8 @@ class Proof(torture.TortureRun):
             if striker:
                 striker.start()
             begun.set()
+            if installer and not self.asks_itself and not installer.at_work.wait(10.0):
+                raise RuntimeError("the installer didn't get the launch fence within 10 s")
             pressed, leg["presses"] = self.press(target)
             if striker:
                 usable = self.struck(leg, striker, watch)
@@ -1106,6 +1118,12 @@ class Proof(torture.TortureRun):
                 self.record_failure("installer_missed", "harness", "it was in the way of no switch: "
                                     f"{[leg['installer_ms'] for leg in self.legs]} ms after each press",
                                     kill_index=leg["leg"])
+            if not self.asks_itself:
+                # The service goes on by itself, and nobody tells it that the installer is done.
+                leg["after_installer_ms"] = round((usable - installer.until) * 1000.0)
+                if leg["after_installer_ms"] > AFTER_INSTALLER_MS:
+                    self.record_failure("update_held_up", "switch", f"it took {leg['after_installer_ms']} ms after the "
+                                        f"installer was done, not {AFTER_INSTALLER_MS}", kill_index=leg["leg"])
         leg["traffic"] = traffic.summary() if traffic else {}
         if self.options.steps:
             leg["steps"] = self.steps_since(said)
@@ -1195,7 +1213,8 @@ class Proof(torture.TortureRun):
                         leg["presses"] += presses
                         now = True
                 under_way = now
-                if self.gave_up():
+                # An update that an installer held up still comes, even after its command has failed.
+                if self.gave_up() and not installer:
                     raise RuntimeError("the old service goes on, and the command that asked for the switch has failed")
             time.sleep(0.005)
         raise RuntimeError(f"no other service within {self.patience} s; the last answer was {watch.answers[-1:]}")
@@ -1507,7 +1526,7 @@ class InstalledProof(Proof):
         answer = ask(self.socket_path, {"ask": "prepare"}, timeout=15.0)
         if not (answer.get("prepare") or {}).get("accepted"):
             raise RuntimeError(f"the service doesn't get {target}: {answer}")
-        while time.monotonic() < since + 300.0:
+        while time.monotonic() < since + OFFER_SECONDS:
             status = ask(self.socket_path, {"ask": "status"}).get("status") or {}
             coming = status.get("next") or {}
             if coming.get("version") == target:
@@ -1520,7 +1539,7 @@ class InstalledProof(Proof):
                 if preparing.get("state") == "failed":
                     raise RuntimeError(f"{target} isn't offered: {preparing.get('why')}")
             time.sleep(0.25)
-        raise RuntimeError(f"{target} was not ready within 300 s; the service said {said[-3:]}")
+        raise RuntimeError(f"{target} was not ready within {OFFER_SECONDS:.0f} s; the service said {said[-3:]}")
 
     def press(self, target):
         """What the button does, from a terminal. It ends once the new version serves."""
@@ -1715,9 +1734,10 @@ def build_parser():
     parser.add_argument("--unasked", action="store_true",
                         help="with --strikes: nobody asks the service anything until 2 s after the strike, when it has "
                              "to be there again by itself")
-    parser.add_argument("--installer", action="store_true",
-                        help=f"another installer begins during each switch and works for {INSTALLER_SECONDS:.0f} s, in "
-                             "which no service can start; the switch is asked for again when it was put off")
+    parser.add_argument("--installer", type=float, nargs="?", const=INSTALLER_SECONDS, metavar="SECONDS",
+                        help=f"another installer begins during each switch, or before each press with --install, and "
+                             f"works for this long, {INSTALLER_SECONDS:.0f} s if not said, in which no service can "
+                             "start; the switch is asked for again when it was put off")
     parser.add_argument("--flushes", action="store_true",
                         help="count what the service flushes to disk during each switch, and how often it looks "
                              "through all processes; strace slows it, so its times don't count (--way update)")
@@ -1763,10 +1783,10 @@ def main(argv=None):
         parser.error("--steps goes with a --route, --way update and without --strikes")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
-    if options.installer and (options.way != "update" or options.strikes):
-        parser.error("--installer goes with --way update and without --strikes")
-    if options.installer and options.install:
-        parser.error("--installer goes with a --route: an installed version's own command would have to ask again")
+    if options.installer is not None and options.installer <= 0:
+        parser.error("--installer works for some time")
+    if options.installer and (options.way != "update" and not options.install or options.strikes or options.computers):
+        parser.error("--installer goes with --way update or --install, on one computer and without --strikes")
     if options.unasked and options.install:
         parser.error("--unasked goes with a --route: what an installed release has ask goes on asking")
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -1845,8 +1865,8 @@ def tell(report):
               f"failures {leg.get('failures', '-')}"
               + (f"  wait {leg['longest_wait_ms']} ms" if "longest_wait_ms" in leg else "")
               + "".join(f"  {name.replace('_', ' ')} {leg[name]}" for name in
-                        ("next_ready_ms", "press_to_serving_ms", "update_ms", "old_ended_ms", "without_service_ms",
-                         "without_window_ms") if name in leg)
+                        ("next_ready_ms", "press_to_serving_ms", "after_installer_ms", "update_ms", "old_ended_ms",
+                         "without_service_ms", "without_window_ms") if name in leg)
               + (f"  {leg['flushes']['count']} flushes in {leg['flushes']['ms']} ms, "
                  f"{leg['flushes']['looks_through_processes']} looks through all processes" if "flushes" in leg else "")
               + (f"  put off {leg['put_off']} times" if "put_off" in leg else "")

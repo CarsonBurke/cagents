@@ -4900,9 +4900,11 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   no client is there that could start the service again: it has to come back by
   itself, or within 2 s of the first client where the strike left no process.
   `--installer` has another installer begin during every switch and keep services
-  from starting for 2 s. The switch is asked for again when it was put off for that,
-  and fails when it gave up for another reason. Each line says whether the installer
-  was in the way, and a run in which it never was fails.
+  from starting for 2 s, or as many as it says. The switch is asked for again when it
+  was put off for that, and fails when it gave up for another reason. Each line says
+  whether the installer was in the way, and a run in which it never was fails. With
+  `--install` it is at work before Update is pressed: the service has to go on by
+  itself within 5 s of its end, and the command that asked must not have failed.
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
