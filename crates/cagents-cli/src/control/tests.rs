@@ -3375,7 +3375,8 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     };
     assert_eq!(typed(&["npm test"]), "npm test");
     assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
-    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter", "--", "-y"]), "-y\r");
+    assert_eq!(typed(&["--", "--newline"]), "--newline");
     assert_eq!(typed(&["--enter"]), "\r");
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "one\ntwo\n").unwrap();
@@ -3384,9 +3385,21 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
     std::fs::write(file.path(), "one\r\n").unwrap();
     assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+    std::fs::write(file.path(), "--leading-dash\n").unwrap();
+    assert_eq!(typed(&["--file", path]), "--leading-dash\n");
 
     let id = cagents::model::TerminalId::new().to_string();
-    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+    for refused in [&[][..], &["--newline"], &["--enter", "-y"], &["-z"]] {
+        assert!(
+            super::Cli::try_parse_from(
+                ["cagents", "terminal", "write", &id]
+                    .into_iter()
+                    .chain(refused.iter().copied()),
+            )
+            .is_err(),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]
