@@ -2517,7 +2517,7 @@ fn dispatch(
         .agent_run_resumes_after_update(accepted.run.id)
         .map_err(before)?;
     // What asks the conversation to carry on, where the run does.
-    let carry_on = if resumes {
+    let mut carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
         let (past_limit, cut) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2549,7 +2549,7 @@ fn dispatch(
                 .into(),
         ));
     }
-    let (request, attachments) = {
+    let (request, mut attachments) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let run = accepted.run.id;
         (
@@ -2921,7 +2921,9 @@ fn dispatch(
     {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
-    let owner_prompt = if carry_on.is_none() {
+    let asks_again =
+        carry_on.is_some() && lost_its_prompt(host, &registry, accepted.run.id, &session)?;
+    let owner_prompt = if carry_on.is_none() || asks_again {
         owner_run_prompt(host, accepted, &request, &handle).map_err(before)?
     } else {
         None
@@ -2933,9 +2935,21 @@ fn dispatch(
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
+    // What a message is given with; a prompt says it in its own words below.
+    let again = if asks_again {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ask_agent_run_again(run)
+            .map_err(before)?;
+        chat::GIVEN_AGAIN
+    } else {
+        ""
+    };
     // A run carrying on a stopped turn asks its conversation to go on: the
-    // provider already has its prompt, or its message.
-    let submission = if let Some(text) = carry_on {
+    // provider already has its prompt, or its message, unless the computer
+    // went down before that was written out.
+    let submission = if let Some(text) = carry_on.take_if(|_| !asks_again) {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
@@ -2950,16 +2964,28 @@ fn dispatch(
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
-        let late = mailbox::given_late(&registry, &request, now());
+        let late = mailbox::given_late(&registry, &request, now()) + again;
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
     } else if let Some(prompt) = owner_prompt {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
+        mailbox::deliver_run(host, session.id, run, &handle, prompt, again)
     } else {
+        if asks_again {
+            // One that was only in memory went with the power. The provider
+            // would refuse the prompt for it, and the run would be over.
+            attachments.retain(|attachment| {
+                chat::attachment_assets::resolve(attachment).is_ok_and(|found| found.path.exists())
+            });
+        }
+        let prompt = chat::naming_images(request.prompt, &attachments);
+        let text = match &carry_on {
+            Some(notice) => chat::ask_again(&prompt, notice),
+            None => prompt,
+        };
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: chat::naming_images(request.prompt, &attachments),
+                    text,
                     attachments,
                     mode: PromptMode::Send,
                 },
@@ -3150,6 +3176,36 @@ fn settle_cut_turn(
             false
         }
     }
+}
+
+/// Whether the conversation in `chat` may be without the prompt of `run`,
+/// which is to go on there. Its provider had it, but writes nothing out before
+/// it goes on, so what it was asked last is gone where the computer went down
+/// in the seconds after. A prompt it gets twice is better than none, so this
+/// is so then unless the provider's file has it.
+fn lost_its_prompt(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    run: RunId,
+    chat: &chat::Session,
+) -> Result<bool, (State, String)> {
+    let failed = |message: String| (State::Failed, message);
+    let at_risk = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_run_prompt_at_risk(run)
+        .map_err(failed)?;
+    let Some(key) = at_risk else {
+        return Ok(false);
+    };
+    let chat = named_chat(registry, chat).map_err(failed)?;
+    // Read outside the registry, as a long conversation takes a while.
+    Ok(
+        !transcript::has_prompt(host, &chat, &key).unwrap_or_else(|error| {
+            tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
+            false
+        }),
+    )
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

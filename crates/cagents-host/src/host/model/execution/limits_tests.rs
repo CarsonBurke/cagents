@@ -736,6 +736,7 @@ fn lost_connections_are_one_trouble_however_long_each_try_took() {
         cut: false,
         counted: true,
         updated: false,
+        prompt_key: None,
     };
     let lost = last(Cause::Connection, 6);
     assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
@@ -1228,6 +1229,57 @@ fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
     report(&mut registry, run, State::Failed, limited(), 5);
     go_on(&mut registry, run, now);
     assert!(!down(&registry));
+}
+
+/// What to look for in the conversation is the run's own prompt, which later
+/// turns only asked it to go on from, and only once the power failed.
+#[test]
+fn only_a_power_cut_puts_the_prompt_of_a_run_at_risk() {
+    let began = |registry: &mut Registry, run: RunId, key: &str, at: u64| {
+        assert!(claim(registry, run, at));
+        let revision = registry.agent_run(run).unwrap().revision;
+        let provider_key = key.to_owned();
+        registry
+            .report_agent_run(run, revision, Update::Started { provider_key }, at)
+            .unwrap();
+        assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+    };
+    for between in ["nothing", "limit", "update", "kill"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let first = registry.agent_run(run).unwrap().provider_key;
+        assert!(first.is_some());
+        match between {
+            "limit" => {
+                report(&mut registry, run, State::Failed, limited(), 5);
+                let chat = chat(&registry, run);
+                assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            }
+            "update" => update(&mut registry, run, 5, Some(said("Half.", 1, 1))),
+            "kill" => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            _ => {}
+        }
+        if between != "nothing" {
+            assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+            began(&mut registry, run, "asked to go on", 6);
+        }
+        registry.lose_power(10).unwrap();
+        let at_risk = registry.agent_run_prompt_at_risk(run).unwrap();
+        assert_eq!(at_risk, first, "{between}");
+
+        // It was gone, so the next turn has it.
+        registry.ask_agent_run_again(run).unwrap();
+        began(&mut registry, run, "asked again", 11);
+        registry.interrupt_unproven_agent_runs(12).unwrap();
+        assert_eq!(
+            registry.agent_run_prompt_at_risk(run).unwrap(),
+            None,
+            "a process that is killed has written out what it was asked"
+        );
+        began(&mut registry, run, "asked to go on again", 13);
+        let left = left(&registry.db, run).unwrap().unwrap();
+        assert_eq!(left.prompt_key.as_deref(), Some("asked again"));
+    }
 }
 
 /// Lost again before it went on, which its work can't have done.
