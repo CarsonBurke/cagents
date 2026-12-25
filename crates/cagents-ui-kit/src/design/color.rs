@@ -11,9 +11,6 @@ use cosmic::{
 };
 
 pub const SCRIM_ALPHA: f32 = 0.48;
-/// The attention frame's stroke, as a share of the attention tone: enough to
-/// find the pane at a glance, short of a hard line.
-pub const ATTENTION_BORDER_ALPHA: f32 = 0.6;
 pub const DIFF_DIVIDER_ALPHA: f32 = 0.16;
 
 /// A color resolved when a widget draws, rather than when a view is built.

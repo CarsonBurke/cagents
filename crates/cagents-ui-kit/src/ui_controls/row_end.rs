@@ -69,6 +69,7 @@ enum CoverFill {
     /// and both rest on the header's [`design::base`](crate::design::base).
     Tab {
         selected: bool,
+        hovered: bool,
     },
 }
 
@@ -76,17 +77,20 @@ impl CoverFill {
     fn color(self, theme: &Theme, hovered: bool, pressed: bool) -> Color {
         match self {
             Self::Row(fill) => fill.color(theme, hovered, pressed),
-            Self::Tab { selected } => {
+            Self::Tab {
+                selected,
+                hovered: tab_hovered,
+            } => {
                 let ground = crate::design::base(theme);
                 let ink: Color = theme.current_container().on.into();
-                let tint = if selected {
+                let share = if selected {
                     crate::design::SELECTED_TINT
-                } else if hovered {
+                } else if tab_hovered {
                     crate::design::HOVERED_TINT
                 } else {
                     0.0
                 };
-                crate::design::mix(ground, ink, tint)
+                crate::design::mix(ground, ink, ink.a * share)
             }
         }
     }
@@ -167,14 +171,20 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
 
     /// [`Self::actions`] on a pane tab's surface: selected tabs keep their
     /// selected tint when hovered, unfocused tabs lift on hover, and both rest
-    /// on the header's background.
+    /// on the header's background. `hovered` matches the tab container's own
+    /// hovered state so cover and surface stay aligned on every frame.
     pub fn tab_actions(
         mut self,
         actions: impl Into<Element<'a, Message>>,
         region: &Region,
         selected: bool,
+        hovered: bool,
     ) -> Self {
-        self.actions = Some((actions.into(), region.clone(), CoverFill::Tab { selected }));
+        self.actions = Some((
+            actions.into(),
+            region.clone(),
+            CoverFill::Tab { selected, hovered },
+        ));
         self
     }
 }
@@ -259,8 +269,15 @@ impl<Message> RowEndWidget<'_, Message> {
         super::ring_clip(self.cover(layout), viewport)
     }
 
+    fn is_tab(&self) -> bool {
+        matches!(self.reveal, Some((_, CoverFill::Tab { .. })))
+    }
+
     /// The cursor the title and the marks see: none over what the shown
-    /// actions cover, and none at all for marks the actions hide.
+    /// actions cover, and none at all for marks the actions hide. On a pane
+    /// tab, `TITLE` owns tab selection and drag-to-reorder, so only the
+    /// actions' own bounds mask its cursor; the fade lead and any marks gap
+    /// stay clickable and draggable.
     fn beneath(
         &self,
         revealed: bool,
@@ -270,7 +287,12 @@ impl<Message> RowEndWidget<'_, Message> {
         if !revealed {
             return [cursor; 2];
         }
-        let title = if cursor.is_over(self.cover(layout)) {
+        let masked = if self.is_tab() {
+            nth(layout, ACTIONS).bounds()
+        } else {
+            self.cover(layout)
+        };
+        let title = if cursor.is_over(masked) {
             mouse::Cursor::Unavailable
         } else {
             cursor
@@ -456,7 +478,23 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
             }
         }
         let revealed = self.reveal.is_some() && tree.state.downcast_ref::<State>().revealed;
-        let cursors = self.beneath(revealed, layout, cursor);
+        let mut cursors = self.beneath(revealed, layout, cursor);
+        // On a pane tab, if a pointer or touch press was not captured by the
+        // actions (for instance a first touch tap before actions become live),
+        // let the tab's title handle receive it so the tap still selects the
+        // tab rather than falling into a dead zone.
+        if revealed
+            && self.is_tab()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+                    | Event::Touch(
+                        touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. }
+                    )
+            )
+        {
+            cursors[TITLE] = cursor;
+        }
         for (index, cursor) in [TITLE, MARKS].into_iter().zip(cursors) {
             self.children[index].as_widget_mut().update(
                 &mut tree.children[index],
@@ -1139,5 +1177,121 @@ mod tests {
             vec![Msg::Remove],
             "second tap after a shown frame presses the revealed action"
         );
+    }
+
+    /// On a pane tab, revealing hover actions must not create a dead click zone
+    /// in the fade lead beside the action buttons: clicking there still reaches
+    /// the title button, while clicking an action button fires the action.
+    #[test]
+    fn tab_actions_keep_fade_lead_clickable_for_title() {
+        use cosmic::iced::advanced::{Renderer as _, clipboard};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Msg {
+            Select,
+            Close,
+        }
+
+        let theme = Theme::dark();
+        let region = Region::new();
+        let title = widget::button::custom(
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_press(Msg::Select);
+        let close =
+            widget::button::custom(widget::Space::new().width(24).height(24)).on_press(Msg::Close);
+        let mut element: Element<'_, Msg> = super::super::hover_reveal::region(
+            row_end(title, None)
+                .end_inset(6.0)
+                .height(Length::Fill)
+                .tab_actions(close, &region, false, true),
+            &region,
+        );
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let extent = Rectangle::with_size(Size::new(WIDTH, 32.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(extent.size(), extent.size()),
+        );
+        let layout = Layout::new(&node);
+        let mut clipboard = clipboard::Null;
+
+        // Hover the tab and paint one frame so revealed actions are live.
+        let over_lead = Point::new(WIDTH - 24.0 - 8.0, 16.0);
+        let mut messages = Vec::new();
+        {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved {
+                    position: over_lead,
+                }),
+                layout,
+                mouse::Cursor::Available(over_lead),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Available(over_lead),
+            &extent,
+        );
+
+        // Clicking inside the 16px fade lead left of the action button selects the tab.
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(over_lead),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert_eq!(messages, vec![Msg::Select]);
+
+        // Clicking on the revealed action button fires Close rather than Select.
+        messages.clear();
+        let over_close = Point::new(WIDTH - 12.0, 16.0);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: over_close,
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(over_close),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert_eq!(messages, vec![Msg::Close]);
     }
 }

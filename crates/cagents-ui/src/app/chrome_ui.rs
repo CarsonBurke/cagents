@@ -40,7 +40,7 @@ mod notice_visibility;
 /// leading provider/card icon, and optional trailing state mark. Hover
 /// actions (`switch`, `×`) overlay the trailing end on pointer hover or
 /// keyboard focus and take no resting room.
-const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS + design::ROW_ICON_SIZE as f32 + space::S + 24.0;
+const TAB_CHROME_WIDTH: f32 = 144.0;
 
 /// The room a page's title asks for, whatever it says: a page may change its
 /// title every second, and the tabs share the width of the longest.
@@ -3431,25 +3431,15 @@ impl Cagents {
         let mut mark_items: Vec<Element<'_, Message>> = Vec::new();
         // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
-        if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
-            mark_items.push(tooltip(
-                crate::ui_controls::passive_icon(
-                    Icon::Folder.handle(),
-                    design::TAB_STATUS_ICON_SIZE,
-                ),
-                works_in,
+        // The tab's own tooltip already carries `works_in`.
+        if chrome
+            .and_then(|chrome| chrome.works_in.as_deref())
+            .is_some()
+        {
+            mark_items.push(crate::ui_controls::passive_icon(
+                Icon::Folder.handle(),
+                design::TAB_STATUS_ICON_SIZE,
             ));
-        }
-        if let Some(target) = self.dictation_microphone_in(id) {
-            // The microphone is on for this chat, wherever its tab is.
-            mark_items.push(
-                crate::ui_controls::icon_button(Icon::Microphone, "Microphone on: stop dictating")
-                    .selected(true)
-                    .tone(crate::design::Tone::Themed(design::accent_color))
-                    .id(card_control_id(id, "stop-dictating"))
-                    .on_press(Message::ChatUi(chat_ui::Action::DictationStop(target)))
-                    .into(),
-            );
         }
         mark_items.extend(trailing_attention);
         let marks = (!mark_items.is_empty()).then(|| {
@@ -3458,6 +3448,18 @@ impl Cagents {
                 .spacing(space::XXS)
                 .into()
         });
+        // An active dictation microphone control stays live outside `RowEnd`
+        // so hovering the tab never hides or disables the button that stops
+        // recording.
+        let stop_dictating: Option<Element<'_, Message>> =
+            self.dictation_microphone_in(id).map(|target| {
+                crate::ui_controls::icon_button(Icon::Microphone, "Microphone on: stop dictating")
+                    .selected(true)
+                    .tone(crate::design::Tone::Themed(design::accent_color))
+                    .id(card_control_id(id, "stop-dictating"))
+                    .on_press(Message::ChatUi(chat_ui::Action::DictationStop(target)))
+                    .into()
+            });
 
         // Hover / keyboard-focus actions overlaid over the trailing end of the
         // tab (taking any resting state mark's place) so the open tab's title
@@ -3525,6 +3527,7 @@ impl Cagents {
             });
         }
 
+        let tab_hovered = self.chrome_ui.hovered_tab == Some(id);
         let region = crate::ui_controls::hover_reveal::Region::new();
         let mut body = crate::ui_controls::row_end(leading, marks)
             .gap(space::XXS)
@@ -3537,9 +3540,17 @@ impl Cagents {
                     .spacing(0.0),
             )
             .padding(Padding::ZERO.right(space::XXS));
-            body = body.tab_actions(actions, &region, focused);
+            body = body.tab_actions(actions, &region, focused, tab_hovered);
         }
-        let tab_box = widget::container(body)
+        let tab_content: Element<'_, Message> = match stop_dictating {
+            Some(mic) => widget::row::with_children(vec![body.into(), mic])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .into(),
+            None => body.into(),
+        };
+        let tab_box = widget::container(tab_content)
             .padding(Padding::ZERO.left(space::XS))
             .height(design::PRIMARY_CONTROL_SIZE)
             .id(chrome.map_or_else(
@@ -3548,7 +3559,7 @@ impl Cagents {
             ))
             .width(width)
             .class(cosmic::theme::Container::custom(move |theme| {
-                crate::tab_strip::tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
+                crate::tab_strip::tab_style(theme, focused, tab_hovered)
             }));
         let tab = crate::tab_strip::middle_click_close(
             crate::ui_controls::hover_reveal::region(tab_box, &region),

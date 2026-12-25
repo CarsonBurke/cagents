@@ -250,7 +250,7 @@ fn the_new_tab_control_stays_in_view_past_any_number_of_tabs() {
 }
 
 #[test]
-fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
+fn a_tab_keeps_its_provider_icon_and_shows_agent_state_at_its_end() {
     fn spinners(tree: &iced::advanced::widget::Tree) -> usize {
         let spinner = crate::ui_controls::activity_spinner::<Message>(16.0, design::activity_color);
         usize::from(tree.tag == spinner.as_widget().tag())
@@ -258,7 +258,6 @@ fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
     }
     for (count, compact) in [(30, true), (2, false)] {
         let mut app = tab_fixture(count, 1_200.0);
-        // Not the focused one, whose close control shares its room.
         let card = app.workspace.order().nth(1).unwrap();
         // One still starting shows that instead.
         app.cards.insert(card, CardRuntime::Completed);
@@ -283,11 +282,10 @@ fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
             ),
         );
         assert_eq!(drawn(&app), 1, "one mark, at {width} px");
-        if compact {
-            assert_eq!(title(&app), idle, "the title keeps its room");
-        } else {
-            assert!(title(&app) < idle, "a wide tab shows it after its title");
-        }
+        assert!(
+            title(&app) < idle,
+            "state appears at the trailing end while keeping the leading provider icon at {width} px"
+        );
     }
 }
 
