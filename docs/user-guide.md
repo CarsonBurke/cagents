@@ -174,8 +174,11 @@ What the project forbids still holds where the provider has a way to be told, an
   closes it and keeps what you wrote.
 - Deleting a channel in the app stops and closes its chats and terminals. You can
   open the chats again from **Resume chat**, but the channel and its terminals
-  can't be brought back. `cagents channel close` removes the channel without
-  stopping them, so close them first.
+  can't be brought back. `cagents channel close` does the same, but leaves
+  an automation's unfinished run going. When a chat isn't idle, or a terminal is
+  open there, it names them and does nothing until you add `--yes`. If something
+  can't be stopped, it keeps the channel. `cagents project close` does this for
+  every channel in a project.
 
 ### Move and reorder panes
 
@@ -891,7 +894,7 @@ checkout; `--device` is not supported for Linear.
 ```sh
 cagents linear issue ENG-123 --full --json
 cagents linear search "terminal crash" --limit 20 --json
-cagents linear list --team ENG --assignee me --priority 2 --json
+cagents linear list --team ENG --assignee me --priority high --json
 cagents linear team states ENG --json
 cagents linear project list --json
 ```
@@ -907,7 +910,7 @@ Link a ticket explicitly to the current Git worktree to use `--current`:
 ```sh
 cagents linear --workspace WORK link ENG-123
 cagents linear issue --current --full --json
-cagents linear set --current priority 2
+cagents linear set --current priority high
 cagents linear status set --current "In Review"
 cagents linear attach --current --url https://github.com/org/repo/pull/123 --title "PR #123"
 cagents linear comment add --current --body-file completion.md
@@ -1658,9 +1661,11 @@ use another for a run yet to start, press **Cancel run**, choose Auto, then pres
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
-Pausing an automation, or closing its project, ends a run of it that is
-waiting, and the run says so. One that is working goes on, but if something stops it
-before it is done, it ends there instead of waiting. A run you start with
+Pausing an automation, or closing its project, ends a run of it that is waiting,
+also one that was to go on by itself later. It ends at once and says why, and
+resuming the automation doesn't bring it back. A run that is working goes on, but if
+something stops it before it is done, it ends there instead of waiting, even if you
+have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
@@ -1746,8 +1751,11 @@ pages and JSON.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --request-id UUID --definition automation.json --wait
+cagents automation propose --definition automation.json --wait
 ```
+
+`cagents automation propose --help` shows what a definition looks like. Unless
+it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
@@ -1880,8 +1888,9 @@ stopped**. Hovering over a row whose run ended shows what was stopped and the la
 thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
-agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, while one a usage
+agent answer`, which an agent with Full approvals can also run; other items go on
+meanwhile, with at most 8 runs open. An item waits while another agent is working in
+its worktree or needs you there, while one a usage
 limit stopped there is to go on by itself, and while subagents of the run before it
 are still at work. A row that waits for more than its turn says **held up**, or
 **no automation on**, and hovering over it says why. While an item
@@ -2028,8 +2037,9 @@ copies, Codex's independent configuration option, and keyring isolation.
 Close the chats and terminals that use an account before you remove it. An agent
 that has no pane, such as one waiting for a free slot to start on the account, also
 keeps it from being removed. The refusal names the agent and its channel, says how
-many there are, and gives the command that closes it: `cagents agent close` works
-only from where the agent was started. Deleting its channel also ends an agent that
+many there are, and gives the command that closes it, `cagents agent close`, which
+you run in a terminal outside cagents. An agent with Full approvals can also close
+it. Deleting its channel also ends an agent that
 has not started, within about 15 seconds, and closes the channel's chats and
 terminals. Removing a Claude or Codex account signs it out and
 moves it to **Archived**. Its files stay on the computer it is on, where you can
@@ -2474,7 +2484,10 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the provider can take it early.
+the turn ends, where the provider can take it early. While it is offered, the
+send key does the same when nothing is typed or attached and no request waits
+for your answer. If Claude Code doesn't answer within half a minute, the queue
+says **not taken yet, try again**; trying again never sends a message twice.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed

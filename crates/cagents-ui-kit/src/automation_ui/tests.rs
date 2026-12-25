@@ -2584,6 +2584,38 @@ fn a_run_that_holds_its_automation_says_why() {
     assert!(!says(&detail, at_work) && !says(&detail, closing));
 }
 
+/// That a run was cut off and went on by itself is in its result too. Its page
+/// says it once, beside whatever else there is to say.
+#[test]
+fn a_run_that_went_on_by_itself_says_so_once() {
+    use crate::automations::{FiringState, STOPPED_WITH_IT, SUBAGENTS_AT_WORK};
+    let went_on = "It was cut off, and cagents had it go on by itself.";
+    let at_work = format!("{SUBAGENTS_AT_WORK} {went_on}");
+    let stopped = format!("{STOPPED_WITH_IT}npm test");
+    for (note, release_pending, shown) in [
+        (at_work.as_str(), true, vec![at_work.as_str()]),
+        // Let go of by a release that doesn't know the sentence.
+        (at_work.as_str(), false, vec![went_on]),
+        (stopped.as_str(), false, vec![stopped.as_str(), went_on]),
+    ] {
+        let mut detail = diagnostic_run(Some(note), Some(went_on));
+        detail.firing.state = FiringState::Succeeded;
+        detail.firing.release_pending = release_pending;
+        let state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        let outline = Outline::of(&state, 900.0, 700.0);
+        let said: Vec<&str> = outline
+            .texts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .filter(|text| text.contains(went_on) || text.starts_with(STOPPED_WITH_IT))
+            .collect();
+        assert_eq!(said, shown);
+    }
+}
+
 #[test]
 fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
     use crate::automations::LifecycleCause;

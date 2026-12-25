@@ -35,6 +35,7 @@ mod automations;
 mod candidates;
 mod channels;
 mod chat;
+mod closing;
 mod commands;
 mod compact;
 mod completions;
@@ -101,6 +102,8 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// then flushes its session, which it tries for 15s when the disk is full.
 const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UI_PREDECESSOR_EXIT_POLL: Duration = Duration::from_millis(200);
+/// An exit this long is worth explaining to a person who waits for it.
+const UI_PREDECESSOR_NOTICE_DELAY: Duration = Duration::from_secs(3);
 /// A project name or path for the daemon. Only a local daemon shares this
 /// shell's current directory and can use it to resolve an argument.
 fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
@@ -120,26 +123,42 @@ fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
 
 const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
 
+/// A definition that can't be read, and where the shape it should have is.
+fn invalid_definition(kind: &'static str, entity: &str, error: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        kind,
+        format!(
+            "{error}. `{} {entity} create --help` shows a definition",
+            format::program()
+        ),
+    )
+}
+
 /// A definition, whose agents may name their provider and surface as commands
 /// take them and listings print them, such as `codex`, besides `Codex`, as a
 /// definition is saved. Those names aren't aliases on the types themselves
-/// because the daemon's protocol records the types' names.
-fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
-    let mut definition: Value = serde_json::from_slice(bytes)?;
-    let mut respelled = false;
+/// because the daemon's protocol records the types' names. `complete` fills in
+/// what a new definition may leave out.
+fn parse_definition<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    complete: impl FnOnce(&mut Value),
+) -> serde_json::Result<T> {
+    let given: Value = serde_json::from_slice(bytes)?;
+    let mut definition = given.clone();
     if let Some(agent) = definition.get_mut("agent") {
-        respelled |= saved_names(agent);
+        saved_names(agent);
     }
     if let Some(variants) = definition.get_mut("variants").and_then(Value::as_array_mut) {
         for variant in variants {
-            respelled |= saved_names(variant);
+            saved_names(variant);
         }
     }
-    if respelled {
-        serde_json::from_value(definition)
-    } else {
+    complete(&mut definition);
+    if definition == given {
         // Names the line of a mistake.
         serde_json::from_slice(bytes)
+    } else {
+        serde_json::from_value(definition)
     }
 }
 
@@ -198,9 +217,8 @@ fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<Strin
     }
 }
 
-/// Spells the provider and surface of `agent` as definitions are saved, and
-/// whether that changed anything.
-fn saved_names(agent: &mut Value) -> bool {
+/// Spells the provider and surface of `agent` as definitions are saved.
+fn saved_names(agent: &mut Value) {
     use cagents::{agent::Provider, agent_execution::Surface};
     let provider = agent["provider"].as_str().and_then(|name| match name {
         "antigravity" => Some(Provider::Antigravity),
@@ -219,7 +237,6 @@ fn saved_names(agent: &mut Value) -> bool {
     if let Some(surface) = surface {
         agent["surface"] = json!(surface);
     }
-    provider.is_some() || surface.is_some()
 }
 
 /// The bytes of the definition file at `path`, or of standard input.
@@ -1266,6 +1283,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // Its own start routes to the owner; an older owner's
                     // CLI has no verb for the rest.
                     | DaemonCommand::Restart { .. }
+                    // An older owner's CLI looks for no running agents. This
+                    // one can archive a checkpoint that it can't decode.
+                    | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
@@ -1583,7 +1603,8 @@ fn launch_ui(
     let executable = cagents::companion::Product::Ui
         .beside_current()
         .map_err(|error| AppError::new("launch", error))?;
-    let predecessor_deadline = Instant::now() + UI_PREDECESSOR_EXIT_TIMEOUT;
+    let mut predecessor = PredecessorWait::new();
+    let _notice = PredecessorNotice;
     loop {
         let mut command = Command::new(&executable);
         if let Some(device) = &device {
@@ -1614,17 +1635,120 @@ fn launch_ui(
         // The window's lease is held, yet nothing takes an activation: its
         // window has closed and the process is finishing its exit. Wait for
         // it to release the lease rather than report a window nobody sees.
-        let now = Instant::now();
-        if now >= predecessor_deadline {
-            return Err(AppError::new("launch", error));
+        let raised = predecessor.wait(
+            &activate,
+            || {
+                instance::release_hidden_startup_wait_notice();
+                instance::window_running(slot.unwrap_or(instance::PRIMARY_WINDOW)).unwrap_or(false)
+            },
+            || !caller_reports_startup_failure && tell_person_of_wait(&executable),
+        );
+        match raised.map_err(|error| AppError::new("launch", error))? {
+            PredecessorExit::Raised => return Ok(already_running_ui_output()),
+            // A new window explains its own wait, if it has one.
+            PredecessorExit::Released => instance::dismiss_startup_wait_notice(),
+            PredecessorExit::TimedOut => return Err(AppError::new("launch", error)),
         }
-        thread::sleep(UI_PREDECESSOR_EXIT_POLL.min(predecessor_deadline - now));
     }
     Ok(CommandOutput {
         command: "ui",
         data: json!({ "launched": true, "executable": executable }),
         human: "cagents-ui started".to_owned(),
     })
+}
+
+/// How a wait for a closed window's process ended.
+#[derive(Debug, PartialEq, Eq)]
+enum PredecessorExit {
+    /// Another launch opened the window meanwhile, and it came forward.
+    Raised,
+    /// The window's lease looks free: starting it again is worth trying.
+    Released,
+    TimedOut,
+}
+
+/// The wait for closed windows to finish exiting, over one launch.
+struct PredecessorWait {
+    since: Instant,
+    /// Whether a person sees why it takes a while, once that was tried.
+    told: Option<bool>,
+}
+
+impl PredecessorWait {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            told: None,
+        }
+    }
+
+    /// Waits until the closed window's process has gone. An exit is bounded,
+    /// except that it never cuts off work already begun, such as a checkout,
+    /// whose hooks and filters can take minutes. So a person who was told what
+    /// goes on waits as long as the process does; a program gets its answer
+    /// after the usual exit.
+    fn wait(
+        &mut self,
+        mut activate: impl FnMut() -> io::Result<bool>,
+        running: impl Fn() -> bool,
+        tell: impl Fn() -> bool,
+    ) -> io::Result<PredecessorExit> {
+        loop {
+            let waited = self.since.elapsed();
+            let held = running();
+            if held && self.told.is_none() && waited >= UI_PREDECESSOR_NOTICE_DELAY {
+                self.told = Some(tell());
+            }
+            // Past the usual exit, a free lease is worth one more start after
+            // a wait; a start refused with nothing to wait for ends here.
+            if waited >= UI_PREDECESSOR_EXIT_TIMEOUT && self.told != Some(true) {
+                return Ok(PredecessorExit::TimedOut);
+            }
+            thread::sleep(UI_PREDECESSOR_EXIT_POLL);
+            if activate()? {
+                return Ok(PredecessorExit::Raised);
+            }
+            if !held {
+                self.told = None;
+                return Ok(PredecessorExit::Released);
+            }
+        }
+    }
+}
+
+/// Tells whoever opened cagents why its window takes a while. `false` when
+/// nobody would see it.
+fn tell_person_of_wait(executable: &Path) -> bool {
+    use std::io::IsTerminal as _;
+    if !human_output() {
+        return false;
+    }
+    if io::stderr().is_terminal() {
+        eprintln!(
+            "The window you closed is still finishing something, such as creating a worktree. \
+             cagents opens as soon as that is done."
+        );
+        return true;
+    }
+    let display = !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    display
+        && instance::show_startup_wait_notice(|| {
+            instance::spawn_startup_wait_notice(executable, &[instance::STARTUP_WAIT_CLOSING])
+        })
+        .inspect_err(|error| tracing::warn!(%error, "could not show the startup notice"))
+        .is_ok()
+}
+
+/// Closes the notice of a wait however the launch ends.
+struct PredecessorNotice;
+
+impl Drop for PredecessorNotice {
+    fn drop(&mut self) {
+        instance::dismiss_startup_wait_notice();
+    }
 }
 
 /// Whether a window started by this process would belong to the cagents
@@ -2331,17 +2455,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 ),
             })
         }
-        DaemonCommand::AbandonUpgrade { yes } => {
+        DaemonCommand::AbandonUpgrade {
+            yes,
+            ignore_running_agents,
+        } => {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "pass --yes to archive the interrupted checkpoint; its chats will require explicit manual recovery",
+                    "pass --yes to set the interrupted update aside; its chats and terminals are then not reopened for you",
                 ));
             }
-            let abandoned = cagents::upgrade::abandon()
+            let agents = if ignore_running_agents {
+                cagents::upgrade::RunningAgents::Ignore
+            } else {
+                cagents::upgrade::RunningAgents::Refuse
+            };
+            let abandoned = cagents::upgrade::abandon(agents)
                 .map_err(|error| AppError::new("upgrade_recovery", error))?;
             let mut human = format!(
-                "Archived checkpoint at {}; no processes resumed. Recover exact chats manually after checking their existing writers",
+                "Set the interrupted update aside. Its checkpoint is archived at {}. Start cagents and open a chat to continue it. Terminals that were running need to be started again",
                 abandoned.archive.display()
             );
             match &abandoned.checkpoint_only {
@@ -3144,7 +3276,7 @@ fn channel_command_names_one(command: &ChannelCommand) -> bool {
     let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
     match command {
         ChannelCommand::Move { to, .. } => named(to),
-        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Close { channel_id, .. } => matches!(channel_id, Handle::Named(_)),
         ChannelCommand::Rename { channel, .. } => named(channel),
         ChannelCommand::Order {
             channel,
@@ -3361,13 +3493,28 @@ fn project_output(
 /// project is read again. Without `--yes`, a channel that appeared is refused
 /// and named as if it had been there all along; with it, the close is retried,
 /// so the report still names exactly what went.
+///
+/// The project's chats and terminals stop first, as [`closing`] stops a
+/// channel's: the daemon would leave them running where nothing shows them.
 fn close_project(
     client: &mut ControlClient,
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
+    let mut closing = closing::Closing::new(Authority::from_environment(), confirmed);
+    remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
+}
+
+fn remove_project(
+    client: &mut ControlClient,
+    closing: &mut closing::Closing,
+    repository: PathBuf,
+    confirmed: bool,
+) -> Result<CommandOutput, AppError> {
+    use cagents::workspace_model::views::Scope;
+
     let mut attempt = 0;
-    let (project, channels) = loop {
+    let (project, channels, left) = loop {
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
@@ -3381,27 +3528,59 @@ fn close_project(
             .iter()
             .filter(|channel| !channel.internal)
             .collect::<Vec<_>>();
-        if !shown.is_empty() && !confirmed {
-            let listed = shown
-                .iter()
-                .map(|channel| channel_line(channel))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let closes = |scope: &Scope| match scope {
+            Scope::Channel(id) => channels.iter().any(|channel| channel.id == *id),
+            Scope::Worktree {
+                repository: owner, ..
+            } => *owner == repository,
+        };
+        // Sessions can only be in a view of the project.
+        let found = if channels.is_empty() && !model.views.iter().any(|view| closes(&view.scope)) {
+            closing::Found::default()
+        } else {
+            closing.find(client, &model, closes)?
+        };
+        found.may_stop("project")?;
+        let running = found.running();
+        if !confirmed && !(shown.is_empty() && running.is_empty()) {
+            let mut effects = Vec::new();
+            let mut listed = Vec::new();
+            let mut details = json!({ "channels": shown });
+            if !shown.is_empty() {
+                effects.push(format!(
+                    "deletes {} channel(s) in every window",
+                    shown.len()
+                ));
+                listed.extend(shown.iter().map(|channel| channel_line(channel)));
+            }
+            if !running.is_empty() {
+                effects.push(format!(
+                    "stops {} session(s) that may still be running in it",
+                    running.len()
+                ));
+                listed.push(closing::lines(&running));
+                details["sessions"] = json!(running);
+            }
             return Err(AppError {
                 kind: "confirmation",
                 message: format!(
-                    "closing `{}` deletes {} channel(s) in every window; pass --yes to confirm:\n{listed}",
+                    "closing `{}` {}; pass --yes to confirm:\n{}",
                     repository.display(),
-                    shown.len(),
+                    effects.join(" and "),
+                    listed.join("\n"),
                 ),
-                details: Some(json!({ "channels": shown })),
+                details: Some(details),
             });
+        }
+        if !found.stop.is_empty() {
+            closing.stop(client, found, "project")?;
+            continue;
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {
             repository: repository.clone(),
             channels: channels.iter().map(|channel| channel.id).collect(),
         }) {
-            Ok(_) => break (project, channels),
+            Ok(_) => break (project, channels, found.left),
             Err(ControlError::Remote {
                 code: ProtocolErrorCode::ViewConflict,
                 ..
@@ -3423,7 +3602,7 @@ fn close_project(
         )
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(CommandOutput {
+    let mut output = CommandOutput {
         command: "project.close",
         data: json!({
             "repository": repository,
@@ -3432,7 +3611,9 @@ fn close_project(
             "channels": channels,
         }),
         human,
-    })
+    };
+    closing.report(&left, &mut output);
+    Ok(output)
 }
 
 /// One project per line: its checkout, which `project close` takes, and name.
@@ -3526,6 +3707,7 @@ enum ResolvedChannel {
     },
     Close {
         channel_id: ChannelId,
+        confirmed: bool,
     },
     Rename {
         channel: Option<ChannelId>,
@@ -3626,8 +3808,9 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close {
+            Self::Close { channel_id, yes } => ResolvedChannel::Close {
                 channel_id: id(channel_id)?,
+                confirmed: yes,
             },
             Self::Rename {
                 channel: Some(channel),
@@ -3767,16 +3950,10 @@ fn channel_output(
                 human,
             })
         }
-        ResolvedChannel::Close { channel_id } => {
-            client
-                .edit_workspace_model(ModelEdit::DeleteChannel { id: channel_id })
-                .map_err(protocol_error)?;
-            Ok(CommandOutput {
-                command: "channel.close",
-                data: json!({ "channel_id": channel_id, "closed": true }),
-                human: format!("closed {channel_id}"),
-            })
-        }
+        ResolvedChannel::Close {
+            channel_id,
+            confirmed,
+        } => closing::close_channel(client, Authority::from_environment(), channel_id, confirmed),
     }
 }
 

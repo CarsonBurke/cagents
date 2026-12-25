@@ -3040,15 +3040,15 @@ pub(in crate::host) fn closed_wherever(
 }
 
 /// The move of `agent`'s conversation that is to close the agent once it
-/// arrives, for a close by its owner to wait for. One that is already over has
-/// closed it.
+/// arrives, for whoever may close it to wait for. One that is already over
+/// has closed it.
 pub(in crate::host) fn closes_on_arrival(
     host: &SharedHost,
     authority: &Authority,
     agent: AgentId,
 ) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
-    let owner = super::origin(host, authority).ok()?;
+    let closer = super::Answerer::of(host, authority).ok()?;
     let registry = registry(host).ok()?;
     let read = || {
         registry
@@ -3057,7 +3057,7 @@ pub(in crate::host) fn closes_on_arrival(
             .agent(agent)
             .ok()
     };
-    let agent = read().filter(|agent| agent.origin == owner)?;
+    let agent = read().filter(|agent| closer.may_answer(agent))?;
     let moving = courier.continuations().closes(agent.session?.id());
     // A move closes the agent before it ends, so one missed above has.
     (moving.is_some() || read()?.closed).then_some(Whereabouts {
@@ -3364,19 +3364,53 @@ pub(super) fn settings_on_the_way(host: &SharedHost, chat: TerminalId, command: 
 /// hours before there is a network to go on with. One that waits for something
 /// else and hasn't gone on a while after that was back holds nothing up.
 pub(in crate::host) fn goes_on_soon(host: &SharedHost, lineage: Lineage, now: u64) -> bool {
+    goes_on_until(host, lineage, now)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
+            None
+        })
+        .is_some()
+}
+
+/// Until when at most [`goes_on_soon`] holds, where it does.
+fn goes_on_until(host: &SharedHost, lineage: Lineage, now: u64) -> Result<Option<u64>, String> {
     with_registry(host, |registry| {
-        if waits_for_usage_until(registry, lineage, now).is_some() {
-            return Ok(true);
+        if let Some(until) = waits_for_usage_until(registry, lineage, now) {
+            return Ok(Some(until));
         }
-        Ok(registry.limit_wait(lineage)?.is_some_and(|wait| {
-            wait.phase == WaitPhase::Waiting
-                && now <= after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT)
-        }))
+        Ok(registry
+            .limit_wait(lineage)?
+            .filter(|wait| wait.phase == WaitPhase::Waiting)
+            .map(|wait| after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT))
+            .filter(|until| now <= *until))
     })
-    .unwrap_or_else(|error| {
-        tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
-        false
-    })
+}
+
+/// Until when at most a new prompt for `chat` waits for the turn a limit
+/// stopped there to go on, also while it moves to another account for that.
+pub(super) fn goes_on_first(
+    host: &SharedHost,
+    chat: TerminalId,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let moving = host.services().mailbox().is_some_and(|courier| {
+        let state = courier.continuations().state();
+        state.moving.as_ref().is_some_and(|m| m.carries(chat))
+    });
+    if moving {
+        // Its end wakes the courier.
+        return Ok(Some(after(now, RETRY)));
+    }
+    goes_on_until(host, lineage_of(host, chat)?, now)
+}
+
+/// A new prompt is about to begin a turn in `chat`, so what ended the ones
+/// before says nothing of it: a provider can refuse it before its turn counts
+/// as another one.
+pub(super) fn begins_anew(host: &SharedHost, chat: TerminalId) {
+    if let Some(courier) = host.services().mailbox() {
+        courier.continuations().state().ended.remove(&chat);
+    }
 }
 
 /// The permission mode `chat` had before its process closed for another

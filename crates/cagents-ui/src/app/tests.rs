@@ -16794,7 +16794,31 @@ pub(super) struct Keyboard<'a> {
     pub(super) app: &'a mut Cagents,
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: cosmic::Renderer,
-    executor: tokio::runtime::Runtime,
+    executor: Executor,
+}
+
+/// Runs what a [`Keyboard`]'s tasks do in the background. A command sent to a
+/// chat waits 40 seconds for a daemon that never answers a fixture, and a
+/// runtime waits for its threads when it is dropped, so this one leaves those
+/// behind. Work that ends by itself still ends before the test does.
+struct Executor(Option<tokio::runtime::Runtime>);
+
+impl Executor {
+    fn new() -> Self {
+        Self(Some(current_thread_runtime()))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0.as_ref().expect("the window is open").handle()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 impl<'a> Keyboard<'a> {
@@ -16803,7 +16827,7 @@ impl<'a> Keyboard<'a> {
             app,
             cache: Default::default(),
             renderer: headless_renderer(),
-            executor: current_thread_runtime(),
+            executor: Executor::new(),
         }
     }
 

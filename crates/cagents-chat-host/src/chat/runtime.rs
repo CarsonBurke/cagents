@@ -323,6 +323,8 @@ enum ActorCommand {
     },
     IdleCompact(Option<uuid::Uuid>),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
+    /// See [`super::protocol::Adapter::mode_wait`].
+    ModeWait(crossbeam_channel::Sender<Option<String>>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
     PinnedLaunchDirectory(
@@ -633,7 +635,7 @@ pub enum Update {
 }
 
 /// The conversation's current turn generation, whether cagents started it on
-/// schedule, and whether it is still running, sampled atomically.
+/// schedule, whether it is still running and how it ended, sampled atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnState {
     pub generation: u64,
@@ -642,6 +644,10 @@ pub struct TurnState {
     pub scheduled: Option<bool>,
     /// Whether a turn is currently running (not idle and not completed).
     pub running: bool,
+    /// How its provider said the turn ended, or `None` until it does and from
+    /// a retained helper that predates reporting it. The error of one that
+    /// failed can still follow; see [`Handle::failure`].
+    pub outcome: Option<crate::notifications::Kind>,
 }
 
 pub struct ConversationNaming {

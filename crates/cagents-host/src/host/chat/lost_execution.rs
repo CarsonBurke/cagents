@@ -434,7 +434,7 @@ pub(super) const LOST_EXECUTION_UNPROVED: &str =
     "Cagents couldn't confirm this conversation stopped";
 
 /// What a Close says of a scheduled agent's conversation whose owner is gone.
-pub(super) const SCHEDULED_AGENT: &str =
+pub(in crate::host) const SCHEDULED_AGENT: &str =
     "A scheduled automation's agent runs this conversation, and only its automation can end it";
 
 /// What still holds a conversation whose native owner ended without its

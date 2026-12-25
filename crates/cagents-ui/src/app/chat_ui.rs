@@ -1293,6 +1293,8 @@ pub(super) struct State {
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
+    /// Agents to start once the closed project each works in is open again.
+    agent_project_reopens: HashMap<CardId, PathBuf>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -1406,6 +1408,7 @@ impl Default for State {
             blocked_starts: HashMap::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
+            agent_project_reopens: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
@@ -1493,6 +1496,7 @@ impl State {
             parked,
             fresh_offers,
             blocked_starts,
+            agent_project_reopens,
             blocked_details,
             folded_queues,
             removed_accounts,
@@ -1583,6 +1587,7 @@ impl State {
         parked.remove(&card);
         fresh_offers.remove(&card);
         blocked_starts.remove(&card);
+        agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
@@ -4828,6 +4833,12 @@ pub(super) struct Runtime {
     /// The keys that do nothing pressed again, and until when: see
     /// [`request_keys::SECOND_PRESS`].
     composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
+    /// Until when the send key leaves the queue alone: see
+    /// [`Runtime::rest_queue_key`].
+    queue_key_rests: std::cell::Cell<Option<Instant>>,
+    /// The provider left a Send now unanswered, and the messages it was for
+    /// still wait.
+    send_now_unanswered: bool,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

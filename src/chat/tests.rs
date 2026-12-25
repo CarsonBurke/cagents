@@ -76,6 +76,28 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
     assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
 }
 
+#[test]
+fn a_goal_whose_words_were_lost_names_no_chat() {
+    use super::{Item, ItemContent, OpeningTitle, Role};
+
+    let asks = |text: &str| Item {
+        id: "fixture".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let mut current = None;
+    OpeningTitle::observe(&mut current, &asks(crate::agent::codex::LONG_GOAL));
+    assert_eq!(current, None);
+    OpeningTitle::observe(&mut current, &asks("Tidy the settings loader"));
+    assert_eq!(current, OpeningTitle::from_text("Tidy the settings loader"));
+}
+
 /// The prompt that carries a conversation on under another account reads as
 /// the line it opens with. What it says of ended commands is for the agent.
 #[test]

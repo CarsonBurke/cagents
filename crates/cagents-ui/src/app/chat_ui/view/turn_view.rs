@@ -1616,10 +1616,12 @@ impl Runtime {
     /// in them can be pressed, as for the composer's other controls: the
     /// conversation takes no change then.
     ///
-    /// `width` is the composer's, which decides what a row has room to say.
+    /// `enter_sends` says which key sends, for Send now to name it. `width` is
+    /// the composer's, which decides what a row has room to say.
     pub(super) fn queue_view<'a>(
         &'a self,
         transitioning: bool,
+        enter_sends: bool,
         width: f32,
     ) -> Option<Element<'a, Message>> {
         let target = self.target;
@@ -1831,7 +1833,7 @@ impl Runtime {
         }
         let count = rows.len();
         let (label, status) = self.queue_heading(count);
-        let send_now = self.send_now_control(transitioning, count, width);
+        let send_now = self.send_now_control(transitioning, enter_sends, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
         // On the composer's own surface, inside its one outline, set off
         // from the draft below by a single rule.

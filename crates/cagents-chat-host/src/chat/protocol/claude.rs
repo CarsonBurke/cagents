@@ -99,25 +99,28 @@ const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How long Claude Code may leave a Send now unanswered before the person can
+/// ask again. It answers within a moment, unless it hangs.
+const SEND_NOW_ANSWER_GRACE: Duration = Duration::from_secs(30);
 /// How long an agent waiting on its own background work may go without any
 /// of that work left in Claude Code's level before it counts as ended. Claude
 /// Code resumes an agent within a level or two of its last task ending; one it
 /// doesn't resume by then won't report again.
 const STRANDED_AGENT_GRACE: Duration = Duration::from_secs(120);
+/// How long a conversation whose background work just ended stays with its
+/// process before it moves to another: Claude Code starts a turn of its own on
+/// the work's report, which would be lost with the process.
+const BACKGROUND_REPORT_GRACE: Duration = Duration::from_secs(2);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
-const MODES: &[&str] = &[
-    "manual",
-    "acceptEdits",
-    "auto",
-    "plan",
-    "dontAsk",
-    "bypassPermissions",
-];
+const MODES: &[&str] = &["manual", "acceptEdits", "auto", "plan", "dontAsk", BYPASS];
+/// The mode in which nothing asks. Claude Code goes over to it only in a
+/// process launched for it; see [`restart`].
+const BYPASS: &str = "bypassPermissions";
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_for_start(launch).map_err(|error| error.to_string())
@@ -445,13 +448,14 @@ fn create_inner(
         settings: ResumeSettings::default(),
     });
     let session_id = identity.session_id.clone();
-    let saved_source = saved_root.as_ref().and_then(|_| {
-        let (config, cwd) = match &transcript {
-            Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
-            None => History::locate(launch, &session_id).ok()?,
-        };
-        Some(saved::Source::claude(config, cwd))
-    });
+    let transcripts = match &transcript {
+        Some((place, _)) => Some(place.clone()),
+        None => History::locate(launch, &session_id).ok(),
+    };
+    let saved_source = saved_root
+        .as_ref()
+        .and(transcripts.clone())
+        .map(|(config, cwd)| saved::Source::claude(config, cwd));
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| {
             let saved_root = saved_root.as_deref();
@@ -485,8 +489,18 @@ fn create_inner(
         spec.transport = super::TransportSpec::History;
     }
     let owned_schedule = !history_only && schedule_tools(&mut spec.arguments);
+    // A process takes this mode only from its launch, so a conversation left
+    // in it opens in it. The recipe stays as issued, and the request that
+    // follows says why where Claude Code won't have it.
+    if !history_only
+        && identity.settings.permission_mode.as_deref() == Some(BYPASS)
+        && !restart::refused_as_root(&launch.recipe)
+    {
+        spec.arguments.extend(restart::bypass_arguments());
+    }
     if launch.session_id.is_none() {
-        spec.arguments.push(format!("--session-id={session_id}"));
+        spec.arguments
+            .push(restart::session_argument(false, &session_id));
     }
     // Until a turn reports what runs, what the launch asked for is what the
     // conversation is on.
@@ -503,7 +517,11 @@ fn create_inner(
             resumed: launch.session_id.is_some(),
             restore_durable_schedule: !owned_schedule
                 && identity_resumes_schedule(launch, history_only),
+            own_schedule_allowed: !history_only && schedule_allowed(launch),
             owned_schedule,
+            transcripts,
+            bypass_refused_as_root: restart::refused_as_root(&launch.recipe),
+            launch_mode: launch_option("--permission-mode"),
             history_only,
             forced_history,
             turn_unsupported_content: false,
@@ -557,22 +575,25 @@ fn schedule_tool_arguments(cli: &Path) -> Vec<String> {
 }
 
 fn identity_resumes_schedule(launch: &Launch, history_only: bool) -> bool {
-    !history_only
-        && launch.session_id.is_some()
-        && (launch
+    !history_only && launch.session_id.is_some() && schedule_allowed(launch)
+}
+
+/// Whether the launch leaves Claude Code's own schedule on.
+fn schedule_allowed(launch: &Launch) -> bool {
+    launch
+        .recipe
+        .unset_environment
+        .contains("CLAUDE_CODE_DISABLE_CRON")
+        || launch
             .recipe
-            .unset_environment
-            .contains("CLAUDE_CODE_DISABLE_CRON")
-            || launch
-                .recipe
-                .environment
-                .get("CLAUDE_CODE_DISABLE_CRON")
-                .is_none_or(|value| {
-                    !matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                }))
+            .environment
+            .get("CLAUDE_CODE_DISABLE_CRON")
+            .is_none_or(|value| {
+                !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
 }
 
 /// The Claude Code configuration directory a launch runs with, which holds
@@ -868,7 +889,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         .map(str::to_owned),
     );
     if let Some(id) = &launch.session_id {
-        result.push(format!("--resume={id}"));
+        result.push(restart::session_argument(true, id));
     }
     Ok(result)
 }
@@ -1006,22 +1027,26 @@ struct Submission {
     /// the conversation busy, though it is still shown should Claude Code
     /// say it started.
     released: bool,
-    /// A Stop is taking this message out of Claude Code's queue, which would
-    /// otherwise start it once the turn ends. It is then [held](Held) here.
+    /// A Stop, or a restart that waits, is taking this message out of Claude
+    /// Code's queue, which would otherwise start it once the turn ends. It is
+    /// then [held](Held) here.
     hold: Option<Hold>,
 }
 
-/// What becomes of a message a Stop is taking out of Claude Code's queue.
+/// What becomes of a message being taken out of Claude Code's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
     /// It waits for the reader.
     ForReader,
     /// The reader has written since, so it goes again.
     Released,
+    /// It goes to the process this one makes way for.
+    ForRestart,
 }
 
-/// A message a Stop took out of Claude Code's queue. It stays
-/// listed, and goes only once the reader sends something or says so.
+/// A message taken out of Claude Code's queue. It stays listed. One a Stop
+/// took goes only once the reader sends something or says so, and one a
+/// restart took once that is over.
 struct Held {
     input: QueuedInput,
     bytes: usize,
@@ -1440,15 +1465,40 @@ struct Claude {
     send_now: Option<chat::SendNow>,
     /// What was written for the current request. Until every queued message
     /// has been admitted the request is held back, and this stays empty.
+    ///
+    /// It outlives its state when Claude Code is slow to answer, so that a
+    /// late answer still says what became of the messages.
     send_now_request: Option<SendNowRequest>,
+    /// When a Send now still only asked for can be asked for again.
+    send_now_ask_again: Option<Instant>,
     /// The notification key of a turn that made way for a Send now, while
     /// the messages it made way for have yet to start. Their turn carries on
     /// its run and settles it; should none start, this one settles then.
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
-    /// What a Stop took out of `queued`, in the order it waited.
+    /// What a Stop or a restart took out of `queued`, in the order it waited.
     held: Vec<Held>,
+    /// Whether `held` waits for the restart rather than for the reader.
+    held_for_restart: bool,
+    /// The person chose [`BYPASS`] and this process, launched in another mode,
+    /// refused it: the conversation goes on in a new one once it is at rest.
+    /// Only their own choice sets it; what the session reports never does.
+    bypass_awaited: bool,
+    /// The person allowed something for the session, which this process alone
+    /// remembers.
+    allowed_for_session: bool,
+    /// They gave it a folder with `/add-dir`, which it remembers likewise.
+    folder_added: bool,
+    /// The notice that says the restart waits for background work.
+    restart_notice: Option<String>,
+    /// When the restart may go ahead after background work ended; see
+    /// [`BACKGROUND_REPORT_GRACE`].
+    background_reported: Option<Instant>,
+    /// Claude Code won't start in [`BYPASS`] as the user this runs as.
+    bypass_refused_as_root: bool,
+    /// The mode the launch recipe names.
+    launch_mode: Option<String>,
     /// What became of the courier's last steer, once Claude Code said:
     /// taken as it starts the message, refused as it drops it.
     courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
@@ -1506,6 +1556,9 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
+    /// The configuration and working directories the conversation's
+    /// transcript is found by.
+    transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
     pending: HashMap<String, Value>,
@@ -1732,6 +1785,8 @@ struct Claude {
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,
+    /// Whether the launch leaves Claude Code's own schedule on.
+    own_schedule_allowed: bool,
     /// Whether cagents keeps the conversation's schedule: Claude Code was
     /// launched with cagents' scheduling tools in place of its own.
     owned_schedule: bool,
@@ -4002,6 +4057,15 @@ impl Claude {
     }
 }
 
+/// Clears the fields named to `forget`. Both lists together name every field,
+/// so one added later has to say which it belongs to.
+macro_rules! reset {
+    ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
+        let Claude { $($kept: _,)* $($forgotten,)* } = $this;
+        $(*$forgotten = Default::default();)*
+    };
+}
+
 mod history_index;
 mod notifications;
 mod tools;
@@ -4020,6 +4084,7 @@ mod login;
 mod narration;
 mod oversized_result;
 mod plan;
+mod restart;
 mod saved_output;
 mod session;
 mod session_messages;
@@ -4038,6 +4103,8 @@ mod tests;
 
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod send_now_tests;
 

@@ -386,7 +386,10 @@ async fn run_reading(
         .as_mut()
         .ok()
         .and_then(|probed| probed.antigravity.take());
-    let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
+    let unread_resets = result
+        .as_mut()
+        .ok()
+        .and_then(|probed| probed.unread_resets.take());
     let mut outcome = completed_probe(result);
     if let (Some(identity), Some(cache), Some(key), Some(home)) = (
         outcome.identity_mut(),
@@ -416,30 +419,19 @@ async fn run_reading(
     {
         return Outcome::Failed("The background probe did not obtain usage".into());
     }
-    // A reset that could not be read is unknown, not gone. Keep its earlier
-    // row, disabled until a check reads it.
+    // A reset that could not be read is not gone, nor does it stop being
+    // usable. Keep what an earlier check read of it.
     if let Outcome::Answered {
         identity, snapshot, ..
     } = &mut outcome
-        && let Some(unread) = unread_resets
+        && let Some(unread) = &unread_resets
         && let Some(previous) = cache.as_ref().and_then(|cache| {
             key.as_ref()
                 .and_then(|key| cache.load(now_ms()).remove(key))
         })
         && super::resets::may_act_for(identity.as_ref(), previous.identity.as_ref())
     {
-        for mut reset in previous.snapshot.resets {
-            if !unread.contains(reset.kind)
-                || snapshot.resets.iter().any(|read| read.id == reset.id)
-            {
-                continue;
-            }
-            reset.usable = false;
-            reset.unused_limit_hold = None;
-            reset.restriction = None;
-            reset.claude_usage = None;
-            snapshot.resets.push(reset);
-        }
+        unread.keep(snapshot, previous, now_ms());
     }
     // Previous quota outlives transient failures, which the check reports.
     // One after a sign-in reports its own answer instead.
@@ -717,9 +709,9 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     antigravity: Option<AntigravityProbe>,
-    /// The kinds of reset this check could not read, for which an earlier
-    /// check's rows are kept. The snapshot says why.
-    unread_resets: Option<reset_transport::UnreadKinds>,
+    /// The resets this check could not read, for which an earlier check's
+    /// rows are kept. The snapshot says why.
+    unread_resets: Option<reset_transport::UnreadResets>,
 }
 
 struct AntigravityProbe {
@@ -751,17 +743,17 @@ impl Probed {
     fn resets_unread(
         &mut self,
         account: &Account,
-        kinds: reset_transport::UnreadKinds,
+        unread: reset_transport::UnreadResets,
         reason: String,
     ) {
         tracing::warn!(account = %account.id(), %reason, "Claude resets could not be read");
         // The CLI's own usage answer can list resets too, but not in the
         // context they are offered in, so it can't stand in for the read.
-        if kinds == reset_transport::UnreadKinds::ALL {
+        if unread == reset_transport::UnreadResets::ALL {
             self.snapshot.resets.clear();
         }
         self.snapshot.set_resets_unread(reason);
-        self.unread_resets = Some(kinds);
+        self.unread_resets = Some(unread);
     }
 
     fn into_outcome(self) -> Outcome {
@@ -2017,11 +2009,11 @@ async fn probe_claude_with_path(
                     Ok(inventory) => {
                         probed.snapshot.resets = inventory.resets;
                         if let Some(unread) = inventory.unread {
-                            probed.resets_unread(account, unread.kinds, unread.reason);
+                            probed.resets_unread(account, unread.resets, unread.reason);
                         }
                     }
                     Err(reason) => {
-                        probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason)
+                        probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason)
                     }
                 }
             }
@@ -2029,7 +2021,7 @@ async fn probe_claude_with_path(
                 if reset_transport::login_was_removed(account).await {
                     invalidate_claude_plan(cache).await?;
                 }
-                probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason);
+                probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason);
             }
         }
     }
@@ -2047,7 +2039,7 @@ fn reset_inventory_decreased(
         let unread = after
             .unread
             .as_ref()
-            .is_some_and(|unread| unread.kinds.contains(prior.kind));
+            .is_some_and(|unread| unread.resets.contains(prior.kind));
         prior.available_count > 0
             && !unread
             && after

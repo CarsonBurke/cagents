@@ -1031,6 +1031,213 @@ fn author_feedback_timeline_tracks_delivery_and_reposts_after_workspace_downgrad
     actor.close();
 }
 
+/// A new agent can wait for a slot long after its feedback was accepted. One
+/// that ends without starting never had the feedback, which then can be sent
+/// again.
+#[test]
+fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, HostedSession, Placement, ResultSummary, Spec, State as RunState, Submit,
+            Surface, Target, Update, WAITS_FOR_SLOT, concurrency::Setting,
+        },
+        host::model::Selection,
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let channel = ChannelId::new();
+    let feedback_id = Uuid::new_v4();
+    let feedback = Feedback::Comment("Please preserve ordering.".into());
+    let submission = |idempotency_key: String| Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: candidate.project.clone(),
+                directory: candidate.worktree.clone(),
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: feedback_text(&candidate, &feedback).unwrap().text,
+        idempotency_key,
+    };
+    let key = |feedback_id: Uuid| format!("cagents-candidate-feedback:{id}:{feedback_id}");
+    let registry = agent_execution::registry(&host).unwrap();
+    let waiting = {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: candidate.project.clone(),
+                name: "Candidate fixture".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: channel,
+                repository: candidate.project.clone(),
+                title: candidate.title.clone(),
+                title_source: ChannelTitleSource::Manual,
+                checkout: None,
+            })
+            .unwrap();
+        registry.use_concurrency(Setting::fixed(1));
+        let now = agent_execution::now();
+        registry
+            .submit_agent(&Origin::User, &submission("takes-the-slot".into()), now)
+            .unwrap();
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &submission(key(feedback_id)),
+                Selection {
+                    waits_for_slot: true,
+                    ..Default::default()
+                },
+                None,
+                now,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+
+    let agent = waiting.agent.id;
+    // The answer to feedback sent again, which the timeline says too.
+    let resend = |feedback_id| {
+        let Response::Feedback(receipt) = send(
+            &host,
+            Request::Feedback {
+                id,
+                feedback_id,
+                feedback: feedback.clone(),
+                destination: FeedbackDestination::NewSession {
+                    provider: None,
+                    account: None,
+                },
+            },
+        ) else {
+            panic!("expected feedback receipt");
+        };
+        assert!(
+            timeline(&host, id, None, 50)
+                .events
+                .contains(&receipt.event)
+        );
+        receipt.delivery
+    };
+    let assert_delivery = |delivery: FeedbackDelivery, status: SessionStatus| {
+        assert_eq!(resend(feedback_id), delivery);
+        let events = timeline(&host, id, None, 50).events;
+        assert!(events.iter().any(|event| event.kind
+            == EventKind::SessionLinked {
+                agent: Some(agent),
+                session: None,
+                status,
+            }));
+    };
+    assert_delivery(
+        FeedbackDelivery::Started {
+            agent,
+            session: None,
+        },
+        SessionStatus::Pending,
+    );
+
+    agent_execution::close_owned(&host, &Origin::User, agent, None).unwrap();
+    assert_delivery(
+        FeedbackDelivery::FailedToStart {
+            agent,
+            reason: "The agent was closed before it started".into(),
+        },
+        SessionStatus::Ended,
+    );
+
+    // One closed once its chat could have been given the feedback may have had
+    // it, so it isn't offered to be sent again.
+    let chat = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(candidate.worktree.clone()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+    };
+    let given = Uuid::new_v4();
+    let agent = {
+        let mut registry = registry.lock().unwrap();
+        registry.use_concurrency(Setting::fixed(2));
+        let now = agent_execution::now();
+        let mut accepted = registry
+            .submit_agent(&Origin::User, &submission(key(given)), now)
+            .unwrap();
+        accepted.agent = registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat.clone()))
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, now).unwrap());
+        let closed = registry
+            .cancel_agent_run_at_close(&accepted.run, now)
+            .unwrap();
+        assert_eq!(closed.provider_key, None);
+        accepted.agent.id
+    };
+    assert_eq!(
+        resend(given),
+        FeedbackDelivery::Started {
+            agent,
+            session: Some(chat.id),
+        }
+    );
+
+    // The page says that it couldn't start, so the reason doesn't as well.
+    let failed = Uuid::new_v4();
+    let agent = {
+        let mut registry = registry.lock().unwrap();
+        let now = agent_execution::now();
+        let accepted = registry
+            .submit_agent(&Origin::User, &submission(key(failed)), now)
+            .unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Finished {
+                    state: RunState::Failed,
+                    result: ResultSummary {
+                        diagnostic: Some("Not started: The channel is no longer open".into()),
+                        ..Default::default()
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        accepted.agent.id
+    };
+    assert_eq!(
+        resend(failed),
+        FeedbackDelivery::FailedToStart {
+            agent,
+            reason: "The channel is no longer open".into(),
+        }
+    );
+}
+
 #[test]
 fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     use crate::agent::Provider;

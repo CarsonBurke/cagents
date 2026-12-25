@@ -88,11 +88,23 @@ started follow under "Other agents that stopped" when you list yours
 `agent status` names the command that goes on with one. If cagents can't say
 whether anything was cut off, both commands say so (`data.stopped_unknown`).
 
-In a terminal you opened you can also read and answer an agent you didn't start,
-one that another agent or an automation did: `agent status`, `requests` and
-`answer` take its ID, which `cagents automation run` and `cagents work steward`
-give while a run waits for you. Stop an automation's run with
-`cagents automation cancel`. An agent can answer only the agents it started.
+In a terminal you opened you can also act on an agent you didn't start, one that
+another agent or an automation did, or that a person took over: `agent status`,
+`requests`, `answer`, `interrupt` and `close` take its ID, which
+`cagents automation run` and `cagents work steward` give while a run waits for
+you. They also take the session ID `cagents ls --all` lists, of an agent or of a
+chat a person started. An agent with Full approvals can do the same from its
+session, read when it runs the command. One with limited approvals, or on a
+linked computer, acts only on the agents it started.
+
+Acting on an agent this way doesn't take it over: it keeps its owner, its run and
+its automation. A run that another agent interrupted or closed says so, and from
+which session, in its `status`. An interrupt withdraws the prompts waiting for the
+agent only for its owner; for anyone else they stay, and the first of them runs
+next. Interrupting an automation's run cancels it, and the automation starts
+again when it is next due. If its run waits and hasn't started, use
+`cagents automation cancel`. A chat no agent record is of has no runs: its
+`status` is its line in `cagents ls` and what it waits on.
 
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
@@ -252,7 +264,8 @@ You can tell that nobody asked for it. Where a run went on, the conversation
 says that cagents did that by itself, at what time, and which attempt it is, and
 so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
 the conversation, or run `cagents agent interrupt AGENT`, which also works before
-it has gone on. It then stays stopped, whatever happens to cagents or the
+it has gone on, and for an agent you didn't start as described
+[above](#results-and-retries). It then stays stopped, whatever happens to cagents or the
 computer.
 
 These runs don't go on by themselves:
@@ -264,8 +277,9 @@ These runs don't go on by themselves:
 - one whose prompt may never have reached the provider
 - one you had asked to stop
 - one of an agent you took over by writing to it
-- one of an automation that was removed or changed since, or paused if its
-  schedule or an event started the run
+- one of an automation that was paused, changed or removed since. It ends at once
+  and says which. One you started while the automation was paused goes on, also
+  when you resume it
 
 After a restart they go on one after another, a few seconds apart, so that a
 computer that has just started doesn't open every conversation at once.
@@ -317,7 +331,7 @@ With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours
 
 `cagents agent close --interrupted` closes every open agent of yours whose interruption still needs acknowledgment, freeing its slot.
 
-An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing or resuming the automation, or closing its project, skips the firing.
+An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing the automation, or closing its project, skips the firing, and resuming the automation doesn't bring it back. A firing you requested while the automation was paused keeps waiting, also when you resume it.
 
 Nobody needs to set the limit. To have another, write `total = 64`, from 1 to 256, in `agent-concurrency.toml` in the configuration directory. The daemon reads the file again at its next submission after it changes. Deleting the file returns to the limit chosen for the computer. The daemon applies that at a submission at least 2 seconds after the first one that found the file gone, since an editor that replaces the file leaves it missing for a moment. If the file is invalid, unreadable or empty, as while an editor rewrites it, the last valid limit stays in effect, or 32 if the daemon started with the file like that, and it logs a warning. As with the other configuration files, the daemon does not follow a symbolic link in its path. Earlier versions also limited each caller; a `per_caller` left in the file is ignored.
 
@@ -510,7 +524,8 @@ from taking the person's decision or voice. They are:
   as the person's own;
 - operating a cagents agent from its conversation, such as interrupting it,
   which takes it over from the session that started it as the person; its
-  owner uses `cagents agent interrupt` and `cagents agent close`;
+  owner, or any agent with Full permission, uses `cagents agent interrupt`,
+  `answer` and `close`, which don't;
 - the window's own starting, resuming and handing over of conversations and
   terminals, and writing the session a pane starts or resumes, which the
   window would launch as the person's (`cagents agent spawn`, `cagents agent
@@ -523,15 +538,16 @@ from taking the person's decision or voice. They are:
 - accepting what removing a worktree from the Work board would lose.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
-rules: an agent moves or closes one, directly or by closing its channel or
-project, only while its lineage controls it.
+rules: an agent moves one only while its lineage controls it. It closes one,
+directly or by closing its channel or project, while its lineage controls it or,
+with Full permission, whoever controls it.
 
 A hosted session can move a pane it controls into another channel, of any
 open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
-Full permission; a browser pane moves only while its lineage controls it, as
-`cagents browser close` would close it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. A
+Full permission; a browser pane moves only while its lineage controls it. It
+can also create the channel with `--new TITLE`, adding `--project PATH` to
+make it in another project. A
 terminal started with `cagents terminal spawn` has no saved pane until it is
 moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel
@@ -569,7 +585,8 @@ directly, as it controls those sessions. It does not control the panes of
 the sessions those started in turn, and a session never controls its
 parent's. The list shows who controls each pane; run by the person,
 it lists every agent's pane. `cagents browser close ID` closes one; the ID can
-be a unique prefix, and closing needs the same.
+be a unique prefix of a listed pane. Closing needs the same control, or Full
+permission, which closes any pane by its whole ID.
 
 With `--json`, `browser.open` and `browser.close` return the pane as
 `data.browser`, and `browser.list` returns the panes as `data.browsers`. Each
@@ -589,7 +606,8 @@ The person takes a pane over by clicking or typing in it, or with its Take
 over button, and gives it back with "Return to NAME". The agent gets no
 message, since a message would start a chat agent's turn. It sees the
 hand-over in `cagents browser list`, and while the person has a pane, the
-agent's close or move of it is refused with a message that says so.
+agent's close or move of it is refused with a message that says so. An agent
+with Full permission can still close it.
 
 Once no session of the lineage is left, its panes stay open and become the
 person's for good, labelled "Opened by NAME"; nothing closes them
@@ -791,9 +809,9 @@ cagents inbox
 
 The daemon's courier gives a live native conversation every message waiting for it, oldest first, as one prompt once the conversation is idle: ready, not working, and not waiting on a question or approval. In Claude, Codex and Antigravity chats, messages from other agents and the user go into the running turn instead, unless that turn waits on a question or approval, or answers a run. Messages from cagents itself always wait for the turn to end. Each message keeps its own framing, with its sender, subject and ID, and settles on its own; a prompt carries at most 256 KiB of messages, and the rest wait for the turn it starts to finish. The app shows the prompt as one delivery listing each message. An agent cagents hosts takes messages as runs, one per run, until a person takes it over by sending it a prompt; while its window holds a follow-up the person wrote, a new message waits behind it as a message, and a message already queued as a run waits too. The courier never stops a turn, and what the person wrote during one goes first: it neither starts a turn nor adds to one while the provider holds a message the person queued, and while a window holds follow-ups the person wrote for a provider without a queue, it waits up to 20 seconds for the window to send them, or as long as [a turn a usage limit stopped](account-configuration.md#choosing-defaults-from-the-cli) gives way to them. If the conversation refuses the prompt, usually because a person's own prompt reached it first, the messages return to the queue. Delivery is at most once: a prompt the conversation took but did not acknowledge in time, a provider that rejects a turn after accepting the prompt, or a daemon that stops between claiming a message and prompting leaves the message marked delivered rather than risk a second prompt. A session running in a terminal, such as a provider CLI, is never prompted, as typing into its terminal could clobber what a person is writing there; it reads its messages with `cagents inbox`, or takes them through its provider's hook as [Messages in a terminal](#messages-in-a-terminal) describes. A message to a lineage with no live session waits for the next one to start.
 
-The courier does not prompt a conversation stopped by a usage limit. Its messages stay pending until the limit lifts, and the courier looks again when a dated limit resets. `send` and `ask` say so beneath their `Sent` line, and give the recipient's session and the `notice` in JSON. That session's `state` is `Approval`, `Question` or `Plan` where its provider says what it waits for (permission, an answer, or a review of its plan), and `Waiting` where it does not. `ask` does not wait for a limited recipient; a later reply arrives as a message. `agent send` refuses an agent stopped until a known reset with the error `agent_limited`, and sends nothing; a retry of a submission the daemon already accepted still returns that acceptance. When the reset is unknown, `agent send` sends the prompt, since a new turn shows whether the limit still holds, and adds a `notice`. While the daemon holds the agent's stopped run to finish it later, `agent send` accepts the prompt whatever the reset, and it runs after that one. If a message sent to the agent earlier still waits for the limit, the prompt is refused as `agent send` refuses any that would overtake one.
+The courier does not prompt a conversation stopped by a usage limit. Its messages stay pending until the limit lifts, and the courier looks again when a dated limit resets. `send` and `ask` say so beneath their `Sent` line, and give the recipient's session and the `notice` in JSON. That session's `state` is `Approval`, `Question` or `Plan` where its provider says what it waits for (permission, an answer, or a review of its plan), and `Waiting` where it does not. `ask` does not wait for a limited recipient; a later reply arrives as a message. `agent send` accepts a prompt for a limited agent and adds a `notice`. A Claude or Codex agent is sent it at once: if the limit still holds, the daemon has the run go on under another account or once there is usage again. An agent of another provider, or one a person took over, is sent it once a known reset passes, and until then the run is `Accepted`; when the reset is unknown it is sent at once, since a new turn shows whether the limit still holds. A prompt runs after what the agent already has: a run the daemon holds to finish later, a turn of a person who took the agent over that a limit stopped and that goes on by itself, prompts that wait, and messages sent to it earlier, which become its runs first.
 
-A Claude or Codex agent's run that a usage limit stops returns to `Accepted` until it can [finish on another account, or on its own once that has usage again](account-configuration.md#choosing-defaults-from-the-cli). That can take hours, and the run outlasts a restart of the daemon or the computer. `agent wait` keeps waiting for it, `agent interrupt` cancels it, and a person who writes in the agent's conversation ends it. So does a message the person lined up there before the limit, once their window sends it. While its conversation is hosted, `agent status`, `agent wait` and `sessions` say when it goes on, as the `resets_at` of its `limit` with `--json`, where that is known. If the run can't go on, it finishes as `Failed` with the provider's limit in its result, as does one whose usage was back for more than a day before the daemon could carry it on. A prompt that was already queued behind the run is then refused as `agent send` would refuse it now, and fails unsent.
+A Claude or Codex agent's run that a usage limit stops returns to `Accepted` until it can [finish on another account, or on its own once that has usage again](account-configuration.md#choosing-defaults-from-the-cli). That can take hours, and the run outlasts a restart of the daemon or the computer. `agent wait` keeps waiting for it, `agent interrupt` cancels it, and a person who writes in the agent's conversation ends it. So does a message the person lined up there before the limit, once their window sends it. While its conversation is hosted, `agent status`, `agent wait` and `sessions` say when it goes on, as the `resets_at` of its `limit` with `--json`, where that is known. If the run can't go on, it finishes as `Failed` with the provider's limit in its result, as does one whose usage was back for more than a day before the daemon could carry it on. A prompt queued behind the run then goes as one sent now would.
 
 For a live terminal running a provider CLI, unread mail creates separate **Session messages waiting** attention in the app. Desktop delivery follows the existing Waiting notification preference and focus policy. The alert contains only fixed instructions: no message body, sender title, directory, URL or authority token. Opening it resolves the current, unambiguous terminal for the recipient's lineage and focuses only an open pane with the same launch and live host proof. A closed, replaced or ambiguous recipient leaves the inbox unread and reports that it is unavailable here. It never types into the PTY, prompts the provider, or starts a daemon.
 
@@ -844,9 +862,11 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 
 - Ordinary input submits a new durable run.
 - `/interrupt` requests interruption through the native adapter. It refuses an interruption that would stop running background subagents; `/interrupt --including-subagents` permits that wider impact, and also stops subagents that would otherwise be left running. A successful interrupt takes the agent over; a refusal leaves its owner in control.
-- `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, console input is a person at the agent's controls, so it takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself. An answer that is kept for later chats, such as **Always allow**, is refused here, where an agent could have typed it, and so is allowing a request that Codex marks as one a person has to decide: give it with `cagents agent answer` in a terminal you opened yourself, which answers any agent's request for a person, even one another agent started or a person took over.
+- `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, a person's answer here takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself. You may give every answer the request offers, also one that is kept for later chats, such as **Always allow**, and one that Codex marks as one a person has to decide.
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
+
+What the console sends counts as yours when it comes from the console process that cagents started, and no agent typed in the line. The agent and its commands hold the same session token as the console, so the daemon goes by the process the kernel names for the connection. Anything else that uses the token acts as the agent: unless it has full access, it may only refuse what the agent asks for, and can't change the agent's permission mode. Once an agent with full access has typed in the console, what the console sends gives only the answers that agent may give with `cagents agent answer`, and doesn't take the agent over. That ends by itself: after a second or two, longer while many lines wait, the next line you send still counts as the agent's, as it may have begun with what the agent typed, and those after it are yours. If you or the agent typed a line break before that, it happens a second time. If cagents refuses an answer for that, send it again in a moment. A console that was still open from before cagents restarted counts as one an agent typed in too, for about a minute and the first line you send after that, and then the same once more.
 
 A console lasts as long as the provider process it was opened with. When a usage limit moves the agent to another account, or a prompt or a run that goes on by itself reopens the agent after its provider ended, by itself, with cagents or with the computer, cagents opens a new console, and the card that showed the old one shows it. While the old console or the provider may still run, nothing is started in its place, and the agent says what to do. Until then the card shows the agent's conversation, where you can read and write as in any chat. The same goes for an agent whose cagents was killed between the two consoles: it is taken over without a console, and its next prompt opens one. The old console's scrollback goes with it; `cagents transcript AGENT` has the whole conversation. After the computer restarts, `cagents resume` and `resume_sessions_after_reboot` reopen such an agent as they do a chat, and its next prompt opens a console. They leave alone one whose console no pane showed, and an automation's run, whose pane keeps its last output: only its next prompt reopens either. Until the computer restarts, only a Claude agent can go on after its provider ended by itself or was killed together with cagents; after a restart, every agent can.
 
@@ -1047,6 +1067,13 @@ this shape (the repository must already be open):
   "precheck": null
 }
 ```
+
+`automation create` and `automation propose` fill in what a definition leaves
+out: `target` is the folder they run in, or the one of `repository` and
+`directory` that is named; `surface` is `"Chat"` and `session_mode` is
+`"fresh"`. Their `--help` shows the shortest definition. With `--device`, name
+the target. `automation edit` replaces the saved definition, so it fills in nothing. A field
+automations don't have is refused, as in a saved command.
 
 With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
 chat once the last run finished 30 minutes ago, from 1 minute to 30
