@@ -16,8 +16,10 @@
 //! unknown fields are ignored, words are plain text rather than enums, and a
 //! field is only ever added. `tests` holds what each release wrote.
 
+#[cfg(feature = "host")]
+use std::io::Read;
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Instant,
@@ -131,9 +133,11 @@ pub struct Status {
     pub trouble: Option<String>,
     pub chats: u64,
     pub terminals: u64,
-    /// Of those, how many are at work, and how many wait for the person.
+    /// Of those, how many are at work, how many wait for the person, and how
+    /// many finished and left something running.
     pub working: u64,
     pub waiting: u64,
+    pub left_running: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,9 +158,10 @@ pub struct Session {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// `working`, `waiting` for the person, or `idle`; absent where nothing is
-    /// known, as for a plain shell. A reader takes a word it doesn't know for
-    /// `working`, which is the careful guess.
+    /// `working`, `waiting` for the person, `left_running` for one that
+    /// finished while something it started goes on, or `idle`; absent for what
+    /// is no agent, as a plain shell. A reader takes a word it doesn't know
+    /// for `working`, which is the careful guess.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// The provider's name, for an agent.
@@ -169,6 +174,7 @@ pub struct Session {
 impl Session {
     pub const WORKING: &str = "working";
     pub const WAITING: &str = "waiting";
+    pub const LEFT_RUNNING: &str = "left_running";
     pub const IDLE: &str = "idle";
 }
 
@@ -187,6 +193,28 @@ pub struct Refused {
     pub why: String,
     /// Whether asking again later can succeed with nothing else changed.
     pub retry: bool,
+    /// One of the words below, where a program can do better than show `why`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Refused {
+    /// Something is at work that this would end. With [`Ask::anyway`] it does.
+    pub const WORK: &str = "work";
+    /// Whoever asks may not, however often.
+    pub const CALLER: &str = "caller";
+    /// Another version is taking over just now.
+    pub const UPDATE: &str = "update";
+    /// The question can't be read.
+    pub const UNREADABLE: &str = "unreadable";
+
+    pub fn because(reason: &str, why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: false,
+            reason: Some(reason.to_owned()),
+        }
+    }
 }
 
 impl From<ProtocolError> for Refused {
@@ -194,6 +222,7 @@ impl From<ProtocolError> for Refused {
         Self {
             why: error.message,
             retry: error.retryable,
+            reason: None,
         }
     }
 }
@@ -211,6 +240,9 @@ pub enum AskError {
     /// service does that serves as many clients as it can.
     #[error("the background service takes no more connections now")]
     Busy,
+    /// It answered that it won't say.
+    #[error("the background service refused: {0}")]
+    Refused(String),
     #[error("the background service did not answer: {0}")]
     Interrupted(#[source] io::Error),
     #[error("the background service's answer could not be read: {0}")]
@@ -258,9 +290,15 @@ pub fn ask_on(stream: &mut UnixStream, ask: &Ask, deadline: Instant) -> Result<A
 
 /// Who serves behind `socket`.
 pub fn hello(socket: &Path, deadline: Instant) -> Result<Hello, AskError> {
-    // Released services all know this one, so an answer without it can only be
-    // a refusal in words this build doesn't have.
-    ask(socket, &Ask::new(HELLO), deadline).map(|answer| answer.hello.unwrap_or_default())
+    let answer = ask(socket, &Ask::new(HELLO), deadline)?;
+    // Every service that knows this contract knows this question.
+    answer.hello.ok_or_else(|| {
+        AskError::Refused(
+            answer
+                .refused
+                .map_or_else(|| "it did not say why".to_owned(), |refused| refused.why),
+        )
+    })
 }
 
 fn closed(error: &io::Error) -> bool {
@@ -273,10 +311,14 @@ fn closed(error: &io::Error) -> bool {
     )
 }
 
+/// A question, or what to answer where there is none to read.
+#[cfg(feature = "host")]
+pub type Asked = Result<Ask, Refused>;
+
 /// What a connection to the service begins with.
 #[cfg(feature = "host")]
 pub enum First<T> {
-    Ask(Ask),
+    Ask(Asked),
     /// A frame of the ordinary protocol.
     Ordinary(T),
 }
@@ -291,7 +333,7 @@ pub fn read_first<T>(
 ) -> Result<Option<First<T>>, FrameError> {
     read_frame_decoding(reader, maximum, |payload| {
         if is_any_version(payload) {
-            decode_ask(payload).map(First::Ask)
+            Ok(First::Ask(decode_ask(payload)))
         } else {
             ordinary(payload).map(First::Ordinary)
         }
@@ -300,14 +342,26 @@ pub fn read_first<T>(
 
 /// The next question on a connection that began with one of these.
 #[cfg(feature = "host")]
-pub fn read_ask(reader: &mut impl Read) -> Result<Option<Ask>, FrameError> {
-    read_frame_decoding(reader, MAX_ASK_BYTES, decode_ask)
+pub fn read_ask(reader: &mut impl Read) -> Result<Option<Asked>, FrameError> {
+    read_frame_decoding(reader, MAX_ASK_BYTES, |payload| Ok(decode_ask(payload)))
 }
 
-/// Anything else ends the connection, as a frame that can't be read does.
+/// What can't be read is answered too: a connection that closes on a question
+/// is how a service from before this contract is told.
 #[cfg(feature = "host")]
-fn decode_ask(payload: &[u8]) -> Result<Ask, FrameError> {
-    serde_json::from_slice(payload).map_err(|error| io::Error::from(error).into())
+fn decode_ask(payload: &[u8]) -> Asked {
+    if payload.len() > MAX_ASK_BYTES {
+        return Err(Refused::because(
+            Refused::UNREADABLE,
+            "The question is too long",
+        ));
+    }
+    serde_json::from_slice(payload).map_err(|error| {
+        Refused::because(
+            Refused::UNREADABLE,
+            format!("The question can't be read: {error}"),
+        )
+    })
 }
 
 /// Writes one question or answer.

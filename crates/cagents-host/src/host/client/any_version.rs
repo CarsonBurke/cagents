@@ -11,6 +11,7 @@ use std::{
 
 use super::{CustodyReply, HandshakeReader, Peer, process_wire_request};
 use crate::{
+    agent::ActivityState,
     agent_execution::{self, directory::Surface},
     host::{
         agent_execution::{Live, live_sessions, registry},
@@ -20,7 +21,7 @@ use crate::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
         ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
         any_version::{
-            Accepted, Answer, Ask, HELLO, Hello, Refused, STATUS, STOP, Session, Status, WORK,
+            Accepted, Answer, Asked, HELLO, Hello, Refused, STATUS, STOP, Session, Status, WORK,
             Work, read_ask, write_any_version,
         },
     },
@@ -36,6 +37,9 @@ const ASKS: [&str; 4] = [HELLO, STATUS, WORK, STOP];
 const MOST_SESSIONS: usize = 1000;
 const NAME_BYTES: usize = 300;
 
+/// As much of a word this service doesn't know as is worth saying back.
+const WORD_BYTES: usize = 60;
+
 /// Answers `ask` and what follows it on the same connection. `peer` is looked
 /// up only for a question that not everyone may ask, as `hello` can come many
 /// times a second.
@@ -43,11 +47,24 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
     host: &SharedHost,
     client: ClientId,
     stream: &UnixStream,
-    mut ask: Ask,
+    mut asked: Asked,
     peer: &LazyCell<Peer, F>,
 ) {
     loop {
         let none = Answer::default();
+        let ask = match asked {
+            Ok(ask) => ask,
+            Err(refused) => {
+                reply(
+                    stream,
+                    &Answer {
+                        refused: Some(refused),
+                        ..none
+                    },
+                );
+                return;
+            }
+        };
         let answer = match ask.ask.as_str() {
             HELLO => Answer {
                 hello: Some(hello(host)),
@@ -58,11 +75,10 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 ..none
             },
             WORK | STOP if peer.requires_session_authority => Answer {
-                refused: Some(Refused {
-                    why: "An agent's own programs can't ask for this; use the cagents command"
-                        .into(),
-                    retry: false,
-                }),
+                refused: Some(Refused::because(
+                    Refused::CALLER,
+                    "An agent's own programs can't ask for this; use the cagents command",
+                )),
                 ..none
             },
             WORK => Answer {
@@ -76,19 +92,23 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     ..none
                 },
             },
-            word => Answer {
-                unsupported: Some(word.to_owned()),
-                ..none
-            },
+            _ => {
+                let mut word = ask.ask;
+                agent_execution::truncate(&mut word, WORD_BYTES);
+                Answer {
+                    unsupported: Some(word),
+                    ..none
+                }
+            }
         };
         if !reply(stream, &answer) {
             return;
         }
-        ask = match read_ask(&mut HandshakeReader {
+        asked = match read_ask(&mut HandshakeReader {
             stream,
             deadline: Instant::now() + PATIENCE,
         }) {
-            Ok(Some(ask)) => ask,
+            Ok(Some(asked)) => asked,
             _ => return,
         };
     }
@@ -162,23 +182,35 @@ fn status(host: &SharedHost) -> Status {
         match state(&live) {
             Some(Session::WORKING) => status.working += 1,
             Some(Session::WAITING) => status.waiting += 1,
+            Some(Session::LEFT_RUNNING) => status.left_running += 1,
             _ => {}
         }
     }
     status
 }
 
-/// What is known of a session, in the contract's words.
+/// What an agent does, in the contract's words.
 fn state(live: &Live) -> Option<&'static str> {
-    let state = live.state.observed(live.provider)?;
-    if state.waits_on_user() {
-        Some(Session::WAITING)
-    } else if state.goes_on() {
-        Some(Session::WORKING)
-    } else if state.at_rest() {
-        Some(Session::IDLE)
-    } else {
-        None
+    live.state
+        .observed(live.provider)
+        .map(|state| word(state, live.surface))
+}
+
+fn word(state: ActivityState, surface: Surface) -> &'static str {
+    match state {
+        ActivityState::Working | ActivityState::Background => Session::WORKING,
+        ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => Session::WAITING,
+        ActivityState::LeftRunning => Session::LEFT_RUNNING,
+        // One that is scheduled starts its turn also after a stop.
+        ActivityState::Idle | ActivityState::Scheduled => Session::IDLE,
+        // A chat whose process this service lost sight of may be in a turn.
+        ActivityState::Unknown => match surface {
+            Surface::Chat => Session::WORKING,
+            Surface::Terminal => Session::IDLE,
+        },
     }
 }
 
@@ -228,8 +260,18 @@ fn stop(
     stream: &UnixStream,
     anyway: bool,
 ) -> Result<(), Refused> {
+    if host.shutdown_state() == ShutdownState::Draining {
+        return ends_already(host, stream);
+    }
     // The exit waits for this answer.
-    let _reply = CustodyReply::new(host, client).map_err(Refused::from)?;
+    let _reply = match CustodyReply::new(host, client) {
+        Ok(reply) => reply,
+        // It began to end just now.
+        Err(_) if host.shutdown_state() == ShutdownState::Draining => {
+            return ends_already(host, stream);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let ask = |operation| {
         process_wire_request(
             host,
@@ -249,52 +291,76 @@ fn stop(
         })
         .map_err(Refused::from)
     };
-    let outcome = match host.shutdown_state() {
-        // Already accepted.
-        ShutdownState::Draining => {
-            ServerResponse::ShutdownOutcome(ShutdownOutcome::AlreadyShuttingDown)
-        }
+    let again = |why: &str| Refused {
+        why: why.into(),
+        retry: true,
+        reason: None,
+    };
+    let operation = if matches!(host.shutdown_state(), ShutdownState::CleanupFailed { .. }) {
         // It is to end, and this has it try again.
-        ShutdownState::CleanupFailed { .. } => ask(ShutdownOperation::Stop {
+        ShutdownOperation::Stop {
             require_empty: false,
             expected_generation: None,
-        })?,
-        ShutdownState::Running => match ask(ShutdownOperation::Preflight)? {
-            ServerResponse::ShutdownPreflight(preflight) => {
-                // Read after the preflight, whose confirmation fails if a
-                // session comes or goes from then on.
-                if !anyway && let Some(why) = loss(&status(host)) {
-                    return Err(Refused { why, retry: false });
-                }
-                ask(ShutdownOperation::Confirm {
-                    capability: preflight.capability,
-                })?
+        }
+    } else {
+        let capability = match ask(ShutdownOperation::Preflight)? {
+            ServerResponse::ShutdownPreflight(preflight) => preflight.capability,
+            ServerResponse::ShutdownOutcome(ShutdownOutcome::AlreadyShuttingDown) => {
+                return ends_already(host, stream);
             }
-            response => response,
-        },
+            _ => return Err(again("The background service can't stop now")),
+        };
+        // Read after the preflight, whose confirmation fails if a session
+        // comes or goes from then on.
+        if !anyway {
+            if host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_starting_sessions()
+            {
+                return Err(again("A chat or terminal is just starting"));
+            }
+            if let Some(why) = loss(&status(host)) {
+                return Err(Refused::because(Refused::WORK, why));
+            }
+        }
+        ShutdownOperation::Confirm { capability }
     };
-    let why = match outcome {
+    match ask(operation)? {
         ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted { .. }) => {
             reply(stream, &accepted());
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .request_shutdown();
             crate::daemon::wake();
-            return Ok(());
+            Ok(())
         }
         ServerResponse::ShutdownOutcome(ShutdownOutcome::AlreadyShuttingDown) => {
-            reply(stream, &accepted());
-            return Ok(());
+            ends_already(host, stream)
         }
         ServerResponse::ShutdownOutcome(ShutdownOutcome::InventoryChanged { .. }) => {
-            "Something started or ended just now; ask again"
+            Err(again("Something started or ended just now"))
         }
-        _ => "The background service can't stop now",
-    };
-    Err(Refused {
-        why: why.into(),
-        retry: true,
-    })
+        _ => Err(again("The background service can't stop now")),
+    }
+}
+
+/// Answers for a service that ends without this question. One that ends
+/// because another takes over is no service that stops.
+fn ends_already(host: &SharedHost, stream: &UnixStream) -> Result<(), Refused> {
+    if host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .has_committed_upgrade()
+    {
+        return Err(Refused {
+            why: "An update is being finished".into(),
+            retry: true,
+            reason: Some(Refused::UPDATE.into()),
+        });
+    }
+    reply(stream, &accepted());
+    Ok(())
 }
 
 fn accepted() -> Answer {
@@ -305,15 +371,22 @@ fn accepted() -> Answer {
 }
 
 /// What a stop would end for good or interrupt, in a sentence. A chat at rest
-/// comes back with the next start.
+/// comes back with the next start, and so does its schedule.
 fn loss(status: &Status) -> Option<String> {
     let counted = |count: u64, one: &str, many: &str| match count {
         0 => None,
         1 => Some(format!("1 {one}")),
         count => Some(format!("{count} {many}")),
     };
-    let ended = counted(status.terminals, "terminal", "terminals")
-        .map(|terminals| format!("end {terminals}"));
+    let terminals = counted(status.terminals, "terminal", "terminals");
+    let left = counted(
+        status.left_running,
+        "agent left running",
+        "agents left running",
+    )
+    .map(|agents| format!("what {agents}"));
+    let ended = [terminals, left].into_iter().flatten().collect::<Vec<_>>();
+    let ended = (!ended.is_empty()).then(|| format!("end {}", ended.join(" and ")));
     let interrupted = counted(
         status.working + status.waiting,
         "agent that hasn't finished",
@@ -324,7 +397,7 @@ fn loss(status: &Status) -> Option<String> {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(" and ");
+        .join(", and ");
     (!loss.is_empty()).then(|| format!("Stopping would {loss}"))
 }
 

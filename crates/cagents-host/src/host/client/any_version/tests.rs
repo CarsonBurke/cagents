@@ -5,7 +5,10 @@ use crate::{
     host::service::test_host,
     model::{LaunchRecipe, TerminalId},
     terminal::RenderStreamFixture,
-    terminal_ipc::{TerminalDescriptor, any_version::ask_on},
+    terminal_ipc::{
+        ServerEnvelope, ServerMessage, TerminalDescriptor,
+        any_version::{Ask, ask_on},
+    },
 };
 
 fn asked(stream: &mut UnixStream, ask: &Ask) -> Answer {
@@ -74,7 +77,15 @@ fn a_stop_says_what_it_would_end_and_goes_on_only_when_told_to() {
 
     let refused = asked(&mut stream, &Ask::new(STOP)).refused.unwrap();
     assert_eq!(refused.why, "Stopping would end 1 terminal");
+    assert_eq!(refused.reason.as_deref(), Some(Refused::WORK));
     assert!(!host.lock().unwrap().is_shutting_down());
+
+    // Something no listing shows yet would be lost unsaid.
+    let starting = TerminalId::new();
+    host.lock().unwrap().reserve_spawn(starting).unwrap();
+    let refused = asked(&mut stream, &Ask::new(STOP)).refused.unwrap();
+    assert!(refused.retry, "{refused:?}");
+    host.lock().unwrap().cancel_spawn(starting);
 
     let accepted = asked(
         &mut stream,
@@ -86,6 +97,41 @@ fn a_stop_says_what_it_would_end_and_goes_on_only_when_told_to() {
     assert_eq!(accepted.stop, Some(Accepted { accepted: true }));
     service.join().unwrap();
     assert!(host.lock().unwrap().is_shutting_down());
+}
+
+#[test]
+fn a_service_that_ends_says_so_however_often_it_is_asked() {
+    let host = test_host();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    let served = Arc::clone(&host);
+    let service = thread::spawn(move || serve_fixture_user(peer, 1, served));
+    asked(&mut stream, &Ask::new(HELLO)).hello.unwrap();
+    // It isn't told in the ordinary protocol, which it may not read.
+    let delivery = Arc::clone(&host.lock().unwrap().clients[&1]);
+    let notice = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: None,
+        proof: host.lock().unwrap().proof().clone(),
+        message: ServerMessage::HostShuttingDown,
+    };
+    assert!(delivery.push(notice).is_err());
+    let accepted = asked(&mut stream, &Ask::new(STOP));
+    assert_eq!(accepted.stop, Some(Accepted { accepted: true }));
+    service.join().unwrap();
+
+    host.lock().unwrap().close_ordinary_exit_registration();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    let service = {
+        let host = Arc::clone(&host);
+        thread::spawn(move || stop(&host, 2, &peer, false))
+    };
+    let accepted = ask_on(
+        &mut stream,
+        &Ask::new(STOP),
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert_eq!(accepted.unwrap().stop, Some(Accepted { accepted: true }));
+    service.join().unwrap().unwrap();
 }
 
 #[test]
@@ -104,6 +150,7 @@ fn an_agents_program_learns_who_serves_and_nothing_else() {
                 }
             });
             let ask = read_ask(&mut &peer).unwrap().unwrap();
+            assert!(ask.is_ok());
             serve(&host, 1, &peer, ask, &peer_of);
         });
         let answer = asked(&mut stream, &Ask::new(word));
@@ -128,11 +175,35 @@ fn a_loss_is_told_in_a_sentence() {
     };
     assert_eq!(loss(&status(0, 0, 0)), None);
     assert_eq!(
+        loss(&Status {
+            left_running: 1,
+            ..status(2, 1, 0)
+        })
+        .as_deref(),
+        Some(
+            "Stopping would end 2 terminals and what 1 agent left running, and interrupt 1 agent \
+             that hasn't finished"
+        )
+    );
+    assert_eq!(
         loss(&status(2, 1, 0)).as_deref(),
-        Some("Stopping would end 2 terminals and interrupt 1 agent that hasn't finished")
+        Some("Stopping would end 2 terminals, and interrupt 1 agent that hasn't finished")
     );
     assert_eq!(
         loss(&status(0, 1, 1)).as_deref(),
         Some("Stopping would interrupt 2 agents that haven't finished")
     );
+}
+
+#[test]
+fn a_chat_that_was_lost_sight_of_counts_as_at_work() {
+    assert_eq!(
+        word(ActivityState::Unknown, Surface::Chat),
+        Session::WORKING
+    );
+    assert_eq!(
+        word(ActivityState::LeftRunning, Surface::Chat),
+        Session::LEFT_RUNNING
+    );
+    assert_eq!(word(ActivityState::Scheduled, Surface::Chat), Session::IDLE);
 }

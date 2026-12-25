@@ -521,6 +521,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             } = match read_handshake_frame(&reader, handshake_deadline) {
                 Ok(Some(First::Ordinary(hello))) => hello,
                 Ok(Some(First::Ask(ask))) => {
+                    delivery.mute();
                     let peer = LazyCell::new(|| {
                         record_peer(
                             &host,
