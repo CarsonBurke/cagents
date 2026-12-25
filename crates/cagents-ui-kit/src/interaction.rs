@@ -66,6 +66,8 @@ pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
+#[cfg(any(test, feature = "test-support"))]
+pub use keycap::printed_here;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};

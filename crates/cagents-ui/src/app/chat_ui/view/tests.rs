@@ -12792,7 +12792,7 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
 #[test]
 fn submit_tooltips_name_the_chord_the_preference_bound() {
     let primary = crate::settings::ModifierNames::CURRENT.primary;
-    let shifted = format!("{primary}+Shift+Enter");
+    let shifted = crate::interaction::printed_here("Ctrl+Shift+Enter", "⇧⌘↩");
     for (mode, alternate, enter_sends, chord, instead) in [
         (PromptMode::Send, None, true, "Enter".to_owned(), None),
         (
@@ -12828,10 +12828,10 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
         let plain = tip.plain();
         match instead {
             Some(label) => assert!(
-                plain.contains(label) && plain.contains(&shifted),
+                plain.contains(label) && plain.contains(shifted),
                 "{mode:?} names {label} on {shifted}: {plain:?}"
             ),
-            None => assert!(!plain.contains(&shifted), "{plain:?}"),
+            None => assert!(!plain.contains(shifted), "{plain:?}"),
         }
     }
 }

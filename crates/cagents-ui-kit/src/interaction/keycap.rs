@@ -103,6 +103,17 @@ impl From<ShortcutBinding> for KeyChord<'_> {
     }
 }
 
+/// The one of these texts this build's platform shows, for a test of text
+/// with a chord in it: `linux` spells the chord as Linux prints it, and
+/// `macos` as macOS does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn printed_here(linux: &'static str, macos: &'static str) -> &'static str {
+    match ShortcutPlatform::CURRENT {
+        ShortcutPlatform::Linux => linux,
+        ShortcutPlatform::MacOs => macos,
+    }
+}
+
 impl std::fmt::Display for KeyChord<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.label())

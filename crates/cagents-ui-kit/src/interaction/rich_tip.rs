@@ -760,6 +760,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Table<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction::printed_here;
 
     #[test]
     fn a_rich_tip_reads_as_plain_text_one_part_to_a_line() {
@@ -770,7 +771,10 @@ mod tests {
             .note("Pinned to this chat.");
         assert_eq!(
             tip.plain(),
-            "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this chat."
+            printed_here(
+                "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this chat.",
+                "Choose an account (⌃U)\nWeekly: 4% left, resets in 3d\nTerminal: ⌃⇧T\nPinned to this chat.",
+            )
         );
         assert_eq!(TipBody::from(tip).title(), "Choose an account");
     }
@@ -785,7 +789,10 @@ mod tests {
         );
         assert_eq!(
             tip.description().as_deref(),
-            Some("Shortcut: Alt+I\nLast check failed")
+            Some(printed_here(
+                "Shortcut: Alt+I\nLast check failed",
+                "Shortcut: ⌥I\nLast check failed",
+            ))
         );
         assert_eq!(TipBody::from(RichTip::new("Settings")).description(), None);
         assert_eq!(TipBody::from("Settings").description(), None);

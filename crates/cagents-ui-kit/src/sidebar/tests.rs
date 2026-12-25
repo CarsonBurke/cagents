@@ -13376,7 +13376,7 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
             )
             .contains(&(
                 "Hide Projects sidebar".to_owned(),
-                "Shortcut: Alt+B".to_owned()
+                crate::interaction::printed_here("Shortcut: Alt+B", "Shortcut: ⌥B").to_owned()
             ))
         );
     }
