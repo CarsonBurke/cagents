@@ -1576,6 +1576,7 @@ fn empty_loaded_command_catalog_says_so_above_new_command() {
         "{texts:?}"
     );
 
+    drop(surface);
     let _ = app.update_palette(Palette::Query("/review".into()));
     let mut filtered = app.palette_surface().expect("filtered commands palette");
     let filtered_texts =
@@ -1587,6 +1588,7 @@ fn empty_loaded_command_catalog_says_so_above_new_command() {
         "{filtered_texts:?}"
     );
 
+    drop(filtered);
     app.commands.catalog = crate::command_ui::Catalog::Reading;
     let _ = app.update_palette(Palette::Query("/".into()));
     let mut loading = app.palette_surface().expect("loading commands palette");
