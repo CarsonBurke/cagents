@@ -54,6 +54,8 @@ pub(in crate::candidates_ui) struct Context<'a> {
     pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
     /// The projects of the Work board.
     pub projects: &'a [crate::work::Project],
+    /// The pull request opened from a branch since the branch was opened here.
+    pub pull_request: Option<u64>,
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -213,6 +215,7 @@ impl Page {
             Some(self.actions(candidate, context))
         };
         let mut lines = vec![title.into(), beneath_title(facts.into())];
+        lines.extend(self.new_pull_request(context).map(beneath_title));
         lines.extend(actions.map(beneath_title));
         if let Some(notice) = &self.notice {
             lines.push(
@@ -348,6 +351,25 @@ impl Page {
             parts.push(muted("· its chat has ended").into());
         }
         parts
+    }
+
+    /// Says that a branch has a pull request by now, which has a page of its
+    /// own, and opens that.
+    fn new_pull_request<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let number = context.pull_request?;
+        Some(
+            widget::row::with_children(vec![
+                design::caption(format!("This branch now has pull request #{number}")).into(),
+                crate::ui_controls::button::secondary("Open pull request")
+                    .icon(Icon::PullRequest.handle())
+                    .on_press_maybe(self.gated(context, Action::OpenPullRequest))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap()
+            .into(),
+        )
     }
 
     /// The way to the checkout of a branch nothing was filed from.

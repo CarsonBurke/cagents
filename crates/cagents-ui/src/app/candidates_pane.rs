@@ -680,6 +680,11 @@ impl Cagents {
         if matches!(action, PageAction::Back) {
             return self.open_candidates(None);
         }
+        // Its row opens the pull request by now.
+        if matches!(action, PageAction::OpenPullRequest) {
+            let card = branch.card().clone();
+            return self.open_candidate(card);
+        }
         let project = branch.card().project.clone();
         let effects = branch.update(action);
         Task::batch(
@@ -1830,6 +1835,52 @@ mod tests {
         let action = crate::pull_request_review::Action::OpenNumber(7);
         drop(app.update(Message::PullRequestReview { card: pane, action }));
         assert_eq!(shown(&app), None);
+    }
+
+    /// The page of a branch leads to the pull request opened from it since,
+    /// which takes its place.
+    #[test]
+    fn a_branch_page_opens_the_pull_request_the_branch_got() {
+        use crate::candidates_ui::test_support as list;
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        app.candidates_ui.set_local(true);
+        let mut item = list::branch("atlas", "fix/zoom", "Keep the zoom", 1);
+        item.project = "/repo".into();
+        let card = CardRef::of(&item);
+        let show = |app: &mut Cagents, revision, item: &crate::work::Item| {
+            let mut board = list::board(&["atlas"], vec![item.clone()]);
+            board.projects[0].repository = "/repo".into();
+            let watch = crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    }),
+                    revision,
+                },
+                board: Arc::new(board),
+                first: revision == 1,
+            };
+            let generation = app.work_ui.watch_generation();
+            drop(app.update_work_ui(crate::work_ui::Action::Watched(generation, watch)));
+        };
+        show(&mut app, 1, &item);
+        drop(app.open_candidate(card));
+        let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
+        let visit = app.branch_page(pane).expect("its branch is shown").visit();
+
+        item.pull_request = Some(list::pull_request(7, "Keep the zoom"));
+        show(&mut app, 2, &item);
+        assert!(app.branch_page(pane).is_some());
+        drop(app.update(Message::BranchPage(visit, PageAction::OpenPullRequest)));
+        assert!(app.branch_page(pane).is_none());
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&pane) else {
+            panic!("its pane is open");
+        };
+        assert!(pane.review.is_on(7));
     }
 
     /// A row that leads nowhere says why, and so does one whose worktree is

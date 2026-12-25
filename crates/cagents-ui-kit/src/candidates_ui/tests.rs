@@ -1786,6 +1786,36 @@ fn a_branch_opens_on_what_it_changes() {
     }
 }
 
+/// A pull request opened from the branch meanwhile is said and led to, for as
+/// long as it is open.
+#[test]
+fn an_open_branch_says_when_it_gets_a_pull_request() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    let said = "This branch now has pull request #48";
+    assert!(!branch_says(&state, &page, said));
+
+    let mut reviewed = item;
+    reviewed.pull_request = Some(pull_request(48, "Keep the zoom"));
+    let with = Arc::new(board(&["atlas"], vec![reviewed.clone()]));
+    state.show_board(Some(&with));
+    assert!(branch_says(&state, &page, said));
+    let shown = branch_nodes(&state, &page);
+    assert!(
+        shown.iter().any(|name| name == "Open pull request"),
+        "{shown:?}"
+    );
+
+    if let Some(pull_request) = &mut reviewed.pull_request {
+        pull_request.state = work::PullRequestState::Merged;
+    }
+    let merged = Arc::new(board(&["atlas"], vec![reviewed]));
+    state.show_board(Some(&merged));
+    assert!(!branch_says(&state, &page, said));
+}
+
 /// Up and Down go through the branches as they are listed, past what has a
 /// page of its own, and Escape goes back to them.
 #[test]

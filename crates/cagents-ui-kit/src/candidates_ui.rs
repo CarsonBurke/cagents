@@ -2892,6 +2892,8 @@ impl State {
         modal_open: bool,
         daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, page::Action> {
+        let mut items = self.board.iter().flat_map(|board| &board.items);
+        let item = items.find(|item| branch.card().names(item));
         branch.page().view(page::Context {
             facts: &self.facts,
             unusable: &self.unusable,
@@ -2901,6 +2903,7 @@ impl State {
             daemon_health,
             steward: None,
             projects: &[],
+            pull_request: item.and_then(rows::open_number),
         })
     }
 
@@ -2926,6 +2929,7 @@ impl State {
                     .board
                     .as_ref()
                     .map_or(&[], |board| board.projects.as_slice()),
+                pull_request: None,
             };
             return page.view(context).map(Action::Page);
         }

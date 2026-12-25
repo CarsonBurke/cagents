@@ -255,9 +255,13 @@ pub fn earlier_pull_request(item: &Item) -> Option<String> {
 }
 
 fn open_pull_request(item: &Item) -> bool {
-    item.pull_request
-        .as_ref()
-        .is_some_and(|pull_request| pull_request.state == PullRequestState::Open)
+    open_number(item).is_some()
+}
+
+/// The number of the open pull request `item` is in, if it is in one.
+pub fn open_number(item: &Item) -> Option<u64> {
+    let pull_request = item.pull_request.as_ref()?;
+    (pull_request.state == PullRequestState::Open).then_some(pull_request.number)
 }
 
 fn of_item(
