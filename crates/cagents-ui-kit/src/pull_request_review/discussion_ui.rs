@@ -70,6 +70,10 @@ pub enum Action {
     /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
     /// or none of it is.
     HandedOver(Option<String>),
+    /// Quotes this discussion in an agent's chat, unsent.
+    AskAboutThread(String),
+    /// Quotes the checks that didn't pass in an agent's chat, unsent.
+    AskAboutChecks,
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -638,6 +642,14 @@ impl DiscussionState {
 }
 
 impl State {
+    /// Has the review offer to ask an agent about a discussion or failed
+    /// checks, for a shell that carries out [`Effect::AskAbout`].
+    #[must_use]
+    pub fn with_agents(mut self) -> Self {
+        self.agents = true;
+        self
+    }
+
     pub(super) fn discussion_is_busy(&self) -> bool {
         self.discussion.busy
     }
@@ -1604,6 +1616,23 @@ impl State {
                     if had_comment {
                         self.mark_draft_cache_dirty();
                     }
+                }
+            }
+            // These write nothing on GitHub, so nothing there holds them.
+            Action::AskAboutThread(id) => {
+                if let Some(target) = &self.target
+                    && let Some(thread) = self.thread(&id)
+                {
+                    let quote = quotation::discussion(thread, target);
+                    self.effects.push(Effect::AskAbout(quote));
+                }
+            }
+            Action::AskAboutChecks => {
+                if let Some(target) = &self.target
+                    && let Some(standing) = self.failed_checks()
+                {
+                    let quote = quotation::failed_checks(standing, target);
+                    self.effects.push(Effect::AskAbout(quote));
                 }
             }
             // Discarding a draft sends nothing, so a refresh does not hold it.
@@ -4006,7 +4035,16 @@ impl State {
                             })),
                     ),
                 ])
+                .push_maybe(self.agents.then(|| {
+                    crate::interaction::tooltip(
+                        crate::ui_controls::button::quiet("Ask about this")
+                            .on_press(Action::AskAboutThread(thread.id.clone())),
+                        "Puts this discussion in a chat, where you send it",
+                    )
+                }))
                 .spacing(space::S)
+                // Every one stays in reach in a narrow pane.
+                .wrap()
                 .into(),
             );
             if thread.truncated {
