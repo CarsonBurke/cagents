@@ -3205,7 +3205,7 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
 #[test]
 fn discarding_a_local_comment_from_the_review_popover_keeps_focus_in_the_popover() {
     let mut state = ready();
-    drop(state.update_discussion(Action::BeginFile("src/lib.rs".into())));
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
     drop(
         state.update_discussion(Action::Composer(text_editor::Action::Edit(
             text_editor::Edit::Insert('x'),
