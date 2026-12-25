@@ -2305,8 +2305,9 @@ fn showing_changes_scrolls_back_to_them_beneath_the_cards_header() {
     }
 
     let (mut app, terminal) = worktree_app();
-    // The main worktree, whose changes are read and listed, in a pane too
-    // short for them.
+    // The main worktree with its changes, which binding the fix worktree let
+    // go of, in a pane too short for them.
+    app.sidebar_model = sidebar::test_support::panel_model();
     app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
     let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
         unreachable!("the test app's pane is a terminal")
@@ -2316,9 +2317,6 @@ fn showing_changes_scrolls_back_to_them_beneath_the_cards_header() {
     app.workspace.resize_viewport(size.width);
     app.open_pane_inspector_now(terminal);
     assert!(app.workspace_heads(terminal));
-    drop(app.update(Message::ContextSection(
-        context_sections::Action::ToggleChangesList,
-    )));
     let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
     let list = card_sections_id(terminal);
     let mut offset_after = |app: &Cagents, task: Task<Message>| {
