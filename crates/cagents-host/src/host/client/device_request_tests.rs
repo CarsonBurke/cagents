@@ -1231,15 +1231,13 @@ fn device_removal_preserves_an_outside_terminal_with_a_moved_or_stale_directory(
     enter();
     wait_until(|| host.lock().unwrap().terminals[&id].current_directory() == worktree);
 
-    for close_sessions in [false, true] {
+    for (close_sessions, refusal) in [
+        (false, "A terminal is running in this worktree"),
+        (true, "is working in this worktree"),
+    ] {
         let error =
             process_request(&host, USER, remove_request(&root, close_sessions)).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("A terminal is running in this worktree"),
-            "{error:?}"
-        );
+        assert!(error.message.contains(refusal), "{error:?}");
         assert!(worktree.is_dir());
         assert!(host.lock().unwrap().terminals.contains_key(&id));
     }

@@ -589,7 +589,7 @@ fn transfer_agent(
     destination: &Scope,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
-    if let Some(mut agent) = pane_agent(db, pane)? {
+    if let Some(agent) = pane_agent(db, pane)? {
         if !current_agent_process(&agent, pane) {
             return Err("The agent pane changed process; refresh before moving it".into());
         }
@@ -602,23 +602,34 @@ fn transfer_agent(
         if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
             super::automations::detach_automation_chat(db, &agent)?;
         }
-        agent.placement = destination.clone();
-        // Keep a daemon stop's `process_end` marker, which lives only in the
-        // stored record: moving a stopped card must not make it unclosable.
-        db.execute(
-            "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
-                 ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
-             WHERE id=?1",
-            params![
-                agent.id.to_string(),
-                serde_json::to_string(&agent).map_err(|error| error.to_string())?
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-        recorder.agents.push(agent.id);
+        place_agent(db, agent, destination, recorder)?;
     }
     Ok(())
 }
+
+fn place_agent(
+    db: &Connection,
+    mut agent: crate::agent_execution::Agent,
+    destination: &Scope,
+    recorder: &mut Recorder,
+) -> Result<(), String> {
+    agent.placement = destination.clone();
+    // Keep a daemon stop's `process_end` marker, which lives only in the
+    // stored record: moving a stopped card must not make it unclosable.
+    db.execute(
+        "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
+             ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
+         WHERE id=?1",
+        params![
+            agent.id.to_string(),
+            serde_json::to_string(&agent).map_err(|error| error.to_string())?
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    recorder.agents.push(agent.id);
+    Ok(())
+}
+
 /// A channel whose view was emptied by closing its only pane, as nearly every
 /// view in a long-lived store is.
 #[cfg(test)]
@@ -1839,7 +1850,56 @@ pub(super) fn record_channel_removal(
     channel: ChannelId,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
-    record_scope_removal(db, &Scope::Channel(channel), recorder, true)
+    record_scope_removal(db, &Scope::Channel(channel), recorder, true)?;
+    rehome_shown_agents(db, channel, recorder)
+}
+
+/// Moves each agent of `channel` whose conversation is open in another view
+/// to that view. Reopening a closed chat gives it a new pane, which can be
+/// anywhere, and leaves its agent placed where it started; without that place
+/// it would count as put away and take no more work. An automation's agent is
+/// given a place by its next run.
+fn rehome_shown_agents(
+    db: &Connection,
+    channel: ChannelId,
+    recorder: &mut Recorder,
+) -> Result<(), String> {
+    use crate::agent_execution::{Agent, Origin};
+    let agents = db
+        .prepare_cached(
+            "SELECT record FROM agents
+             WHERE closed = 0 AND json_extract(record, '$.placement.Channel') = ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([channel.to_string()], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for record in agents {
+        let agent: Agent = super::execution::decode(&record)?;
+        let Some(session) = &agent.session else {
+            continue;
+        };
+        if matches!(agent.origin, Origin::Automation { .. }) {
+            continue;
+        }
+        let mut destination = None;
+        for card in store::chat_placement(db, session.id())?.panes {
+            if let Some(scope) = owner(db, card)?
+                && scope != Scope::Channel(channel)
+                && super::execution::require_placement(db, &scope, &agent.spec.target.repository)
+                    .is_ok()
+            {
+                destination = Some(scope);
+                break;
+            }
+        }
+        if let Some(destination) = destination {
+            place_agent(db, agent, &destination, recorder)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn record_project_removal(

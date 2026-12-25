@@ -913,6 +913,18 @@ fn an_agent_whose_conversation_is_open_in_another_pane_was_not_put_away() {
     };
     registry.apply(&edit).unwrap();
     assert!(!registry.was_put_away(&agent).unwrap());
+
+    // Nor once the channel it started in is gone, and it can take work where
+    // it is shown.
+    let Placement::Channel(first) = agent.placement else {
+        panic!("it started in a channel");
+    };
+    registry
+        .apply(&ModelEdit::DeleteChannel { id: first })
+        .unwrap();
+    let agent = registry.agent(id).unwrap();
+    assert!(!registry.was_put_away(&agent).unwrap());
+    registry.require_agent_place(&agent).unwrap();
 }
 
 #[test]
