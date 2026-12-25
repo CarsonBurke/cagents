@@ -32,6 +32,10 @@ pub enum Action {
     Composer(text_editor::Action),
     Preview,
     Cancel,
+    /// Takes up the comment that was last cancelled or deleted.
+    Undo,
+    /// Lets go of it, and offers the one before it.
+    Forget,
     Save,
     SaveNow,
     Reanchor,
@@ -99,6 +103,52 @@ impl Composer {
     fn parse(&mut self, theme: crate::settings::SyntaxTheme) {
         self.markdown = crate::code_fence::parse(&self.content.text());
         self.fences.sync(theme, [&self.markdown]);
+    }
+}
+
+/// A comment cancelled or deleted, kept while the review is open.
+struct Cancelled {
+    /// What became of it, and how it starts.
+    said: String,
+    composer: Composer,
+    /// The line or file it was on, for when what it answered or changed is
+    /// gone from there.
+    place: Option<Destination>,
+    /// The version of the saved drafts another window may have taken this
+    /// text from, until they are known to have been cleared from here.
+    basis: Option<String>,
+    /// Its place among the comments cancelled; a save leaves out those before
+    /// it.
+    number: u64,
+}
+
+/// A save of the drafts.
+struct DraftSave {
+    version: String,
+    /// Whether it holds any, rather than clearing them.
+    drafted: bool,
+    /// The open comment's text in it.
+    text: Option<String>,
+    /// How many comments had been cancelled by then.
+    cancels: u64,
+}
+
+impl Cancelled {
+    fn new(what: &str, composer: Composer, place: Option<Destination>) -> Self {
+        const SHOWN: usize = 40;
+        let text = composer.content.text();
+        let mut start = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((end, _)) = start.char_indices().nth(SHOWN) {
+            start.truncate(end);
+            start.push('…');
+        }
+        Self {
+            said: format!("{what}: “{start}”"),
+            composer,
+            place,
+            basis: None,
+            number: 0,
+        }
     }
 }
 
@@ -194,7 +244,7 @@ impl From<&Mutation> for Write {
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
 /// Waits for [`Action::Settle`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question on the pull request's page.";
 /// What to say when the pull request changed under a draft at `destination`,
 /// and the button that brings the draft up to the latest changes.
 fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
@@ -212,7 +262,7 @@ fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
 
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
-const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
+const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
 const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
@@ -225,6 +275,12 @@ pub(super) struct DiscussionState {
     fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
     composer: Option<Composer>,
+    /// The last one is the first taken up again.
+    cancelled: Vec<Cancelled>,
+    /// The comment being deleted, with a draft of its text.
+    deleting: Option<(String, Cancelled)>,
+    /// Whether the write being sent, or last sent, is that deletion.
+    delete_sent: bool,
     /// The submission surface is disclosed on demand rather than parked
     /// under every diff.
     review_open: bool,
@@ -258,10 +314,19 @@ pub(super) struct DiscussionState {
     write: Write,
     unknown: Option<String>,
     loading: bool,
+    /// A write may have changed the pending comments since they were read.
+    rewritten: bool,
     drafts_saved: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
+    /// The version of the saved drafts what is written here comes from.
     cache_version: Option<String>,
+    /// The comment's text in that version.
+    cache_text: Option<String>,
+    /// The saves of the drafts not answered yet, the latest last.
+    saving: Vec<DraftSave>,
+    /// How many written comments were cancelled.
+    cancels: u64,
 }
 
 impl Default for DiscussionState {
@@ -274,6 +339,9 @@ impl Default for DiscussionState {
             fences: crate::code_fence::Fences::default(),
             expanded: BTreeSet::new(),
             composer: None,
+            cancelled: Vec::new(),
+            deleting: None,
+            delete_sent: false,
             review_open: false,
             discard_confirmation: None,
             submit_error: None,
@@ -292,9 +360,13 @@ impl Default for DiscussionState {
             write: Write::default(),
             unknown: None,
             loading: false,
+            rewritten: false,
             drafts_saved: true,
             composer_revision: 0,
             cache_version: None,
+            cache_text: None,
+            saving: Vec::new(),
+            cancels: 0,
         }
     }
 }
@@ -310,6 +382,7 @@ impl DiscussionState {
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
             cache_version: self.cache_version,
+            cache_text: self.cache_text,
             ..Self::default()
         }
     }
@@ -347,6 +420,24 @@ impl DiscussionState {
     fn has_draft(&self) -> bool {
         self.has_local_work() || self.unknown.is_some()
     }
+
+    fn composer_text(&self) -> Option<String> {
+        (self.composer.as_ref()).map(|composer| composer.content.text())
+    }
+
+    /// The version of the saved drafts that holds `text`, which another
+    /// window may have taken it from.
+    fn saved_as(&self, text: &str) -> Option<String> {
+        let same = |saved: &Option<String>| {
+            (saved.as_ref()).is_some_and(|saved| saved.trim() == text.trim())
+        };
+        if same(&self.cache_text) && self.cache_version.is_some() {
+            return self.cache_version.clone();
+        }
+        (self.saving.iter().rev())
+            .find(|save| same(&save.text))
+            .map(|save| save.version.clone())
+    }
 }
 
 impl State {
@@ -357,15 +448,69 @@ impl State {
         !self.discussion.drafts_saved
     }
 
+    /// The version of the drafts this window's come from. Clearing them also
+    /// clears the ones still being saved.
     pub(super) fn draft_cache_basis(&self) -> Option<String> {
-        self.discussion.cache_version.clone()
+        let discussion = &self.discussion;
+        discussion.cache_version.clone().or_else(|| {
+            let save = discussion.saving.last()?;
+            (!discussion.has_draft()).then(|| save.version.clone())
+        })
     }
-    pub(super) fn drafts_cache_saved(&mut self, version: Option<String>) {
+
+    pub(super) fn drafts_saving(&mut self, version: String) {
+        let discussion = &mut self.discussion;
+        let save = DraftSave {
+            version,
+            drafted: discussion.has_draft(),
+            text: discussion.composer_text(),
+            cancels: discussion.cancels,
+        };
+        discussion.saving.push(save);
+    }
+
+    /// The drafts at `version` never reached the disk, so nobody else has
+    /// them.
+    pub(super) fn drafts_not_saved(&mut self, version: &str) {
+        let discussion = &mut self.discussion;
+        discussion.saving.retain(|save| save.version != version);
+        for cancelled in &mut discussion.cancelled {
+            if cancelled.basis.as_deref() == Some(version) {
+                cancelled.basis = None;
+            }
+        }
+    }
+
+    /// The drafts at `version` were saved. What was cancelled before then is
+    /// in no saved draft from here any more, and is only here. If another
+    /// window had saved over it, though, it may have been sent from there, so
+    /// it isn't offered back.
+    pub(super) fn draft_version_saved(&mut self, version: &str, kept: bool) {
+        let discussion = &mut self.discussion;
+        // One saved before a later one that has been answered says nothing new.
+        let Some(at) = (discussion.saving.iter()).position(|save| save.version == version) else {
+            return;
+        };
+        let Some(save) = discussion.saving.drain(..=at).next_back() else {
+            return;
+        };
+        discussion.cache_version = save.drafted.then_some(save.version);
+        discussion.cache_text = save.text;
+        if kept {
+            for cancelled in &mut discussion.cancelled {
+                if cancelled.number <= save.cancels {
+                    cancelled.basis = None;
+                }
+            }
+        } else {
+            (discussion.cancelled)
+                .retain(|cancelled| cancelled.basis.is_none() || cancelled.number > save.cancels);
+        }
+    }
+
+    pub(super) fn drafts_cache_saved(&mut self) {
         self.discussion.drafts_saved = true;
         self.drop_unsaved_notice();
-        if version.is_some() {
-            self.discussion.cache_version = version;
-        }
     }
 
     pub(super) fn local_drafts(&self) -> Option<cache::Drafts> {
@@ -395,7 +540,7 @@ impl State {
         if self.discussion.has_local_work() {
             return;
         }
-        self.discussion.cache_version = version;
+        self.discussion.cache_version = version.filter(|_| drafts.is_some());
         let (Some(drafts), Some(target)) = (drafts, self.target.clone()) else {
             return;
         };
@@ -405,6 +550,7 @@ impl State {
         for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
             draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         }
+        self.discussion.cache_text = drafts.composer.as_ref().map(|draft| draft.body.clone());
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
         self.discussion.sent = drafts.sent;
@@ -525,6 +671,8 @@ impl State {
         let api = Arc::clone(&self.api);
         let cancellation = self.cancellation.clone();
         self.discussion.loading = true;
+        // Owed until it is read, however this one ends.
+        self.force_conversation = true;
         ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -550,6 +698,76 @@ impl State {
             context: self.context.clone()?,
             merge_base: self.range.as_ref().map(|range| range.merge_base.clone()),
         })
+    }
+
+    /// A new draft at `destination` of the review as it is now.
+    fn compose(&self, destination: Destination, body: &str) -> Composer {
+        let mut content = text_editor::Content::with_text(body);
+        content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        Composer {
+            authority: self.authority().expect("loaded review authority"),
+            range: self.range.clone(),
+            destination,
+            content,
+            preview: false,
+            markdown: Arc::default(),
+            fences: crate::code_fence::Fences::default(),
+        }
+    }
+
+    fn comment(
+        &self,
+        id: &str,
+    ) -> Option<(&PullRequestReviewThread, &crate::github::PullRequestComment)> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        conversation.threads.iter().find_map(|thread| {
+            let comment =
+                (thread.comments.iter()).find(|comment| comment.id.as_deref() == Some(id))?;
+            Some((thread, comment))
+        })
+    }
+
+    /// The text of comment `id` as a new draft where the comment is.
+    fn redraft(&self, id: &str) -> Option<Composer> {
+        let (thread, comment) = self.comment(id)?;
+        let destination = if thread.comments.len() > 1 {
+            Destination::Reply(thread.id.clone())
+        } else {
+            thread_place(thread)
+        };
+        Some(self.compose(destination, &comment.body))
+    }
+
+    fn thread(&self, id: &str) -> Option<&PullRequestReviewThread> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        conversation.threads.iter().find(|thread| thread.id == id)
+    }
+
+    /// The line or file `composer` is on.
+    fn place(&self, composer: &Composer) -> Option<Destination> {
+        let thread = match &composer.destination {
+            Destination::Reply(id) => self.thread(id)?,
+            Destination::Edit(id) => self.comment(id)?.0,
+            here => return Some(here.clone()),
+        };
+        // The thread's line is of a version the draft isn't of.
+        Some(if self.composer_stale(composer) {
+            Destination::File(thread.path.clone())
+        } else {
+            thread_place(thread)
+        })
+    }
+
+    /// Whether `composer` holds something GitHub doesn't.
+    fn is_written(&self, composer: &Composer) -> bool {
+        let text = composer.content.text();
+        let original = match &composer.destination {
+            Destination::Edit(id) => self
+                .comment(id)
+                .map_or("", |(_, comment)| comment.body.as_str()),
+            _ => "",
+        };
+        !text.trim().is_empty() && text.trim() != original.trim()
     }
 
     /// Whether this review was verified against GitHub, so a comment can be
@@ -644,7 +862,12 @@ impl State {
             self.discussion.receipt = snapshot.drafts_version.clone();
             self.next_cache_order();
         }
+        self.discussion.rewritten |= !matches!(
+            mutation,
+            Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
+        );
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
+        self.discussion.delete_sent = matches!(mutation, Mutation::Delete { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -692,6 +915,7 @@ impl State {
         if matches!(
             &action,
             Action::Cancel
+                | Action::Undo
                 | Action::Begin(_)
                 | Action::BeginFile(_)
                 | Action::Reply(_)
@@ -705,6 +929,7 @@ impl State {
             || matches!(
                 &action,
                 Action::Cancel
+                    | Action::Undo
                     | Action::HandedOver(_)
                     | Action::Finished { .. }
                     | Action::Settle { .. }
@@ -740,6 +965,10 @@ impl State {
                 self.discussion.loading = false;
                 match result {
                     Ok(conversation) => {
+                        self.force_conversation = false;
+                        self.discussion.rewritten = false;
+                        let truncated = conversation.threads_truncated
+                            || conversation.threads.iter().any(|thread| thread.truncated);
                         self.discussion.threads.clear();
                         for (index, thread) in conversation.threads.iter().enumerate() {
                             let file = self
@@ -772,6 +1001,14 @@ impl State {
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
+                        // GitHub never said whether this one was deleted.
+                        if !self.discussion.busy
+                            && !truncated
+                            && let Some((id, deleted)) = self.discussion.deleting.take()
+                            && self.comment(&id).is_none()
+                        {
+                            self.discussion.cancelled.push(deleted);
+                        }
                     }
                     Err(error) => {
                         self.notice = Some(format!("Could not load review discussion. {error}"))
@@ -791,6 +1028,8 @@ impl State {
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
                     self.discussion.cache_version = Some(saved);
+                    self.discussion.cache_text = self.discussion.composer_text();
+                    self.discussion.saving.clear();
                 }
                 match outcome {
                     Outcome::Applied => {
@@ -805,34 +1044,49 @@ impl State {
                         if self.discussion.sent == Some(cache::Sent::Comment) {
                             self.discussion.comment = text_editor::Content::new();
                         }
-                        self.notice = Some(if self.discussion.submitting {
+                        self.notice = if self.discussion.submitting {
                             self.discussion.summary = text_editor::Content::new();
                             self.discussion.event = ReviewEvent::Comment;
                             self.discussion.review_open = false;
-                            "Review submitted to GitHub.".into()
+                            Some("Review submitted to GitHub.".into())
+                        } else if self.discussion.delete_sent
+                            && let Some((_, deleted)) = self.discussion.deleting.take()
+                        {
+                            // The offer to undo it says so.
+                            self.discussion.cancelled.push(deleted);
+                            None
                         } else {
-                            self.discussion.write.applied.into()
-                        });
+                            Some(self.discussion.write.applied.into())
+                        };
                     }
                     // A refused submission is reported where it was made; the
                     // pane's notice would sit underneath the open popover.
-                    Outcome::Refused(message) if self.discussion.submitting => {
+                    Outcome::Declined(message) if self.discussion.submitting => {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
                     }
-                    Outcome::Unsent(message) if self.discussion.submitting => {
+                    Outcome::Refused(message) | Outcome::Unsent(message)
+                        if self.discussion.submitting =>
+                    {
                         self.discussion.submit_error = Some(format!("Not sent. {message}"))
                     }
                     // Beside what was written, which is still there.
-                    Outcome::Refused(message) | Outcome::Unsent(message)
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message)
                         if self.discussion.sent == Some(cache::Sent::Comment) =>
                     {
                         self.discussion.comment_error = Some(format!("Not posted. {message}"))
                     }
                     // Out from under the popover, where its notice shows.
-                    Outcome::Refused(message) | Outcome::Unsent(message) => {
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message) => {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
+                        }
+                        if self.discussion.delete_sent {
+                            self.discussion.deleting = None;
                         }
                         self.notice = Some(message)
                     }
@@ -963,7 +1217,83 @@ impl State {
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
-            Action::Cancel if self.can_discard_draft() => self.discussion.composer = None,
+            Action::Cancel if self.can_discard_draft() => {
+                if let Some(composer) = self.discussion.composer.take()
+                    && self.is_written(&composer)
+                {
+                    let what = match &composer.destination {
+                        Destination::Reply(_) => "Reply discarded",
+                        Destination::Edit(_) => "Edit discarded",
+                        Destination::Line(_) | Destination::File(_) => "Comment discarded",
+                    };
+                    let place = self.place(&composer);
+                    let basis = self.discussion.saved_as(&composer.content.text());
+                    self.discussion.cancels += 1;
+                    self.discussion.cancelled.push(Cancelled {
+                        basis,
+                        number: self.discussion.cancels,
+                        ..Cancelled::new(what, composer, place)
+                    });
+                }
+            }
+            // An answer still to come is about the comment that is open.
+            Action::Undo if !self.can_discard_draft() => {}
+            Action::Undo => {
+                if (self.discussion.composer.as_ref())
+                    .is_some_and(|composer| self.is_written(composer))
+                {
+                    self.notice = Some("Save or cancel the open comment first.".into());
+                    return ActionTask::none();
+                }
+                let Some(Cancelled {
+                    mut composer,
+                    place,
+                    basis,
+                    ..
+                }) = self.discussion.cancelled.pop()
+                else {
+                    return ActionTask::none();
+                };
+                if basis.is_some() {
+                    self.discussion.cache_version = basis;
+                }
+                let gone = self.discussion.conversation.is_some()
+                    && match &composer.destination {
+                        Destination::Reply(id) => self.thread(id).is_none(),
+                        Destination::Edit(id) => self.comment(id).is_none(),
+                        Destination::Line(_) | Destination::File(_) => false,
+                    };
+                if gone && let Some(place) = &place {
+                    composer.destination = place.clone();
+                }
+                let reveal = match (&composer.destination, place) {
+                    // Above the diff, until its line is found again.
+                    (Destination::Line(_) | Destination::File(_), _)
+                        if self.composer_stale(&composer) =>
+                    {
+                        Some(Effect::RevealFileDiscussion)
+                    }
+                    (_, Some(Destination::File(_))) => Some(Effect::RevealFileDiscussion),
+                    (_, Some(Destination::Line(anchor)))
+                        if anchor.side == crate::github::ReviewDiffSide::Right =>
+                    {
+                        u32::try_from(anchor.line)
+                            .ok()
+                            .map(Effect::RevealLineDiscussion)
+                    }
+                    _ => None,
+                };
+                self.discussion.composer = Some(composer);
+                let path = self
+                    .draft_path()
+                    .and_then(|path| RepoPath::parse(path).ok());
+                if let Some(path) = path.filter(|path| self.selected.as_ref() != Some(path)) {
+                    self.select_file(path);
+                }
+                self.effects.extend(reveal);
+                return self.focus_composer();
+            }
+            Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -1053,15 +1383,7 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority,
-                    range: self.range.clone(),
-                    destination: Destination::Line(anchor),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
                 return self.focus_composer();
             }
             Action::BeginFile(path) => {
@@ -1076,15 +1398,7 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::File(path),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::File(path), ""));
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
                 return self.focus_composer();
@@ -1095,15 +1409,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.expanded.insert(id.clone());
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Reply(id),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Reply(id), ""));
                 return self.focus_composer();
             }
             Action::Edit(id) => {
@@ -1118,17 +1424,7 @@ impl State {
                 }) else {
                     return ActionTask::none();
                 };
-                let mut content = text_editor::Content::with_text(&comment.body);
-                content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Edit(id),
-                    content,
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Edit(id), &comment.body));
                 return self.focus_composer();
             }
             Action::Composer(_)
@@ -1288,6 +1584,11 @@ impl State {
             }
             Action::Delete(comment) => {
                 if let Some(authority) = self.authority() {
+                    self.discussion.deleting = self.redraft(&comment).map(|composer| {
+                        let place = self.place(&composer);
+                        let deleted = Cancelled::new("Comment deleted", composer, place);
+                        (comment.clone(), deleted)
+                    });
                     return self.send_discussion(authority, Mutation::Delete { comment });
                 }
             }
@@ -1297,6 +1598,9 @@ impl State {
                 }
             }
             Action::PrepareSubmit => {
+                if self.reading_pending() {
+                    return ActionTask::none();
+                }
                 self.discussion.submit_error = None;
                 if self.discussion.composer.is_some() {
                     self.notice = Some(
@@ -1304,12 +1608,9 @@ impl State {
                     );
                     return ActionTask::none();
                 }
-                if self.pending_on_old_head() {
-                    self.discussion.submit_error = Some(
-                        "This pending review is on an older commit. Discard it to review the current head."
-                            .into(),
-                    );
-                    return ActionTask::none();
+                if self.discussion.rewritten {
+                    self.discussion.submit_error = Some("Nothing was submitted, because your pending comments have to be read again first. Check them here, then submit again.".into());
+                    return self.reload_keeping_notice();
                 }
                 if self.discussion.event == ReviewEvent::Comment
                     && self.discussion.summary.text().trim().is_empty()
@@ -1322,7 +1623,7 @@ impl State {
                     let request = SubmitReviewRequest {
                         pull_request_id: authority.context.pull_request_id.clone(),
                         review_id: authority.context.pending.as_ref().map(|p| p.id.clone()),
-                        commit_oid: authority.context.head_oid.clone(),
+                        commit_oid: discussion::submitted_commit(&authority.context).to_owned(),
                         event: self.discussion.event,
                         body: self.discussion.summary.text(),
                     };
@@ -1335,10 +1636,11 @@ impl State {
                         Ok(comments) => comments,
                         Err(
                             Outcome::Refused(message)
+                            | Outcome::Declined(message)
                             | Outcome::Unsent(message)
                             | Outcome::Unknown(message),
                         ) => {
-                            self.notice = Some(message);
+                            self.discussion.submit_error = Some(message);
                             return self.reload_keeping_notice();
                         }
                         Err(Outcome::Applied) => unreachable!(),
@@ -1455,11 +1757,22 @@ impl State {
 
     /// GitHub accepts no new comment into a pending review of an older head.
     fn pending_on_old_head(&self) -> bool {
-        self.context.as_ref().is_some_and(|context| {
-            context.pending.as_ref().is_some_and(|pending| {
-                pending.commit_oid.as_deref() != Some(context.head_oid.as_str())
-            })
-        })
+        self.context.as_ref().is_some_and(is_pending_on_old_head)
+    }
+
+    /// Whether the pending comments a submission would carry are still being
+    /// read. A read that finds them as they were holds nothing up.
+    fn reading_pending(&self) -> bool {
+        let empty = PullRequestConversation::default();
+        (self.refreshing || self.discussion.loading)
+            && (self.discussion.rewritten
+                || discussion::pending_snapshot(
+                    self.discussion.conversation.as_deref().unwrap_or(&empty),
+                    self.context
+                        .as_ref()
+                        .and_then(|context| context.pending.as_ref()),
+                )
+                .is_err())
     }
 
     pub(super) fn pending_count(&self) -> u64 {
@@ -1551,11 +1864,16 @@ impl State {
             rows.push(design::heading(format!("{}?", request.event.label())).into());
             rows.push(
                 design::body(format!(
-                    "Submits to {}/{} #{} at commit {} with {comments}.",
+                    "Submits to {}/{} #{} at {} with {comments}.{}",
                     authority.target.repository.owner,
                     authority.target.repository.name,
                     authority.target.pull_request.number,
-                    request.commit_oid.get(..7).unwrap_or(&request.commit_oid),
+                    reviewed_commit(&authority.context),
+                    if is_pending_on_old_head(&authority.context) {
+                        NEWER_COMMITS
+                    } else {
+                        ""
+                    },
                 ))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
@@ -1593,14 +1911,30 @@ impl State {
             ));
         } else {
             rows.push(design::heading("Finish your review").into());
-            let old_head = self.pending_on_old_head();
-            if let Some(pending) = self
-                .context
-                .as_ref()
-                .and_then(|context| context.pending.as_ref())
+            let reading = self.reading_pending();
+            // Changed, and not read since.
+            let unread = self.discussion.rewritten && !reading && !self.discussion.busy;
+            if let Some(context) = &self.context
+                && let Some(pending) = &context.pending
             {
-                let commit = pending.commit_oid.as_deref().unwrap_or("unknown");
-                rows.push(design::body(format!("You have a pending review with {} on {}.{}", comment_count(pending.comment_count), commit.get(..7).unwrap_or(commit), if old_head { " This review belongs to an old head. Discard it to start a review on the current head." } else { "" })).into());
+                rows.push(
+                    design::body(format!(
+                        "You have a pending review{} on {}.{}",
+                        if unread {
+                            String::new()
+                        } else {
+                            format!(" with {}", comment_count(pending.comment_count))
+                        },
+                        reviewed_commit(context),
+                        if self.pending_on_old_head() {
+                            NEWER_COMMITS
+                        } else {
+                            ""
+                        },
+                    ))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
                 rows.push(
                     crate::ui_controls::button::secondary("Discard pending review…")
                         .id(self.question_ids.discard_in_review.clone())
@@ -1608,11 +1942,10 @@ impl State {
                         .into(),
                 );
             }
-            // Its comments can't be published to this head, so promising
-            // them would contradict the explanation above.
-            if !old_head {
-                rows.push(
+            rows.push(
                 design::caption(match pending {
+                    _ if reading => "Reading your pending comments…".to_owned(),
+                    _ if unread => "Your pending comments changed and couldn’t be read again. Submit review tries once more.".to_owned(),
                     0 => "No pending comments. Comment on a line from the diff gutter, or on a whole file from its toolbar.".to_owned(),
                     1 => "1 pending comment will be published with this review.".to_owned(),
                     count => format!("{count} pending comments will be published with this review."),
@@ -1620,101 +1953,96 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
             );
-            }
             let own = self.context.as_ref().is_some_and(|c| c.viewer_is_author);
             let drafting = self.discussion.composer.is_some();
             let empty_comment = self.discussion.event == ReviewEvent::Comment
                 && self.discussion.summary.text().trim().is_empty()
-                && pending == 0;
-            let submit = (enabled && !drafting && !empty_comment && !old_head)
+                && pending == 0
+                && !reading
+                && !unread;
+            let submit = (enabled && !drafting && !empty_comment && !reading)
                 .then_some(Action::PrepareSubmit);
-            // None of these can be used until the old review is discarded,
-            // which leaves Discard as the way forward.
-            if !old_head {
-                if own {
-                    rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
-                }
-                let editor =
-                    crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
-                        .id(self.question_ids.summary.clone())
-                        .placeholder("Write a review summary (optional)")
-                        .height(96);
-                let mut editor = sends(editor, submit.clone());
-                if !self.holds(cache::Sent::Summary) {
-                    editor = editor.on_action(Action::Summary);
-                }
-                rows.push(editor.into());
-                let mut choices: Vec<Element<'_, Action>> = [
-                    (
-                        ReviewEvent::Comment,
-                        "Submit general feedback without explicit approval.",
-                    ),
-                    (
-                        ReviewEvent::Approve,
-                        "Give your approval to merge these changes.",
-                    ),
-                    (
-                        ReviewEvent::RequestChanges,
-                        "Submit feedback that must be addressed before merging.",
-                    ),
-                ]
-                .into_iter()
-                .map(|(event, description)| {
-                    event_choice(
-                        event,
-                        description,
-                        event == self.discussion.event,
-                        enabled && (!own || event == ReviewEvent::Comment),
+            if own {
+                rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
+            }
+            let editor =
+                crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
+                    .id(self.question_ids.summary.clone())
+                    .placeholder("Write a review summary (optional)")
+                    .height(96);
+            let mut editor = sends(editor, submit.clone());
+            if !self.holds(cache::Sent::Summary) {
+                editor = editor.on_action(Action::Summary);
+            }
+            rows.push(editor.into());
+            let mut choices: Vec<Element<'_, Action>> = [
+                (
+                    ReviewEvent::Comment,
+                    "Submit general feedback without explicit approval.",
+                ),
+                (
+                    ReviewEvent::Approve,
+                    "Give your approval to merge these changes.",
+                ),
+                (
+                    ReviewEvent::RequestChanges,
+                    "Submit feedback that must be addressed before merging.",
+                ),
+            ]
+            .into_iter()
+            .map(|(event, description)| {
+                event_choice(
+                    event,
+                    description,
+                    event == self.discussion.event,
+                    enabled && (!own || event == ReviewEvent::Comment),
+                )
+            })
+            .collect();
+            if own {
+                choices.push(
+                    design::caption(
+                        "You can’t approve or request changes on your own pull request.",
                     )
-                })
-                .collect();
-                if own {
-                    choices.push(
-                        design::caption(
-                            "You can’t approve or request changes on your own pull request.",
-                        )
-                        .wrapping(iced::widget::text::Wrapping::Word)
-                        .into(),
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
+            }
+            rows.push(
+                widget::column::with_children(choices)
+                    .spacing(space::XXS)
+                    .into(),
+            );
+            if drafting {
+                if let Some(composer) = &self.discussion.composer {
+                    let mut editor =
+                        crate::ui_controls::field::editor("Review comment", &composer.content)
+                            .placeholder("Leave a review comment…")
+                            .height(100);
+                    if !self.holds(cache::Sent::Composer) {
+                        editor = editor.on_action(Action::Composer);
+                    }
+                    rows.push(editor.into());
+                    rows.push(
+                        crate::ui_controls::button::quiet("Discard local comment")
+                            .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
+                            .into(),
                     );
                 }
                 rows.push(
-                    widget::column::with_children(choices)
-                        .spacing(space::XXS)
-                        .into(),
-                );
-                if drafting {
-                    if let Some(composer) = &self.discussion.composer {
-                        let mut editor =
-                            crate::ui_controls::field::editor("Review comment", &composer.content)
-                                .placeholder("Leave a review comment…")
-                                .height(100);
-                        if !self.holds(cache::Sent::Composer) {
-                            editor = editor.on_action(Action::Composer);
-                        }
-                        rows.push(editor.into());
-                        rows.push(
-                            crate::ui_controls::button::quiet("Discard local comment")
-                                .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
-                                .into(),
-                        );
-                    }
-                    rows.push(
-                        design::caption(
-                            "Save or cancel the comment you’re writing before submitting.",
-                        )
+                    design::caption("Save or cancel the comment you’re writing before submitting.")
                         .class(cosmic::theme::Text::Custom(design::warning_text))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
-                    );
-                }
-                if empty_comment {
-                    rows.push(
-                        design::caption(
-                            "Write a summary or add a pending comment to submit a Comment review.",
-                        )
-                        .into(),
-                    );
-                }
+                );
+            }
+            if empty_comment {
+                rows.push(
+                    design::caption(
+                        "Write a summary or add a pending comment to submit a Comment review.",
+                    )
+                    .into(),
+                );
             }
             rows.push(popup_actions(
                 crate::ui_controls::button::secondary("Cancel")
@@ -1724,11 +2052,7 @@ impl State {
                         .instead("Saving…", self.discussion.busy)
                         .id(self.question_ids.submit.clone())
                         .on_press_maybe(submit),
-                    if old_head {
-                        crate::interaction::RichTip::new(
-                            "Discard the pending review on the older commit before submitting.",
-                        )
-                    } else if empty_comment {
+                    if empty_comment {
                         crate::interaction::RichTip::new(
                             "Write a summary or add a pending comment to submit a Comment review.",
                         )
@@ -1945,6 +2269,24 @@ impl State {
         .into();
         Some(element.map(|action| self.review_action(action)))
     }
+
+    /// Offers the comment last cancelled or deleted back.
+    pub(super) fn cancelled_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
+        let cancelled = self.discussion.cancelled.last()?;
+        let ready = |action| (!modal_open).then(|| self.review_action(action));
+        let ways_out: Element<'_, super::Action> = widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Undo")
+                .on_press_maybe(ready(Action::Undo).filter(|_| self.can_discard_draft()))
+                .into(),
+            icon_button(Icon::Close, "Dismiss")
+                .on_press_maybe(ready(Action::Forget))
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into();
+        Some(Self::notice_row(cancelled.said.as_str().into(), ways_out))
+    }
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
@@ -1955,6 +2297,39 @@ const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
 const COMMENT_BOX_HEIGHT: f32 = 72.0;
+
+/// Where a new comment beside `thread` goes.
+fn thread_place(thread: &PullRequestReviewThread) -> Destination {
+    match thread.line.filter(|_| !thread.outdated) {
+        Some(line) => Destination::Line(Anchor {
+            path: thread.path.clone(),
+            side: thread.side,
+            start_line: thread.start_line.unwrap_or(line),
+            line,
+        }),
+        None => Destination::File(thread.path.clone()),
+    }
+}
+
+fn is_pending_on_old_head(context: &ReviewContext) -> bool {
+    context
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.commit_oid.as_deref() != Some(context.head_oid.as_str()))
+}
+
+/// The commit `context`'s review is for, as a person reads it.
+fn reviewed_commit(context: &ReviewContext) -> String {
+    match &context.pending {
+        Some(pending) if pending.commit_oid.is_none() => "an earlier commit".into(),
+        _ => {
+            let commit = discussion::submitted_commit(context);
+            format!("commit {}", commit.get(..7).unwrap_or(commit))
+        }
+    }
+}
+
+const NEWER_COMMITS: &str = " It doesn’t cover the commits pushed since.";
 
 fn comment_count(count: u64) -> String {
     match count {
@@ -2550,7 +2925,7 @@ impl State {
             }
             if pending_on_old_head && !editing {
                 rows.push(
-                    design::caption("Your pending review is on an older commit, so this can't be added to it. Discard that review to start one on this head, or comment now.")
+                    design::caption("Your pending review is on an older commit, so this can't be added to it. Submit or discard that review to start one on this head, or comment now.")
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
@@ -2656,6 +3031,12 @@ pub mod test_support {
             commit_oid: Some("0".repeat(40)),
         });
         state.adopt(&next);
+    }
+
+    /// Leaves a comment sent without GitHub having confirmed it.
+    pub fn unconfirm(state: &mut State) {
+        state.discussion.sent = Some(cache::Sent::Comment);
+        state.discussion.unknown = Some("The connection was lost.".into());
     }
 }
 

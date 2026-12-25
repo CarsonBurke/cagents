@@ -679,7 +679,11 @@ button, `Ctrl+Enter` adds to the draft, and **Comment now** posts at once. Repli
 work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
-or delete your own pending comments. Threads whose lines are unavailable,
+or delete your own pending comments. After you cancel or delete a comment,
+**Undo** opens its text again as a draft until you leave the pull request, the
+latest one first. A reply or an edit whose thread is gone comes back as a new
+comment on its line or file. Discarding a pending review can't be undone.
+Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
@@ -689,9 +693,12 @@ comments the button becomes **Finish review** with their count. Save or cancel
 an open composer first. **Submit review** then confirms the repository, pull
 request, exact commit, event, comment, and pending count. The app rechecks the
 repository, signed-in account, commit, and pending comment contents before
-sending. If a request's answer is lost, the pane asks you to check GitHub
-rather than silently posting it again. The same controls are available in
-ceditor's Pull requests panel.
+sending. After a push, a pending review can still be submitted on the commit it
+was written on, and the question says that it doesn't cover the newer ones. If
+a request's answer is lost, the pane asks you to check GitHub rather than
+silently posting it again. While the pane hides its files, the question and the
+review's notices are above the description or the file. The same controls are
+available in ceditor's Pull requests panel.
 
 ### Merge a pull request
 
