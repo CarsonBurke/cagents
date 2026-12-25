@@ -64,7 +64,11 @@ pub(super) fn may_retire_in(
         return Ok(false);
     }
     let view = super::views::read(tx, &Scope::Channel(home.channel))?;
-    if view.revision != expected_view_revision || !view.panes.is_empty() {
+    // Nor is it empty where only a pane that can't be read is left.
+    if view.revision != expected_view_revision
+        || !view.panes.is_empty()
+        || super::views::store::require_readable(tx, &Scope::Channel(home.channel)).is_err()
+    {
         return Ok(false);
     }
     Ok(!holds_detached_agent_in(tx, home.channel, &view.retired)?)
