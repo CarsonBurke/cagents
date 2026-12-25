@@ -853,7 +853,10 @@ impl WorktreePathIndex {
 
     /// The path, project and row, a project folder's or a worktree's,
     /// nearest above `directory`.
-    fn row_above<'a>(&self, directory: &'a Path) -> Option<(&'a Path, ProjectId, WorktreeId)> {
+    pub(super) fn row_above<'a>(
+        &self,
+        directory: &'a Path,
+    ) -> Option<(&'a Path, ProjectId, WorktreeId)> {
         directory.ancestors().find_map(|ancestor| {
             self.first_row(ancestor)
                 .map(|(project, row)| (ancestor, project, row))

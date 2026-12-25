@@ -6566,8 +6566,8 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
             target: crate::agent_execution::Target {
                 repository: repo_x.clone(),
                 directory: PathBuf::from("/code/project-x"),
+                placement: None,
             },
-            system_prompt: None,
         },
         placement: crate::agent_execution::Placement::Channel(channel),
         session: None,
@@ -6583,11 +6583,13 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
                 repository: repo_x.clone(),
                 name: "project-x".into(),
                 kind: ProjectKind::Git,
+                ordinal: 1,
             },
             ModelProject {
                 repository: repo_y.clone(),
                 name: "project-y".into(),
                 kind: ProjectKind::Git,
+                ordinal: 2,
             },
         ],
         channels: vec![
@@ -6597,9 +6599,9 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
                 title: "X Main".into(),
                 title_source: crate::model::ChannelTitleSource::Default,
                 ordinal: 1,
-                worktree: None,
-                created_ms: 0,
+                checkout: None,
                 internal: false,
+                agent_title: None,
             },
             ModelChannel {
                 id: chan_y,
@@ -6607,9 +6609,9 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
                 title: "Integration".into(),
                 title_source: crate::model::ChannelTitleSource::User,
                 ordinal: 1,
-                worktree: None,
-                created_ms: 0,
+                checkout: None,
                 internal: false,
+                agent_title: None,
             },
         ],
         agents: vec![

@@ -3719,15 +3719,10 @@ impl Cagents {
                 .map(|card| self.card_display_title(card).trim().to_owned())
                 .filter(|title| !title.is_empty())
                 .or_else(|| {
-                    in_view.and_then(|pane| {
-                        pane.user_title
-                            .as_deref()
-                            .or(pane.agent_title.as_deref())
-                            .or(Some(pane.title.as_str()))
-                            .map(str::trim)
-                            .filter(|title| !title.is_empty())
-                            .map(str::to_owned)
-                    })
+                    in_view
+                        .map(|pane| pane.shown_title().trim())
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned)
                 })
                 .or_else(|| {
                     agent
@@ -3769,6 +3764,12 @@ impl Cagents {
             .filter(|project| closing.contains(project.repository.as_path()))
             .map(|project| project.id)
             .collect();
+        let card_channels: HashMap<CardId, ChannelId> = self
+            .durable
+            .channels
+            .iter()
+            .flat_map(|channel| channel.cards.iter().map(move |card| (*card, channel.id)))
+            .collect();
         for card in &self.durable.cards {
             if !card.existence.is_open() || seen_cards.contains(&card.id) {
                 continue;
@@ -3779,7 +3780,7 @@ impl Cagents {
             if seen_sessions.contains(&session.id) {
                 continue;
             }
-            let Some(channel_id) = self.durable.card_channels.get(&card.id).copied() else {
+            let Some(channel_id) = card_channels.get(&card.id).copied() else {
                 continue;
             };
             let Some((other_repo, other_project, channel_title)) = channel_place(channel_id) else {

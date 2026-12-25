@@ -2029,16 +2029,9 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
 
 #[test]
 fn agent_terminal_refused_for_closed_project_offers_reopen_project() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    let repository = PathBuf::from("/code/shop/.git");
-    let directory = PathBuf::from("/code/shop");
-    let session = TerminalSession::shell(directory.clone());
-    let card = CardId::new();
-    app.durable.cards.push(CardState::new(
-        card,
-        "shop-agent",
-        CardKind::Terminal(session.clone()),
-    ));
+    let (mut app, card, session) = app_and_session();
+    let directory = session.launch.working_directory.clone();
+    let repository = directory.join(".git");
     app.workspace_model.identity = uuid::Uuid::new_v4();
     app.workspace_model
         .agents
@@ -2056,8 +2049,8 @@ fn agent_terminal_refused_for_closed_project_offers_reopen_project() {
                 target: crate::agent_execution::Target {
                     repository: repository.clone(),
                     directory: directory.clone(),
+                    placement: None,
                 },
-                system_prompt: None,
             },
             placement: crate::agent_execution::Placement::Worktree {
                 repository: PathBuf::from("/code/other/.git"),

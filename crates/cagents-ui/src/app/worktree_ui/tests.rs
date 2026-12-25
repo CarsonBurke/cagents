@@ -2449,51 +2449,7 @@ fn a_pane_working_in_a_closed_project_says_so_and_clears_on_reopen() {
         Some("Works in api, which is closed")
     );
 
-    // An open agent working in a linked worktree outside primary_checkout
-    // also resolves through its agent record.
-    let (_first2, linked_shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/wt/api-feature");
-    let linked_session = match &app.card_state(linked_shell).unwrap().kind {
-        CardKind::Terminal(session) => session.clone(),
-        _ => unreachable!(),
-    };
-    app.workspace_model
-        .agents
-        .push(crate::agent_execution::Agent {
-            name: Some("worker".into()),
-            id: crate::model::AgentId::from_uuid(linked_shell.as_uuid()),
-            origin: crate::agent_execution::Origin::User,
-            spec: crate::agent_execution::Spec {
-                provider: crate::agent::Provider::Claude,
-                account: None,
-                model: None,
-                permission_mode: None,
-                reasoning_effort: None,
-                surface: crate::agent_execution::Surface::Terminal,
-                target: crate::agent_execution::Target {
-                    repository: PathBuf::from("/api/.git"),
-                    directory: PathBuf::from("/wt/api-feature"),
-                },
-                system_prompt: None,
-            },
-            placement: crate::agent_execution::Placement::Worktree {
-                repository: PathBuf::from("/repo/.git"),
-                path: PathBuf::from("/repo"),
-            },
-            session: Some(crate::agent_execution::HostedSession::Terminal(
-                linked_session,
-            )),
-            console: None,
-            created_ms: 0,
-            closed: false,
-        });
-    app.refresh_worktree_paths();
-    drop(app.sync_chrome());
-    assert_eq!(
-        app.card_chrome[&linked_shell].works_in.as_deref(),
-        Some("Works in api, which is closed")
-    );
-
-    // Reopening `api` restores the normal project + branch label.
+    // Reopening `api` restores the normal project + branch label on `shell`.
     app.workspace_model
         .closed_projects
         .retain(|path| path != Path::new("/api/.git"));
@@ -2519,6 +2475,56 @@ fn a_pane_working_in_a_closed_project_says_so_and_clears_on_reopen() {
     assert_eq!(
         app.card_chrome[&shell].works_in.as_deref(),
         Some("Works in api · trunk")
+    );
+
+    // An open agent working in a linked worktree outside primary_checkout
+    // also resolves through its agent record once its project closes again.
+    app.sidebar_model
+        .projects
+        .retain(|project| project.name != "api");
+    app.workspace_model
+        .closed_projects
+        .push(PathBuf::from("/api/.git"));
+    let (_first2, linked_shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/wt/api-feature");
+    let linked_session = match &app.card_state(linked_shell).unwrap().kind {
+        CardKind::Terminal(session) => session.clone(),
+        _ => unreachable!(),
+    };
+    app.workspace_model
+        .agents
+        .push(crate::agent_execution::Agent {
+            name: Some("worker".into()),
+            id: crate::model::AgentId::from_uuid(linked_shell.as_uuid()),
+            origin: crate::agent_execution::Origin::User,
+            spec: crate::agent_execution::Spec {
+                provider: crate::agent::Provider::Claude,
+                account: None,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+                surface: crate::agent_execution::Surface::Terminal,
+                target: crate::agent_execution::Target {
+                    repository: PathBuf::from("/api/.git"),
+                    directory: PathBuf::from("/wt/api-feature"),
+                    placement: None,
+                },
+            },
+            placement: crate::agent_execution::Placement::Worktree {
+                repository: PathBuf::from("/repo/.git"),
+                path: PathBuf::from("/repo"),
+            },
+            session: Some(crate::agent_execution::HostedSession::Terminal(
+                linked_session,
+            )),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        });
+    app.refresh_worktree_paths();
+    drop(app.sync_chrome());
+    assert_eq!(
+        app.card_chrome[&linked_shell].works_in.as_deref(),
+        Some("Works in api, which is closed")
     );
 }
 
