@@ -609,17 +609,16 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "{request:?}"
         );
     }
-    // Nor does the connection that relays its mail, or it itself, merge.
+    // Nor does the connection that relays its mail, or it itself, merge or
+    // ask which repositories the projects here come from.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
+    use super::super::agent_execution::terminals::{Guardrail, admit_person_only};
     for client in [client, relay] {
-        let error = super::super::agent_execution::terminals::admit_person_only(
-            &host,
-            client,
-            super::super::agent_execution::terminals::Guardrail::Merging,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        for guardrail in [Guardrail::Merging, Guardrail::Origins] {
+            let error = admit_person_only(&host, client, guardrail).unwrap_err();
+            assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        }
     }
 }
 

@@ -306,6 +306,15 @@ impl Catalog {
         Ok(())
     }
 
+    /// Forgets that the person took `location` away from `from`, for one that
+    /// was only matched with it: they are together again as long as they
+    /// match. Linking the two instead would keep them so whatever they become.
+    pub fn forget_separation(&mut self, location: &Location, from: &Location) {
+        let project = CatalogProjectId::implicit(from);
+        self.declined
+            .retain(|declined| !(declined.location == *location && declined.project == project));
+    }
+
     /// Refuses a separation past the bound. Forgetting an older one instead
     /// would put back together what the person took apart.
     fn check_room_for(&self, declined: &Declined) -> Result<(), CatalogError> {

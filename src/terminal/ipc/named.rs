@@ -1821,6 +1821,17 @@ impl Operation for SearchFiles {
     type Reply = String;
 }
 
+/// Waits until which repositories the daemon's projects come from is other
+/// than the window knows: a `crate::project_origins::Request` as JSON,
+/// answered by its `Reply` as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectOrigins(pub String);
+
+impl Operation for ProjectOrigins {
+    const CAPABILITY: Capability = Capability::ProjectOrigins;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5849,7 +5860,7 @@ mod tests {
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn device_work_frames_match_the_recordings() {
-        use crate::{file_search, file_watch, worktree_creation};
+        use crate::{file_search, file_watch, project_origins, worktree_creation};
 
         json_exchanges_match_their_recording(
             WorktreeCreation,
@@ -5893,6 +5904,18 @@ mod tests {
                 r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
             ],
             |text| file_search::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            ProjectOrigins,
+            &[
+                r#"{"seen":null,"histories":[],"hold_seconds":0}"#,
+                r#"{"seen":"7172e4c501d8bdc9433aaa525e0ca7c2638a77ebbd83efcb63f359f6d7046d86","histories":["/project"],"hold_seconds":120}"#,
+            ],
+            |text| project_origins::Request::decode(text)?.encode(),
+            &[
+                r#"{"token":"7172e4c501d8bdc9433aaa525e0ca7c2638a77ebbd83efcb63f359f6d7046d86","projects":[{"path":"/project","closed":false,"origin":{"Address":"https://github.com/acme/app"},"history":{"Roots":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}},{"path":"/work","closed":false,"origin":{"Unresolved":"team/tool"},"history":"Unread"},{"path":"/old","closed":true,"origin":"Missing","history":"Shallow"}]}"#,
+            ],
+            |text| project_origins::Reply::decode(text)?.encode(),
         );
     }
 

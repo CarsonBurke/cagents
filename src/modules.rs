@@ -125,6 +125,8 @@ pub use cagents_os::pinned_process;
 pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod project_origins;
 pub mod project_sessions;
 pub mod project_trust;
 pub mod proposals;

@@ -631,6 +631,26 @@ impl Registry {
         project_rows(&self.db)
     }
 
+    /// Every project's key, and whether the person closed it.
+    pub(super) fn known_projects(&self) -> Result<Vec<(PathBuf, bool)>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT repository, 0 FROM projects
+                 UNION ALL
+                 SELECT repository, 1 FROM closed_projects
+                 WHERE repository NOT IN (SELECT repository FROM projects)
+                 ORDER BY 1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
+                    })?
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) fn project_is_open(&self, repository: &Path) -> Result<bool, String> {
         let key = repository_key(repository)?;
         self.db

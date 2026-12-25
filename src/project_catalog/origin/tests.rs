@@ -30,7 +30,7 @@ fn resolved(url: &str, host: &SshHost) -> Result<OriginIdentity, Unproven> {
 fn at(forge: Forge, path: &str) -> Result<OriginIdentity, Unproven> {
     Ok(OriginIdentity {
         forge,
-        path: path.into(),
+        path: RepositoryPath::parse(path).unwrap(),
     })
 }
 
@@ -161,7 +161,7 @@ fn an_ssh_alias_is_where_its_computer_says_it_leads() {
         assert_eq!(
             FetchUrl::parse(url).unwrap().identity(None),
             Err(Unproven::Unresolved {
-                path: "acme/app".into()
+                path: RepositoryPath::parse("acme/app").unwrap()
             })
         );
     }
@@ -388,4 +388,45 @@ fn a_fork_is_not_its_parent_and_a_renamed_repository_is_not_its_old_name() {
     assert_ne!(identity("https://github.com/acme/application"), parent);
     // The same path on another forge is a mirror at best.
     assert_ne!(identity("https://gitlab.com/acme/app"), parent);
+}
+
+/// Whatever the configured address was, the one made of its identity leads to
+/// the same repository and carries nothing else.
+#[test]
+fn the_address_of_an_identity_is_read_as_it_again() {
+    for (url, address) in [
+        (
+            "https://person:s3cret@github.com/Acme/App.git",
+            "https://github.com/acme/app",
+        ),
+        (
+            "git@gitlab.com:group/part/app.git",
+            "https://gitlab.com/group/part/app",
+        ),
+        (
+            "ssh://git@codeberg.org/acme/app",
+            "https://codeberg.org/acme/app",
+        ),
+        (
+            "https://bitbucket.org/acme/app",
+            "https://bitbucket.org/acme/app",
+        ),
+    ] {
+        let known = identity(url).unwrap();
+        assert_eq!(known.address(), address);
+        assert_eq!(identity(address), Ok(known));
+    }
+}
+
+/// Every spelling of one path is one, so that a second clone is noticed by
+/// whichever it uses.
+#[test]
+fn a_repository_path_has_one_spelling() {
+    let app = RepositoryPath::parse("acme/app").unwrap();
+    for path in ["Acme/App", "acme/app.git", "acme/app/", "ACME/app.git/"] {
+        assert_eq!(RepositoryPath::parse(path), Ok(app.clone()), "{path}");
+    }
+    for path in ["", "acme//app", "../app", "acme/app.git.git", "acme/a b"] {
+        assert_eq!(RepositoryPath::parse(path), Err(Unproven::Path), "{path}");
+    }
 }

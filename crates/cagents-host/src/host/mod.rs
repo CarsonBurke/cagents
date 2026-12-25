@@ -41,6 +41,7 @@ mod model;
 mod notifications;
 mod phone_access;
 mod private_store;
+mod project_origins;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;

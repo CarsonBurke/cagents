@@ -109,6 +109,21 @@ impl ControlClient {
         )
     }
 
+    /// Waits until the repositories the daemon's projects come from are other
+    /// than `request` knows; see [`crate::project_origins`]. `Ok(None)` from a
+    /// daemon that predates it, which is asked nothing.
+    #[cfg(any(feature = "ui", test, feature = "test-support"))]
+    pub fn project_origins(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::ProjectOrigins(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(

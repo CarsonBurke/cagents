@@ -15,6 +15,7 @@ use std::{
 };
 
 mod device_files;
+mod project_origins;
 mod worktree_creation;
 mod worktree_deletion;
 

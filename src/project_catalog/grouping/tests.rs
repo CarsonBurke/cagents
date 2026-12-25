@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf};
 use super::*;
 use crate::project_catalog::{
     CatalogError, FILE_NAME, load,
-    origin::{FetchUrl, SshHost},
+    origin::{FetchUrl, RepositoryPath, SshHost},
     update,
 };
 
@@ -27,6 +27,7 @@ fn roots(ids: &[&str]) -> History {
 fn clone_of(url: &str, location: Location) -> Checkout {
     Checkout {
         location,
+        closed: false,
         origin: FetchUrl::parse(url).and_then(|url| url.identity(None)),
         history: roots(&["a"]),
     }
@@ -88,7 +89,7 @@ fn the_same_path_and_history_never_match_by_themselves() {
         Unproven::NoOrigin,
         Unproven::Host,
         Unproven::Unresolved {
-            path: "acme/app".into(),
+            path: RepositoryPath::parse("acme/app").unwrap(),
         },
     ] {
         let both = [
@@ -393,4 +394,86 @@ fn separating_from_a_project_it_left_meanwhile_leaves_its_new_one_alone() {
         catalog.add_location(&laptop, "app", fw16),
         Err(CatalogError::LocationTaken)
     );
+}
+
+/// A clone the person closed is still a second one, but no row stands for it,
+/// so nothing is listed with it.
+#[test]
+fn a_closed_clone_leaves_the_choice_open_and_joins_nothing() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let closed = |location| Checkout {
+        closed: true,
+        ..app(location)
+    };
+    let both = [app(laptop.clone()), app(fw16.clone())];
+    assert_eq!(Catalog::default().groups(&both).len(), 1);
+    let second = [both[0].clone(), both[1].clone(), closed(at(FW16, "/app-2"))];
+    assert!(Catalog::default().groups(&second).is_empty());
+    let alone = [both[0].clone(), closed(fw16.clone())];
+    assert!(Catalog::default().groups(&alone).is_empty());
+    assert!(Catalog::default().needs_history(&alone).is_empty());
+    // What the person linked stays linked while one of them is closed.
+    let mut catalog = Catalog::default();
+    catalog.add_location(&laptop, "app", fw16.clone()).unwrap();
+    assert_eq!(catalog.groups(&alone), [group([&laptop, &fw16])]);
+}
+
+/// Reading a history can walk every commit, so only those that decide
+/// something are asked for.
+#[test]
+fn only_histories_that_decide_a_match_are_needed() {
+    let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
+    let other = "https://github.com/acme/other";
+    let observed = [
+        app(laptop.clone()),
+        app(fw16.clone()),
+        clone_of(other, at(LAPTOP, "/other")),
+        unproven(at(FW16, "/notes"), Unproven::Folder),
+    ];
+    let mut catalog = Catalog::default();
+    let both = group([&laptop, &fw16]);
+    assert_eq!(catalog.needs_history(&observed), both);
+    assert!(catalog.needs_history(&observed[..1]).is_empty());
+    // Two clones on one computer leave nothing to decide.
+    let mut doubled = observed.to_vec();
+    doubled.push(app(at(FW16, "/app-2")));
+    assert!(catalog.needs_history(&doubled).is_empty());
+
+    // The person already said, either way.
+    catalog.add_location(&laptop, "app", fw16.clone()).unwrap();
+    assert!(catalog.needs_history(&observed).is_empty());
+    let mut joining = observed.to_vec();
+    joining.push(app(third.clone()));
+    assert_eq!(
+        catalog.needs_history(&joining),
+        group([&laptop, &fw16, &third])
+    );
+    catalog.separate(&fw16, &laptop).unwrap();
+    assert!(catalog.needs_history(&observed).is_empty());
+}
+
+/// Undoing the separation of a pair that only matched leaves no link behind,
+/// so the two part again once they stop matching.
+#[test]
+fn undoing_a_separation_leaves_no_link() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let both = [app(laptop.clone()), app(fw16.clone())];
+    let mut catalog = Catalog::default();
+    catalog.separate(&fw16, &laptop).unwrap();
+    assert!(catalog.groups(&both).is_empty());
+    catalog.forget_separation(&fw16, &laptop);
+    assert_eq!(catalog, Catalog::default());
+    assert_eq!(catalog.groups(&both), [group([&laptop, &fw16])]);
+    let moved = [
+        both[0].clone(),
+        clone_of("https://github.com/person/app", fw16.clone()),
+    ];
+    assert!(catalog.groups(&moved).is_empty());
+
+    // Another separation of the same checkout still stands.
+    let third = at(THIRD, "/app");
+    catalog.separate(&fw16, &laptop).unwrap();
+    catalog.separate(&fw16, &third).unwrap();
+    catalog.forget_separation(&fw16, &laptop);
+    assert!(catalog.groups(&both).is_empty());
 }

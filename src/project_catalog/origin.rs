@@ -47,6 +47,16 @@ impl Forge {
         })
     }
 
+    /// The host that serves its repositories over HTTPS.
+    fn host(self) -> &'static str {
+        match self {
+            Self::GitHub => "github.com",
+            Self::GitLab => "gitlab.com",
+            Self::Codeberg => "codeberg.org",
+            Self::Bitbucket => "bitbucket.org",
+        }
+    }
+
     /// Whether a repository can be `depth` names deep.
     fn holds(self, depth: usize) -> bool {
         match self {
@@ -56,13 +66,60 @@ impl Forge {
     }
 }
 
+/// A repository's owner or groups and its name, as an address gives them. Only
+/// [`parse`](Self::parse) makes one, so that two spellings the forges take for
+/// one repository are equal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepositoryPath(String);
+
+impl RepositoryPath {
+    /// The names a repository's path is made of, in lower case, without the
+    /// `.git` and trailing slashes that every listed forge ignores.
+    pub fn parse(path: &str) -> Result<Self, Unproven> {
+        let path = path.trim_end_matches('/');
+        let path = path
+            .strip_suffix(".git")
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        let plain = path.split('/').all(|name| {
+            !matches!(name, "" | "." | "..")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        });
+        // No forge lets a name end in `.git`, so nobody knows what a second
+        // one, or one in capitals, leads to.
+        if !plain || path.ends_with(".git") {
+            return Err(Unproven::Path);
+        }
+        Ok(Self(path))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// How many names it is made of.
+    fn depth(&self) -> usize {
+        self.0.split('/').count()
+    }
+}
+
 /// One repository on a public forge. Two are equal only if both addresses
 /// led to the same one when they were read.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OriginIdentity {
     forge: Forge,
-    /// Its owner or groups and its name, in lower case.
-    path: String,
+    path: RepositoryPath,
+}
+
+impl OriginIdentity {
+    /// An address that leads to it from any computer, and that
+    /// [`FetchUrl::parse`] reads as it again. It is made from what is known
+    /// here, so it holds nothing else the configured address did.
+    pub fn address(&self) -> String {
+        format!("https://{}/{}", self.forge.host(), self.path.as_str())
+    }
 }
 
 /// Why a project's repository isn't known for certain.
@@ -73,6 +130,8 @@ pub enum Unproven {
     Unread,
     /// The project is a plain folder.
     Folder,
+    /// Nothing is at its path now.
+    Missing,
     /// The project is part of another repository.
     Submodule,
     NoOrigin,
@@ -84,7 +143,7 @@ pub enum Unproven {
     /// The computer's SSH configuration didn't say for certain where the
     /// address leads. It may be the repository of this path on any forge.
     Unresolved {
-        path: String,
+        path: RepositoryPath,
     },
     /// The host isn't one of the listed forges.
     Host,
@@ -139,14 +198,14 @@ impl SshHost {
 }
 
 /// Longer than any address a listed forge has.
-const MAX_URL_BYTES: usize = 2048;
+pub const MAX_URL_BYTES: usize = 2048;
 
 /// The address Git fetches `origin` from. It never holds the credentials an
 /// address can carry, so printing one gives none away.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchUrl {
     route: Route,
-    path: String,
+    path: RepositoryPath,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,8 +292,13 @@ impl FetchUrl {
         };
         Ok(Self {
             route,
-            path: repository_path(path)?,
+            path: RepositoryPath::parse(path)?,
         })
+    }
+
+    /// The repository's path on whichever server this address leads to.
+    pub fn path(&self) -> &RepositoryPath {
+        &self.path
     }
 
     /// The arguments with which `ssh` says where this address leads, for
@@ -273,7 +337,7 @@ impl FetchUrl {
         if port != expected {
             return Err(Unproven::Port);
         }
-        if !forge.holds(self.path.split('/').count()) {
+        if !forge.holds(self.path.depth()) {
             return Err(Unproven::Path);
         }
         Ok(OriginIdentity {
@@ -289,28 +353,6 @@ fn port_number(digits: &str) -> Result<u16, Unproven> {
         return Err(Unproven::Malformed);
     }
     digits.parse().map_err(|_| Unproven::Malformed)
-}
-
-/// The names a repository's path is made of, in lower case, without the
-/// `.git` and trailing slashes that every listed forge ignores.
-fn repository_path(path: &str) -> Result<String, Unproven> {
-    let path = path.trim_end_matches('/');
-    let path = path
-        .strip_suffix(".git")
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    let plain = path.split('/').all(|name| {
-        !matches!(name, "" | "." | "..")
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    });
-    // No forge lets a name end in `.git`, so nobody knows what a second one,
-    // or one in capitals, leads to.
-    if !plain || path.ends_with(".git") {
-        return Err(Unproven::Path);
-    }
-    Ok(path)
 }
 
 #[cfg(test)]

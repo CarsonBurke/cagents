@@ -1002,10 +1002,11 @@ fn announce_model_edit_parts(
     {
         bridge.owners_changed();
     }
-    if let Some(work) = services.work()
-        && !(effects.projects.is_empty() && effects.removed_projects.is_empty())
-    {
-        work.projects_changed();
+    if !(effects.projects.is_empty() && effects.removed_projects.is_empty()) {
+        if let Some(work) = services.work() {
+            work.projects_changed();
+        }
+        services.project_origins().projects_changed();
     }
     let edit = edit.committed();
     watchers.publish_model_edit(origin, sequence, edit.as_ref(), effects);

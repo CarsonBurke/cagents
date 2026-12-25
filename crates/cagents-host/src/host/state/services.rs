@@ -3,7 +3,8 @@
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
-//! `mailbox_seal`, `notifications`, `worktree_creations` and `checkout_watches`).
+//! `mailbox_seal`, `notifications`, `worktree_creations`, `checkout_watches` and
+//! `project_origins`).
 //!
 //! # Lock order
 //!
@@ -47,6 +48,7 @@ struct Inner {
     sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
     worktree_creations: Arc<super::super::worktree_creation::Creations>,
     checkout_watches: Arc<super::super::checkout_watch::CheckoutWatches>,
+    project_origins: Arc<super::super::project_origins::Origins>,
 }
 
 impl Default for Inner {
@@ -83,6 +85,7 @@ impl Default for Inner {
             ),
             worktree_creations: Arc::default(),
             checkout_watches: Arc::default(),
+            project_origins: Arc::default(),
         }
     }
 }
@@ -180,6 +183,16 @@ impl ServiceHandles {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .checkout_watches,
+        )
+    }
+
+    pub(in crate::host) fn project_origins(&self) -> Arc<super::super::project_origins::Origins> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .project_origins,
         )
     }
 

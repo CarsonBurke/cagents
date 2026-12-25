@@ -58,6 +58,9 @@ impl History {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkout {
     pub location: Location,
+    /// Whether the person closed it there. It is still a clone somebody has,
+    /// so it leaves a second one in doubt, but nothing is listed with it.
+    pub closed: bool,
     pub origin: Result<OriginIdentity, Unproven>,
     pub history: History,
 }
@@ -70,8 +73,10 @@ impl Checkout {
     }
 }
 
-/// The checkouts of each repository that are certainly the only one of it on
-/// their device: no other project there is, or may be, a second clone.
+/// The checkouts of each repository that are the only one of it among their
+/// device's projects, as far as those are known: no other project there is, or
+/// may be, a second clone. One that uses an address nobody can place, such as
+/// `http://`, isn't noticed.
 fn sole_checkouts(observed: &[Checkout]) -> impl Iterator<Item = Vec<&Checkout>> {
     let mut unproven = HashMap::<DeviceId, Vec<&Unproven>>::new();
     for checkout in observed {
@@ -102,7 +107,7 @@ fn sole_checkouts(observed: &[Checkout]) -> impl Iterator<Item = Vec<&Checkout>>
         devices
             .into_values()
             .filter_map(|clones| match clones[..] {
-                [only] => Some(only),
+                [only] if !only.closed => Some(only),
                 _ => None,
             })
             .collect()
@@ -116,6 +121,49 @@ impl Catalog {
         self.declined
             .iter()
             .any(|declined| declined.location == *location)
+    }
+
+    /// Whether the person took `location`, or one it is linked with, out of a
+    /// project, so that nothing joins it by itself.
+    fn kept_apart(&self, location: &Location) -> bool {
+        match self.claimed(location) {
+            Some(project) => project.locations().any(|held| self.separated(held)),
+            None => self.separated(location),
+        }
+    }
+
+    /// The checkouts whose history [`groups`](Self::groups) needs before it can
+    /// say which are one project: those of a repository that checkouts on two
+    /// devices would be joined for. Reading one can walk every commit, so it is
+    /// asked of no others.
+    pub fn needs_history(&self, observed: &[Checkout]) -> BTreeSet<Location> {
+        let mut needed = HashSet::<&OriginIdentity>::new();
+        for clones in sole_checkouts(observed) {
+            let mut joinable = clones
+                .into_iter()
+                .filter(|checkout| !self.kept_apart(&checkout.location));
+            let Some(first) = joinable.next() else {
+                continue;
+            };
+            let project = self.claimed(&first.location);
+            // Those the person linked are together already.
+            let apart =
+                |other: &Checkout| !project.is_some_and(|project| project.holds(&other.location));
+            if joinable.any(apart) {
+                needed.extend(&first.origin);
+            }
+        }
+        observed
+            .iter()
+            .filter(|checkout| {
+                !checkout.closed
+                    && checkout
+                        .origin
+                        .as_ref()
+                        .is_ok_and(|origin| needed.contains(origin))
+            })
+            .map(|checkout| checkout.location.clone())
+            .collect()
     }
 
     /// The checkouts to show as one project, for each project with more than
@@ -140,6 +188,7 @@ impl Catalog {
         units.extend(
             observed
                 .iter()
+                .filter(|checkout| !checkout.closed)
                 .map(|checkout| &checkout.location)
                 .filter(|location| !linked.contains(location))
                 .map(|location| BTreeSet::from([location])),

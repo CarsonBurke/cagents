@@ -346,6 +346,7 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         super::terminals::Guardrail::Attention,
         super::terminals::Guardrail::Merging,
         super::terminals::Guardrail::WorktreeSetup,
+        super::terminals::Guardrail::Origins,
     ] {
         for client in [FULL, LIMITED] {
             consent(refusal(super::terminals::admit_person_only(

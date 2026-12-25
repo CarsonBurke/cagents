@@ -111,6 +111,9 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Approving the commands a project runs in each new worktree.
     WorktreeSetup,
+    /// Which repositories this computer's projects come from, for comparing
+    /// them with another computer's.
+    Origins,
 }
 
 impl Guardrail {
@@ -171,6 +174,10 @@ impl Guardrail {
             Self::WorktreeSetup => (
                 "Only the person approves the setup commands of `.cagents/worktree.toml`",
                 "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
+            ),
+            Self::Origins => (
+                "Only the person's own windows compare which repositories the projects here come from",
+                "Read a checkout's own with `git remote get-url origin`.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
