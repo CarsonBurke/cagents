@@ -8,10 +8,14 @@ use crate::{
         self,
         repository_change::{Reply, Request},
     },
-    host::repository_changes::Running,
-    process::CancellationToken,
-    repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout},
+    host::{repository_changes::Running, worktree_removal},
+    process::{CancellationToken, ProcessFailureKind},
+    repository::{
+        ExistingPrCheckoutPlan, RepositoryReply, RepositoryRequest, ReviewFailure,
+        VerifiedPrCheckout,
+    },
 };
+use std::path::Path;
 use uuid::Uuid;
 
 /// How long a change waits for a daemon that is closing or updating, which
@@ -92,6 +96,11 @@ fn run(
     operation: Uuid,
     request: &str,
 ) -> Result<String, ProtocolError> {
+    if let Ok(review) = serde_json::from_str::<RepositoryRequest>(request)
+        && review.fetches_for_review()
+    {
+        return fetch_for_review(host, client_id, operation, request, review.worktree());
+    }
     let arrived = Instant::now();
     let baseline = baseline();
     let running = begin(host, client_id, operation, &baseline)?;
@@ -102,6 +111,48 @@ fn run(
     admit_shared_request(host, client_id, &baseline)?;
     let asked = host.client_standing().asked(client_id);
     cagents_source_control::device::change(request, asked, running.cancellation()).map_err(refused)
+}
+
+/// Unlike [`run`], leaves the gate while Git works: the fetch can take minutes,
+/// and closing a terminal or removing another worktree needs the gate to
+/// itself. A daemon that ends, or a removal of this worktree, ends the fetch.
+fn fetch_for_review(
+    host: &SharedHost,
+    client_id: ClientId,
+    operation: Uuid,
+    request: &str,
+    worktree: &Path,
+) -> Result<String, ProtocolError> {
+    let arrived = Instant::now();
+    let baseline = baseline();
+    let running = begin(host, client_id, operation, &baseline)?;
+    let fetching = {
+        let gate = control_gate(host);
+        let _shared = enter(&gate, arrived, running.cancellation())?;
+        admit_shared_request(host, client_id, &baseline)?;
+        if worktree_removal::removing(host, worktree)? {
+            return Err(refused(worktree_removal::ENDED_FETCH.into()));
+        }
+        host.services()
+            .repository_changes()
+            .fetch(&running, worktree.to_owned())
+    };
+    let asked = host.client_standing().asked(client_id);
+    let reply = cagents_source_control::device::change(request, asked, running.cancellation())
+        .map_err(refused)?;
+    match fetching.ended() {
+        // One that finished all the same is an answer.
+        Some(why) if was_cancelled(&reply) => Err(refused(why.into())),
+        _ => Ok(reply),
+    }
+}
+
+fn was_cancelled(reply: &str) -> bool {
+    matches!(
+        serde_json::from_str(reply).map(RepositoryReply::into_review),
+        Ok(Ok(Err(ReviewFailure::Process(failure))))
+            if failure.kind == ProcessFailureKind::Cancelled
+    )
 }
 
 /// Unlike [`run`], leaves the gate while Git works: a fetch can take minutes,

@@ -17,7 +17,7 @@ fn key() -> PullRequestKey {
 /// that never ran, and a lost answer is not mistaken for one.
 #[test]
 fn an_older_device_says_to_update_it_to_review() {
-    let older = device(Arc::new(|_| {
+    let older = device(Arc::new(|_, _| {
         Err(format!(
             "{}: unknown variant `Review`",
             super::super::UNREADABLE_REQUEST
@@ -36,7 +36,7 @@ fn an_older_device_says_to_update_it_to_review() {
         .unwrap_err();
     assert_eq!(git.to_string(), update);
 
-    let lost = device(Arc::new(|_| Err("The device stopped answering".into())));
+    let lost = device(Arc::new(|_, _| Err("The device stopped answering".into())));
     assert!(matches!(
         lost.review_context(&key(), &cancellation),
         Err(GitHubError::Inspection(_))
@@ -72,7 +72,7 @@ fn a_device_or_window_older_than_a_reviews_recorded_base_still_reviews() {
         head: oid("a"),
     };
     let answering = |tip: Oid| {
-        device(Arc::new(move |request| {
+        device(Arc::new(move |request, _| {
             let RepositoryRequest::Review {
                 operation: ReviewOperation::FetchRange(fetch),
                 ..
@@ -133,8 +133,8 @@ fn a_device_or_window_older_than_a_reviews_recorded_base_still_reviews() {
 /// again; one an older device refused never ran.
 #[test]
 fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
-    let lost = device(Arc::new(|_| Err("The device stopped answering".into())));
-    let older = device(Arc::new(|_| {
+    let lost = device(Arc::new(|_, _| Err("The device stopped answering".into())));
+    let older = device(Arc::new(|_, _| {
         Err(format!(
             "{}: unknown variant `Review`",
             super::super::UNREADABLE_REQUEST
@@ -189,7 +189,7 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             review.set_thread_resolved(&repository, "PRRT_1", true, &cancellation),
         ]
     };
-    let checkout_missing = device(Arc::new(|_| {
+    let checkout_missing = device(Arc::new(|_, _| {
         Ok(RepositoryReply::Review(Err(ReviewFailure::Refused(
             "The device checkout could not be found".into(),
         ))))
@@ -222,7 +222,7 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
 
 #[test]
 fn the_window_asks_the_device_to_match_ssh_aliases() {
-    let device = device(Arc::new(|request| {
+    let device = device(Arc::new(|request, _| {
         let RepositoryRequest::Review {
             worktree,
             operation,
@@ -285,7 +285,7 @@ fn a_device_review_is_answered_by_the_devices_services() {
     let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
     let transport: Transport = {
         let sent = sent.clone();
-        Arc::new(move |request: RepositoryRequest| {
+        Arc::new(move |request: RepositoryRequest, _: &CancellationToken| {
             let text = serde_json::to_string(&request).unwrap();
             sent.lock().unwrap().push(text.clone());
             let reply = super::super::run(
@@ -367,7 +367,7 @@ fn a_descriptions_picture_is_read_from_the_devices_repository() {
     let review = DeviceReview::with_transport(
         checkout,
         None,
-        Arc::new(|request| {
+        Arc::new(|request, _| {
             let text = serde_json::to_string(&request).unwrap();
             let reply = super::super::run(
                 serde_json::from_str(&text).unwrap(),
@@ -383,7 +383,7 @@ fn a_descriptions_picture_is_read_from_the_devices_repository() {
     assert_eq!(review.picture(&named("b.png")), Err(Unread::Absent));
     assert_eq!(review.picture(&named("large.png")), Err(Unread::TooLarge));
 
-    let older = device(Arc::new(|_| {
+    let older = device(Arc::new(|_, _| {
         Err(format!(
             "{}: unknown variant `Picture`",
             super::super::UNREADABLE_REQUEST
@@ -406,7 +406,7 @@ fn a_devices_rate_limit_pauses_only_that_device() {
         Some("rate-limited-studio".into()),
         Arc::new({
             let asked = asked.clone();
-            move |_| {
+            move |_, _| {
                 asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(RepositoryReply::Review(Err(ReviewFailure::RateLimited(
                     RateLimit::primary("graphql", reset),
@@ -417,7 +417,7 @@ fn a_devices_rate_limit_pauses_only_that_device() {
     let other = DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("other-studio".into()),
-        Arc::new(|_| unreachable!()),
+        Arc::new(|_, _| unreachable!()),
     );
     let cancellation = CancellationToken::new();
     assert!(limited.polling_ready(host, false));
@@ -459,7 +459,7 @@ fn a_devices_graphql_limit_leaves_rest_and_git_available() {
         Some("resource-limited-studio".into()),
         Arc::new({
             let merge_base = merge_base.clone();
-            move |request| {
+            move |request, _| {
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");
                 };
@@ -526,7 +526,7 @@ fn a_typed_rate_limit_in_a_batch_pauses_the_device() {
     let device = DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("change-limited-studio".into()),
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             Ok(RepositoryReply::Review(Ok(ReviewAnswer::Viewed(vec![(
                 "example.rs".into(),
                 Err(ReviewFailure::RateLimited(RateLimit::primary(
@@ -560,7 +560,7 @@ fn a_transient_device_failure_backs_off_in_its_own_scope_and_recovers_on_success
         Some("backoff-studio".into()),
         Arc::new({
             let mode = Arc::clone(&mode);
-            move |_| match mode.load(std::sync::atomic::Ordering::SeqCst) {
+            move |_, _| match mode.load(std::sync::atomic::Ordering::SeqCst) {
                 // 0: transient transport loss
                 0 => Err("ssh connection dropped".into()),
                 // 1: cancelled process (must not trigger backoff)
@@ -603,7 +603,7 @@ fn a_transient_device_failure_backs_off_in_its_own_scope_and_recovers_on_success
     let other = DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("other-backoff-studio".into()),
-        Arc::new(|_| unreachable!()),
+        Arc::new(|_, _| unreachable!()),
     );
     let cancellation = CancellationToken::new();
 
@@ -684,4 +684,41 @@ fn a_transient_device_failure_backs_off_in_its_own_scope_and_recovers_on_success
         "transient failure inside Viewed batch must back off, not clear backoff"
     );
     assert!(polling::ready(host, false));
+}
+
+/// Leaving the review reaches the device while it fetches, not only before.
+#[test]
+fn cancelling_a_review_reaches_a_request_under_way() {
+    let cancellation = CancellationToken::new();
+    let device = device(Arc::new({
+        let leave = cancellation.clone();
+        move |_, asked| {
+            assert!(!asked.is_cancelled());
+            leave.cancel();
+            assert!(asked.is_cancelled());
+            Err("It ended".into())
+        }
+    }));
+    let remotes = device.remotes(Path::new("/srv/demo"), &cancellation);
+    assert_eq!(remotes.unwrap_err().to_string(), "It ended");
+}
+
+/// A fetch for a review changes nothing the person has, so one whose answer
+/// is lost has failed, and is asked for again.
+#[test]
+fn a_lost_answer_to_a_reviews_fetch_is_a_failure() {
+    use cagents::device_service::repository_change::Failure;
+
+    for lost in [
+        Failure::Failed("Lost.".into()),
+        Failure::Unknown("Lost.".into()),
+    ] {
+        assert_eq!(
+            super::super::fetched_for_review(Err(lost)),
+            Err("Lost.".into())
+        );
+    }
+    let reply = RepositoryReply::Review(Ok(ReviewAnswer::Pruned(vec![7])));
+    let answered = Ok(serde_json::to_string(&reply).unwrap());
+    assert_eq!(super::super::fetched_for_review(answered), Ok(reply));
 }

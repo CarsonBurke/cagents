@@ -1,7 +1,7 @@
 //! The window's side: asks the selected device for a change, and has the
 //! device stop it when the person cancels.
 
-use super::{Reply, Request};
+use super::{REVIEW_FETCH_WITHIN, Reply, Request};
 use crate::{
     agent_execution::Authority,
     control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE},
@@ -115,6 +115,27 @@ impl Change for Command {
     }
 }
 
+/// Fetching a pull request for its review, as JSON like [`Command`]'s.
+struct ReviewFetch(Command);
+
+impl Change for ReviewFetch {
+    type Answer = String;
+    const WITHIN: Duration = REVIEW_FETCH_WITHIN;
+    const ENDS_WITHIN: Duration = Command::ENDS_WITHIN;
+
+    fn request(self, operation: Uuid) -> Request {
+        self.0.request(operation)
+    }
+
+    fn answer(reply: Reply) -> Option<String> {
+        Command::answer(reply)
+    }
+
+    fn ask_older(self, client: &mut ControlClient) -> Result<String, Failure> {
+        self.0.ask_older(client)
+    }
+}
+
 /// Checking a pull request out into a worktree that exists.
 struct Checkout(ExistingPrCheckoutPlan);
 
@@ -169,6 +190,13 @@ type Connect = Arc<dyn Fn() -> Result<ControlClient, String> + Send + Sync>;
 /// it to its end.
 pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Failure> {
     change_on_device(Command(request), cancel)
+}
+
+/// As [`change`], for a request that
+/// [fetches for a review](crate::repository::RepositoryRequest::fetches_for_review)
+/// and may take longer.
+pub fn fetch_for_review(request: String, cancel: &CancellationToken) -> Result<String, Failure> {
+    change_on_device(ReviewFetch(Command(request)), cancel)
 }
 
 /// Has the selected device check a pull request out as `plan` was confirmed.

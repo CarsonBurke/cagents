@@ -2501,10 +2501,22 @@ impl Drop for WakeOnOwnerCleanupExit {
 
 /// The shutdown latch and an upgrade's final admission share HostState.
 /// Keep inspection open while previously admitted operations still finish.
+///
+/// A review's fetch on this computer holds no admission, so it is ended once
+/// nothing new gets in. Its client's thread, joined before the daemon returns,
+/// outlives Git.
 fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
+    const ENDED_FETCH: &str = "cagents is stopping or updating on the device, so it stopped fetching this pull request. Try again.";
+    let end_fetches = || {
+        host.services()
+            .repository_changes()
+            .end_fetches(ENDED_FETCH, |_| true);
+    };
     let gate = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.has_committed_upgrade() {
+            drop(state);
+            end_fetches();
             return OrdinaryExit::CommittedUpgrade;
         }
         state.begin_ordinary_exit_control();
@@ -2514,6 +2526,7 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
     let Some(_control) = gate.exit_exclusive(listener_available) else {
         return OrdinaryExit::WaitingForControl;
     };
+    end_fetches();
     let drain = crate::daemon::child_reaper::begin_exit_drain();
     host.lock()
         .unwrap_or_else(|p| p.into_inner())

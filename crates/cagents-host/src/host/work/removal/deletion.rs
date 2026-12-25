@@ -309,6 +309,7 @@ pub(in crate::host) fn delete(
     if let Some(reason) = unconfirmed(&sessions, &confirmed.sessions) {
         return Ok(changed(reason));
     }
+    reservation.end_fetches(host);
     let mut windows = running_windows()?;
     if !sessions.is_empty() {
         // Refuse what can be refused while everything still runs. An agent in

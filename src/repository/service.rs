@@ -1976,9 +1976,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// with it the ahead/behind counts and the expectation an implicit
     /// `--force-with-lease` checks. Both ends come in one fetch, so opening a
     /// pull request waits on one connection to the remote, not two. Fetches
-    /// for one repository are serialized process-wide: two review panes
-    /// opening at once would otherwise race Git's own ref lock and one of
-    /// them would fail for no reason the user can see.
+    /// of one pull request are serialized process-wide: two review panes
+    /// opening it at once would otherwise race Git's own ref lock and one of
+    /// them would fail for no reason the user can see. Another pull request's
+    /// may take minutes, and is not waited for.
     ///
     /// When the remote now serves another head than [`PullRequestFetch::head`],
     /// the fetch has still updated the private refs, and the caller gets
@@ -2013,7 +2014,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             cancellation,
         )?;
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
-        let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
+        let _guard = PULL_REQUEST_FETCH_LOCKS
+            .lock_unless_cancelled(&pull_request_lock(&common_dir, fetch.number), cancellation)
+            .ok_or_else(|| {
+                process_failure(
+                    &self.git_mutation(worktree, ["fetch"]),
+                    ProcessFailureKind::Cancelled,
+                    "operation was cancelled before launch",
+                    false,
+                )
+            })?;
         let base_source = fetch.base_source();
         // `fetch_lacks` reads Git's refusals.
         let mut command = self
@@ -2106,7 +2116,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             cancellation,
         )?;
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
-        let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let listing = self.run_checked(
             &self.git_read(
                 worktree,
@@ -2131,6 +2140,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             if retain(number) {
                 continue;
             }
+            // One being fetched is about to be read.
+            let Some(_guard) = PULL_REQUEST_FETCH_LOCKS.lock_within(
+                &pull_request_lock(&common_dir, number),
+                Duration::ZERO,
+                cancellation,
+            ) else {
+                continue;
+            };
             let reference = ValidatedRefName::parse(name)?;
             self.run_checked(
                 &self.git_mutation(

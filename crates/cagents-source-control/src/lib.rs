@@ -504,6 +504,16 @@ pub fn answer_repository(
         )
         .map_err(|error| error.to_string());
     }
+    if request.fetches_for_review() {
+        let encoded = serde_json::to_string(&request).map_err(|error| error.to_string())?;
+        return match repository_change::fetch_for_review(encoded, cancellation) {
+            // One that stops other changes, but not this one yet.
+            Err(repository_change::Failure::Failed(message)) if predates_request(&message) => {
+                ask_device(request, cagents::device_service::request_for_reader)
+            }
+            answer => fetched_for_review(answer),
+        };
+    }
     if request.stoppable() {
         return change_device(&request, |encoded| {
             repository_change::change(encoded, cancellation)
@@ -542,6 +552,21 @@ fn change_device(
 ) -> Result<RepositoryReply, String> {
     let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
     device_changed(request, send(encoded))
+}
+
+/// What the device's `answer` to a review's fetch says. A lost one is a plain
+/// failure: the fetch changes nothing the person has, and is asked for again.
+#[cfg(feature = "ui")]
+fn fetched_for_review(
+    answer: Result<String, repository_change::Failure>,
+) -> Result<RepositoryReply, String> {
+    use repository_change::Failure;
+
+    match answer {
+        Ok(reply) => serde_json::from_str(&reply)
+            .map_err(|error| format!("The device's answer could not be read: {error}")),
+        Err(Failure::Failed(message) | Failure::Unknown(message)) => Err(message),
+    }
 }
 
 /// What the device's `answer` to `request` says became of it.

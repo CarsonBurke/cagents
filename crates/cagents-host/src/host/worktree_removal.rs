@@ -253,10 +253,30 @@ impl Scope {
         Ok(())
     }
 
+    /// Ends the fetches of pull requests under review in the worktree, for a
+    /// removal a person asked for. They leave nothing there, and the review
+    /// can fetch again elsewhere.
+    pub(super) fn end_fetches(&self, host: &SharedHost) {
+        host.services()
+            .repository_changes()
+            .end_fetches(ENDED_FETCH, |worktree| self.contains(worktree));
+    }
+
     /// Refuses while hosted work runs in the worktree, durable agent or
     /// automation work targets it, or an account operation is changing a
     /// credential directory inside it. Call outside HostState.
     pub(super) fn ensure_unoccupied(&self, host: &SharedHost) -> Result<(), String> {
+        if !host
+            .services()
+            .repository_changes()
+            .fetches_in(|worktree| self.contains(worktree))
+            .is_empty()
+        {
+            return Err(
+                "A pull request is being fetched for review in this worktree. Try again in a moment."
+                    .into(),
+            );
+        }
         // An agent observation running in the worktree was admitted before
         // this reservation, since later ones are refused. Wait for it to end.
         let probes = Arc::clone(host.agent_probes());
@@ -671,22 +691,17 @@ pub(super) fn admit(
     Ok(())
 }
 
+/// What the window of a review's fetch hears when a removal of its worktree
+/// ends or refuses it.
+pub(super) const ENDED_FETCH: &str =
+    "This worktree is being removed on the device, so its pull request can't be fetched there.";
+
 const STARTING_INSIDE: &str = "This worktree is being removed. Start the session somewhere else, or wait for the removal to finish.";
 
 /// Refuses a launch whose working directory lies in a worktree being removed.
 /// Caller holds shared control admission through the launch it checks.
 pub(super) fn ensure_outside(host: &SharedHost, cwd: &Path) -> Result<(), ProtocolError> {
-    let scopes = scopes(host);
-    if scopes.is_empty() {
-        return Ok(());
-    }
-    if !cwd.is_absolute() {
-        return Err(refusal(
-            "Cannot place a relative working directory while a worktree is being removed",
-        ));
-    }
-    let ancestors = existing_ancestors(cwd).map_err(refusal)?;
-    if scopes.iter().any(|scope| scope.holds(cwd, &ancestors)) {
+    if removing(host, cwd)? {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             STARTING_INSIDE,
@@ -694,6 +709,22 @@ pub(super) fn ensure_outside(host: &SharedHost, cwd: &Path) -> Result<(), Protoc
         ));
     }
     Ok(())
+}
+
+/// Whether `cwd` lies in a worktree being removed. Caller holds admission as
+/// for [`ensure_outside`].
+pub(super) fn removing(host: &SharedHost, cwd: &Path) -> Result<bool, ProtocolError> {
+    let scopes = scopes(host);
+    if scopes.is_empty() {
+        return Ok(false);
+    }
+    if !cwd.is_absolute() {
+        return Err(refusal(
+            "Cannot place a relative working directory while a worktree is being removed",
+        ));
+    }
+    let ancestors = existing_ancestors(cwd).map_err(refusal)?;
+    Ok(scopes.iter().any(|scope| scope.holds(cwd, &ancestors)))
 }
 
 /// `ensure_outside` for a launch pinned to an open directory, which can have

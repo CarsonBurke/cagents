@@ -987,7 +987,7 @@ fn device_reconnect_and_computer_wake_catch_up_pull_request_panes_respecting_rat
         let review_api = Arc::new(cagents_source_control::DeviceReview::with_transport(
             repository.clone(),
             device_name.clone(),
-            Arc::new(|_| Err("test transport".into())),
+            Arc::new(|_, _| Err("test transport".into())),
         ));
         if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&card) {
             pane.review = pull_request_review::State::with_git(review_api.clone(), review_api);

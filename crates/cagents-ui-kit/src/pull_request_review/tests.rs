@@ -1387,7 +1387,7 @@ fn an_older_device_tells_the_pane_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1441,7 +1441,7 @@ fn an_older_device_tells_the_list_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1525,7 +1525,7 @@ fn a_devices_rate_limit_pauses_its_pull_requests() {
         Some("rate-limited-pane-studio".into()),
         Arc::new({
             let asked = asked.clone();
-            move |_| {
+            move |_, _| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 Ok(crate::repository::RepositoryReply::Review(Err(
                     crate::repository::ReviewFailure::RateLimited(
@@ -1580,7 +1580,7 @@ fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
         Arc::new({
             let asked = asked.clone();
             let limit = limit.clone();
-            move |request| {
+            move |request, _| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");

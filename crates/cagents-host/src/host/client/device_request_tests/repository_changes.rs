@@ -267,3 +267,128 @@ fn a_cancellable_change_is_dated_from_what_its_window_heard_last() {
         assert!(window.host.client_standing().asked(3) <= heard);
     });
 }
+
+/// The fetch of a pull request for its review in `worktree`, from a remote
+/// that says nothing after its process is written down as a hook's is.
+fn silent_fetch(root: &Path, worktree: &Path) -> Request {
+    use crate::repository::{Oid, PullRequestFetch, ReviewOperation, ValidatedBranchName};
+    use std::os::unix::fs::PermissionsExt;
+
+    let serve = root.join(".git/serve");
+    std::fs::write(
+        &serve,
+        format!(
+            "#!/bin/sh\necho $$ > {root}/.git/hook-ran.new\nmv {root}/.git/hook-ran.new {root}/.git/hook-ran\n{LONG_HOOK}\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&serve, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        root,
+        &["config", "remote.silent.url", root.to_str().unwrap()],
+    );
+    let program = serve.to_str().unwrap();
+    git(root, &["config", "remote.silent.uploadpack", program]);
+    Request::Run {
+        operation: Uuid::new_v4(),
+        request: serde_json::to_string(&RepositoryRequest::Review {
+            worktree: worktree.to_owned(),
+            operation: ReviewOperation::FetchRange(PullRequestFetch {
+                remote: "silent".into(),
+                number: 7,
+                base_branch: ValidatedBranchName::parse("main").unwrap(),
+                base: None,
+                head: Oid::parse("a".repeat(40)).unwrap(),
+            }),
+        })
+        .unwrap(),
+    }
+}
+
+fn assert_ended(fetched: Result<Changed, ControlError>, why: &str) {
+    assert!(
+        matches!(
+            &fetched,
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message,
+                ..
+            }) if message.contains(why)
+        ),
+        "{fetched:?}"
+    );
+}
+
+/// A review's fetch can take minutes. Closing a terminal and removing a
+/// worktree need the control gate to themselves, and don't wait for long.
+#[test]
+fn a_reviews_fetch_holds_up_neither_a_terminals_close_nor_a_removal_elsewhere() {
+    isolated(|window| {
+        let root = window.root.clone();
+        let fetch = silent_fetch(&root, &root);
+        let Request::Run { operation, .. } = &fetch else {
+            unreachable!("a review's fetch is run by its name");
+        };
+        let host = Arc::clone(&window.host);
+        let terminal_id = spawn(&host, &root).id;
+        std::thread::scope(|scope| {
+            let fetching = scope.spawn(|| ask(&mut window.client, &fetch, SOON));
+            eventually(|| hook_ran(&root) || fetching.is_finished());
+            process_request(&host, USER, ClientRequest::ShutdownTerminal { terminal_id }).unwrap();
+            let elsewhere = root.join(".worktrees/feature");
+            drop(crate::host::worktree_removal::Reservation::install(&host, &elsewhere).unwrap());
+            assert!(!fetching.is_finished());
+
+            assert_eq!(
+                host.services().repository_changes().cancel(*operation),
+                Cancel::Stopping
+            );
+            assert!(matches!(
+                fetching.join().unwrap().unwrap(),
+                Changed::Answered(_)
+            ));
+        });
+        ended(&root.join(".git/hook-ran"));
+    });
+}
+
+#[test]
+fn a_removal_ends_a_reviews_fetch_in_its_worktree() {
+    isolated(|window| {
+        let root = window.root.clone();
+        let worktree = root.join(".worktrees/feature");
+        let fetch = silent_fetch(&root, &worktree);
+        let host = Arc::clone(&window.host);
+        std::thread::scope(|scope| {
+            let fetching = scope.spawn(|| ask(&mut window.client, &fetch, SOON));
+            eventually(|| hook_ran(&root) || fetching.is_finished());
+            let busy = crate::host::worktree_removal::ensure_removable_now(&host, &worktree);
+            assert!(busy.unwrap_err().contains("being fetched"));
+            process_request(&host, USER, remove_request(&root, false)).unwrap();
+            assert_ended(fetching.join().unwrap(), "is being removed");
+        });
+        assert!(!worktree.exists());
+        assert!(hook_ran(&root));
+    });
+}
+
+/// Its window hears why, and nothing of Git is left when the daemon is gone.
+#[test]
+fn a_reviews_fetch_ends_with_the_daemon() {
+    isolated(|window| {
+        let root = window.root.clone();
+        let fetch = silent_fetch(&root, &root);
+        let host = Arc::clone(&window.host);
+        std::thread::scope(|scope| {
+            let fetching = scope.spawn(|| ask(&mut window.client, &fetch, SOON));
+            eventually(|| hook_ran(&root) || fetching.is_finished());
+            assert!(matches!(
+                crate::host::begin_ordinary_exit(&host, false),
+                crate::host::OrdinaryExit::Draining(_)
+            ));
+            assert_ended(fetching.join().unwrap(), "stopped fetching");
+        });
+        ended(&root.join(".git/hook-ran"));
+    });
+}

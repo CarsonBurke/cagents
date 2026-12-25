@@ -30,9 +30,11 @@ macro_rules! answer {
     };
 }
 
-/// How a window reaches its device: one request, one answer.
-pub type Transport =
-    Arc<dyn Fn(RepositoryRequest) -> Result<RepositoryReply, String> + Send + Sync>;
+/// How a window reaches its device: one request, one answer. Cancelling ends
+/// what the device can stop.
+pub type Transport = Arc<
+    dyn Fn(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String> + Send + Sync,
+>;
 
 /// What a window says when its device's daemon predates reviewing pull
 /// requests, for a device named `device`.
@@ -75,8 +77,9 @@ pub fn window_picture(
 }
 
 /// A review's [`GitHubReviewApi`] and [`PullRequestGit`] on a device, for
-/// one checkout there. A request it is waiting on runs to its end on the
-/// device; cancelling stops only one not yet sent.
+/// one checkout there. Cancelling stops a request not yet sent, and the
+/// fetch of a pull request's commits also once the device is at it. Any other
+/// request it is waiting on runs to its end there.
 #[derive(Clone)]
 pub struct DeviceReview {
     worktree: PathBuf,
@@ -100,7 +103,7 @@ impl DeviceReview {
         Self::with_transport(
             worktree,
             cagents::device::selected().map(|device| device.name.clone()),
-            Arc::new(|request| answer_repository(request, &CancellationToken::new())),
+            Arc::new(answer_repository),
         )
     }
 
@@ -152,7 +155,7 @@ impl DeviceReview {
             worktree: worktree.to_path_buf(),
             operation,
         };
-        let answer = self.answer(request);
+        let answer = self.answer(request, cancellation);
         if let Some((host, resource)) = &budget {
             if let Some(limit) = rate_limit(&answer) {
                 self.paced(|| polling::pause(host, limit.with_resource(resource)));
@@ -165,8 +168,12 @@ impl DeviceReview {
         answer
     }
 
-    fn answer(&self, request: RepositoryRequest) -> Result<ReviewAnswer, ReviewFailure> {
-        match (self.transport)(request).and_then(RepositoryReply::into_review) {
+    fn answer(
+        &self,
+        request: RepositoryRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewAnswer, ReviewFailure> {
+        match (self.transport)(request, cancellation).and_then(RepositoryReply::into_review) {
             Ok(answer) => answer,
             // A device that couldn't read the request predates it, so it
             // never ran.

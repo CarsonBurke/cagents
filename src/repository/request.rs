@@ -388,6 +388,19 @@ impl RepositoryRequest {
                 | Self::Skip { .. }
                 | Self::Stash { .. }
                 | Self::RestoreStash { .. }
+        ) || self.fetches_for_review()
+    }
+
+    /// Whether it fetches a pull request's commits for its review. That can
+    /// take minutes, and changes only refs that are the review's own, so
+    /// nothing else in the checkout needs to wait for it.
+    pub fn fetches_for_review(&self) -> bool {
+        matches!(
+            self,
+            Self::Review {
+                operation: ReviewOperation::FetchRange(_),
+                ..
+            }
         )
     }
 

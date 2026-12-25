@@ -93,6 +93,9 @@ impl Handle {
         if reservation.path() != request.path {
             return Err(CHANGED.into());
         }
+        if matches!(care, Care::Accepted) {
+            reservation.end_fetches(host);
+        }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
         if let Care::Unattended { allows, .. } = care {
