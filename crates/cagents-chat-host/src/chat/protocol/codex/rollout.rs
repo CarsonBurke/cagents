@@ -66,8 +66,6 @@ const EARLIER_ROLLOUTS: usize = 256;
 /// Tool output kept per call. A transcript clips it far shorter unless asked
 /// for whole output, and this bounds what a long session holds in memory.
 const TOOL_OUTPUT: usize = 64 * 1024;
-/// How many bytes of a rollout's name its thread's ID takes.
-const THREAD_ID: usize = 36;
 /// The patches kept for one edit's files, as much as a live item may hold.
 const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
@@ -157,19 +155,22 @@ struct Stops {
 }
 
 impl Stops {
-    /// Those of the rollout at `path`, as kept under `root`.
-    fn of(path: &Path, root: Option<&Path>) -> Self {
+    /// Those of the rollout at `path` (or its known `thread`), as kept under
+    /// `root`.
+    fn of(path: &Path, thread: Option<&str>, root: Option<&Path>) -> Self {
+        let named;
+        let thread = match thread {
+            Some(thread) => Some(thread),
+            None => {
+                named = Provider::Codex.session_file_id(path);
+                named.as_deref()
+            }
+        };
         Self {
             updated_turns: crate::chat::protocol::turns_stopped_by_updates(),
-            commands: stopped_commands::load(root, thread_of(path)),
+            commands: stopped_commands::load(root, thread),
         }
     }
-}
-
-/// The thread whose rollout `path` is: Codex ends the file's name with its ID.
-fn thread_of(path: &Path) -> Option<&str> {
-    let name = path.file_stem()?.to_str()?;
-    name.get(name.len().checked_sub(THREAD_ID)?..)
 }
 
 /// One securely opened rollout, after those it continues, and the file
@@ -278,7 +279,7 @@ pub fn earlier_of_thread(path: &Path) -> (Vec<(PathBuf, u64)>, bool) {
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut rollout = Self::open_records(path)?;
-        rollout.stops = Stops::of(path, saved::root().as_deref());
+        rollout.stops = Stops::of(path, rollout.thread.as_deref(), saved::root().as_deref());
         Ok(rollout)
     }
 
@@ -3541,9 +3542,10 @@ mod tests {
             ended("call_two", -1),
             ended("exited", 1),
         ]);
-        let endings = |thread: &str| {
-            let name = format!("/sessions/2026/12/24/rollout-2026-12-24T10-00-00-{thread}.jsonl");
-            let stops = Stops::of(Path::new(&name), Some(root.path()));
+        let endings = |stem_suffix: &str| {
+            let name =
+                format!("/sessions/2026/12/24/rollout-2026-12-24T10-00-00-{stem_suffix}.jsonl");
+            let stops = Stops::of(Path::new(&name), None, Some(root.path()));
             parse_from(rollout.as_bytes(), 0, false, &stops)
                 .into_iter()
                 .map(|item| match item.content {
@@ -3555,14 +3557,18 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let failed = |id: &str, exit_code| (id.to_owned(), ToolStatus::Failed, Some(exit_code));
-        assert_eq!(
-            endings(THREAD),
-            [
-                ("call_one".to_owned(), ToolStatus::Stopped, None),
-                failed("call_two", -1),
-                failed("exited", 1),
-            ]
-        );
+        let continued = format!("{THREAD}_019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a99");
+        for suffix in [THREAD, continued.as_str()] {
+            assert_eq!(
+                endings(suffix),
+                [
+                    ("call_one".to_owned(), ToolStatus::Stopped, None),
+                    failed("call_two", -1),
+                    failed("exited", 1),
+                ],
+                "{suffix}"
+            );
+        }
         // Another conversation's stops, and a name without an ID.
         for other in ["019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a02", "copy"] {
             assert_eq!(endings(other)[0], failed("call_one", -1));
