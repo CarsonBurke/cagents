@@ -166,8 +166,8 @@ impl Ledger {
         let mut newly_settled = Vec::new();
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
-        // what it was, in the words it has now. One still shown stays settled however long it waits;
-        // only one gone is forgotten, after a while.
+        // what it was, in the words it has now. One still shown stays settled
+        // however long it waits; only one gone is forgotten, after a while.
         let shown = |key: &Key| {
             pending
                 .get(key)
