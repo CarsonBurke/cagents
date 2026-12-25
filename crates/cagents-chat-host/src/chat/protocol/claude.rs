@@ -1079,12 +1079,20 @@ struct Submission {
 /// What becomes of a message being taken out of Claude Code's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
-    /// It waits for the reader.
+    /// It waits for the reader. Strictly outranks `ForSignIn`.
     ForReader,
+    /// It waits for sign-in recovery or the reader.
+    ForSignIn,
     /// The reader has written since, so it goes again.
     Released,
     /// It goes to the process this one makes way for.
     ForRestart,
+}
+
+impl Hold {
+    fn is_held_for_reader(self) -> bool {
+        matches!(self, Self::ForReader | Self::ForSignIn)
+    }
 }
 
 /// Why locally buffered messages in `held` are waiting.
@@ -1095,13 +1103,23 @@ enum BufferedState {
     /// blocking failure.
     #[default]
     NextTurn,
-    /// Held for the reader after a reader/owner Stop, sign-in failure, or
-    /// usage limit. Stays idle until the reader sends a new message, chooses
-    /// Send now, or removes it.
+    /// Held for the reader after a reader/owner Stop, usage limit, or send
+    /// failure. Stays idle until the reader sends a new message, chooses Send
+    /// now, or removes it. Strictly outranks `ForSignIn`.
     ForReader,
+    /// Held after a sign-in failure. Stays idle until either a replayed user
+    /// turn ends without a sign-in failure, or sign-in recovery is confirmed
+    /// while idle with no unanswered user prompt ahead of the queue.
+    ForSignIn,
     /// Waiting for a bypassPermissions process restart; auto-starts once the
     /// restarted process is ready.
     ForRestart,
+}
+
+impl BufferedState {
+    fn is_held_for_reader(self) -> bool {
+        matches!(self, Self::ForReader | Self::ForSignIn)
+    }
 }
 
 /// A message held locally in the adapter rather than in Claude Code's queue:
@@ -1545,11 +1563,27 @@ struct Claude {
     /// Locally buffered `PromptMode::Queue` messages, plus any in-flight wire
     /// messages a Stop, blocking failure, or restart took out of `queued`.
     held: Vec<Held>,
-    /// Why `held` is waiting (`NextTurn`, `ForReader`, or `ForRestart`).
+    /// Why `held` is waiting (`NextTurn`, `ForReader`, `ForSignIn`, or `ForRestart`).
     held_state: BufferedState,
     /// The latest settled frame reserved the next `NextTurn` buffered message
     /// for the actor to start through `prepare_queued_turn`.
     queued_turn_reserved: bool,
+    /// Monotonic request ID for `HeldPrompt::Turn` custody receipts.
+    next_held_turn: u64,
+    /// A locally buffered prompt popped by `start_next_buffered` whose stdin
+    /// frame has not yet finished writing. Kept recoverable until
+    /// `queued_turn_written` confirms the final byte reached Claude's stdin.
+    staged_queue: Option<(u64, Held)>,
+    /// Whether the current turn was started by a non-slash user prompt
+    /// (composer prompt, Send now, or buffered next-turn auto-advance).
+    turn_is_user_prompt: bool,
+    /// Whether a user prompt turn ended with a sign-in failure and has not yet
+    /// been answered by a succeeding user turn, `SendQueuedNow`, or reset.
+    unanswered_sign_in_turn: bool,
+    /// Whether Claude Code started an autonomous turn (for example on a
+    /// `<task-notification>` delivery) while a queued prompt was reserved or
+    /// still unreceived.
+    autonomous_turn: bool,
     /// Bodies of main-conversation `mark_provider_error` items already emitted
     /// during the current turn, so a `result`-only failure emits a persistent
     /// item without duplicating an `assistant` error item.
@@ -4172,7 +4206,7 @@ mod plan;
 mod restart;
 mod saved_output;
 mod session;
-use session::is_blocking_turn_failure;
+use session::blocking_turn_failure;
 mod session_messages;
 mod session_prompts;
 mod session_tasks;

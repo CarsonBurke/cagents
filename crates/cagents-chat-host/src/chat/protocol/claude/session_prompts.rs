@@ -274,6 +274,7 @@ impl Claude {
             .values()
             .map(|submission| submission.deferred_bytes)
             .chain(self.held.iter().map(|held| held.bytes))
+            .chain(self.staged_queue.iter().map(|(_, held)| held.bytes))
             .sum()
     }
 

@@ -283,11 +283,14 @@ impl Claude {
     pub(super) fn leave_held_to_restart(&mut self, step: &mut Step) {
         let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
-            if submission.hold.is_some() {
+            if matches!(
+                submission.hold,
+                Some(Hold::ForReader | Hold::Released | Hold::ForRestart)
+            ) {
                 submission.hold = Some(Hold::ForRestart);
             }
         }
-        if !self.held.is_empty() {
+        if !self.held.is_empty() && self.held_state != BufferedState::ForSignIn {
             self.held_state = BufferedState::ForRestart;
         }
         self.publish_hold_change(held, step);
@@ -642,6 +645,9 @@ impl Claude {
                 // What waits goes to the new process, or for the reader.
                 held,
                 held_state,
+                next_held_turn,
+                staged_queue,
+                unanswered_sign_in_turn,
                 bypass_refused_as_root,
                 launch_mode,
                 courier_steer,
@@ -808,6 +814,8 @@ impl Claude {
                 turn_unsupported_content,
                 turn_visible_content,
                 queued_turn_reserved,
+                turn_is_user_prompt,
+                autonomous_turn,
                 turn_error_items,
             ],
         );

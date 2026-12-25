@@ -1,16 +1,18 @@
 use super::*;
 
-/// Whether a main-turn error report should hold the queue for the reader
-/// instead of auto-advancing the next buffered prompt.
-pub(super) fn is_blocking_turn_failure(report: &str) -> bool {
-    chat::failure::Failure::parse(Provider::Claude, report).is_some_and(|failure| {
-        matches!(
-            failure.kind,
-            chat::failure::FailureKind::Authentication
-                | chat::failure::FailureKind::AccountLimit
-                | chat::failure::FailureKind::NoAllowance
-        )
-    })
+/// The blocking failure kind of a main-turn error report that should hold the
+/// queue instead of auto-advancing the next buffered prompt.
+pub(super) fn blocking_turn_failure(report: &str) -> Option<chat::failure::FailureKind> {
+    chat::failure::Failure::parse(Provider::Claude, report)
+        .map(|failure| failure.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                chat::failure::FailureKind::Authentication
+                    | chat::failure::FailureKind::AccountLimit
+                    | chat::failure::FailureKind::NoAllowance
+            )
+        })
 }
 
 impl Claude {
@@ -425,7 +427,7 @@ impl Claude {
     /// FIFO order; otherwise in-flight wire messages (`NextStep` steers or
     /// flushed Send-now items) precede locally buffered `NextTurn` messages.
     pub(super) fn queue_listing(&self) -> Event {
-        let messages = if self.held_state == BufferedState::ForReader {
+        let messages = if self.held_state.is_held_for_reader() {
             self.held
                 .iter()
                 .map(|held| &held.input.preview)
@@ -507,6 +509,7 @@ impl Claude {
         let reuse_id = (!held.seen_by_provider)
             .then(|| uuid::Uuid::parse_str(&first.id).ok())
             .flatten();
+        let is_user_prompt = !first.text.trim_start().starts_with('/');
         match self.submit_prompt(
             first.text,
             first.attachments,
@@ -515,9 +518,18 @@ impl Claude {
             reuse_id,
         ) {
             Ok(sent) => {
+                if is_user_prompt {
+                    self.turn_is_user_prompt = true;
+                }
+                self.next_held_turn = self.next_held_turn.wrapping_add(1).max(1);
+                let seq = self.next_held_turn;
+                self.staged_queue = Some((seq, held));
                 step.writes.extend(sent.writes);
-                step.events.extend(sent.events);
+                // `Store::apply_queued_turn` requires `Event::QueueChanged` first.
                 step.events.push(self.queue_listing());
+                step.events.push(Event::Capabilities(self.capabilities()));
+                step.events.extend(sent.events);
+                step.held_prompt = Some(super::super::HeldPrompt::Turn(seq));
             }
             Err(message) => {
                 self.held.insert(0, held);
@@ -536,12 +548,12 @@ impl Claude {
     /// failure held locally buffered messages or is withdrawing an in-flight
     /// steer before the turn ends.
     pub(super) fn holds_for_reader(&self) -> bool {
-        (!self.held.is_empty() && self.held_state == BufferedState::ForReader)
+        (!self.held.is_empty() && self.held_state.is_held_for_reader())
             || (self.activity.is_busy()
                 && self
                     .submissions
                     .values()
-                    .any(|submission| submission.hold == Some(Hold::ForReader)))
+                    .any(|submission| submission.hold.is_some_and(Hold::is_held_for_reader)))
     }
 
     /// Says whether what waits does so for the reader, where that is no longer
@@ -580,6 +592,30 @@ impl Claude {
     /// steers.
     pub(super) fn hold_queue_for_reader(&mut self, step: &mut Step) -> Result<(), String> {
         let writes = self.hold_queue()?;
+        step.writes.extend(writes);
+        Ok(())
+    }
+
+    /// Marks locally buffered `NextTurn` messages as held for sign-in recovery
+    /// without downgrading `ForReader` or `ForRestart`, and asks Claude Code
+    /// to withdraw any unconsumed in-flight wire messages with `Hold::ForSignIn`.
+    pub(super) fn hold_for_sign_in(&mut self) -> Result<Vec<Value>, String> {
+        for submission in self.submissions.values_mut() {
+            if matches!(submission.hold, Some(Hold::Released)) {
+                submission.hold = Some(Hold::ForSignIn);
+            }
+        }
+        if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
+            self.held_state = BufferedState::ForSignIn;
+        }
+        self.take_from_queue(Hold::ForSignIn, |_| true)
+    }
+
+    /// Holds locally buffered messages for sign-in recovery and writes
+    /// best-effort `cancel_async_message` requests into `step` for any
+    /// in-flight wire steers.
+    pub(super) fn hold_queue_for_sign_in(&mut self, step: &mut Step) -> Result<(), String> {
+        let writes = self.hold_for_sign_in()?;
         step.writes.extend(writes);
         Ok(())
     }
@@ -623,6 +659,11 @@ impl Claude {
     ) {
         match hold {
             Hold::ForReader => self.held_state = BufferedState::ForReader,
+            Hold::ForSignIn => {
+                if self.held.is_empty() || self.held_state == BufferedState::NextTurn {
+                    self.held_state = BufferedState::ForSignIn;
+                }
+            }
             Hold::ForRestart => {
                 if self.held.is_empty() || self.held_state == BufferedState::ForRestart {
                     self.held_state = BufferedState::ForRestart;
@@ -671,9 +712,9 @@ impl Claude {
         stopping
     }
 
-    /// Releases reader-held or restart-held messages back to `NextTurn`,
-    /// keeping them buffered locally so they advance only once the current
-    /// turn finishes without a Stop or blocking failure.
+    /// Releases all held messages (`ForReader`, `ForSignIn`, `ForRestart`)
+    /// back to `NextTurn`, keeping them buffered locally so they advance once
+    /// the current turn finishes without a Stop or blocking failure.
     pub(super) fn release_held(&mut self, step: &mut Step) {
         let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
@@ -684,6 +725,49 @@ impl Claude {
         let previous = self.held_state;
         self.held_state = BufferedState::NextTurn;
         if !self.held.is_empty() && previous != BufferedState::NextTurn {
+            self.publish_held(step);
+        } else {
+            self.publish_hold_change(held, step);
+        }
+    }
+
+    /// Releases reader-held or restart-held messages back to `NextTurn` while
+    /// leaving `ForSignIn` held until sign-in recovery is proven.
+    pub(super) fn release_reader_held(&mut self, step: &mut Step) {
+        let held = self.holds_for_reader();
+        for submission in self.submissions.values_mut() {
+            if matches!(submission.hold, Some(Hold::ForReader | Hold::ForRestart)) {
+                submission.hold = Some(Hold::Released);
+            }
+        }
+        let released_buffered = matches!(
+            self.held_state,
+            BufferedState::ForReader | BufferedState::ForRestart
+        );
+        if released_buffered {
+            self.held_state = BufferedState::NextTurn;
+        }
+        if !self.held.is_empty() && released_buffered {
+            self.publish_held(step);
+        } else {
+            self.publish_hold_change(held, step);
+        }
+    }
+
+    /// Releases sign-in-held messages back to `NextTurn` once sign-in recovery
+    /// has been proven, without releasing a `ForReader` or `ForRestart` hold.
+    pub(super) fn release_sign_in_held(&mut self, step: &mut Step) {
+        let held = self.holds_for_reader();
+        for submission in self.submissions.values_mut() {
+            if submission.hold == Some(Hold::ForSignIn) {
+                submission.hold = Some(Hold::Released);
+            }
+        }
+        let released_buffered = self.held_state == BufferedState::ForSignIn;
+        if released_buffered {
+            self.held_state = BufferedState::NextTurn;
+        }
+        if !self.held.is_empty() && released_buffered {
             self.publish_held(step);
         } else {
             self.publish_hold_change(held, step);
@@ -736,6 +820,7 @@ impl Claude {
             if !self.send_now_advertised {
                 if self.holds_for_reader() {
                     let mut step = Step::default();
+                    self.unanswered_sign_in_turn = false;
                     self.release_held(&mut step);
                     return Ok(step);
                 }
@@ -745,6 +830,7 @@ impl Claude {
                 return Ok(Step::default());
             }
             let mut step = Step::default();
+            self.unanswered_sign_in_turn = false;
             self.flush_buffered_to_wire(&mut step);
             let now = self.request_send_now()?;
             step.writes.extend(now.writes);
@@ -755,6 +841,7 @@ impl Claude {
         let reuse_id = (!self.held[0].seen_by_provider)
             .then(|| uuid::Uuid::parse_str(&first.id).ok())
             .flatten();
+        let is_user_prompt = !first.text.trim_start().starts_with('/');
         let mut step = self.submit_prompt(
             first.text,
             first.attachments,
@@ -763,6 +850,10 @@ impl Claude {
             reuse_id,
         )?;
         self.held.remove(0);
+        if is_user_prompt {
+            self.turn_is_user_prompt = true;
+        }
+        self.unanswered_sign_in_turn = false;
         for submission in self.submissions.values_mut() {
             if submission.hold.is_some() {
                 submission.hold = Some(Hold::Released);
@@ -1251,6 +1342,7 @@ impl Claude {
     }
 
     pub(super) fn start_turn(&mut self, step: &mut Step) {
+        self.queued_turn_reserved = false;
         self.idle_result = None;
         self.ended_interrupted = false;
         if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
@@ -1270,6 +1362,7 @@ impl Claude {
         }
     }
     pub(super) fn confirm_turn_start(&mut self, step: &mut Step) {
+        self.queued_turn_reserved = false;
         self.start_turn(step);
         if self.turn_start.confirm() {
             self.activity.start_turn();
@@ -1281,6 +1374,8 @@ impl Claude {
         self.attention_generation = self.attention_generation.wrapping_add(1);
         self.turn_start.reset();
         self.turn_prompt_received = false;
+        self.turn_is_user_prompt = false;
+        self.autonomous_turn = false;
         self.idle_result = None;
         if let Some(prompt) = self.turn_prompt.take() {
             self.retired_prompts.push_back(prompt);
@@ -1594,10 +1689,9 @@ impl Claude {
         let only_a_question = !self.pending.is_empty()
             && !self.turn_start.needs_result()
             && self.hand_over.is_none()
-            && self
-                .submissions
-                .values()
-                .all(|submission| submission.released || submission.hold == Some(Hold::ForReader));
+            && self.submissions.values().all(|submission| {
+                submission.released || submission.hold.is_some_and(Hold::is_held_for_reader)
+            });
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
         let mut step = self.write_control(request)?;

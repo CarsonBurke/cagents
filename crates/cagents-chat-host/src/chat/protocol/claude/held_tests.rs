@@ -806,3 +806,551 @@ fn ordinary_failure_auto_advances_buffered_queue_and_emits_persistent_result_err
             .any(|event| matches!(event, Event::Status { busy: false, .. }))
     );
 }
+
+fn ready_idle() -> Claude {
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    adapter
+        .receive(json!({
+            "type": "system",
+            "subtype": "init",
+            "claude_code_version": "2.1.325",
+            "capabilities": ["interrupt_send_now_v1"],
+            "commands": [{"name": "compact", "description": "Compact conversation"}],
+        }))
+        .unwrap();
+    adapter
+}
+
+fn fail_auth(adapter: &mut Claude, prefix: &str) {
+    const LIMIT: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": format!("{prefix}-a"),
+            "error": "authentication_failed",
+            "message": {
+                "id": format!("{prefix}-a"),
+                "role": "assistant",
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": LIMIT}]
+            }
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": format!("{prefix}-r"),
+            "subtype": "success",
+            "is_error": true,
+            "result": LIMIT,
+        }))
+        .unwrap();
+}
+
+fn task_notification_user(uuid: &str, task: &str, summary: &str) -> Value {
+    json!({
+        "type": "user",
+        "uuid": uuid,
+        "origin": {"kind": "task-notification"},
+        "message": {
+            "role": "user",
+            "content": format!("<task-notification><task-id>{task}</task-id><status>completed</status><summary>{summary}</summary></task-notification>")
+        }
+    })
+}
+
+fn recovery_texts(adapter: &Claude) -> Vec<String> {
+    adapter
+        .recovery_queue()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.text)
+        .collect()
+}
+
+#[test]
+fn for_sign_in_vs_for_reader_precedence() {
+    const AUTH: &str = "Not logged in · Please run /login";
+
+    // Sign-in failure uses ForSignIn; a reader Stop upgrades both buffered
+    // messages and in-flight steers to ForReader.
+    let mut adapter = working();
+    let steer = queue(&mut adapter, "steer", PromptMode::Steer, true);
+    queue(&mut adapter, "p1", PromptMode::Queue, true);
+    queue(&mut adapter, "p2", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "auth-1",
+            "error": "authentication_failed",
+            "message": {"id": "auth-1", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": AUTH}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForSignIn));
+    assert!(adapter.capabilities().queue_holds);
+
+    adapter.interrupt_by_reader().unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForReader));
+    assert!(adapter.capabilities().queue_holds);
+
+    // A subsequent sign-in failure must never downgrade ForReader to ForSignIn.
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": "auth-r1",
+            "subtype": "success",
+            "is_error": true,
+            "result": AUTH,
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForReader));
+
+    // A usage limit upgrades ForSignIn to ForReader.
+    let mut adapter = working();
+    queue(&mut adapter, "p1", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "auth-2",
+            "error": "authentication_failed",
+            "message": {"id": "auth-2", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": AUTH}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    adapter
+        .receive(json!({
+            "type": "result",
+            "uuid": "rl-1",
+            "subtype": "success",
+            "is_error": true,
+            "result": "You've hit your limit · resets 5pm (UTC)",
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(adapter.capabilities().queue_holds);
+
+    // A native stop upgrades ForSignIn to ForReader too.
+    let mut adapter = working();
+    queue(&mut adapter, "p1", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "auth-3",
+            "error": "authentication_failed",
+            "message": {"id": "auth-3", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": AUTH}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "stop-rec",
+            "message": {"role": "user", "content": "[Request interrupted by user]"},
+        }))
+        .unwrap();
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(adapter.capabilities().queue_holds);
+}
+
+#[test]
+fn replayed_user_turn_releases_for_sign_in_and_runs_queue_once_each() {
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    assert!(adapter.turn_is_user_prompt);
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut adapter, "t1");
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.unanswered_sign_in_turn);
+    assert!(adapter.capabilities().queue_holds);
+    assert!(!adapter.queued_turn_pending());
+
+    // Submitting a replay must NOT eagerly release ForSignIn before it finishes.
+    let replay = send(&mut adapter, "Turn 1 replay");
+    assert_eq!(written(&replay), ["Turn 1 replay"]);
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.capabilities().queue_holds);
+
+    // Once the replayed user turn succeeds, ForSignIn releases and P1 then P2
+    // auto-advance once each in order.
+    let ended = end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::NextTurn);
+    assert!(!adapter.unanswered_sign_in_turn);
+    assert!(!adapter.capabilities().queue_holds);
+    assert!(adapter.queued_turn_pending());
+    assert!(ended.events.iter().any(|event| matches!(
+        event,
+        Event::Capabilities(capabilities) if !capabilities.queue_holds
+    )));
+
+    let p1 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&p1), ["P1"]);
+    assert_eq!(listed(&p1), Some(vec!["P2"]));
+    let Some(crate::chat::protocol::HeldPrompt::Turn(seq1)) = p1.held_prompt else {
+        panic!("expected HeldPrompt::Turn for P1");
+    };
+    adapter.queued_turn_written(seq1);
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+
+    let p2 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&p2), ["P2"]);
+    assert_eq!(listed(&p2), Some(vec![]));
+    let Some(crate::chat::protocol::HeldPrompt::Turn(seq2)) = p2.held_prompt else {
+        panic!("expected HeldPrompt::Turn for P2");
+    };
+    adapter.queued_turn_written(seq2);
+    end_turn(&mut adapter);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.held.is_empty());
+}
+
+#[test]
+fn rejected_failed_or_idle_expired_replay_keeps_for_sign_in_held() {
+    // Rejected replay (`command_lifecycle: refused`) keeps ForSignIn held.
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut adapter, "rej");
+
+    let replay = send(&mut adapter, "Turn 1 replay");
+    let replay_id = string(&replay.writes[0], "uuid").to_owned();
+    let refused = lifecycle(&mut adapter, &replay_id, "refused");
+    assert!(refused.writes.is_empty());
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.unanswered_sign_in_turn);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // Second sign-in failure keeps ForSignIn held.
+    send(&mut adapter, "Turn 1 replay 2");
+    fail_auth(&mut adapter, "again");
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.unanswered_sign_in_turn);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // Idle expiry keeps ForSignIn held instead of firing P1.
+    let replay3 = send(&mut adapter, "Turn 1 replay 3");
+    let replay3_id = string(&replay3.writes[0], "uuid").to_owned();
+    lifecycle(&mut adapter, &replay3_id, "queued");
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    let expired = adapter.expire_idle_prompt().unwrap();
+    assert!(expired.writes.is_empty());
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.unanswered_sign_in_turn);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+}
+
+#[test]
+fn non_user_turns_do_not_release_for_sign_in_or_for_reader() {
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut adapter, "t1");
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+
+    // `/compact` finishing does not release ForSignIn.
+    adapter.command(Command::Compact).unwrap();
+    assert!(!adapter.turn_is_user_prompt);
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.capabilities().queue_holds);
+
+    // Correlated `command_for_run` finishing does not release ForSignIn.
+    adapter
+        .command_for_run(
+            crate::model::RunId::new(),
+            Command::Prompt {
+                text: "automated check".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    assert!(!adapter.turn_is_user_prompt);
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.queued_turn_pending());
+
+    // Autonomous `<task-notification>` turn finishing does not release ForSignIn.
+    adapter
+        .receive(task_notification_user("tn-1", "task-1", "Background done"))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+        .unwrap();
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.queued_turn_pending());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // Autonomous turn while ForReader also keeps [P1, P2] held.
+    let (mut stopped_adapter, _) = stopped();
+    stopped_adapter
+        .receive(task_notification_user("tn-2", "task-2", "Background done"))
+        .unwrap();
+    stopped_adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+        .unwrap();
+    end_turn(&mut stopped_adapter);
+    assert_eq!(stopped_adapter.held_state, BufferedState::ForReader);
+    assert!(!stopped_adapter.queued_turn_pending());
+    assert_eq!(recovery_texts(&stopped_adapter), ["first", "second"]);
+}
+
+#[test]
+fn login_recovered_releases_for_sign_in_only_without_unanswered_user_prompt() {
+    // Non-user turn (`/compact`) failed sign-in -> unanswered_sign_in_turn is
+    // false -> login_recovered() releases ForSignIn and reserves P1.
+    let mut adapter = ready_idle();
+    adapter.command(Command::Compact).unwrap();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut adapter, "compact");
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.unanswered_sign_in_turn);
+
+    adapter.login_recovered();
+    assert_eq!(adapter.held_state, BufferedState::NextTurn);
+    assert!(adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    let prepared = adapter.prepare_queued_turn().unwrap();
+    assert!(matches!(
+        prepared.events.first(),
+        Some(Event::QueueChanged(messages)) if messages.len() == 1 && messages[0].text == "P2"
+    ));
+    assert!(prepared.events.iter().any(|event| matches!(
+        event,
+        Event::Capabilities(capabilities) if !capabilities.queue_holds
+    )));
+    assert_eq!(written(&prepared), ["P1"]);
+    assert!(matches!(
+        prepared.held_prompt,
+        Some(crate::chat::protocol::HeldPrompt::Turn(_))
+    ));
+
+    // User prompt failed sign-in -> unanswered_sign_in_turn is true ->
+    // login_recovered() keeps ForSignIn held until replay or SendQueuedNow.
+    let mut adapter = ready_idle();
+    send(&mut adapter, "User prompt");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut adapter, "user");
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(adapter.unanswered_sign_in_turn);
+
+    adapter.login_recovered();
+    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
+    assert!(!adapter.queued_turn_pending());
+    assert!(!adapter.activity.is_busy());
+    assert!(adapter.capabilities().queue_holds);
+
+    // Explicit SendQueuedNow starts P1, clears unanswered_sign_in_turn, and
+    // releases P2 to NextTurn.
+    let sent = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(written(&sent), ["P1"]);
+    assert!(!adapter.unanswered_sign_in_turn);
+    assert_eq!(adapter.held_state, BufferedState::NextTurn);
+    assert!(!adapter.capabilities().queue_holds);
+}
+
+#[test]
+fn held_prompt_turn_custody_pre_and_post_stdin_write_and_idle_close() {
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+
+    let staged = adapter.prepare_queued_turn().unwrap();
+    let Some(crate::chat::protocol::HeldPrompt::Turn(seq)) = staged.held_prompt else {
+        panic!("expected HeldPrompt::Turn receipt");
+    };
+    assert_eq!(staged.writes[0]["type"], "user");
+    assert!(matches!(
+        staged.events.first(),
+        Some(Event::QueueChanged(messages)) if messages.len() == 1 && messages[0].text == "P2"
+    ));
+
+    // Before stdin flush completes, recovery_queue retains both [P1, P2].
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // Once stdin accepts the final byte, P1 is never recovered again; only P2 remains.
+    adapter.queued_turn_written(seq);
+    assert_eq!(recovery_texts(&adapter), ["P2"]);
+
+    // Idle close while held for reader or sign-in recovers [P1, P2] without sending.
+    let (stopped_adapter, _) = stopped();
+    assert_eq!(recovery_texts(&stopped_adapter), ["first", "second"]);
+    let mut sign_in_adapter = ready_idle();
+    send(&mut sign_in_adapter, "Turn 1");
+    queue(&mut sign_in_adapter, "P1", PromptMode::Queue, true);
+    queue(&mut sign_in_adapter, "P2", PromptMode::Queue, true);
+    fail_auth(&mut sign_in_adapter, "idle-close");
+    assert_eq!(recovery_texts(&sign_in_adapter), ["P1", "P2"]);
+}
+
+#[test]
+fn autonomous_turn_while_reserved_defers_p1_and_runs_p1_then_p2() {
+    // Autonomous session_state_changed: running clears queued_turn_reserved.
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+        .unwrap();
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // Even if prepare_queued_turn were invoked while a turn is started, it is a safe no-op.
+    adapter.queued_turn_reserved = true;
+    let noop = adapter.prepare_queued_turn().unwrap();
+    assert!(noop.writes.is_empty());
+    assert!(noop.events.is_empty());
+    assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
+
+    // When the autonomous turn ends, P1 then P2 run once each in order.
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let p1 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&p1), ["P1"]);
+    end_turn(&mut adapter);
+    let p2 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&p2), ["P2"]);
+    end_turn(&mut adapter);
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.held.is_empty());
+
+    // Autonomous `<task-notification>` arriving while queued_turn_reserved also defers P1.
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    queue(&mut adapter, "P2", PromptMode::Queue, true);
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+
+    adapter
+        .receive(task_notification_user(
+            "tn-auto",
+            "task-a",
+            "Background finished",
+        ))
+        .unwrap();
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.activity.is_busy());
+    end_turn(&mut adapter);
+    assert!(adapter.queued_turn_pending());
+    let p1 = adapter.prepare_queued_turn().unwrap();
+    assert_eq!(written(&p1), ["P1"]);
+}
+
+#[test]
+fn untagged_autonomous_result_preserves_unreceived_p1_and_waits_for_p1_before_p2() {
+    for p1_queued_during_autonomous in [false, true] {
+        let mut adapter = ready_idle();
+        send(&mut adapter, "Turn 1");
+        let p1_id = queue(&mut adapter, "P1", PromptMode::Queue, true);
+        queue(&mut adapter, "P2", PromptMode::Queue, true);
+        end_turn(&mut adapter);
+
+        let p1 = adapter.prepare_queued_turn().unwrap();
+        let Some(crate::chat::protocol::HeldPrompt::Turn(seq)) = p1.held_prompt else {
+            panic!("expected HeldPrompt::Turn");
+        };
+        adapter.queued_turn_written(seq);
+        assert_eq!(adapter.turn_prompt.as_deref(), Some(p1_id.as_str()));
+        assert!(!adapter.turn_prompt_received);
+
+        // Claude starts an autonomous background-task turn before running P1.
+        adapter
+            .receive(task_notification_user("tn-race", "bg-1", "Done"))
+            .unwrap();
+        if p1_queued_during_autonomous {
+            lifecycle(&mut adapter, &p1_id, "queued");
+        }
+        adapter
+            .receive(json!({
+                "type": "assistant",
+                "uuid": "auto-a",
+                "message": {"id": "auto-a", "role": "assistant", "content": [{"type": "text", "text": "Autonomous update"}]}
+            }))
+            .unwrap();
+
+        // Untagged result for the autonomous turn must NOT retire P1 or reserve P2.
+        let auto_end = adapter
+            .receive(json!({"type":"result","uuid":"auto-r","subtype":"success","is_error":false}))
+            .unwrap();
+        assert!(auto_end.writes.is_empty());
+        assert_eq!(adapter.turn_prompt.as_deref(), Some(p1_id.as_str()));
+        assert!(!adapter.retired_prompts.iter().any(|id| id == &p1_id));
+        assert!(!adapter.queued_turn_pending());
+        assert!(adapter.activity.is_busy());
+        assert_eq!(recovery_texts(&adapter), ["P2"]);
+
+        // Now P1 runs; its frames must NOT be dropped, and P2 starts only after P1's result.
+        lifecycle(&mut adapter, &p1_id, "started");
+        let p1_reply = adapter
+            .receive(json!({
+                "type": "assistant",
+                "uuid": "p1-a",
+                "command_uuid": p1_id,
+                "message": {"id": "p1-a", "role": "assistant", "content": [{"type": "text", "text": "Handled P1"}]}
+            }))
+            .unwrap();
+        assert!(p1_reply.events.iter().any(|event| matches!(
+            event,
+            Event::Item(item) if matches!(&item.content, ItemContent::Text { text, .. } if text == "Handled P1")
+        )));
+        adapter
+            .receive(json!({
+                "type": "result",
+                "uuid": "p1-r",
+                "command_uuid": p1_id,
+                "subtype": "success",
+                "is_error": false,
+            }))
+            .unwrap();
+        assert!(adapter.queued_turn_pending());
+        let p2 = adapter.prepare_queued_turn().unwrap();
+        assert_eq!(written(&p2), ["P2"]);
+    }
+
+    // Control: on older CLIs without autonomous_turn, an untagged result still
+    // retires turn_prompt and advances P2 normally.
+    let mut older = ready_idle();
+    let p1_step = send(&mut older, "Older Turn 1");
+    let p1_id = string(&p1_step.writes[0], "uuid").to_owned();
+    queue(&mut older, "P2", PromptMode::Queue, true);
+    assert!(!older.autonomous_turn);
+    assert!(!older.turn_prompt_received);
+    older
+        .receive(json!({"type":"result","uuid":"old-r","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(older.turn_prompt.is_none());
+    assert!(older.retired_prompts.iter().any(|id| id == &p1_id));
+    assert!(older.queued_turn_pending());
+}

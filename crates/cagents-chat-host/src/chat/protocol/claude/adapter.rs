@@ -210,12 +210,16 @@ impl Adapter for Claude {
                 .filter(|submission| submission.admitted)
                 .map(|submission| &submission.input)
         };
+        let staged = self.staged_queue.as_ref().map(|(_, held)| &held.input);
         let proved: Vec<_> =
-            if self.held_state == BufferedState::ForReader {
-                self.held
-                    .iter()
-                    .map(|held| &held.input)
-                    .filter(|input| input.preview.delivery == chat::QueueDelivery::NextStep)
+            if self.held_state.is_held_for_reader() {
+                staged
+                    .into_iter()
+                    .chain(
+                        self.held.iter().map(|held| &held.input).filter(|input| {
+                            input.preview.delivery == chat::QueueDelivery::NextStep
+                        }),
+                    )
                     .chain(
                         self.queued.iter().filter_map(admitted).filter(|input| {
                             input.preview.delivery == chat::QueueDelivery::NextStep
@@ -234,17 +238,17 @@ impl Adapter for Claude {
                     .map(QueuedInput::recovery)
                     .collect()
             } else {
-                self.queued
-                    .iter()
-                    .filter_map(admitted)
+                staged
+                    .into_iter()
+                    .chain(self.queued.iter().filter_map(admitted))
                     .chain(self.held.iter().map(|held| &held.input))
                     .map(QueuedInput::recovery)
                     .collect()
             };
         // Optimistically shown wire submissions have not been reported held by
-        // the provider. Locally buffered messages were never written and are
-        // always proved. The courier's are its own to deliver, never the
-        // person's.
+        // the provider. Locally buffered and staged messages were never
+        // written and are always proved. The courier's are its own to deliver,
+        // never the person's.
         (!proved.is_empty()
             || (self.queued.is_empty()
                 && self
@@ -261,11 +265,35 @@ impl Adapter for Claude {
             self.activity.set_reserved(false);
         }
     }
+    fn login_recovered(&mut self) {
+        if self.held_state != BufferedState::ForSignIn
+            || self.activity.is_busy()
+            || self.turn_start.is_started()
+            || self.unanswered_sign_in_turn
+        {
+            return;
+        }
+        self.held_state = BufferedState::NextTurn;
+        if self.can_auto_advance_buffered() {
+            for submission in self.submissions.values_mut() {
+                if submission.hold == Some(Hold::ForSignIn) {
+                    submission.hold = Some(Hold::Released);
+                }
+            }
+            self.queued_turn_reserved = true;
+            self.activity.set_reserved(true);
+        } else {
+            self.held_state = BufferedState::ForSignIn;
+        }
+    }
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         if !std::mem::take(&mut self.queued_turn_reserved) {
             return Err("Claude has no queued turn to prepare".into());
         }
         self.activity.set_reserved(false);
+        if self.turn_start.is_started() || self.activity.is_busy() {
+            return Ok(Step::default());
+        }
         let mut step = Step::default();
         if self.has_next_turn_buffered() {
             self.start_next_buffered(&mut step);
@@ -273,6 +301,15 @@ impl Adapter for Claude {
             self.status(false, "Claude turn complete", &mut step);
         }
         Ok(step)
+    }
+    fn queued_turn_written(&mut self, request: u64) {
+        if self
+            .staged_queue
+            .as_ref()
+            .is_some_and(|(seq, _)| *seq == request)
+        {
+            self.staged_queue = None;
+        }
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {
         if !self.ready
@@ -713,39 +750,46 @@ impl Adapter for Claude {
                         if resumes && !self.held.is_empty() {
                             // Validate and append behind older held messages first
                             // so a failed validation mutates nothing, then start
-                            // the oldest message immediately.
+                            // the oldest message immediately unless held for sign-in.
                             let mut buffered =
                                 self.send_prompt(text, attachments, PromptMode::Queue)?;
-                            self.release_held(&mut buffered);
-                            match self.send_held_now() {
-                                Ok(started) => {
-                                    buffered.writes.extend(started.writes);
-                                    buffered.events.extend(started.events);
-                                    buffered.prompt_queued = false;
-                                }
-                                Err(message) => {
-                                    self.held_state = BufferedState::ForReader;
-                                    buffered.events.push(Event::Error {
-                                        message,
-                                        fatal: false,
-                                    });
-                                    self.publish_held(&mut buffered);
+                            if self.held_state != BufferedState::ForSignIn {
+                                self.release_reader_held(&mut buffered);
+                                match self.send_held_now() {
+                                    Ok(started) => {
+                                        buffered.writes.extend(started.writes);
+                                        buffered.events.extend(started.events);
+                                        buffered.prompt_queued = false;
+                                    }
+                                    Err(message) => {
+                                        self.held_state = BufferedState::ForReader;
+                                        buffered.events.push(Event::Error {
+                                            message,
+                                            fatal: false,
+                                        });
+                                        self.publish_held(&mut buffered);
+                                    }
                                 }
                             }
                             buffered
                         } else {
                             let mut sent = self.send_prompt(text, attachments, PromptMode::Send)?;
                             if resumes {
-                                self.release_held(&mut sent);
+                                self.turn_is_user_prompt = true;
+                                self.release_reader_held(&mut sent);
                             }
                             sent
                         }
                     } else {
+                        let was_busy = self.activity.is_busy();
                         let mut step = self.send_prompt(text, attachments, mode)?;
+                        if resumes && !was_busy && mode == PromptMode::Send {
+                            self.turn_is_user_prompt = true;
+                        }
                         if resumes && self.restart_takes_queue() {
                             self.leave_held_to_restart(&mut step);
                         } else if resumes {
-                            self.release_held(&mut step);
+                            self.release_reader_held(&mut step);
                         }
                         if mode == PromptMode::Queue {
                             self.queue_for_restart(&mut step)?;
