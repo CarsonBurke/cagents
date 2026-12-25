@@ -8416,7 +8416,8 @@ impl Ending {
     fn say(self, server: &mut UnixStream, codec: &mut FrameCodec) {
         match self {
             Self::Leaving => {
-                let word = ipc::named::Leaving::envelope(handoff_proof()).unwrap();
+                let word =
+                    ipc::named::Leaving::envelope(PROTOCOL_VERSION, handoff_proof()).unwrap();
                 ipc::write_frame(server, &word.wire()).unwrap();
             }
             Self::ShuttingDown => handoff_reply(
