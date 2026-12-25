@@ -58,6 +58,7 @@ import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SavedConversation
+import dev.cagents.mobile.protocol.SavedConversations
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.TerminalHistory
@@ -840,6 +841,20 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** Those that match what the person looks for in Projects. */
     internal val foundHistory: HistorySearch get() = historySearches().found
+
+    /** The computer's saved conversations as it has them now, the newest first; null when it can't be asked. */
+    internal suspend fun newestChats(): List<SavedConversation>? = try {
+        var answer: SavedConversations
+        // It reads for a while before it answers, so this doesn't spin.
+        do {
+            answer = controller.searchHistory(Call.SearchHistory("", null))
+        } while (answer.reading)
+        answer.conversations
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
 
     /** The session to open for [conversation]; null when its sheet must show instead, as nothing listed has it open or a message can't go along. */
     internal suspend fun openFor(conversation: SavedConversation): String? {

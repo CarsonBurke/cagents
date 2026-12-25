@@ -46,7 +46,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,17 +70,12 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
-import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.limitDetail
 import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.protocol.QuickAnswer
-import dev.cagents.mobile.protocol.SavedConversation
-import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.delay
 
 /** The card whose conversation is open beside the list, [session] on [computer]. */
 data class Selected(val computer: String, val session: String)
@@ -90,8 +84,8 @@ data class Selected(val computer: String, val session: String)
 private class AskingComputer(
     val on: OnComputer,
     val channels: Map<String, String>,
-    /** Its saved chats, by the session that has each open, for what an agent said last. */
-    val chats: Map<String, SavedConversation>,
+    /** What its finished agents said last, by the notices of their cards. */
+    val said: Map<List<String>, Said>,
 ) {
     val vm: MainViewModel get() = on.vm
     val standing: Standing get() = on.standing
@@ -119,10 +113,10 @@ fun AttentionScreen(
     val all = everyComputer(app)
     val now = rememberNow()
     val deciding by app.deciding.collectAsStateWithLifecycle()
-    val chats = all.associate { on -> key(on.id) { on.id to chatsBehind(on, on.standing.attention.inbox.finished) } }
-    val listed = remember(all, chats) {
+    val said = all.associate { on -> key(on.id) { on.id to lastReplies(on, on.standing.attention.inbox.finished) } }
+    val listed = remember(all, said) {
         all.map { on ->
-            AskingComputer(on, on.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap(), chats[on.id].orEmpty())
+            AskingComputer(on, on.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap(), said[on.id].orEmpty())
         }.associateBy { it.vm.id }
     }
 
@@ -161,7 +155,7 @@ fun AttentionScreen(
         )
     }
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
-    val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels, it.chats) } }
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels, it.said) } }
     val scroll = rememberLazyListState()
     val listedWork = listedWork(all)
     val finished = remember(merged.finished, listedWork) { FinishedWork.of(merged.finished, listedWork) }
@@ -169,50 +163,6 @@ fun AttentionScreen(
         AttentionList(scroll, merged, finished, away, all, listed, selected, now, acts, onRead, onComputer, padding)
     }
 }
-
-/**
- * The saved chats of [on] that its [finished] agents have open. A notice
- * brings an agent's words only where its computer keeps them with it, and
- * what it found is what the person skims the list for.
- */
-@Composable
-private fun chatsBehind(on: OnComputer, finished: List<AttentionEntry>): Map<String, SavedConversation> {
-    val search = on.vm.history
-    // Asked again when one finishes, as it has said something since.
-    val silent = remember(finished) {
-        finished.filter { it.detail == null }.mapNotNull { it.session }.filter { !it.atWork }.associate { it.id to it.activeAt }
-    }
-    val asks = on.link.live && on.link.history && silent.isNotEmpty()
-    val results by search.results.collectAsStateWithLifecycle()
-    val chats = remember(results.conversations) {
-        // The newest first, so of two for one session the first is what it is on now.
-        results.conversations.filter { it.session != null }.distinctBy { it.session }.associateBy { it.session!! }
-    }
-    val lacking by rememberUpdatedState(finished.any { entry -> entry.session?.let { it.id in silent && lastWords(it, chats[it.id]) == null } == true })
-    LaunchedEffect(search, asks, silent) {
-        if (!asks) return@LaunchedEffect
-        search.ask(HistoryQuery(), again = true)
-        delay(HISTORY_KEPT)
-        if (lacking) search.ask(HistoryQuery(), again = true)
-    }
-    return chats
-}
-
-/** How long the computer may answer from what it last read of its history, and a little more. */
-private val HISTORY_KEPT = 22.seconds
-
-/**
- * What [session] said at the end of its last turn, as its saved [chat] has it;
- * null when that was read before the turn ended, or when it is at work again,
- * as those words are another turn's. Both times are of the same saved file.
- */
-internal fun lastWords(session: Session, chat: SavedConversation?): String? {
-    val ended = session.activeAt ?: return null
-    return chat?.lastReply?.takeIf { !session.atWork && it.isNotBlank() && chat.updatedAt >= ended - WRITTEN_AFTER_MILLIS }
-}
-
-/** What is still written to a chat's file once its turn has ended, such as how long it took. */
-private const val WRITTEN_AFTER_MILLIS = 2_000L
 
 @Composable
 private fun AttentionList(
@@ -456,7 +406,7 @@ private fun AttentionCard(
         else -> MaterialTheme.colorScheme.error
     }
     // What it said last, for one whose notice came without its words.
-    val said = session?.takeIf { entry.ask == Ask.Finished }?.let { lastWords(it, on.chats[it.id]) }
+    val said = on.said[entry.notices]?.takeIf { entry.ask == Ask.Finished && session?.atWork == false }
     // Its section says these already, over every card.
     val headline = limited ?: askHeadline(entry.ask).takeIf { entry.ask != Ask.Finished && entry.ask != Ask.Failed }
     // Its channel opens on its tab: a conversation, or a terminal agent's screen.
@@ -472,7 +422,7 @@ private fun AttentionCard(
     val context = listOfNotNull(
         place.ifBlank { null },
         name?.besideIt(session.providerLabel),
-        relativeAge(session?.activeAt, now),
+        relativeAge(session?.activeAt ?: said?.at?.minus(on.standing.link.clockAhead), now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
         // The phone only shows a terminal.
@@ -507,7 +457,7 @@ private fun AttentionCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail ?: said)?.let {
+                (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail ?: said?.reply)?.let {
                     // What an approval would do is literal: a command, a path. The computer bounds it to a
                     // line whose end says what else it asks for, so all of it shows, as does what is answered here.
                     val act = limited == null && entry.ask == Ask.Approval && entry.request != null
