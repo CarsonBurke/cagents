@@ -667,12 +667,16 @@ fn a_pane_that_says_to_open_a_new_terminal_offers_one() {
         session.launch.arguments = vec!["-c".into(), "make".into()];
         (app, card)
     };
-    for ((mut app, card), message, consequence, offered) in [
-        (shell(), TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
-        (refused(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
-        (shell(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_SHELL, false),
-        (command(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
-    ] {
+    // Made one at a time: four windows are more than a test's stack holds.
+    type Window<'a> = &'a dyn Fn() -> (Cagents, CardId);
+    let cases: [(Window<'_>, &str, &str, bool); 4] = [
+        (&shell, TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
+        (&refused, TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
+        (&shell, TERMINAL_SUPERSEDED, RETRY_BLOCKED_SHELL, false),
+        (&command, TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
+    ];
+    for (window, message, consequence, offered) in cases {
+        let (mut app, card) = window();
         app.fail_runtime(card, message.into());
         assert_eq!(app.terminal_details(card).unwrap().consequence, consequence);
         assert_eq!(
