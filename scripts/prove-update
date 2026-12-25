@@ -679,6 +679,31 @@ class Windows(threading.Thread):
         return round(longest * 1000.0)
 
 
+def comes_true(condition, seconds):
+    """Whether it does within this time."""
+    deadline = time.monotonic() + seconds
+    while not (true := condition()) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    return true
+
+
+def chat_to_open(seen):
+    """Which of the texts `seen` in a window is a chat in its list, and what that chat is called."""
+    for kind in ("Initial check for", "Work of"):
+        for reference, text in seen.items():
+            if found := re.search(rf"{kind} (\w+-\d+)", text):
+                return reference, found[1]
+    raise RuntimeError(f"the window lists no chat: {list(seen.values())}")
+
+
+def chat_trouble(seen, over):
+    """What is wrong with the chat in a window that shows these texts. It may still be trying unless all is `over`."""
+    seen = "\n".join(seen.values())
+    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
+        return f"says {says[0]!r}"
+    return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
+
+
 def turns_in_hand(events, tokens, at=None):
     """The held prompts that had started and not finished, by the provider's own record, now or `at` a time."""
     events = [e for e in events if at is None or e["at"] <= at]
@@ -789,6 +814,7 @@ class OtherChats:
 
 
 class Proof(torture.TortureRun):
+    include_extra_providers = False  # OtherChats manages non-Claude providers separately here.
     patience = 30.0  # for a switch, in seconds
     asks_itself = True  # for the switch, rather than through a command
 
@@ -804,7 +830,8 @@ class Proof(torture.TortureRun):
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
         self.patience += options.installer or 0.0
-        options.hold += math.ceil(options.installer or 0)  # a turn has to outlast it to be there when the service changes
+        self.installer_hold = math.ceil(options.installer or 0)  # a turn has to outlast it to see the service change
+        options.hold += self.installer_hold
         self.legs = []
         self.held = {}  # chat -> token of the turn that spans the switch
         self.modes = {}  # chat -> the permission mode it was changed to
@@ -867,8 +894,9 @@ class Proof(torture.TortureRun):
         self.to_work = len(targets) + len(self.others.chats)
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
+        shortest = (self.options.hold + self.installer_hold) / 2 / steps
         self.held = self.send_all("hold", {
-            name: f"steps={steps} sleep={round(longest * self.rng.uniform(0.5, 1.0), 2)}" for name in targets
+            name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets
         }, kill_index)
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
@@ -1329,12 +1357,15 @@ class Proof(torture.TortureRun):
             return pid
         raise RuntimeError("the service didn't settle within 30 s of a strike")
 
-    def version_of(self, pid, expected, name="cagentsd"):
-        """The version whose program `name` this process runs: `expected`, if that is one of them."""
-        program = Path(os.readlink(f"/proc/{pid}/exe")).resolve()
+    def version_of(self, pid, expected):
+        """The version whose service this process is: `expected`, if that is one of them."""
+        return self.version_at(os.readlink(f"/proc/{pid}/exe"), expected, "cagentsd")
+
+    def version_at(self, program, expected, name):
+        program = Path(program).resolve()
         names = [version for version, path in self.versions.items() if (path / name).resolve() == program]
         if not names:
-            raise RuntimeError(f"process {pid} runs {program}, which is no version of this route")
+            raise RuntimeError(f"{program} is no version of this route")
         return expected if expected in names else names[0]
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
@@ -1521,6 +1552,25 @@ class InstalledProof(Proof):
             self.rehearse("desktop", "start", "--limit", "1200", timeout=1500.0)
             self.windows = Windows(self.root)
         super().seed_workload()
+        if self.windows:
+            # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
+            self.open_chat()
+
+    def open_chat(self):
+        """Have the window show a chat. Its list may change between the look and the click, so this tries again twice."""
+        for left in (2, 1, 0):
+            try:
+                reference, name = chat_to_open(self.seen())
+                self.rehearse("drive", "click", "--stale-ok", reference)
+                return self.windows.wait_for(lambda titles: any(name in title for title in titles),
+                                             f"{name} in the window", 10.0)
+            except RuntimeError:
+                if not left:
+                    raise
+
+    def seen(self):
+        """The texts on the private desktop, each by the reference a click takes."""
+        return {text["ref"]: text["text"] for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1560,10 +1610,20 @@ class InstalledProof(Proof):
 
     def watch_windows(self, leg):
         if self.has_desktop:
-            self.rehearse("shot", f"before-{leg['leg']}")
+            self.picture(f"before-{leg['leg']}", leg["leg"])
             self.windows = Windows(self.root)
-            self.shown = self.windows.now()[0]
-            self.windows.start()
+            if titles := self.windows.now():
+                self.shown = titles[0]
+                self.windows.start()
+            else:
+                self.record_failure("window_missing", "windows", "none is left before this switch",
+                                    kill_index=leg["leg"])
+
+    def picture(self, name, kill_index):
+        try:
+            self.rehearse("shot", name)
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
         super().verify_post_restart(kill_index, old_pid, new_pid)
@@ -1571,8 +1631,12 @@ class InstalledProof(Proof):
             return
         shown, self.shown = self.shown, None
         began = time.monotonic()
+        # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
+        if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
+            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
+                                f"{self.window_versions()}", kill_index=kill_index)
         time.sleep(3.0)
-        self.rehearse("shot", f"after-{kill_index}")
+        self.picture(f"after-{kill_index}", kill_index)
         self.windows.stopped.set()
         self.windows.join(timeout=5.0)
         leg = self.legs[-1]
@@ -1583,17 +1647,39 @@ class InstalledProof(Proof):
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
         if (shows := self.windows.now()) != [shown]:
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
-        if (runs := self.window_versions()) != [self.version]:
-            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs {runs}",
-                                kill_index=kill_index)
+        self.verify_chat_in_window(kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
 
-    def window_versions(self):
-        """Leaves out what the version before runs for 10 s, to come back if the new window crashes."""
-        return [self.version_of(process["pid"], self.version, "cagents-ui")
+    def verify_chat_in_window(self, kill_index=None):
+        """After a switch the window mustn't have given its chat up. In the end it has to be connected and show it."""
+        over, trouble = kill_index is None, None
+
+        def connected():
+            nonlocal trouble
+            trouble = chat_trouble(self.seen(), over)
+            return not trouble
+        try:
+            if not comes_true(connected, 20.0 if over else 0.0):
+                self.record_failure("chat_not_reconnected", "windows", f"the window with a chat {trouble}",
+                                    kill_index=kill_index)
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
+
+    def window_versions(self, watchers=False):
+        """What the windows run, or the watchers: the version before stays for 10 s, in case the new window crashes."""
+        return [self.version_at(process["exe"], self.version, "cagents-ui")
                 for process in torture.discover_root_processes(self.root)
-                if process["argv"] and Path(process["argv"][0]).name == "cagents-ui"
-                and process["argv"][1:2] != ["--watch-window"]]
+                if process["exe"] and Path(process["argv"][0]).name == "cagents-ui"
+                and (process["argv"][1:2] == ["--watch-window"]) == watchers]
+
+    def settle_and_verify_end(self):
+        super().settle_and_verify_end()
+        if not self.has_desktop:
+            return
+        self.verify_chat_in_window()
+        if not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
+            self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
+                                f"{self.window_versions(watchers=True)}")
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""

@@ -110,6 +110,7 @@ pub(super) fn serve(
         None
     };
     let peer_request = super::super::device_trust::begin_request(host, client_id, delivery);
+    let mut hook_claim = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(
             host,
@@ -119,6 +120,7 @@ pub(super) fn serve(
             &proof,
             negotiated,
             pending_transcript,
+            &mut hook_claim,
         )
     }))
     .unwrap_or_else(|_| {
@@ -128,7 +130,7 @@ pub(super) fn serve(
             false,
         ))
     });
-    let keep_open = match result {
+    let (keep_open, flushed) = match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
             if capability == Some(AutomationOpenPane::CAPABILITY) {
@@ -136,8 +138,15 @@ pub(super) fn serve(
                 // released the control and agent gates and published the edit.
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
-            let reply = super::super::delivery::Outbound::named(reply);
-            if let Some(replay) = &replay {
+            let mut reply = super::super::delivery::Outbound::named(reply);
+            let flushed = if hook_claim.is_some() {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                reply = reply.with_flush_notify(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            let pushed = if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
@@ -152,11 +161,33 @@ pub(super) fn serve(
             } else {
                 debug_assert!(extras.is_empty());
                 delivery.push(reply).is_ok()
-            }
+            };
+            (pushed, flushed)
         }
-        Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        Err(error) => {
+            if let Some(claim) = hook_claim.take() {
+                crate::host::agent_execution::mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::ReturnPending,
+                );
+            }
+            (
+                push_error(delivery, host, frame.request_id, error).is_ok(),
+                None,
+            )
+        }
     };
     drop(replay);
+    if let Some(claim) = hook_claim.take() {
+        let delivered = keep_open && flushed.and_then(|rx| rx.recv().ok()).unwrap_or(false);
+        let outcome = if delivered {
+            crate::host::model::ClaimOutcome::KeepDelivered
+        } else {
+            crate::host::model::ClaimOutcome::ReturnPending
+        };
+        crate::host::agent_execution::mailbox::settle_hook_claim(host, claim, outcome);
+    }
     let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
     keep_open && !lapsed
 }
@@ -187,6 +218,7 @@ fn dispatch(
     proof: &HostSessionProof,
     negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
+    hook_claim: &mut Option<crate::host::model::ConversationClaim>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
@@ -261,7 +293,9 @@ fn dispatch(
         Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
-            agents::hook_activity(host, client_id, frame, proof)
+            let (envelope, extras, claim) = agents::hook_activity(host, client_id, frame, proof)?;
+            *hook_claim = claim;
+            Ok((envelope, extras))
         }
         Some(AutomationWithVisibility::CAPABILITY) => {
             automations::with_visibility(host, client_id, stream, frame, proof)

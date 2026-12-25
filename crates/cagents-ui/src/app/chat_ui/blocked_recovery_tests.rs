@@ -263,6 +263,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
 #[test]
 fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
     use iced::futures::StreamExt;
+    let _context = text_copy::isolated_context();
     for raw in [
         "Daemon proof changed",
         "The saved conversation could not be reopened yet, so nothing was restarted or resent. Retained actor requires completed retirement",
@@ -284,13 +285,14 @@ fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
         );
         assert!(labels(&tree).contains(&raw), "exact original is disclosed");
         let task = app.update(copy.pop().unwrap());
-        let effects = iced::futures::executor::block_on(
-            iced::runtime::task::into_stream(task)
-                .unwrap()
-                .collect::<Vec<_>>(),
+        assert_eq!(super::tests::answer_text_write(&mut app, task, Ok(())), raw);
+        let logged = app.notices.entries.iter().map(|entry| &entry.notice);
+        assert!(
+            app.status
+                .iter()
+                .chain(logged)
+                .any(|notice| notice.message == "Copied details")
         );
-        assert!(effects.iter().any(|effect| matches!(effect,
-            iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. }) if contents == raw)));
 
         // Same native id, different launch is a different source. Neither a
         // stale Copy nor expanded state is inherited by that replacement.
@@ -2771,16 +2773,26 @@ fn a_refused_saved_conversation_keeps_its_message_read_only() {
 
 /// A saved pane its workspace has not admitted says that it waits on the
 /// update when that is why, and otherwise only that it reopens when the
-/// workspace reconnects. Neither offers a reopen from history.
+/// workspace reconnects. Neither offers a reopen from history, nor speaks of
+/// a draft where nothing is unsent.
 #[test]
 fn a_saved_pane_waiting_for_its_workspace_says_whether_the_update_holds_it() {
-    for (state, title) in [
+    for ((state, title), unsent) in [
         (None, None),
         (Some("restoring"), Some(update_recovery::RESTORING_TITLE)),
         (Some("held"), Some(update_recovery::HELD_TITLE)),
         (Some("ready"), None),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|state| [(state, true), (state, false)])
+    {
         let (mut app, card) = blocked_app(true, true, true);
+        if !unsent {
+            let target = chat_runtime(&app, card).target;
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::new());
+        }
         let CardKind::Chat(session) = app.card_state(card).unwrap().kind.clone() else {
             unreachable!()
         };
@@ -2792,12 +2804,20 @@ fn a_saved_pane_waiting_for_its_workspace_says_whether_the_update_holds_it() {
         }
         let labels = pane_labels(&mut app, card);
         let wait = chat_runtime(&app, card).update_wait;
-        let (expected_title, explanation) = wait.admission(None);
+        let (expected_title, explanation) = wait.admission(None, unsent);
         assert_eq!(expected_title, title, "{state:?}");
         if let Some(title) = title {
             assert!(labels.iter().any(|l| l == title), "{state:?}: {labels:?}");
         }
         assert!(labels.contains(&explanation), "{state:?}: {labels:?}");
+        // A draft is spoken of, shown and offered to copy only where one is.
+        for said in ["Your unsent draft is kept here.", "Saved draft"] {
+            assert_eq!(
+                labels.iter().any(|l| l.contains(said)),
+                unsent,
+                "{state:?}: {labels:?}"
+            );
+        }
         assert!(
             labels.iter().all(|l| !l.contains("from history")),
             "{state:?}: {labels:?}"

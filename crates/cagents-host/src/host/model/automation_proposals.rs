@@ -94,7 +94,10 @@ fn read(db: &Connection, id: Uuid, owner: Option<&Origin>) -> Result<Option<Prop
 }
 
 fn asks_to_schedule(proposal: &ProposalSummary) -> String {
-    format!("Run “{}” on a schedule", proposal.name)
+    format!(
+        "Run “{}” on a schedule",
+        crate::hidden_text::shown_line(&proposal.name)
+    )
 }
 
 fn asks_to_save(proposal: &crate::commands::ProposalSummary) -> String {

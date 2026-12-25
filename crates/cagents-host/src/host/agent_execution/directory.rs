@@ -7,7 +7,7 @@ mod relayed;
 use hosted::hosted_sessions;
 #[cfg(test)]
 pub(in crate::host) use hosted::tests::add_chat as fixture_chat;
-pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions, tally};
+pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions};
 pub(super) use relayed::relayed;
 
 use super::{SharedHost, caller, continuation, registry};
@@ -342,7 +342,6 @@ pub(super) fn list(
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let now = super::now();
     let (
         model,
         agents,
@@ -1011,6 +1010,20 @@ fn evidence_of(host: &SharedHost, live: &[Live], others: bool) -> Vec<(TerminalI
         (chat, evidence)
     }));
     agents
+}
+
+/// The hosted agents the tray counts, each as its row in the window counts it.
+pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
+    let mut tally = crate::tray::AgentTally::default();
+    for (_, standing) in standings(host) {
+        match standing {
+            Standing::Working | Standing::Stopping => tally.working += 1,
+            Standing::Limited => tally.limited += 1,
+            standing if standing.waits_on_user() => tally.waiting += 1,
+            _ => {}
+        }
+    }
+    tally
 }
 
 fn chat_evidence(

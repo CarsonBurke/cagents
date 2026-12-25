@@ -3,6 +3,13 @@
 use super::*;
 use cosmic::app::Task;
 
+enum TerminalStartOutcome {
+    Started(Box<StartedTerminal>),
+    AlreadyClosed {
+        directory: saved_terminal::Directory,
+    },
+}
+
 /// What the page in pane `opener` asked to open.
 #[cfg(target_os = "linux")]
 pub(super) struct OpenedByPage {
@@ -192,6 +199,7 @@ impl Cagents {
                     } else {
                         attach_initial_terminal(endpoint, card, session, sender)
                     }
+                    .map(|started| TerminalStartOutcome::Started(Box::new(started)))
                     .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
@@ -238,19 +246,44 @@ impl Cagents {
                     }
                 } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
-                    recover_device_terminal(
+                    match recover_device_terminal(
                         endpoint,
-                        session,
+                        session.clone(),
                         requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
                             explicit_retry,
                             options: config.clone().into(),
                             capture: retry_source.clone().map(Box::new),
                         }),
-                    )?
-                    .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
+                    )? {
+                        Some(recovered) => recovered,
+                        None if !explicit_retry => {
+                            let socket = endpoint.existing_socket_path().ok();
+                            let directory = saved_terminal::saved_directory_for(
+                                &session.launch.working_directory,
+                                socket.as_deref(),
+                                true,
+                            );
+                            return Ok(TerminalStartOutcome::AlreadyClosed { directory });
+                        }
+                        None => {
+                            return Err(
+                                "The device no longer hosts this terminal. Reconnect it to continue."
+                                    .into(),
+                            );
+                        }
+                    }
                 } else {
                     recover_terminal(endpoint, session, explicit_retry)?
                 };
+                if mode == TerminalStartMode::AlreadyClosed {
+                    let directory = saved_terminal::saved_directory_for(
+                        &recovered.session.launch.working_directory,
+                        recovered.socket.as_deref(),
+                        endpoint.is_remote(),
+                    );
+                    drop(recovered);
+                    return Ok(TerminalStartOutcome::AlreadyClosed { directory });
+                }
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, ?route, terminal = %recovered.session.id);
                 let mut started = open_terminal(
                     endpoint,
@@ -265,16 +298,31 @@ impl Cagents {
                 )?;
                 started.save_failure = save_failure;
                 tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
-                Ok(started)
+                Ok(TerminalStartOutcome::Started(Box::new(started)))
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
             .and_then(|result| result);
-            Message::TerminalStarted {
-                card,
-                intent,
-                terminal,
-                result: result.map(Box::new),
+            match result {
+                Ok(TerminalStartOutcome::Started(started)) => Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal,
+                    result: Ok(started),
+                },
+                Ok(TerminalStartOutcome::AlreadyClosed { directory }) => {
+                    Message::TerminalAlreadyClosed {
+                        card,
+                        terminal,
+                        directory,
+                    }
+                }
+                Err(error) => Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal,
+                    result: Err(error),
+                },
             }
         })
     }
@@ -437,6 +485,41 @@ impl Cagents {
                 .push_front(card);
         }
         task
+    }
+
+    pub(super) fn terminal_already_closed(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        directory: saved_terminal::Directory,
+    ) -> Task<Message> {
+        let accept = can_accept_terminal_start(
+            self.durable.cards.iter().find(|state| state.id == card),
+            self.lifecycle.state(card).is_some(),
+            matches!(self.cards.get(&card), Some(CardRuntime::Loading)),
+        ) && self.card_state(card).is_some_and(
+            |state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal),
+        );
+        if !accept {
+            return self.finish_terminal_start(card);
+        }
+        let Some(CardKind::Terminal(source)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return self.finish_terminal_start(card);
+        };
+        let source = source.clone();
+        self.resolve_terminal_notices(card);
+        self.startup_terminal_confirmed_absent(card, source.clone());
+        self.terminal_recovery.recovery_attempts.remove(&terminal);
+        self.lifecycle.remove(card);
+        self.set_residency(card, Residency::Hibernated);
+        if !self.offer_saved_terminal_relaunch(card, &source, directory) {
+            self.fail_runtime(
+                card,
+                "This terminal already closed. Use Retry to launch it again.".into(),
+            );
+        }
+        self.finish_terminal_start(card)
     }
 
     pub(super) fn terminal_started(
