@@ -298,7 +298,7 @@ fn resolve_references(
     }
     Err(error(format!(
         "Linear has too many entries to search by name; use the ID from `{}`",
-        listing_command(client.workspace(), listing(field).1)
+        listing_command(client.workspace(), metadata_listing(field).1)
     )))
 }
 
@@ -417,7 +417,7 @@ fn resolve_labels(
 }
 
 /// What an entry of the metadata `field` is called, and what lists them.
-fn listing(field: &str) -> (&'static str, &'static str) {
+fn metadata_listing(field: &str) -> (&'static str, &'static str) {
     match field {
         "teams" => ("team", "team list"),
         "workflowStates" => ("workflow state", "team states TEAM"),
@@ -449,7 +449,7 @@ fn unique(
     match ids.len() {
         1 => Ok(ids.remove(0)),
         0 => {
-            let (what, listing) = listing(field);
+            let (what, listing) = metadata_listing(field);
             Err(error(format!(
                 "No Linear {what} is named {reference:?}; `{}` lists them",
                 listing_command(workspace, listing)
@@ -1101,7 +1101,7 @@ fn save_issue(save: Save, mut workspace: Option<String>) -> Result<Value, AppErr
     } else {
         return Err(error(format!(
             "Creating an issue requires --team; `{}` lists them",
-            listing_command(c.workspace(), listing("teams").1)
+            listing_command(c.workspace(), metadata_listing("teams").1)
         )));
     };
     let mut input = json!({});
