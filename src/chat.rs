@@ -1500,6 +1500,14 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_background_work"
     )]
     pub left_running: crate::agent::background::Tasks,
+    /// What of `composer` the person wrote themselves, which the provider
+    /// dropped unread. It comes first there. `None` when none of it is, or an
+    /// older daemon did not say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_returned_drafts"
+    )]
+    pub returned_draft: Option<String>,
 }
 
 impl Serialize for Snapshot {
@@ -1512,35 +1520,38 @@ impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
             ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW,
-            WithoutTrailing, decoding_before,
+            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES,
+            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(BACKGROUND_WORK) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(RETURNED_DRAFTS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -3497,7 +3508,7 @@ pub const RESUME_STOPPED_WORK_ENDS: &str =
 
 /// Whether cagents worded the prompt that opens with `text`, whoever had it
 /// sent.
-fn worded_by_cagents(text: &str) -> bool {
+pub fn worded_by_cagents(text: &str) -> bool {
     internal_notice(text).is_some() || text.trim_start().starts_with(RESUME_STOPPED_WORK)
 }
 
@@ -4763,8 +4774,12 @@ pub enum Event {
         detail: String,
     },
     Usage(Usage),
+    /// The text last offered was sent.
+    ComposerCleared,
     Composer {
         text: String,
+        /// What of it the person wrote; see [`Snapshot::returned_draft`].
+        returned: Option<String>,
     },
     /// Offered to the user; never opened automatically.
     OpenUrl {

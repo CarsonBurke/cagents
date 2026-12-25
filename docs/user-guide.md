@@ -2469,7 +2469,7 @@ reads **Sent** is already with the agent and can't be taken back. If Codex
 hadn't read it when you pressed **Stop**, the chat shows it again and says so,
 and it's yours to send again. Newer versions of Oh My Pi give such a message
 back too; older ones still read it, and the chat says that. What you write
-after pressing it goes once the turn has stopped: the composer then says **Send
+after pressing **Stop** goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
 after the stop** while it stops and **Waiting for you** once it has. **Send
@@ -2477,14 +2477,24 @@ now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A command such as `/compact` leaves them waiting. A
 turn that ends by itself sends the queue as usual.
 
+If Oh My Pi moves to another conversation before it has read a message, the chat
+says so and offers the message again. An empty message box takes it. If it isn't
+there, or you have a draft, press **Append provider's suggested draft**.
+
 ### Branches and child agents
 
 In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
 go on from an earlier point in a separate chat. With Codex, pick a completed
 turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
-starts before it, with that message as a draft to edit. For OMP the same menu
-also says when it reads messages you send while it works: **Reads messages at
-its next step** or **Reads messages when it's done**. Press it to change that.
+starts before it, with that message as a draft to edit. A long one from further
+back than is loaded, a long one that starts like another, one with files or
+hidden characters, and any draft that OMP suggests by itself aren't put in the
+message box: choose **Append provider's suggested draft** to add them. Hidden
+characters are then written out.
+
+For OMP the same menu also says when it reads messages you send while it works:
+**Reads messages at its next step** or **Reads messages when it's done**. Press
+it to change that.
 
 Subagents have tabs with their own transcript and status. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
