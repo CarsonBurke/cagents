@@ -489,6 +489,8 @@ struct Dialog {
     /// give one, or when the worktree is on another branch now, the review's
     /// default stands.
     delete_branch: Option<(String, bool)>,
+    /// Ends the check with the dialog.
+    _check: Option<iced::task::Handle>,
 }
 
 impl Dialog {
@@ -931,34 +933,42 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon afresh what deleting each worktree would lose.
+    /// Asks the daemon afresh what deleting each worktree would lose. Each
+    /// check ends when its handle is dropped, so the question it is for holds
+    /// them.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
-    ) -> Task<Message> {
-        let tasks = worktrees
+    ) -> (Task<Message>, Vec<iced::task::Handle>) {
+        let (tasks, checks): (Vec<_>, Vec<_>) = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
                 self.check_worktree_deletion(&target)
             })
-            .collect::<Vec<_>>();
-        Task::batch(tasks)
+            .unzip();
+        (Task::batch(tasks), checks)
     }
 
-    fn check_worktree_deletion(&mut self, target: &Target) -> Option<Task<Message>> {
+    /// [`Self::check_worktree_deletions`] for one.
+    fn check_worktree_deletion(
+        &mut self,
+        target: &Target,
+    ) -> Option<(Task<Message>, iced::task::Handle)> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
-        Some(cosmic::task::future(async move {
+        let task: Task<Message> = cosmic::task::future(async move {
             let answer = worktree_deletion::reviewed(subject, creations).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
                 answer,
             })
-        }))
+        });
+        let (task, handle) = task.abortable();
+        Some((task, handle.abort_on_drop()))
     }
 
     fn deletion_subject(&self, target: &Target) -> Option<Subject> {
@@ -2187,8 +2197,13 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let check = self.check_worktree_deletion(&target);
-                    return Task::batch([focus, check.unwrap_or_else(Task::none)]);
+                    let Some((check, handle)) = self.check_worktree_deletion(&target) else {
+                        return focus;
+                    };
+                    if let Some(dialog) = &mut self.project_ui.dialog {
+                        dialog._check = Some(handle);
+                    }
+                    return Task::batch([focus, check]);
                 }
             }
             Action::DeleteBranchToo(branch, delete) => {
@@ -2520,17 +2535,19 @@ impl Cagents {
                     .map(|branch| (branch.to_owned(), *delete_branch)),
                 Consent::Device(_) => None,
             });
-        let check = if blocker.is_none() {
+        let (check, handle) = if blocker.is_none() {
             self.check_worktree_deletion(&target)
         } else {
             None
-        };
+        }
+        .unzip();
         self.project_ui.dialog = Some(Dialog {
             target,
             blocker,
             failure,
             changed,
             delete_branch,
+            _check: handle,
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);

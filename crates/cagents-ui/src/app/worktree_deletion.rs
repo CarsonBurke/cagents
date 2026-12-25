@@ -18,6 +18,12 @@ use crate::{
 static REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// Takes every review's turn, so that none is asked for.
+#[cfg(test)]
+pub(super) async fn every_review_turn() -> tokio::sync::SemaphorePermit<'static> {
+    REVIEWS.acquire_many(4).await.unwrap()
+}
+
 /// Runs blocking `work` once one of `turns` is free.
 async fn in_turn<T: Send + 'static>(
     turns: &tokio::sync::Semaphore,
@@ -28,13 +34,38 @@ async fn in_turn<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await
 }
 
-/// [`review`], in its turn. `creations` holds this window's worktree
-/// creations, one of which may have stopped before unlocking its worktree.
+/// Cancels its token when it goes.
+#[derive(Default)]
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// [`in_turn`] for `work` that ends early once nobody wants its answer:
+/// dropping this gives the turn back at once and cancels the token `work`
+/// was given.
+async fn while_wanted<T: Send + 'static>(
+    turns: &tokio::sync::Semaphore,
+    work: impl FnOnce(&CancellationToken) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let wanted = CancelOnDrop::default();
+    let cancel = wanted.0.clone();
+    in_turn(turns, move || work(&cancel)).await
+}
+
+/// [`review`], in its turn, until this is dropped. `creations` holds this
+/// window's worktree creations, one of which may have stopped before
+/// unlocking its worktree.
 pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
-    in_turn(&REVIEWS, move || {
-        review_unlocked(&subject, review, |subject| {
-            creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
-        })
+    while_wanted(&REVIEWS, move |cancel| {
+        review_unlocked(
+            &subject,
+            |subject| review(subject, cancel),
+            |subject| creations.is_some_and(|store| clear_abandoned_lock(subject, &store, cancel)),
+        )
     })
     .await
     .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
@@ -281,19 +312,23 @@ fn review_unlocked(
 
 /// Unlocks the worktree if a creation in `store` locked it and stopped
 /// before unlocking it. Any other lock stays. Blocks.
-fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
+fn clear_abandoned_lock(
+    subject: &Subject,
+    store: &StateStore,
+    cancellation: &CancellationToken,
+) -> bool {
     // A device's worktree is not in a repository Git can open here.
     if subject.device_main.is_some() {
         return false;
     }
     let git = RepositoryService::system("git");
-    let cancellation = CancellationToken::new();
     let (repository, path) = (&subject.repository, &subject.path);
-    let cleared = match git.classify_worktree_lock(store, repository, path, &cancellation) {
+    let cleared = match git.classify_worktree_lock(store, repository, path, cancellation) {
         Ok(WorktreeLockStatus::Stale(creation)) => {
-            git.unlock_stale_worktree(store, repository, path, creation, &cancellation)
+            git.unlock_stale_worktree(store, repository, path, creation, cancellation)
         }
         Ok(_) => return false,
+        Err(_) if cancellation.is_cancelled() => return false,
         Err(error) => Err(error),
     };
     cleared
@@ -307,12 +342,13 @@ fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
         .is_ok()
 }
 
-/// Asks the daemon what deleting the worktree would lose. Blocks.
-pub(super) fn review(subject: &Subject) -> Answer {
+/// Asks the daemon what deleting the worktree would lose, until `cancel`
+/// ends the wait. Blocks.
+fn review(subject: &Subject, cancel: &CancellationToken) -> Answer {
     review_with(
         subject,
-        crate::device_service::request_worktree_deletion,
-        crate::device_service::request_worktree_removal_check,
+        |request| crate::device_service::request_worktree_deletion_unless(request, cancel),
+        |main, name| crate::device_service::request_worktree_removal_check(main, name, cancel),
     )
 }
 
