@@ -747,8 +747,8 @@ impl KeptChatDraft {
     /// The newest closed chats a window keeps a draft for whatever its size,
     /// and those it only remembers returning a queue for.
     pub const LIMIT: usize = 32;
-    /// What the drafts of all closed chats may hold together before the
-    /// oldest beyond [`Self::LIMIT`] give way. They are written with every
+    /// What the drafts of all closed chats may hold together before older
+    /// ones beyond [`Self::LIMIT`] give way. They are written with every
     /// save of the window; nobody types this much, but pasted logs add up.
     pub const BYTES: usize = 4 * 1024 * 1024;
     /// How long a draft waits for its chat to reopen. Pasted images it
@@ -797,7 +797,7 @@ impl KeptChatDraft {
     /// Drops what closed longer than [`Self::RETENTION_MS`] before
     /// `now_unix_ms`. A draft is something the reader wrote and was told would
     /// come back, so closing more chats takes none away until together they
-    /// outgrow [`Self::BYTES`]. Entries that only remember a returned queue
+    /// outgrow [`Self::BYTES`]: then, newest first, those that still fit stay. Entries that only remember a returned queue
     /// hold nothing of the reader's: the newest [`Self::LIMIT`] stay.
     pub fn retain_recent(drafts: &mut HashMap<CardId, Self>, now_unix_ms: i64) {
         drafts.retain(|_, draft| {

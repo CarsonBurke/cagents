@@ -2276,7 +2276,7 @@ fn unsent_text_this_build_cannot_read_does_not_keep_the_window_from_loading() {
 }
 
 /// A closed chat's draft is restored for reopening its conversation,
-/// after a restart too; the window holds a bounded number of them.
+/// after a restart too, however many chats closed since.
 #[test]
 fn kept_chat_drafts_survive_a_restart() {
     use crate::model::{KeptChatDraft, SentAfter};
