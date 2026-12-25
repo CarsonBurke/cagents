@@ -225,6 +225,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
             | RepositoryAction::StageLines { .. }
             | RepositoryAction::LinesRefused { .. } => Task::none(),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),

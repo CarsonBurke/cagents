@@ -336,6 +336,7 @@ pub(in crate::host) fn previous_author_feedback(
         return Ok(None);
     };
     if posted.from.lineage.is_some()
+        || posted.from.device.is_some()
         || posted.to.lineage != Some(author.lineage)
         || !same_feedback(&posted.body, text)
     {
