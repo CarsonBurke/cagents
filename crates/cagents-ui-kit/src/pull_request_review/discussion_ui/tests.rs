@@ -3199,6 +3199,39 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
     }
 }
 
+/// Discarding a blocking local comment from inside the Finish review popover
+/// keeps keyboard focus inside the still-open popover instead of yanking it
+/// back to the Finish review trigger behind it.
+#[test]
+fn discarding_a_local_comment_from_the_review_popover_keeps_focus_in_the_popover() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::BeginFile("src/lib.rs".into())));
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        ))),
+    );
+    drop(state.update_discussion(Action::ToggleReview));
+    assert!(state.discussion.review_open);
+    assert!(state.discussion.composer.is_some());
+    drop(state.take_effects());
+
+    let task = state.update_discussion(Action::Cancel);
+    assert!(state.discussion.review_open);
+    assert!(state.discussion.composer.is_none());
+    assert!(
+        !state
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReturnKeyboard(_))),
+        "the person is still in the open review popover"
+    );
+    assert!(crate::ui_controls::focuses(
+        task,
+        &state.question_ids.summary
+    ));
+}
+
 /// While GitHub can't be asked, Submit says until when, rather than to submit
 /// again after a read that never starts.
 #[test]
