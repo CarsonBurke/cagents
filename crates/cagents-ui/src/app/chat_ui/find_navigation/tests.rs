@@ -2496,6 +2496,99 @@ fn find_goes_on_from_the_row_taken_from_the_list() {
     }
 }
 
+/// Rapid keystrokes echo immediately in the Find bar without running a search
+/// or rebuilding transcript highlights until the debounce fires, while stale
+/// debounce epochs are ignored, clearing commits at once, and Enter flushes
+/// directly to the first match (#1149).
+#[test]
+fn find_input_debounces_keystrokes_and_flushes_on_clear_or_enter() {
+    let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
+    drop(app.open_find(target));
+
+    let initial_revision = render_revision(target);
+    let first_wait = app.handle_chat_ui(Action::FindInput(target, "n".into()));
+    assert!(iced::runtime::task::into_stream(first_wait).is_some());
+    let first_epoch = app
+        .chat_runtime(target)
+        .unwrap()
+        .find_navigation
+        .typing_epoch;
+
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find_input_text(), Some("n"));
+    assert_eq!(runtime.find.as_deref(), Some(""));
+    assert_eq!(runtime.find_count(), "Searching…");
+    assert_eq!(render_revision(target), initial_revision);
+
+    // A second keystroke advances the epoch; an older epoch completion is a no-op.
+    let _second_wait = app.handle_chat_ui(Action::FindInput(target, "needle".into()));
+    let second_epoch = app
+        .chat_runtime(target)
+        .unwrap()
+        .find_navigation
+        .typing_epoch;
+    assert_ne!(second_epoch, first_epoch);
+    drop(app.handle_chat_ui(Action::FindDebounced(target, first_epoch)));
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find.as_deref(),
+        Some(""),
+        "stale debounce epoch must not commit an earlier prefix"
+    );
+
+    // The latest epoch commits the drafted query and runs the search.
+    let committed = app.handle_chat_ui(Action::FindDebounced(target, second_epoch));
+    drop(finish_raw_find_for_test(&mut app, target, committed));
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find.as_deref(),
+        Some("needle")
+    );
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+    let active_revision = render_revision(target);
+    assert_ne!(active_revision, initial_revision);
+
+    // Typing a new draft leaves highlight revision untouched until debounce.
+    let _draft_wait = app.handle_chat_ui(Action::FindInput(target, "needle!".into()));
+    assert_eq!(render_revision(target), active_revision);
+    assert_eq!(app.chat_runtime(target).unwrap().find_count(), "Searching…");
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find_count_tip(),
+        "Messages that contain this text"
+    );
+
+    // Clearing to empty commits immediately without waiting for debounce.
+    drop(app.handle_chat_ui(Action::FindInput(target, String::new())));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some(""));
+    assert_eq!(runtime.find_input_text(), Some(""));
+    assert!(runtime.find_navigation.draft.is_none());
+
+    // Pressing Enter while a draft is pending flushes immediately to match 1
+    // (closing an open list) instead of skipping ahead to match 2.
+    app.chat_runtime_mut(target).unwrap().find_navigation.list = List::Open;
+    let _third_wait = app.handle_chat_ui(Action::FindInput(target, "needle".into()));
+    assert_eq!(app.chat_runtime(target).unwrap().find.as_deref(), Some(""));
+    let entered = app.handle_chat_ui(Action::FindEnter(target));
+    drop(finish_raw_find_for_test(&mut app, target, entered));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some("needle"));
+    assert_eq!(runtime.find_navigation.list, List::Taken);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+
+    // Closing Find while a new draft is pending remembers the drafted text.
+    let _fourth_wait = app.handle_chat_ui(Action::FindInput(target, "remembered".into()));
+    app.chat_runtime_mut(target).unwrap().close_find();
+    assert_eq!(
+        app.chat_runtime(target).unwrap().find_navigation.last,
+        "remembered"
+    );
+}
+
 /// So many messages that hold "needle", more than 16 of which are searched off
 /// the UI thread.
 fn needles(handle: &ClientHandle, count: usize) -> Vec<Arc<chat::Item>> {
