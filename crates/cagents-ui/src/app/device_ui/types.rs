@@ -293,6 +293,12 @@ pub enum Action {
         path: PathBuf,
         result: Result<Reply, crate::device_service::Unanswered>,
     },
+    /// The project of an unanswered Recreate at `path` is due to be listed
+    /// again, as `due` arranged.
+    RecreationDue {
+        path: PathBuf,
+        due: uuid::Uuid,
+    },
     ImageLoaded {
         generation: u64,
         result: Result<iced::widget::image::Handle, String>,

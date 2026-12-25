@@ -2963,21 +2963,256 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.recreating_device_worktree(&linked));
     load(&mut app, reload + 2, vec![row(&main, "main")]);
 
-    // A device that doesn't answer leaves Recreate to be tried again,
-    // with no dialog.
+    // A device that doesn't answer may have made it all the same: its
+    // project is read again to tell, with no dialog and no Recreate until
+    // then, since one more would find the folder in its way.
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(linked.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let unanswered = |app: &mut Cagents| {
+        drop(app.update(Message::Device(Action::Recreated {
+            path: linked.clone(),
+            result: Err(Unanswered::Unreached(
+                "recreate-test isn't reachable right now.".into(),
+            )),
+        })));
+    };
+    let read = |app: &mut Cagents, result: Result<Vec<_>, ReadFailure>| {
+        let generation = app.repository_load.generations[&project_id];
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation,
+            result: result.map(|worktrees| crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees,
+            }),
+        }));
+    };
     recreate(&mut app);
-    reply(
-        &mut app,
-        Err(Unanswered::Unreached(
-            "recreate-test isn't reachable right now.".into(),
-        )),
-    );
+    let asked = app.repository_load.generations[&project_id];
+    unanswered(&mut app);
     assert!(!app.device_ui.open);
     assert!(!app.device_ui.busy);
+    let open = "recreate-test didn't say whether it recreated reporting. This updates once it \
+                answers.";
+    assert_eq!(said(&app).as_deref(), Some(open));
+    assert_ne!(app.repository_load.generations[&project_id], asked);
+    assert_eq!(controls(&app), waiting);
+    // It wasn't made, so Recreate is offered again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
+        said(&app).as_deref(),
         Some("recreate-test didn't recreate reporting. Try again.")
     );
+    assert_eq!(controls(&app), offered);
+    // It was made, which the first read with the device back tells.
+    recreate(&mut app);
+    assert_eq!(said(&app), None);
+    unanswered(&mut app);
+    read(&mut app, Err(disconnected("reset")));
+    assert_eq!(said(&app).as_deref(), Some(open));
+    read(
+        &mut app,
+        Ok(vec![row(&main, "main"), row(&linked, "feat/reporting")]),
+    );
+    assert_eq!(
+        said(&app).as_deref(),
+        Some("Recreated the reporting worktree on feat/reporting.")
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    let generation = app.repository_load.generations[&project_id];
+    load(&mut app, generation + 1, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), offered);
+
+    // Git lists it while it still checks its files out: the question stays
+    // open, and the project is listed again soon.
+    let due = |app: &mut Cagents| {
+        let due = app.device_ui.unanswered_recreations[&linked].due.unwrap();
+        let before = app.repository_load.generations[&project_id];
+        let wake = |app: &mut Cagents, due| {
+            drop(app.update(Message::Device(Action::RecreationDue {
+                path: linked.clone(),
+                due,
+            })));
+        };
+        wake(app, uuid::Uuid::new_v4());
+        assert_eq!(app.repository_load.generations[&project_id], before);
+        wake(app, due);
+        assert_ne!(app.repository_load.generations[&project_id], before);
+        // It was asked for once.
+        let asked = app.repository_load.generations[&project_id];
+        wake(app, due);
+        assert_eq!(app.repository_load.generations[&project_id], asked);
+    };
+    let locked = |reason: &str| {
+        vec![
+            row(&main, "main"),
+            crate::device_service::NavigationWorktree {
+                locked: true,
+                lock_reason: Some(reason.into()),
+                ..row(&linked, "feat/reporting")
+            },
+        ]
+    };
+    let half_made = || locked("initializing");
+    // Git has had all the time it gets since the worktree was first found
+    // unfinished.
+    let wait_out = |app: &mut Cagents| {
+        let asked = app
+            .device_ui
+            .unanswered_recreations
+            .get_mut(&linked)
+            .unwrap();
+        asked.unfinished_since = Some(
+            asked
+                .unfinished_since
+                .unwrap()
+                .checked_sub(UNFINISHED_RECREATION_LIMIT)
+                .unwrap(),
+        );
+    };
+    let whole = || vec![row(&main, "main"), row(&linked, "feat/reporting")];
+    let made_again = "Recreated the reporting worktree on feat/reporting.";
+    let still = "recreate-test is still recreating reporting. This updates once it's done.";
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // It was said not to be made just before Git began. A listing that has it
+    // takes that back.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    let denied = "recreate-test didn't recreate reporting. Try again.";
+    assert_eq!(said(&app).as_deref(), Some(denied));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git was stopped partway: after a while that is said, and the project is
+    // no longer listed for it. How often it was listed meanwhile, for
+    // whatever reason, changes neither that nor what is to come.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let next = app.device_ui.unanswered_recreations[&linked].due;
+    assert!(next.is_some());
+    for _ in 0..20 {
+        read(&mut app, Ok(half_made()));
+    }
+    assert_eq!(said(&app).as_deref(), Some(still));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, next);
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    let stopped = said(&app).unwrap();
+    assert!(stopped.starts_with("recreate-test hasn't finished recreating reporting"));
+    assert!(stopped.contains(&format!(
+        "`git worktree remove -f -f {}` in a terminal in the project's main checkout on \
+         recreate-test. This deletes that folder and everything in it, including anything added \
+         since.",
+        linked.display()
+    )));
+    assert_eq!(app.device_ui.unanswered_recreations[&linked].due, None);
+    // Said once, though the project is still listed now and then.
+    app.resolve_notice(NoticeKey::DeviceRecreate(linked.clone()));
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app), None);
+    // Removed as it says to, it can be recreated again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    assert_eq!(controls(&app), offered);
+
+    // It was finished after all: nobody is told to delete it any more.
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    wait_out(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert!(said(&app).unwrap().contains("git worktree remove"));
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+
+    // Git on the device says why it locks a worktree in its own language. It
+    // is waited for alike, but a lock that stays may be someone's, so no
+    // command deletes it.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    wait_out(&mut app);
+    read(&mut app, Ok(locked("initialisiere")));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some(
+            "The reporting worktree on recreate-test is still locked, so it may be incomplete. \
+             Check its files before you use it."
+        )
+    );
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+
+    // Recreating another worktree leaves this one's question open, and each
+    // listing answers both.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    let other = main.join(".worktrees/billing");
+    let said_of_other = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(other.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let mut second = missing;
+    second.path.clone_from(&other);
+    second.branch = Some("feat/billing".into());
+    drop(app.recreate_device_worktree(second));
+    drop(app.update(Message::Device(Action::Recreated {
+        path: other.clone(),
+        result: Err(Unanswered::Unreached(
+            "recreate-test isn't reachable right now.".into(),
+        )),
+    })));
+    assert_eq!(app.device_ui.unanswered_recreations.len(), 2);
+    assert_eq!(said(&app).as_deref(), Some(still));
+    let mut both = whole();
+    both.push(crate::device_service::NavigationWorktree {
+        locked: true,
+        lock_reason: Some("initializing".into()),
+        ..row(&other, "feat/billing")
+    });
+    read(&mut app, Ok(both));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("recreate-test is still recreating billing. This updates once it's done.")
+    );
+    let mut both = whole();
+    both.push(row(&other, "feat/billing"));
+    read(&mut app, Ok(both));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("Recreated the billing worktree on feat/billing.")
+    );
+    assert!(app.device_ui.unanswered_recreations.is_empty());
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(controls(&app), offered);
 
     // Any other refusal, such as the branch being checked out elsewhere,
