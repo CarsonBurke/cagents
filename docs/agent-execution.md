@@ -502,19 +502,13 @@ again on every request, so a session whose mode is lowered loses this at once.
 An agent it acts on this way isn't taken over: it keeps its owner and its
 owner's controls. One it gives a wider mode or more allowed rules than a
 limited owner may have, by choosing them or by answering what the agent asks,
-takes no more prompts or answers from that owner, whose waiting prompts end
-unsent. That lasts until the person chooses its mode or the owner has Full
-permission too; where only its mode was wider, it also ends once an agent
-chooses one the owner may give. A change that gave no answer counts as made,
-since it may have been.
-
-The owner's approvals are read as they are at the time. One whose idle provider
-was stopped has those its conversation goes on in. They aren't known for one
-whose conversation is closed, one this daemon hasn't opened since it started,
-and one on a linked computer while it isn't connected. A prompt such an owner
-left waiting stays waiting, with those behind it, until its next request to the
-agent: that sends it, or ends it where the owner's approvals turn out not to
-allow what the agent was given.
+takes no more prompts or answers from that owner. The owner's approvals are
+read each time it asks, so one with Full permission goes on as before, and one
+that is limited or in a sandbox is refused. That lasts until the person chooses
+the agent's mode; where only its mode was wider, it also ends once an agent
+chooses one the owner may give. Prompts the owner had waiting before the change
+still run, and nobody else's prompts, answers or messages are affected. A change
+that gave no answer counts as made, since it may have been.
 
 Each such change is written to the daemon log with the agent's lineage, and a
 request that names an authority must carry the session's own, so commands,

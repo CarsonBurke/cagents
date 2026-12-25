@@ -738,12 +738,6 @@ impl Ceiling {
         self
     }
 
-    /// Whether what the session may do is known, rather than counted as
-    /// asking because its mode couldn't be read or ranked.
-    pub fn is_known(&self) -> bool {
-        self.mode.is_some() || self.capped.is_some()
-    }
-
     pub fn tier(&self) -> Tier {
         let tier = self.mode.map_or(Tier::Ask, Mode::tier);
         if self.provider_sandbox {

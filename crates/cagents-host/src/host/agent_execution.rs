@@ -876,10 +876,7 @@ fn accept_with_acknowledgment(
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
     }
-    // A linked computer's session is an owner with none here.
-    if session.is_some() || super::device_trust::is_peer_capability(authority) {
-        ownership::take_back(host, authority, agent)?;
-    }
+    ownership::refuse_widened(host, authority, agent)?;
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
     //
@@ -1268,13 +1265,6 @@ fn start_with_interrupt(
     }
     if cut_off && host.execution().cut_run_waits(now()) {
         return Ok((Start::Queued { behind: None }, None));
-    }
-    // Another agent gave this one more than its owner may have, or than is
-    // known of it. Nothing starts or stops for what the owner still has here.
-    match ownership::waiting(host, &registry, &agent, id)? {
-        ownership::Waiting::Goes => {}
-        ownership::Waiting::Waits => return Ok((Start::Queued { behind: None }, None)),
-        ownership::Waiting::Ends => return Err(fail(ownership::WIDENED.into())),
     }
     let provider = provider(host, &registry, &agent, interrupt)?;
     // One accepted without an agent slot takes one here, before anything of it
@@ -2248,22 +2238,6 @@ fn dispatch(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
-    // Another agent can have widened this one since the run was started. The
-    // gate held here is also held while it is.
-    match ownership::waiting(host, &registry, &accepted.agent, accepted.run.id).map_err(before)? {
-        ownership::Waiting::Goes => {}
-        ownership::Waiting::Waits
-            if requeue_busy(&registry, accepted, resumes).map_err(before)? =>
-        {
-            drop(dispatch);
-            // Its owner may have asked for something in between.
-            mailbox::retry_queued_dispatch(host);
-            return Ok(());
-        }
-        ownership::Waiting::Waits | ownership::Waiting::Ends => {
-            return Err(before(ownership::WIDENED.into()));
-        }
-    }
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -5216,18 +5190,10 @@ fn control(
                     actions.join(", ")
                 ));
             }
+            // No answer at all, since even a refusal tells the agent what to
+            // do next.
+            ownership::refuse_widened(host, authority, id)?;
             let caller = caller_ceiling(host, authority)?;
-            // No answer of an owner that may not have what the agent was
-            // given: even a refusal tells the agent what to do next.
-            if let Some(ceiling) = &caller {
-                let widening = registry(host)?
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agent_widening(id)?;
-                if widening.is_some_and(|widening| !widening.within(target.provider(), ceiling)) {
-                    return Err(ownership::WIDENED.into());
-                }
-            }
             // What is kept past the child's conversation also holds for the
             // person's own, so no agent decides it, whatever it may do itself.
             if caller.is_some() && answer_outlasts_chat(request, &action) {

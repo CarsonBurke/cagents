@@ -1,22 +1,20 @@
-//! What an agent with Full approvals gave another agent's child beyond what
-//! that child's owner may have. Such a child takes no more work from its owner,
-//! which would otherwise do through it what its own approvals don't allow.
+//! What an agent with Full approvals gave an agent that another session
+//! started. An owner that may have less asks nothing more of it, since it would
+//! do through it what its own approvals don't allow.
 
-use super::{Registry, decode};
+use super::Registry;
 use crate::{
     agent::Provider,
-    agent_execution::{
-        MESSAGE_RUN_KEY, Origin, owner_run_session,
-        permission::{Ceiling, allows_no_more},
-    },
-    model::{AgentId, RunId},
+    agent_execution::permission::{Ceiling, allows_no_more},
+    model::AgentId,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
-/// What an agent was given that its owner isn't known to be allowed.
+/// What an agent was given by another one. Whether its owner may have it is
+/// told when the owner asks for something.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) enum Widening {
-    /// This permission mode, until it has one its owner may give it.
+    /// This permission mode, until it is given another.
     Mode(String),
     /// What its conversation allows whatever its mode.
     Rules,
@@ -115,47 +113,6 @@ impl Registry {
             )
             .map(drop)
             .map_err(|error| error.to_string())
-    }
-
-    /// Forgets that `agent` was given `seen`, unless it was given something
-    /// else since that was read.
-    pub(in crate::host) fn forget_agent_widening(
-        &mut self,
-        agent: AgentId,
-        seen: &Widening,
-    ) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_policies SET widened = NULL WHERE agent = ?1 AND widened = ?2",
-                params![agent.to_string(), seen.stored()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Whether `run` is a prompt an agent session gave an agent it started,
-    /// here or on a linked computer. A message the agent takes as a run is
-    /// none, and neither is what the person typed in a shell of theirs.
-    pub(in crate::host) fn agent_run_is_owners(&self, run: RunId) -> Result<bool, String> {
-        let (key, origin): (String, String) = self
-            .db
-            .query_row(
-                "SELECT idempotency_key, origin FROM agent_runs WHERE id = ?1",
-                [run.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| error.to_string())?;
-        if owner_run_session(&key).is_some() {
-            return Ok(true);
-        }
-        if key.starts_with(MESSAGE_RUN_KEY) {
-            return Ok(false);
-        }
-        // A linked computer's session has none here for the key to name.
-        match decode::<Origin>(&origin)? {
-            Origin::Child { parent } => Ok(self.peer_of(parent)?.is_some()),
-            _ => Ok(false),
-        }
     }
 }
 

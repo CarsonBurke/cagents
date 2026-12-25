@@ -2,7 +2,6 @@
 //! Answering a request that can grant the agent something is not: an owner
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
-use crate::agent_execution::permission::Ceiling;
 use crate::chat::failure::delivery;
 use crate::host::{chat::Availability, model::Widening, state::DeliberateClose};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
@@ -57,153 +56,30 @@ pub(in crate::host) fn operator(
 }
 
 /// Why an agent that another agent gave more than its owner may have takes
-/// nothing from that owner. The owner also reads it where its own approvals
-/// can't be told, so it doesn't say which of the two are wider.
-pub(super) const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours aren't known to cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, which lets you go on with it";
+/// nothing from that owner.
+const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours don't cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, which lets you go on with it";
 
-/// Gives the agent `id` back to its owner, the agent session `authority` is,
-/// where another agent widened it and the owner may have what it was given.
-/// Refuses the owner while it may not, and ends what it had waiting. The
-/// caller holds neither the host's nor the registry's lock, nor the agent's
-/// gates.
-pub(super) fn take_back(
+/// Refuses `authority` a prompt or an answer to the agent `id` where another
+/// agent gave that one more than the session asking may have now. Nothing
+/// limits the person. What the agent has waiting stays as it is. The caller
+/// holds neither the host's nor the registry's lock.
+pub(super) fn refuse_widened(
     host: &SharedHost,
     authority: &Authority,
     id: AgentId,
 ) -> Result<(), String> {
-    let registry = registry(host)?;
     let (widening, provider) = {
+        let registry = registry(host)?;
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let Some(widening) = store.agent_widening(id)? else {
             return Ok(());
         };
         (widening, store.agent(id)?.spec.provider)
     };
-    if caller_ceiling(host, authority)?.is_some_and(|ceiling| !widening.within(provider, &ceiling))
-    {
-        end_waiting(host, &registry, id)?;
-        return Err(WIDENED.into());
+    match caller_ceiling(host, authority)? {
+        Some(ceiling) if !widening.within(provider, &ceiling) => Err(WIDENED.into()),
+        _ => Ok(()),
     }
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .forget_agent_widening(id, &widening)?;
-    // What waited to learn what the owner may do goes now.
-    super::mailbox::wake(host);
-    Ok(())
-}
-
-/// Ends the prompts the owner of the agent `id` has waiting, unsent.
-fn end_waiting(host: &SharedHost, registry: &SharedRegistry, id: AgentId) -> Result<(), String> {
-    let gate = start_gate(host, id);
-    let _starting = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let waiting = {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let mut waiting = Vec::new();
-        for run in store.unfinished_agent_runs(id)? {
-            if store.agent_run_is_queued(run.id)? && is_owners_prompt(&store, run.id)? {
-                waiting.push(run.id);
-            }
-        }
-        waiting
-    };
-    let mut ended = false;
-    for run in waiting {
-        ended |= finish_failure_registry(registry, run, State::Failed, WIDENED.into());
-    }
-    if ended {
-        announce(host, registry);
-    }
-    Ok(())
-}
-
-/// Whether `run` is a prompt of its agent's owner that the agent has yet to
-/// begin, rather than one it goes on with.
-fn is_owners_prompt(store: &Registry, run: RunId) -> Result<bool, String> {
-    Ok(store.agent_run_is_owners(run)? && !store.agent_run_resumes_after_update(run)?)
-}
-
-/// What becomes of a waiting prompt once its agent could take it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waiting {
-    Goes,
-    /// Its owner's approvals can't be told now. The owner's next request says
-    /// what they are, and [`take_back`] settles it.
-    Waits,
-    /// Its owner may not have what another agent gave the agent.
-    Ends,
-}
-
-/// What becomes of `run`, which waits for `agent`. The caller holds neither
-/// the host's nor the registry's lock.
-pub(super) fn waiting(
-    host: &SharedHost,
-    registry: &SharedRegistry,
-    agent: &Agent,
-    run: RunId,
-) -> Result<Waiting, String> {
-    let Origin::Child { parent } = &agent.origin else {
-        return Ok(Waiting::Goes);
-    };
-    let widening = {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match store.agent_widening(agent.id)? {
-            Some(widening) if is_owners_prompt(&store, run)? => widening,
-            _ => return Ok(Waiting::Goes),
-        }
-    };
-    Ok(match owner_ceiling(host, *parent) {
-        None => Waiting::Waits,
-        Some(ceiling) if widening.within(agent.spec.provider, &ceiling) => Waiting::Goes,
-        Some(_) => Waiting::Ends,
-    })
-}
-
-/// What the agent session `owner` may do, or `None` where that can't be told.
-/// One whose idle provider was stopped has what its conversation last
-/// confirmed, which it goes on in; a linked computer's has what its
-/// connections here vouch for. Unlike [`lineage_ceiling`], which counts a
-/// session that no longer runs as asking. The caller holds neither the host's
-/// nor the registry's lock.
-fn owner_ceiling(host: &SharedHost, owner: Lineage) -> Option<Ceiling> {
-    if let Some(ceiling) = host.peers().lock().lineage_ceiling(owner) {
-        return Some(ceiling).filter(Ceiling::is_known);
-    }
-    let depth = crate::agent_execution::MAX_PARENT_DEPTH;
-    let stopped = {
-        let registry = registry(host).ok()?;
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let mut sessions = registry.lineage_succession(owner).ok()?;
-        if !sessions.contains(&owner.0) {
-            sessions.push(owner.0);
-        }
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if sessions.iter().any(|session| state.is_live(session)) {
-            None
-        } else {
-            let latest = sessions
-                .iter()
-                .find_map(|session| state.chats.get(session))?;
-            Some(latest.session())
-        }
-    };
-    let ceiling = match stopped {
-        None => lineage_ceiling(host, owner, depth),
-        Some(source) => {
-            let (handle, _) = host
-                .chat_presentation()
-                .chat_ceiling_context_for_source(&source)?;
-            // It goes on in another mode than the one it last had.
-            let owed = handle
-                .confirmed_session_id()
-                .and_then(|conversation| host.services().owed_modes().get(&conversation));
-            if owed.is_some() && owed != handle.permission_mode() {
-                return None;
-            }
-            session_ceiling(host, HostedSession::Chat(source), None, depth)
-        }
-    };
-    ceiling.ok().filter(Ceiling::is_known)
 }
 
 /// What someone who isn't an agent's owner lets it do from now on.
@@ -245,9 +121,9 @@ impl Given {
     }
 }
 
-/// What `agent` has that its owner isn't known to be allowed once `operator`
-/// gave it `given`, where `before` was. What the person chooses is theirs to
-/// choose, as is what an owner that may have it keeps.
+/// What `agent` has from other agents once `operator` gave it `given`, where
+/// `before` was. A mode the person chooses is theirs to choose, and settles
+/// what its owner may direct.
 fn widening(
     host: &SharedHost,
     agent: &Agent,
@@ -255,20 +131,12 @@ fn widening(
     operator: Operator,
     given: &Given,
 ) -> Option<Widening> {
-    let Origin::Child { parent } = &agent.origin else {
+    if !matches!(agent.origin, Origin::Child { .. }) {
         return None;
-    };
-    let provider = agent.spec.provider;
-    let covered = |widening: &Widening| {
-        owner_ceiling(host, *parent).is_some_and(|ceiling| widening.within(provider, &ceiling))
-    };
+    }
     match (operator, given) {
         (Operator::Person, Given::Mode(_)) => None,
         (Operator::Agent, Given::Mode(mode)) if before != Some(&Widening::Rules) => {
-            let given = Widening::Mode(mode.clone());
-            if covered(&given) {
-                return None;
-            }
             let current = agent
                 .session
                 .as_ref()
@@ -278,22 +146,24 @@ fn widening(
             // One that allows no more than what it had is no widening, though
             // its owner may have less by now.
             let narrower = current.is_some_and(|current| {
-                crate::agent_execution::permission::allows_no_more(provider, &current, mode)
+                crate::agent_execution::permission::allows_no_more(
+                    agent.spec.provider,
+                    &current,
+                    mode,
+                )
             });
-            (before.is_some() || !narrower).then_some(given)
+            (before.is_some() || !narrower).then(|| Widening::Mode(mode.clone()))
         }
-        (Operator::Agent, Given::Rules) if !covered(&Widening::Rules) => Some(Widening::Rules),
+        (Operator::Agent, Given::Rules) => Some(Widening::Rules),
         _ => before.cloned(),
     }
 }
 
-/// Runs `apply`, by which `operator` gives `agent` what `given` says. What of
-/// it the agent's owner isn't known to be allowed is kept before that, under
-/// the agent's gate, which the caller holds, so no prompt or answer of the
-/// owner reaches the agent in between. A refused change leaves what was kept as
-/// it was; one that may have been made, by the `reason` it gave no answer for,
-/// keeps the wider of the two. The caller holds neither the host's nor the
-/// registry's lock.
+/// Runs `apply`, by which `operator` gives `agent` what `given` says. What
+/// another agent gave it is kept before that, under the agent's gate, which the
+/// caller holds. A refused change leaves what was kept as it was; one that may
+/// have been made, by the `reason` it gave no answer for, keeps the wider of
+/// the two. The caller holds neither the host's nor the registry's lock.
 pub(super) fn giving<R, E>(
     host: &SharedHost,
     agent: &Agent,
@@ -321,20 +191,16 @@ pub(super) fn giving<R, E>(
     };
     keep(after.as_ref()).map_err(&failed)?;
     let applied = apply();
-    match &applied {
-        // A prompt that waited because of what was kept can go now.
-        Ok(_) => super::mailbox::wake(host),
-        Err(error) => {
-            let kept = if crate::chat::failure::unacknowledged(reason(error)) {
-                Widening::either(agent.spec.provider, before, after.clone())
-            } else {
-                before
-            };
-            if kept != after
-                && let Err(error) = keep(kept.as_ref())
-            {
-                tracing::warn!(agent = %agent.id, %error, "cannot take back what a refused change made of an agent");
-            }
+    if let Err(error) = &applied {
+        let kept = if crate::chat::failure::unacknowledged(reason(error)) {
+            Widening::either(agent.spec.provider, before, after.clone())
+        } else {
+            before
+        };
+        if kept != after
+            && let Err(error) = keep(kept.as_ref())
+        {
+            tracing::warn!(agent = %agent.id, %error, "cannot take back what a refused change made of an agent");
         }
     }
     applied

@@ -821,12 +821,12 @@ stores, so an old copy can never feed a later upgrade or seed.
   drops the table and removes the automations it triggers, which an older
   daemon can't read.
 - Schema 72 adds `agent_policies.widened`, what another agent gave an agent
-  that its owner isn't known to be allowed: `mode:` and the permission mode, or
-  `rules`. While it is set, the agent takes no prompts or answers from that
-  owner. The 72 → 71 step drops the column, and an older daemon keeps no such
-  thing. So after going back a release, and also after updating again, an agent
-  widened before takes its owner's prompts in whatever mode it has, those still
-  waiting included, until an agent widens it anew.
+  that a session started: `mode:` and the permission mode, or `rules`. While it
+  is set, the agent takes prompts and answers from that owner only if the owner
+  may have as much. The 72 → 71 step drops the column, and an older daemon keeps
+  no such thing. So after going back a release, and also after updating again,
+  an agent widened before takes its owner's prompts in whatever mode it has,
+  until an agent widens it anew.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
