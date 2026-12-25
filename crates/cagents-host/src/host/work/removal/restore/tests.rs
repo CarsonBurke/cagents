@@ -539,6 +539,8 @@ fn only_a_snapshot_is_restored() {
         "refs/cagents/snapshots/",
         "refs/cagents/snapshots/1-..",
         "refs/cagents/snapshots/x-abc",
+        "refs/cagents/finished/x-abc",
+        "refs/cagents/other/1-abc",
     ] {
         let error = fixture.restore(name).unwrap_err();
         assert!(error.contains("is not the name of a snapshot"), "{error}");

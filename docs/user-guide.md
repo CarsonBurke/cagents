@@ -1464,7 +1464,8 @@ A worktree goes only if all of this holds:
   recreate
 
 Its branch always stays. The app says once which worktrees went, also when it was
-closed at the time, and **Restore** in that notice brings them back.
+closed at the time, and **Restore** in that notice brings them back. If more than
+10 went, bring back the ones you want with the commands below.
 `cagents work snapshots` lists each one too, and `cagents work restore` brings
 one back later. Either way, commits you had moved away from there are kept, but
 files in folders that tools recreate, such as `node_modules`, `build` or `dist`,
@@ -1490,7 +1491,8 @@ deleted in the background, however many there are. If the daemon stops or the
 computer loses power before that begins, the worktree is put back whole. If it
 had begun, and what a snapshot keeps was already safely on the disk, the daemon
 deletes the rest. Either happens by itself the next time the daemon looks at the
-project.
+project. A finished worktree that was put back this way can still be deleted by
+itself later, and the snapshot taken of it stays.
 
 ### Restore what a removal kept
 
@@ -1508,7 +1510,8 @@ Only you can restore a worktree, not an agent.
 In the app, **Restore** in the notice after a deletion does the same. The result
 names the ignored files that didn't come back.
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`, or under
+`refs/cagents/finished/` if the worktree was deleted by itself. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
 on the device it was taken on. If it also keeps commits the worktree had moved
 away from, restoring says so, and `git log 'REF^2^@' --not HEAD` in the restored

@@ -615,20 +615,28 @@ impl Cagents {
                     &loaded.github,
                     loaded.review_binding.as_ref(),
                 );
-                // The daemon may have deleted it as finished.
-                let mut worktree_went = false;
+                // The daemon may have deleted one as finished, or another
+                // window brought one back that a notice here still offers.
+                let mut ask_finished = false;
                 if let Some(existing) = self
                     .sidebar_model
                     .projects
                     .iter_mut()
                     .find(|project| project.id == loaded.project.id)
                 {
-                    worktree_went = existing.worktrees.iter().any(|known| {
-                        !sidebar_project
-                            .worktrees
-                            .iter()
-                            .any(|row| row.path == known.path)
-                    });
+                    let lacks = |project: &SidebarProject, path: &Path| {
+                        !project.worktrees.iter().any(|row| row.path == path)
+                    };
+                    let known = &*existing;
+                    let went = known
+                        .worktrees
+                        .iter()
+                        .any(|row| lacks(&sidebar_project, &row.path));
+                    let came = sidebar_project
+                        .worktrees
+                        .iter()
+                        .any(|row| lacks(known, &row.path));
+                    ask_finished = went || (came && self.project_ui.finished.is_told());
                     *existing = sidebar_project;
                 } else {
                     self.sidebar_model.projects.push(sidebar_project);
@@ -723,7 +731,7 @@ impl Cagents {
                     pending,
                     pr_enrichment,
                     avatar,
-                    if worktree_went {
+                    if ask_finished {
                         worktree_restore::ask_finished_deletions()
                     } else {
                         Task::none()

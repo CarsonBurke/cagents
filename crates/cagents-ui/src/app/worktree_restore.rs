@@ -7,7 +7,7 @@ use crate::device_service::WorktreeDeletionError as Unrestored;
 use crate::work::{Restore, Restored};
 
 mod finished;
-pub(super) use finished::{Finished, ask_finished_deletions};
+pub(super) use finished::{Deletions, Finished, ask_finished_deletions};
 
 /// A deleted worktree that can be made again with what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +242,7 @@ impl Cagents {
                     .map(|entry| entry.id);
                 let read =
                     entry.map_or_else(Task::none, |entry| self.acknowledge_notices(Some(entry)));
+                self.project_ui.finished.hand_over(offer);
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));

@@ -19,7 +19,7 @@ use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
-    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{self, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -214,7 +214,8 @@ impl Handle {
         Ok(removed)
     }
 
-    /// Every snapshot in the projects `scope` covers, newest first.
+    /// Every snapshot in the projects `scope` covers, newest first, with those
+    /// that record a finished worktree.
     pub(super) fn snapshots(
         &self,
         host: &SharedHost,
@@ -225,10 +226,12 @@ impl Handle {
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
             let command = branch::git_read_command(&repository)
+                .args(restore::TRAILERS)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
                     SNAPSHOT_REFS,
+                    FINISHED_REFS,
                 ])
                 .output_limits(4 * 1024 * 1024, 64 * 1024);
             let output = crate::process::SystemProcessExecutor

@@ -47,6 +47,24 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     Some(GitDirectories { private, common })
 }
 
+/// Tells the worktree at `checkout` from a later one at the same path, by the
+/// inode and birth time of its private Git directory: a folder that is taken
+/// away and put back keeps that, one made again doesn't. `None` where that
+/// can't be read or the file system keeps no birth times.
+pub fn worktree_identity(checkout: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(git_directories(checkout)?.private).ok()?;
+    let made = metadata.created().ok()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!(
+        "{}-{}-{}",
+        metadata.ino(),
+        made.as_secs(),
+        made.subsec_nanos()
+    ))
+}
+
 /// The common directory of the project at `project`, which is one of its
 /// checkouts or, as projects are saved, the common directory itself.
 pub fn common_directory(project: &Path) -> Option<PathBuf> {

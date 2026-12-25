@@ -736,7 +736,7 @@ fn deleted_finished_worktrees_are_said_again_after_a_restart_unless_seen() {
             project: "/repo/.git".into(),
             path: "/worktrees/feature".into(),
             branch: Some("feature".into()),
-            snapshot: "refs/cagents/snapshots/feature".into(),
+            snapshot: "refs/cagents/finished/feature".into(),
             at_unix_ms: 6,
         };
         let listed = worktree_restore::Action::Listed(Some(vec![gone]));

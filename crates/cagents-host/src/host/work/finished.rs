@@ -201,6 +201,20 @@ impl Inner {
             return Ok(());
         };
         let board = work.glance(host, &Scope::All)?;
+        // One that couldn't be scanned can't be read here either.
+        for project in board
+            .projects
+            .iter()
+            .filter(|project| project.scan_error.is_none())
+        {
+            if let Err(error) = removal::record::settle(&project.repository, &cancellation) {
+                tracing::warn!(
+                    project = %project.repository.display(),
+                    %error,
+                    "could not go through the records of finished worktrees"
+                );
+            }
+        }
         stayed.retain(|path, _| path.exists());
         // The longest untouched first.
         for item in board.items.iter().rev() {

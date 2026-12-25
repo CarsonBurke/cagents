@@ -367,7 +367,10 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     fixture.refresh();
 
     // Refused once the record is written, also where Git keeps no log.
-    let saved = || git(&fixture.repository, &["for-each-ref", SNAPSHOT_REFS]);
+    let saved = || {
+        let refs = ["for-each-ref", SNAPSHOT_REFS, FINISHED_REFS];
+        git(&fixture.repository, &refs)
+    };
     let lock = fixture.repository.join(".git/config.lock");
     std::fs::write(&lock, "").unwrap();
     stays(3, "Another Git operation");
@@ -414,6 +417,18 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert_eq!(deletion.path, landed);
     assert_eq!(deletion.branch.as_deref(), Some("landed"));
     assert_eq!(deletion.snapshot, snapshot);
+    assert!(snapshot.starts_with(FINISHED_REFS), "{snapshot}");
+    git(&fixture.repository, &["config", "trailer.separators", "="]);
+    // Listing every project would fail on the one that can't be read.
+    let scope = Scope::Project(fixture.repository.clone());
+    let Ok(Response::Snapshots(listed)) = fixture.process(Request::Snapshots { scope }) else {
+        panic!("no snapshot listing");
+    };
+    let [listed] = &listed[..] else {
+        panic!("unexpected {listed:?}");
+    };
+    assert_eq!(listed.refname, snapshot);
+    assert_eq!(listed.worktree.as_deref(), Some(landed.as_path()));
 
     // Brought back, it is there to stay.
     let request = crate::work::Restore {

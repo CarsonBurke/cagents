@@ -414,6 +414,11 @@ pub struct FinishedDeletions {
     pub scope: Scope,
 }
 
+impl FinishedDeletions {
+    /// How long ago a deletion may be and still be told of.
+    pub const NEWS_MS: u64 = 30 * DAY_MS;
+}
+
 /// One worktree of the answer to [`FinishedDeletions`]. Its branch was kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishedDeletion {

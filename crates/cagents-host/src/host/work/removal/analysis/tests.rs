@@ -1078,13 +1078,40 @@ fn the_record_of_a_finished_worktree_holds_no_commits() {
         )
         .unwrap()
     };
-    record(&before);
-    assert_eq!(fixture.inspect(), before);
-
-    // Nor does it once HEAD moved away from them.
+    let name = record(&before).refname;
+    assert!(name.starts_with(FINISHED_REFS), "{name}");
+    let cancellation = CancellationToken::new();
+    let service = crate::repository::RepositoryService::system("git");
+    let worktree = service
+        .list_worktrees(&fixture.repository, &cancellation)
+        .unwrap()
+        .into_iter()
+        .find(|worktree| worktree.path == fixture.worktree)
+        .unwrap();
     let left = fixture.head();
+    for separators in [":", "="] {
+        git(
+            &fixture.repository,
+            &["config", "trailer.separators", separators],
+        );
+        assert_eq!(fixture.inspect(), before);
+        // What the window, the device service and a removal of a worktree
+        // whose folder is gone ask.
+        service
+            .refuse_losing_detached_commits(&fixture.repository, &worktree, &cancellation)
+            .unwrap_err();
+        // Nor does it hold them once HEAD moved away from them.
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        assert_eq!(fixture.abandoned(true), Ok(vec![left.clone()]));
+        git(&fixture.worktree, &["checkout", "-q", "--detach", &left]);
+    }
+
+    // An ordinary snapshot does hold them.
+    let snapshot = name.replace(FINISHED_REFS, SNAPSHOT_REFS);
+    git(&fixture.repository, &["update-ref", &snapshot, &name]);
+    assert_eq!(fixture.inspect().verdict, Verdict::CommitsKept);
     git(&fixture.worktree, &["checkout", "-q", "feature"]);
-    assert_eq!(fixture.abandoned(true), Ok(vec![left]));
+    assert_eq!(fixture.abandoned(true), Ok(Vec::new()));
 }
 
 #[test]

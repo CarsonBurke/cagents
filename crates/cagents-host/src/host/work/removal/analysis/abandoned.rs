@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, Git, Snapshot, kept_snapshots};
+use super::{ContentError, Git, SNAPSHOT_REFS, Snapshot};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -120,17 +120,6 @@ fn find(
         quarantine: None,
         cancellation,
     };
-    let snapshots = kept_snapshots(
-        &Git {
-            worktree: repository,
-            ..git
-        },
-        None,
-    )
-    .map_err(|error| error.to_string())?;
-    for snapshot in snapshots {
-        revisions.extend_from_slice(format!("^{snapshot}\n").as_bytes());
-    }
     let last = |commit_graph: bool| {
         let command = git
             .command([
@@ -151,6 +140,7 @@ fn find(
                 "--branches",
                 "--tags",
             ])
+            .arg(format!("--glob={SNAPSHOT_REFS}"))
             .args(default.clone())
             .stdin(revisions.clone());
         git.checked(&command)

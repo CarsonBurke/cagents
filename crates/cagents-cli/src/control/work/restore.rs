@@ -137,9 +137,14 @@ mod tests {
             snapshot("a", "refs/cagents/snapshots/1-abc"),
             snapshot("a", "refs/cagents/snapshots/2-abc"),
             snapshot("b", "refs/cagents/snapshots/2-abc"),
+            snapshot("b", "refs/cagents/finished/3-abc"),
         ];
         for name in ["refs/cagents/snapshots/1-abc", "1-abc"] {
             assert_eq!(named(&snapshots, name), Ok(&snapshots[0]));
+        }
+        // One of a finished worktree is found alike.
+        for name in ["refs/cagents/finished/3-abc", "3-abc"] {
+            assert_eq!(named(&snapshots, name), Ok(&snapshots[3]));
         }
         assert_eq!(named(&snapshots, "2-abc"), Err(true));
         for name in ["abc", "1", ""] {

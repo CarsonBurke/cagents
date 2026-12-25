@@ -13,7 +13,7 @@ use crate::{
     repository::{RepositoryService, WorktreeRecord},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
-    worktree_content::SNAPSHOT_REFS,
+    worktree_content::{FINISHED_REFS, SNAPSHOT_REFS},
 };
 
 use super::branch::{git_command, git_read_command};
@@ -37,6 +37,10 @@ const UNCHANGED: [&str; 6] = [
     "-c",
     "submodule.recurse=false",
 ];
+
+/// Goes before a command that reads a snapshot's trailers, which a person's
+/// configuration may have Git look for after another character.
+pub(super) const TRAILERS: [&str; 2] = ["-c", "trailer.separators=:"];
 
 /// What a snapshot says of the worktree it was taken from.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,7 +77,9 @@ fn read(
 
 /// Whether `name` is one a removal gives a snapshot: a time and a commit.
 fn names_snapshot(name: &str) -> bool {
-    name.strip_prefix(SNAPSHOT_REFS)
+    [SNAPSHOT_REFS, FINISHED_REFS]
+        .into_iter()
+        .find_map(|refs| name.strip_prefix(refs))
         .and_then(|name| name.split_once('-'))
         .is_some_and(|(time, commit)| {
             !time.is_empty()
@@ -96,6 +102,8 @@ fn origin(
     let shown = read(
         repository,
         &[
+            TRAILERS[0],
+            TRAILERS[1],
             "log",
             "--no-walk",
             "--no-patch",

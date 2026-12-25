@@ -275,7 +275,7 @@ pub(crate) fn seed_store(
         settings_search: String::new(),
         acknowledged_merged_worktree_notices: Default::default(),
         saw_disk_is_full: false,
-        finished_worktrees_seen_ms: None,
+        finished_worktrees_seen: None,
         slots: Default::default(),
         put_away: Vec::new(),
     };
