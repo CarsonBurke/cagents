@@ -22,6 +22,7 @@ use crate::{
         protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
     model::{MIN_ID_PREFIX, TerminalId},
+    update::in_flight::ResumePoint,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -166,6 +167,17 @@ pub(super) fn turn(
     key: &str,
 ) -> Result<Option<SavedTurn>, String> {
     source(host, chat.id, false, Some(&chat.launch))?.turn(key)
+}
+
+/// Whether `chat`'s conversation certainly has the prompt of the turn that the
+/// run key `key` names, as its provider saved it. An error where that can't be
+/// read, and false where nothing there tells.
+pub(super) fn has_prompt(
+    host: &SharedHost,
+    chat: &chat::Session,
+    key: &str,
+) -> Result<bool, String> {
+    source(host, chat.id, false, Some(&chat.launch))?.has_prompt(key)
 }
 
 pub(super) struct SavedTurn {
@@ -1127,6 +1139,22 @@ impl Source {
         Ok(Some(SavedTurn { did, answered }))
     }
 
+    /// See [`has_prompt`].
+    fn has_prompt(&self, key: &str) -> Result<bool, String> {
+        if let Some(prompt) = key.strip_prefix("claude:") {
+            Ok(ResumePoint::of_turn(&self.launch, prompt)
+                .and_then(|point| point.is_saved(&self.launch))
+                .unwrap_or(false))
+        } else if let Some(message) = key.strip_prefix("codex:") {
+            Rollout::open(&self.path()?)?
+                .after_message(message)
+                .map(|after| after.is_some())
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Reads a Claude conversation from its end, indexing more of it only
     /// when `read` needs what came before. The last read has all of it.
     fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
@@ -1841,6 +1869,8 @@ mod tests {
         let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.did.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
+        assert_eq!(source.has_prompt("codex:second"), Ok(true));
+        assert_eq!(source.has_prompt("codex:never-saved"), Ok(false));
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
     }
