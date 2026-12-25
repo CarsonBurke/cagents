@@ -262,8 +262,9 @@ These runs don't go on by themselves:
 - one whose prompt may never have reached the provider
 - one you had asked to stop
 - one of an agent you took over by writing to it
-- one of an automation that was removed or changed since, or paused if its
-  schedule or an event started the run. It ends at once and says which
+- one of an automation that was paused, changed or removed since. It ends at once
+  and says which. One you started while the automation was paused goes on, also
+  when you resume it
 
 After a restart they go on one after another, a few seconds apart, so that a
 computer that has just started doesn't open every conversation at once.
