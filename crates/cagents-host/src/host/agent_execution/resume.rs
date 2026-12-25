@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
-        Submit,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, NO_CONVERSATION, Origin,
+        Placement, State, Submit,
         directory::{Member, Scope as Sessions, Surface},
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
@@ -457,9 +457,6 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
     found
 }
 
-/// How a handle that names nothing current is refused.
-const NO_MATCH: &str = "No session or agent matches";
-
 /// The sessions to look for when nothing current is named `handle`, as it is
 /// the ID of a session whose conversation was resumed since: the latest one of
 /// its lineage, then the first, whose ID names the lineage.
@@ -520,7 +517,7 @@ pub(super) fn resume(
         )
     };
     let found = match find(handle) {
-        Err(refused) if refused.starts_with(NO_MATCH) => {
+        Err(refused) if refused.starts_with(NO_CONVERSATION) => {
             let ids = successors(&registry, handle)?;
             // One that is here but can't be reopened says why; only when none
             // is here is the handle itself what is wrong.
@@ -532,7 +529,10 @@ pub(super) fn resume(
                         found = Some(resolved);
                         break;
                     }
-                    Err(error) if why.starts_with(NO_MATCH) && !error.starts_with(NO_MATCH) => {
+                    Err(error)
+                        if why.starts_with(NO_CONVERSATION)
+                            && !error.starts_with(NO_CONVERSATION) =>
+                    {
                         why = error;
                     }
                     Err(_) => {}
@@ -1690,7 +1690,7 @@ pub(super) fn resolve<'a>(
                 "More than one agent matches {handle}; give more of the ID"
             )),
             (None, _) => Err(format!(
-                "{NO_MATCH} {handle}; `cagents resume` lists the stopped sessions you can resume"
+                "{NO_CONVERSATION} {handle}; `cagents resume` lists the stopped sessions you can resume"
             )),
         };
     };

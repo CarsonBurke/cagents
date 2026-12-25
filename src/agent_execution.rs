@@ -1152,6 +1152,11 @@ pub struct Interrupted {
     pub next: Option<RunId>,
 }
 
+/// How the daemon's refusal to resume begins where no conversation is left
+/// under the name given, as after the person closed its agent. Clients know
+/// it by exactly this text.
+pub const NO_CONVERSATION: &str = "No session or agent matches";
+
 /// The diagnostic of a run accepted while every agent slot was taken. It
 /// waits, unsent, holding none, and the diagnostic goes once it takes one. The
 /// daemon knows such a run by exactly this text.

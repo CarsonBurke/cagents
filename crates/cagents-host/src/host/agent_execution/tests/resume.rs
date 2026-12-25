@@ -437,6 +437,30 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("at least 4 characters"), "{error}");
 }
 
+/// A closed agent leaves nothing to resume, and the refusal begins with the
+/// words by which Candidates knows to start a new chat for a comment.
+#[test]
+fn a_closed_agent_has_no_conversation_to_resume() {
+    if in_child("a_closed_agent_has_no_conversation_to_resume") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(crate::daemon::read_boot_id().unwrap(), false);
+    let session = session_of(&host, accepted.agent.id);
+    process(
+        &host,
+        Authority::default(),
+        Operation::Close(accepted.agent.id),
+    )
+    .unwrap();
+    for handle in [session.id.to_string(), accepted.agent.id.to_string()] {
+        let error = resume(&host, handle).unwrap_err();
+        assert!(
+            error.starts_with(crate::agent_execution::NO_CONVERSATION),
+            "{error}"
+        );
+    }
+}
+
 /// An ID that was given out for a session since replaced, and that nothing
 /// lists any more, still names its conversation.
 #[test]

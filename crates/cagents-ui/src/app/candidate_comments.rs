@@ -1,14 +1,14 @@
 //! Going through the candidates on their pull requests' pages: what is written
 //! there is sent to the agent that made the pull request while the next one
 //! opens, and comes back to where it was written if it didn't arrive. Where
-//! nobody is known to have made it, a new chat in its worktree takes it up.
+//! nobody is known to have made it, or its agent was closed, a new chat in its worktree takes it up.
 use super::request_failure::{self, Activity};
 use super::work_ui::transport::{Context, Purpose};
 use super::*;
 use crate::agent::Provider;
 use crate::agent_execution::{
-    self, Accepted, Agent, Destination, HostedSession, Operation, Placement, Reply, Run, Spec,
-    Start, Submit, Surface, Target, WAITS_FOR_SLOT,
+    self, Accepted, Agent, Destination, HostedSession, NO_CONVERSATION, Operation, Placement,
+    Reply, Run, Spec, Start, Submit, Surface, Target, WAITS_FOR_SLOT,
     mailbox::{self, Handoff, Outgoing, To},
 };
 use crate::candidates::CommentOutcome;
@@ -243,8 +243,8 @@ struct NewChat {
 }
 
 /// Hands `body` to the session that has the work `asked` about, reopening its
-/// conversation if it stopped. Where nobody is known to have it, that is the
-/// agent `started` for an earlier comment, or else `new_chat` in the work's
+/// conversation if it stopped. Where nobody is known to have it, or everyone
+/// who had it was closed, that is the agent `started` for an earlier comment, or else `new_chat` in the work's
 /// worktree. Under `key` the background service takes `body` at most once.
 fn deliver(
     context: &Context,
@@ -262,11 +262,13 @@ fn deliver(
             .connect_for(false, Purpose::Mutation, ACTIVITY)
             .map_err(NotSent)
     };
-    let maker = chat_ui::ask_about_pull_request::makers(&shown).next();
-    if let Some(maker) = maker {
+    let mut whose = NOBODY_KNOWN;
+    for maker in chat_ui::ask_about_pull_request::makers(&shown) {
         let mut client = connect()?;
-        let session = reopen(context, &mut client, maker.to_string())?;
-        return hand_over(context, &mut client, session, body);
+        if let Some(session) = reopen(context, &mut client, maker.to_string())? {
+            return hand_over(context, &mut client, session, body);
+        }
+        whose = CLOSED;
     }
     let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(earlier) = started.as_deref()
@@ -275,7 +277,9 @@ fn deliver(
         // The person went on with it in a terminal.
         if matches!(agent.session, Some(HostedSession::Terminal(_))) {
             let mut client = connect()?;
-            let session = reopen(context, &mut client, agent.id.to_string())?;
+            let Some(session) = reopen(context, &mut client, agent.id.to_string())? else {
+                return Err(NotSent(CLOSED_MEANWHILE.to_owned()));
+            };
             return hand_over(context, &mut client, session, body);
         }
         let request = Submit {
@@ -286,7 +290,7 @@ fn deliver(
         };
         return ask(context, connect, request).map(|_| Arrival::ItsAgent);
     }
-    let request = first_message(shown, body, new_chat, key.clone()).map_err(NotSent)?;
+    let request = first_message(shown, whose, body, new_chat, key.clone()).map_err(NotSent)?;
     let outcome = ask(context, connect, request);
     // One whose start isn't known may still have the comment.
     *started = (!matches!(outcome, Err(NotSent(_)))).then_some(key);
@@ -328,20 +332,25 @@ fn failure(context: &Context, error: ControlError) -> String {
     request_failure::message(error, ACTIVITY, context.is_scoped())
 }
 
-/// The session of `agent`, its conversation reopened if it had stopped.
+/// The session of `agent`, its conversation reopened if it had stopped, or
+/// `None` once it was closed, which leaves nothing to reopen.
 /// Nothing of the comment has been handed over yet, whatever comes of this.
 fn reopen(
     context: &Context,
     client: &mut ControlClient,
     agent: String,
-) -> Result<String, CommentOutcome> {
-    let reopened = client
-        .agent(context.authority(), Operation::Resume(agent))
-        .map_err(|error| CommentOutcome::NotSent(failure(context, error)))?;
-    let Reply::Resumed(reopened) = reopened else {
-        return Err(CommentOutcome::NotSent(UNEXPECTED.to_owned()));
-    };
-    Ok(reopened.session.to_string())
+) -> Result<Option<String>, CommentOutcome> {
+    match client.agent(context.authority(), Operation::Resume(agent)) {
+        Ok(Reply::Resumed(reopened)) => Ok(Some(reopened.session.to_string())),
+        Ok(_) => Err(CommentOutcome::NotSent(UNEXPECTED.to_owned())),
+        Err(error) if was_closed(&error) => Ok(None),
+        Err(error) => Err(CommentOutcome::NotSent(failure(context, error))),
+    }
+}
+
+/// Whether a conversation can't be reopened because none is left.
+fn was_closed(error: &ControlError) -> bool {
+    matches!(error, ControlError::Remote { message, .. } if message.starts_with(NO_CONVERSATION))
 }
 
 fn hand_over(
@@ -488,9 +497,11 @@ fn taken_up(
 }
 
 /// The request for `new_chat` in the worktree of the work `shown`, with `body`
-/// as its first message, or why there is none to make.
+/// as its first message, or why there is none to make. `whose` says why its
+/// maker doesn't get it.
 fn first_message(
     shown: Shown,
+    whose: &str,
     body: String,
     new_chat: Option<NewChat>,
     key: String,
@@ -502,12 +513,14 @@ fn first_message(
         );
     }
     let (Some(project), Some(worktree)) = (shown.project, shown.worktree) else {
-        return Err(
-            "cagents doesn’t know which agent made this pull request, and its branch has no worktree here to start a new chat in.".into(),
-        );
+        return Err(format!(
+            "{whose}, and its branch has no worktree here to start a new chat in."
+        ));
     };
     let Some(new_chat) = new_chat else {
-        return Err("cagents doesn’t know which agent made this pull request, and no agent is available to start a new chat. Check Accounts.".into());
+        return Err(format!(
+            "{whose}, and no agent is available to start a new chat. Check Accounts."
+        ));
     };
     Ok(Submit {
         name: None,
@@ -543,6 +556,10 @@ fn undelivered(error: ControlError, failed: impl Fn(ControlError) -> String) -> 
     }
 }
 
+const NOBODY_KNOWN: &str = "cagents doesn’t know which agent made this pull request";
+const CLOSED: &str = "The agent that made this pull request is closed";
+const CLOSED_MEANWHILE: &str =
+    "The agent that has this pull request was closed just now. Send this again to start another.";
 const CUT_OFF: &str = "The chat started for this pull request was cut off before it was done. Write to it there, or close it and send this again to start another.";
 const UNEXPECTED: &str = "The background service sent an unexpected answer.";
 
@@ -595,8 +612,14 @@ mod tests {
     /// new chat in its worktree, with the comment as its first message.
     #[test]
     fn a_comment_on_work_of_no_known_agent_starts_a_chat_in_its_worktree() {
-        let request =
-            first_message(checked_out(), "Split this".into(), new_chat(), "key".into()).unwrap();
+        let request = first_message(
+            checked_out(),
+            CLOSED,
+            "Split this".into(),
+            new_chat(),
+            "key".into(),
+        )
+        .unwrap();
         request.validate_client().unwrap();
         assert_eq!(request.prompt, "Split this");
         assert_eq!(request.idempotency_key, "key");
@@ -618,7 +641,7 @@ mod tests {
     #[test]
     fn a_comment_no_chat_can_take_says_why() {
         let refused = |shown, new_chat| {
-            first_message(shown, "Split this".into(), new_chat, "key".into())
+            first_message(shown, CLOSED, "Split this".into(), new_chat, "key".into())
                 .expect_err("nowhere to go")
         };
         let reading = Shown {
@@ -630,8 +653,25 @@ mod tests {
             worktree: None,
             ..checked_out()
         };
-        assert!(refused(elsewhere, new_chat()).contains("no worktree here"));
+        let nowhere = refused(elsewhere, new_chat());
+        assert!(nowhere.starts_with(CLOSED) && nowhere.contains("no worktree here"));
         assert!(refused(checked_out(), None).contains("Check Accounts"));
+    }
+
+    /// Only an agent with nothing left to reopen gives way to a new chat: any
+    /// other refusal is for the person to read.
+    #[test]
+    fn only_a_closed_agent_gives_its_comment_to_a_new_chat() {
+        let refused = |message: &str| ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message: message.to_owned(),
+            retryable: false,
+        };
+        assert!(was_closed(&refused(&format!(
+            "{NO_CONVERSATION} 0a1b2c3d; `cagents resume`"
+        ))));
+        assert!(!was_closed(&refused("The device is asleep")));
+        assert!(!was_closed(&ControlError::ConnectionClosed));
     }
 
     fn run(state: agent_execution::State, diagnostic: Option<&str>) -> Run {
