@@ -30,6 +30,9 @@ pub(super) struct Edges {
     /// Whether this read's completion follows its latest root Claude input.
     /// The live census still decides whether a turn started.
     pub claude_ordered_notice: bool,
+    /// Whether Claude went on, or the user stopped it, so that an error read
+    /// earlier is not what ended its turn.
+    pub claude_went_on: bool,
     pub last_scheduled_at: Option<u64>,
     pub notice: Option<Evidence>,
 }
@@ -198,6 +201,17 @@ impl Tails {
                                 edges.claude_input = true;
                                 edges.claude_ordered_notice = false;
                             }
+                            Some(Boundary::ClaudeWentOn) => {
+                                edges.claude_went_on = true;
+                                if edges
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|notice| notice.kind == Kind::Failed)
+                                {
+                                    edges.notice = None;
+                                    edges.claude_ordered_notice = false;
+                                }
+                            }
                             Some(Boundary::Outcome(kind, identity)) => {
                                 edges.claude_ordered_notice = edges.claude_input;
                                 edges.notice = Some(Evidence {
@@ -241,6 +255,7 @@ enum Boundary {
     Started,
     ClaudeInput,
     ClaudeScheduled(u64),
+    ClaudeWentOn,
     Outcome(Kind, Option<String>),
 }
 
@@ -251,7 +266,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             b"\"task_complete\"",
             b"\"turn_aborted\"",
         ],
-        Format::Claude => &[b"\"end_turn\"", b"\"isApiErrorMessage\"", b"\"user\""],
+        Format::Claude => &[b"\"assistant\"", b"\"user\""],
     };
     if !markers
         .iter()
@@ -275,6 +290,10 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
         Format::Claude if value["type"] == "user" => {
             if let Some(at) = claude_session.and_then(|session| scheduled_run(&value, session)) {
                 Some(Boundary::ClaudeScheduled(at))
+            } else if value["isSidechain"] != true
+                && crate::agent::claude::stop_record(&value["message"])
+            {
+                Some(Boundary::ClaudeWentOn)
             } else {
                 crate::agent::claude::root_input(&value).then_some(Boundary::ClaudeInput)
             }
@@ -287,7 +306,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             } else if value["message"]["stop_reason"] == "end_turn" {
                 Kind::Succeeded
             } else {
-                return None;
+                return Some(Boundary::ClaudeWentOn);
             };
             let identity = value["uuid"]
                 .as_str()
