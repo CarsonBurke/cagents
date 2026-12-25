@@ -5,9 +5,13 @@ use std::io::Read;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{FrameError, read_frame_decoding};
-use crate::device::DeviceId;
+use crate::{device::DeviceId, model::DaemonTurn};
 
 const MAGIC: [u8; 4] = *b"CAC1";
+/// Carries a value and names no operation, so it is no [`Capability`]: a
+/// daemon's reply says which turn it is on, and a client's offer which one its
+/// saved positions are from. Either side ignores it if it doesn't know it.
+const TURN: &str = "daemon.turn.v1";
 /// How much of a list of names is read. Names past it are ignored, as unknown
 /// ones are.
 const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
@@ -375,29 +379,56 @@ impl Capabilities {
         self.with_device_id(envelope, None)
     }
 
-    /// The identity offer can name the expected device. An accepted reply
-    /// carries the actual device. Legacy readers ignore the parameterized name.
     pub fn with_device_id(
         self,
         envelope: impl Serialize,
         device_id: Option<DeviceId>,
     ) -> impl Serialize {
+        Trailer {
+            capabilities: self,
+            device_id,
+            turn: None,
+        }
+        .with_frame(envelope)
+    }
+}
+
+/// Everything a hello can say after its envelope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trailer {
+    pub capabilities: Capabilities,
+    /// The identity offer can name the expected device. An accepted reply
+    /// carries the actual device. Legacy readers ignore the parameterized name.
+    pub device_id: Option<DeviceId>,
+    pub turn: Option<DaemonTurn>,
+}
+
+impl Trailer {
+    pub fn with_frame(self, envelope: impl Serialize) -> impl Serialize {
+        use std::fmt::Write as _;
+        const WRITES: &str = "writing to a String cannot fail";
+
         let mut names = String::new();
         for capability in Capability::ALL
             .iter()
             .copied()
-            .filter(|cap| self.contains(*cap))
+            .filter(|cap| self.capabilities.contains(*cap))
         {
             if !names.is_empty() {
                 names.push('\n');
             }
             names.push_str(capability.name());
             if capability == Capability::DeviceIdentity
-                && let Some(id) = device_id
+                && let Some(id) = self.device_id
             {
-                use std::fmt::Write as _;
-                write!(names, "={id}").expect("writing to a String cannot fail");
+                write!(names, "={id}").expect(WRITES);
             }
+        }
+        if let Some(turn) = self.turn {
+            if !names.is_empty() {
+                names.push('\n');
+            }
+            write!(names, "{TURN}={turn}").expect(WRITES);
         }
         (envelope, MAGIC, names)
     }
@@ -408,22 +439,25 @@ pub struct Hello<T> {
     pub envelope: T,
     pub capabilities: Result<Option<Capabilities>, postcard::Error>,
     pub device_id: Option<DeviceId>,
+    pub turn: Option<DaemonTurn>,
 }
 
 impl<T: DeserializeOwned> Hello<T> {
     pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
         let (envelope, trailing) = postcard::take_from_bytes(payload)?;
-        let mut device_id = None;
-        let capabilities = read_capabilities(trailing).map(|trailer| {
-            trailer.map(|(capabilities, id)| {
-                device_id = id;
-                capabilities
+        let (mut device_id, mut turn) = (None, None);
+        let capabilities = read_trailer(trailing).map(|trailer| {
+            trailer.map(|trailer| {
+                device_id = trailer.device_id;
+                turn = trailer.turn;
+                trailer.capabilities
             })
         });
         Ok(Self {
             envelope,
             capabilities,
             device_id,
+            turn,
         })
     }
 }
@@ -437,9 +471,7 @@ pub fn read_hello<T: DeserializeOwned>(
     read_frame_decoding(reader, maximum, Hello::decode)
 }
 
-fn read_capabilities(
-    trailing: &[u8],
-) -> Result<Option<(Capabilities, Option<DeviceId>)>, postcard::Error> {
+fn read_trailer(trailing: &[u8]) -> Result<Option<Trailer>, postcard::Error> {
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
@@ -448,26 +480,33 @@ fn read_capabilities(
         return Err(postcard::Error::DeserializeBadEncoding);
     }
     let names = whole_names(names);
-    let mut known = Capabilities::default();
-    let mut device_id = None;
+    let mut read = Trailer::default();
     for name in names.split('\n') {
         if let Some(capability) = Capability::from_name(name) {
-            known = known.with(capability);
-        } else if let Some((name, value)) = name.split_once('=')
-            && name == Capability::DeviceIdentity.name()
-        {
-            if device_id.is_some() {
-                return Err(postcard::Error::DeserializeBadEncoding);
+            read.capabilities = read.capabilities.with(capability);
+        } else if let Some((name, value)) = name.split_once('=') {
+            if name == Capability::DeviceIdentity.name() {
+                read_once(&mut read.device_id, value)?;
+                read.capabilities = read.capabilities.with(Capability::DeviceIdentity);
+            } else if name == TURN {
+                read_once(&mut read.turn, value)?;
             }
-            device_id = Some(
-                value
-                    .parse()
-                    .map_err(|_| postcard::Error::DeserializeBadEncoding)?,
-            );
-            known = known.with(Capability::DeviceIdentity);
         }
     }
-    Ok(Some((known, device_id)))
+    Ok(Some(read))
+}
+
+fn read_once<T: std::str::FromStr>(
+    read: &mut Option<T>,
+    value: &str,
+) -> Result<(), postcard::Error> {
+    let value = value
+        .parse()
+        .map_err(|_| postcard::Error::DeserializeBadEncoding)?;
+    match read.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(postcard::Error::DeserializeBadEncoding),
+    }
 }
 
 /// The names that end within the first [`MAX_READ_NAMES_BYTES`].
@@ -591,10 +630,47 @@ mod tests {
         let mut frame = Vec::new();
         write_frame(
             &mut frame,
-            &Capabilities::supported().with_device_id((), Some(device)),
+            &Trailer {
+                capabilities: Capabilities::supported(),
+                device_id: Some(device),
+                turn: Some(u64::MAX.to_string().parse().unwrap()),
+            }
+            .with_frame(()),
         )
         .unwrap();
         assert!(frame.len() <= MAX_SENT_NAMES_BYTES, "{} bytes", frame.len());
+    }
+
+    #[test]
+    fn a_hello_names_the_turn_beside_any_capabilities_and_no_unusable_one() {
+        for capabilities in [Capabilities::default(), Capabilities::supported()] {
+            let trailer = Trailer {
+                capabilities,
+                device_id: None,
+                turn: Some(DaemonTurn::FIRST.next()),
+            };
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &trailer.with_frame(283_u16)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello.envelope, 283);
+            assert_eq!(hello.capabilities.unwrap(), Some(capabilities));
+            assert_eq!(hello.turn, trailer.turn);
+        }
+        for names in [
+            "daemon.turn.v1=0",
+            "daemon.turn.v1=second",
+            "daemon.turn.v1=1\ndaemon.turn.v1=2",
+        ] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(hello.capabilities.is_err(), "{names}");
+            assert_eq!(hello.turn, None);
+        }
     }
 
     #[test]

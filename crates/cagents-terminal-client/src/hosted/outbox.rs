@@ -10,7 +10,7 @@
 //! which fills up and refuses the next one where it is made, so nothing goes
 //! missing between two that arrive.
 
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 
@@ -95,15 +95,24 @@ impl Outbox {
             ClientCommand::AcknowledgeOutput(_) | ClientCommand::AcknowledgeConversation(_) => {
                 return Ok(());
             }
-            // Turning the wheel moves what is on screen, and by the time the
-            // program could hear of it that has changed.
-            ClientCommand::Mouse(input)
+            ClientCommand::Mouse(input) => {
+                // Turning the wheel moves what is on screen, and by the time
+                // the program could hear of it that has changed.
                 if matches!(
                     input.button,
                     Some(MouseButton::WheelUp | MouseButton::WheelDown)
-                ) =>
-            {
-                return Ok(());
+                ) {
+                    return Ok(());
+                }
+                // Of movements that follow each other where they led counts.
+                if input.action == MouseAction::Motion
+                    && let Some(ClientCommand::Mouse(waiting)) = self.waiting.back_mut()
+                    && waiting.action == MouseAction::Motion
+                    && waiting.button == input.button
+                {
+                    *waiting = *input;
+                    return Ok(());
+                }
             }
             ClientCommand::SetTheme(..) => {
                 self.forget(|waiting| matches!(waiting, ClientCommand::SetTheme(..)));
@@ -131,14 +140,21 @@ impl Outbox {
         self.waiting.retain(|waiting| !replaced(waiting));
     }
 
-    /// Drops what waits for the program that the terminal ran, and returns how
-    /// many things typed were among it.
-    pub(super) fn forget_input(&mut self) -> usize {
-        let typed = self.waiting.iter().filter(|waiting| waiting.is_typed());
-        let typed = typed.count();
-        self.forget(ClientCommand::is_input);
-        self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
-        typed
+    /// Drops what the person did for the program that the terminal ran, and
+    /// returns how many things typed were among it.
+    pub(super) fn forget_input(&mut self) -> Result<usize, Stopped> {
+        let mut typed = 0;
+        loop {
+            self.keep_arrived()?;
+            // More can wait in the channel once this one is full.
+            let was_full = !self.has_room();
+            typed += self.waiting.iter().filter(|it| it.is_typed()).count();
+            self.forget(ClientCommand::is_input);
+            self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
+            if !was_full || !self.has_room() {
+                return Ok(typed);
+            }
+        }
     }
 
     /// Has `commands` go out before everything that waits.
@@ -149,26 +165,15 @@ impl Outbox {
         }
     }
 
-    /// Has `command` go out after everything that waits. Of movements that
-    /// follow each other only where they led counts.
+    /// Has `command` go out after everything that waits. Scrolling that follows
+    /// scrolling adds to it.
     pub(super) fn queue(&mut self, command: ClientCommand) {
-        match (self.waiting.back_mut(), &command) {
-            (
-                Some(ClientCommand::Scroll(TerminalScroll::Lines(waiting))),
-                ClientCommand::Scroll(TerminalScroll::Lines(more)),
-            ) => {
-                *waiting = waiting.saturating_add(*more);
-                return;
-            }
-            (Some(ClientCommand::Mouse(waiting)), ClientCommand::Mouse(moved))
-                if waiting.action == MouseAction::Motion
-                    && moved.action == MouseAction::Motion
-                    && waiting.button == moved.button =>
-            {
-                *waiting = *moved;
-                return;
-            }
-            _ => {}
+        if let ClientCommand::Scroll(TerminalScroll::Lines(more)) = &command
+            && let Some(ClientCommand::Scroll(TerminalScroll::Lines(waiting))) =
+                self.waiting.back_mut()
+        {
+            *waiting = waiting.saturating_add(*more);
+            return;
         }
         self.bytes += command.weight();
         self.waiting.push_back(command);

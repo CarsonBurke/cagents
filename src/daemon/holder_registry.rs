@@ -1339,7 +1339,12 @@ mod tests {
     #[test]
     fn absent_torn_and_same_boot_leases_preserve_strict_discovery() {
         let proof = crate::daemon::new_host_session_proof().unwrap();
-        let same_boot = crate::daemon::lock_owner_bytes(std::process::id(), &proof).unwrap();
+        let same_boot = crate::daemon::lock_owner_bytes(
+            std::process::id(),
+            &proof,
+            crate::model::DaemonTurn::FIRST,
+        )
+        .unwrap();
         for lease in [None, Some(b"{".as_slice()), Some(&same_boot)] {
             let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
             let paths = fixture_runtime(root.path());

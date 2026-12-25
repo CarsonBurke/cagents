@@ -85,15 +85,31 @@ use cagents::{
 
 use super::*;
 #[test]
-fn attachment_worker_receipt_cannot_change_on_an_existing_surface() {
+fn a_terminal_keeps_its_worker_until_another_daemon_takes_over() {
     let state = HostedPublishedState::new(None, true, Arc::new(|_| {}));
+    let unsaid = || state.worker_unsaid.load(Ordering::Acquire);
     let original = uuid::Uuid::new_v4();
-    assert!(!state.observe_worker(uuid::Uuid::nil()));
-    assert!(state.observe_worker(original));
-    assert!(state.observe_worker(original));
+    let other = uuid::Uuid::new_v4();
+    state.follow_turn(Some(DaemonTurn::FIRST));
+    assert!(!unsaid(), "there is no earlier program to mistake it for");
+    assert_eq!(state.observe_worker(uuid::Uuid::nil()), SeenWorker::Invalid);
+    assert_eq!(state.observe_worker(original), SeenWorker::Same);
+    assert_eq!(state.observe_worker(original), SeenWorker::Same);
     state.mark_detached();
-    assert!(!state.observe_worker(uuid::Uuid::new_v4()));
+    state.follow_turn(Some(DaemonTurn::FIRST));
+    assert_eq!(state.observe_worker(other), SeenWorker::Invalid);
     assert_eq!(*state.execution_instance.lock().unwrap(), Some(original));
+
+    let mut turn = DaemonTurn::FIRST;
+    for (worker, seen) in [(original, SeenWorker::Same), (other, SeenWorker::Replaced)] {
+        turn = turn.next();
+        state.follow_turn(Some(turn));
+        assert!(unsaid());
+        assert_eq!(state.observe_worker(worker), seen);
+        assert!(!unsaid());
+        assert_eq!(*state.execution_instance.lock().unwrap(), Some(worker));
+    }
+    assert_eq!(state.observe_worker(original), SeenWorker::Invalid);
 }
 #[test]
 fn stopping_an_attachment_interrupts_blocked_socket_io() {
@@ -289,6 +305,37 @@ fn connection_loss_invalidates_activity_without_discarding_grid_or_high_water() 
         }));
         assert_eq!(published.activity(), None);
     }
+}
+
+/// The next daemon hosts the same terminal and counts from the start.
+#[test]
+fn what_the_next_turn_of_the_daemon_says_is_news() {
+    use cagents::model::TerminalOutputActivity;
+
+    let (published, _) = published_state(false);
+    let (events, received) = crossbeam_channel::bounded(4);
+    let output = |sequence| TerminalOutputActivity {
+        sequence,
+        last_output_at_unix_ms: 1_000,
+    };
+    published.follow_turn(Some(DaemonTurn::FIRST));
+    accept_server_event(&events, &published, 7, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(40)));
+
+    // Reaching the same daemon again starts nothing over.
+    published.follow_turn(Some(DaemonTurn::FIRST));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(40)));
+
+    let next = DaemonTurn::FIRST.next();
+    published.follow_turn(Some(next));
+    assert_eq!(published.turn(), Some(next));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(2)));
 }
 
 #[test]

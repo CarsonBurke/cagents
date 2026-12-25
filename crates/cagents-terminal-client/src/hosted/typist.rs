@@ -141,14 +141,9 @@ impl Typist {
     pub(super) fn met(&mut self, reply: TypingReply) -> Account {
         let another = self
             .execution
-            .replace(reply.execution)
             .is_some_and(|execution| execution != reply.execution);
         let mut account = if another {
-            self.down.clear();
-            Account {
-                replaced: true,
-                ..self.give_up()
-            }
+            self.replaced()
         } else if reply.known.before {
             self.resume(reply.known)
         } else {
@@ -158,8 +153,19 @@ impl Typist {
             account.reopened += usize::from(kept.command.is_typed() && kept.sent == Sent::Taken);
             kept.sent = Sent::No;
         }
+        self.execution = Some(reply.execution);
         self.met = self.first();
         account
+    }
+
+    /// The terminal runs another program than the one this was typed for.
+    pub(super) fn replaced(&mut self) -> Account {
+        self.execution = None;
+        self.down.clear();
+        Account {
+            replaced: true,
+            ..self.give_up()
+        }
     }
 
     fn resume(&mut self, known: Known) -> Account {

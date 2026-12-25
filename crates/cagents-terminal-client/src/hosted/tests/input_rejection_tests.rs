@@ -15,11 +15,13 @@ pub(super) struct MockHost {
     pub(super) attachment: u64,
     /// What it can do besides the baseline.
     pub(super) speaks: Capabilities,
+    /// The turn that the next connection's reply names.
+    pub(super) turn: Option<DaemonTurn>,
     wakes: Arc<AtomicUsize>,
 }
 
 /// Answers a connection's first request.
-fn connected(stream: &mut UnixStream, id: u64, proof: &HostSessionProof, speaks: Capabilities) {
+fn connected(stream: &mut UnixStream, id: u64, proof: &HostSessionProof, trailer: Trailer) {
     let connected = ServerEnvelope {
         version: PROTOCOL_VERSION,
         request_id: Some(id),
@@ -31,11 +33,7 @@ fn connected(stream: &mut UnixStream, id: u64, proof: &HostSessionProof, speaks:
             },
         },
     };
-    if speaks == Capabilities::default() {
-        write_frame(stream, &connected).unwrap();
-    } else {
-        write_frame(stream, &speaks.with_frame(connected)).unwrap();
-    }
+    write_frame(stream, &trailer.with_frame(connected)).unwrap();
 }
 
 impl MockHost {
@@ -74,7 +72,15 @@ impl MockHost {
         assert!(
             matches!(&connect.request, ClientRequest::Connect { expected_host: Some(expected), .. } if expected == &proof)
         );
-        connected(&mut stream, connect.request_id, &proof, speaks);
+        connected(
+            &mut stream,
+            connect.request_id,
+            &proof,
+            Trailer {
+                capabilities: speaks,
+                ..Trailer::default()
+            },
+        );
         let attachment: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
         assert_eq!(attachment.proof, Some(proof.clone()));
         assert!(match &attachment.request {
@@ -98,6 +104,7 @@ impl MockHost {
             session,
             attachment: attachment.request_id,
             speaks,
+            turn: None,
             wakes,
         };
         this.response(visibility.request_id, ServerResponse::Accepted);
@@ -202,20 +209,28 @@ impl MockHost {
         let restored = self.resume_view();
         assert!(restored.is_empty(), "nothing to restore: {restored:?}");
     }
-    /// [`Self::resume`], returning what the handle restored ahead of the
-    /// terminal's visibility.
-    pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
+    /// Takes the new connection up to the request for the terminal.
+    pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
         connected(
             &mut self.stream,
             connect.request_id,
             &self.proof,
-            self.speaks,
+            Trailer {
+                capabilities: self.speaks,
+                turn: self.turn,
+                ..Trailer::default()
+            },
         );
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
+    }
+    /// [`Self::resume`], returning what the handle restored ahead of the
+    /// terminal's visibility.
+    pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
+        self.greet();
         let mut restored = Vec::new();
         loop {
             let request = self.request();
@@ -225,6 +240,16 @@ impl MockHost {
             }
             restored.push(request.request);
         }
+    }
+    /// Says which worker runs the terminal, as follows each attachment.
+    pub(super) fn worker(&mut self, instance: uuid::Uuid) {
+        self.send(
+            None,
+            ServerMessage::TerminalWorker {
+                terminal_id: self.session.id,
+                instance,
+            },
+        );
     }
     pub(super) fn event(&mut self, sequence: u64, event: WireTerminalEvent) {
         self.send(
@@ -253,7 +278,7 @@ impl MockHost {
 }
 
 /// Returns once the handle has acted on everything sent to it before.
-fn settle(mock: &mut MockHost, sequence: u64) {
+pub(super) fn settle(mock: &mut MockHost, sequence: u64) {
     mock.event(sequence, WireTerminalEvent::Bell);
     assert_eq!(
         mock.handle.events().recv_timeout(Duration::from_secs(2)),
