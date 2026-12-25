@@ -169,9 +169,12 @@ impl Codex {
                 self.history_loading = false;
             }
             // The composer that wrote the message waits for this answer.
-            let prompt = matches!(pending, Pending::Steer | Pending::QueueAdd)
-                .then(|| string(&frame, "id").map(str::to_owned))
-                .transpose()?;
+            let prompt = matches!(
+                pending,
+                Pending::Steer | Pending::QueueAdd | Pending::Turn { steered: true, .. }
+            )
+            .then(|| string(&frame, "id").map(str::to_owned))
+            .transpose()?;
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -899,6 +902,7 @@ impl Codex {
                     tier,
                     mut early,
                     terminal_ids_overflowed,
+                    steered: _,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;

@@ -33,6 +33,7 @@ mod rows;
 mod run_page;
 mod run_result;
 mod run_work;
+mod unsent;
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
@@ -671,6 +672,9 @@ pub struct Draft {
     timeout: String,
     provider: usize,
     account: DraftAccount,
+    /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
+    /// chosen before the window went, and no longer listed.
+    unlisted_account: Option<AccountId>,
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
@@ -731,6 +735,7 @@ impl Draft {
             timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
+            unlisted_account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
@@ -1533,6 +1538,8 @@ pub struct State {
     /// other automation opens with them folded.
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
+    /// What was written when the window last went, until its form opens.
+    unsent: Vec<crate::automations::UnsentAutomation>,
     discard_draft: Option<(u64, Action)>,
     /// The list is to be read by the next background read, behind an
     /// automation opened from elsewhere before it; see
@@ -3438,6 +3445,12 @@ impl State {
                     }
                     self.last_firings
                         .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
+                    let listed: BTreeSet<Uuid> = self.rows.iter().map(|row| row.id).collect();
+                    let (more, through) = (self.more, self.after);
+                    self.forget_unsent(|id| {
+                        !listed.contains(&id)
+                            && (!more || through.is_some_and(|through| id <= through))
+                    });
                     if matches!(pending, Pending::RefreshList) {
                         let complete = !self.more;
                         let through = self.after;
@@ -3699,6 +3712,7 @@ impl State {
                     if let Some(selected) = self.selected.take() {
                         self.rows.retain(|row| row.id != selected.id);
                         self.last_firings.remove(&selected.id);
+                        self.forget_unsent(|id| id == selected.id);
                     }
                     self.notice = Some("Automation removed. Past runs remain in history.".into());
                 }
@@ -3934,18 +3948,29 @@ impl State {
                 {
                     draft.start_on(index, &self.models);
                 }
-                self.draft = Some(draft);
+                self.open_draft(draft);
                 self.run = None;
             }
             Action::AddBuiltin(key) => {
                 self.notice = None;
                 match Draft::from_builtin(&self.targets, &self.accounts, key) {
                     Some(draft) => {
-                        self.draft = Some(draft);
+                        self.open_draft(draft);
                         self.run = None;
                     }
                     None => self.set_error("Open a project to add this automation to".into(), true),
                 }
+            }
+            // Changes left when the window went are shown before they go.
+            Action::RestoreDefault
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| self.left_unsent(selected.id)) =>
+            {
+                let effect = self.update(Action::Edit);
+                self.notice = Some("Discard these unsaved changes to restore the default.".into());
+                return effect;
             }
             Action::RestoreDefault => {
                 if let Some(selected) = &self.selected {
@@ -4021,12 +4046,16 @@ impl State {
                 return self.request(Pending::Show { id }, Request::Show { id });
             }
             Action::Edit => {
-                self.draft = self.selected.as_ref().map(|value| self.draft_of(value));
-                if self.draft.is_some() {
+                let draft = self.selected.as_ref().map(|value| self.draft_of(value));
+                if let Some(draft) = draft {
+                    self.open_draft(draft);
                     self.notice = None;
                 }
             }
-            Action::CancelEdit => self.draft = None,
+            Action::CancelEdit => {
+                self.draft = None;
+                self.notice = None;
+            }
             Action::KeepDraft(_) | Action::DiscardDraft(_) => {}
             Action::Save => return self.save(),
             Action::Field(field, value) => {
