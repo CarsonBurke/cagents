@@ -614,6 +614,9 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
     })
 }
 
+/// The automation definition in the file at `path`, refusing a field
+/// automations don't have: a misspelled `precheck` would otherwise be dropped
+/// and every occurrence would run without one.
 fn read_definition(path: &Path) -> Result<Definition, AppError> {
     #[derive(serde::Deserialize)]
     struct DefinitionInput {
@@ -621,11 +624,23 @@ fn read_definition(path: &Path) -> Result<Definition, AppError> {
         #[serde(flatten)]
         definition: Definition,
     }
+    let invalid = |error: serde_json::Error| AppError::new("automation_definition", error);
+    let bytes = definition_bytes(path, "automation_definition", "automation")?;
     let DefinitionInput {
         visibility,
         mut definition,
-    } = read_json_definition(path, "automation_definition", "automation")?;
+    } = parse_definition(&bytes).map_err(invalid)?;
     definition.visibility = visibility;
+    let mut known = serde_json::to_value(&definition).map_err(invalid)?;
+    // These aren't written while unset.
+    for unset in ["account_chosen", "builtin", "reuse_minutes", "visibility"] {
+        if known.get(unset).is_none() {
+            known[unset] = Value::Null;
+        }
+    }
+    // The name `placement` had, which it still goes by.
+    known["agent"]["target"]["channel"] = Value::Null;
+    refuse_unknown_fields(&bytes, &known, "automation_definition")?;
     definition
         .validate()
         .map_err(|e| AppError::new("automation_definition", e))?;
@@ -1291,6 +1306,69 @@ mod tests {
                 .unwrap_err()
                 .message
                 .contains("exceeds 2 MiB")
+        );
+    }
+
+    /// Read without a word, `pre_check` left every run without its check.
+    #[test]
+    fn a_misspelled_automation_field_is_refused_where_it_was_written() {
+        let read = |definition: &Value| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            serde_json::to_writer(&file, definition).unwrap();
+            read_definition(file.path())
+        };
+        // The user guide's.
+        let guide = json!({
+            "name": "Daily review",
+            "prompt": "Review the changes and summarize risks.",
+            "agent": {
+                "provider": "Claude",
+                "account": null,
+                "target": {
+                    "repository": "/absolute/project",
+                    "directory": "/absolute/project",
+                    "channel": null
+                },
+                "surface": "Chat",
+                "model": null,
+                "permission_mode": null,
+                "reasoning_effort": null
+            },
+            "schedule": {
+                "pattern": { "daily": { "hour": 9, "minute": 0 } },
+                "timezone": "America/Vancouver"
+            },
+            "session_mode": "fresh",
+            "precheck": null
+        });
+        let accepted = read(&guide).unwrap();
+        // As `automation show` prints it, and with what it leaves out.
+        let shown = serde_json::to_value(&accepted).unwrap();
+        assert!(read(&shown).is_ok());
+        let mut full = guide.clone();
+        full["agent"]["target"]["channel"] = json!(Uuid::from_u128(7));
+        full["precheck"] = json!({"command": "true", "timeout_seconds": 5});
+        full["session_mode"] = json!("reuse");
+        full["reuse_minutes"] = json!(30);
+        full["account_chosen"] = json!(false);
+        full["visibility"] = json!("headless");
+        full["builtin"] = Value::Null;
+        assert!(read(&full).is_ok());
+
+        let refusal = |definition: &Value| read(definition).err().map(|error| error.message);
+        let mut misspelled = guide.clone();
+        misspelled["pre_check"] = json!({"command": "true", "timeout_seconds": 5});
+        assert!(
+            refusal(&misspelled)
+                .unwrap()
+                .starts_with("Unknown field \"pre_check\". It takes "),
+        );
+        let mut misspelled = guide;
+        misspelled["agent"]["permission-mode"] = json!("plan");
+        assert_eq!(
+            refusal(&misspelled).unwrap(),
+            "Unknown field \"permission-mode\" in agent. It takes account, model, \
+             permission_mode, provider, reasoning_effort, surface, target"
         );
     }
 

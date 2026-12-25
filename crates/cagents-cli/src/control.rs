@@ -118,15 +118,6 @@ fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
 
 const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
 
-fn read_json_definition<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    kind: &'static str,
-    entity: &str,
-) -> Result<T, AppError> {
-    parse_definition(&definition_bytes(path, kind, entity)?)
-        .map_err(|error| AppError::new(kind, error))
-}
-
 /// A definition, whose agents may name their provider and surface as commands
 /// take them and listings print them, such as `codex`, besides `Codex`, as a
 /// definition is saved. Those names aren't aliases on the types themselves
@@ -147,6 +138,61 @@ fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json:
     } else {
         // Names the line of a mistake.
         serde_json::from_slice(bytes)
+    }
+}
+
+/// Refuses a definition, whose JSON is `bytes`, with a field that `known`, the
+/// same definition as it was understood, lacks.
+fn refuse_unknown_fields(bytes: &[u8], known: &Value, kind: &'static str) -> Result<(), AppError> {
+    let given: Value = serde_json::from_slice(bytes).map_err(|error| AppError::new(kind, error))?;
+    let Some((unknown, fields)) = unknown_field(&given, known) else {
+        return Ok(());
+    };
+    let place = match &unknown[..] {
+        [_] => String::new(),
+        // A variant is named by its place, counted from one.
+        [list, index, _] if index.bytes().all(|byte| byte.is_ascii_digit()) => format!(
+            " in {list}, entry {}",
+            index.parse::<usize>().map_or(1, |index| index + 1)
+        ),
+        [parents @ .., _] => format!(" in {}", parents.join(".")),
+        [] => unreachable!("an unknown field has a name"),
+    };
+    Err(AppError::new(
+        kind,
+        format!(
+            "Unknown field {:?}{place}. It takes {}",
+            unknown[unknown.len() - 1],
+            fields.join(", ")
+        ),
+    ))
+}
+
+/// The path of the first field of `given` that `known`, the same value as it
+/// was understood, lacks, and the fields allowed there. `known` has every field
+/// that may be given, whether or not it was.
+fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let within = |name: String, given: &Value, known: &Value| {
+        unknown_field(given, known).map(|(mut path, fields)| {
+            path.insert(0, name);
+            (path, fields)
+        })
+    };
+    match (given, known) {
+        (Value::Object(given), Value::Object(known)) => {
+            given
+                .iter()
+                .find_map(|(name, value)| match known.get(name) {
+                    Some(understood) => within(name.clone(), value, understood),
+                    None => Some((vec![name.clone()], known.keys().cloned().collect())),
+                })
+        }
+        (Value::Array(given), Value::Array(known)) => given
+            .iter()
+            .zip(known)
+            .enumerate()
+            .find_map(|(index, (given, known))| within(index.to_string(), given, known)),
+        _ => None,
     }
 }
 
