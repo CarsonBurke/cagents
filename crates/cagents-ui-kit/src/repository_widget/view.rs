@@ -2549,10 +2549,7 @@ pub(super) fn editable_document_view<'a>(
         .height(Length::Fill)
         .width(Length::Fill);
         crate::interaction::track_scroll_y_changes_with_user_scroll(
-            crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(
-                preview,
-                preview_focus_id(card),
-            ),
+            crate::ui_controls::keyboard_scroll::keyboard_scroll(preview, preview_focus_id(card)),
             &runtime.preview_scroll_seen,
             &runtime.preview_user_scrolled,
         )
