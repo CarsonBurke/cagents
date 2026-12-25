@@ -34,6 +34,9 @@ use crate::{
     repository::editor_file::KEPT_ANOTHER_VERSION,
 };
 
+/// Why text past [`MAX_EDITABLE_FILE_BYTES`] isn't saved.
+const TOO_LARGE: &str = "the text is larger than 8 MiB, the most the editor can save";
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RetainedSaveError {
     #[error("{0}")]
@@ -230,7 +233,7 @@ pub(crate) fn recreate_file_at(
     let _protection = crate::worktree_cleanup::protect(root.path()).map_err(io_error)?;
     validate_repo_path(relative_path).map_err(io_error)?;
     if text.len() as u64 > MAX_EDITABLE_FILE_BYTES {
-        return Err(io_error("The edited file exceeds the save size limit"));
+        return Err(io_error(TOO_LARGE));
     }
     if !root.is_current() {
         return Err(io_error(
@@ -378,7 +381,7 @@ fn save_file_with_pipeline_hooks(
     context.validate_for_source(&named).map_err(io_error)?;
     drop(named);
     if text.len() as u64 > MAX_EDITABLE_FILE_BYTES {
-        return Err(io_error("The edited file exceeds the save size limit"));
+        return Err(io_error(TOO_LARGE));
     }
     let (parent, name) =
         fs_safety::open_parent_beneath(root, relative_path).map_err(resolve_error)?;
@@ -1479,6 +1482,12 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn the_size_refusal_names_the_limit() {
+        let limit = format!("{} MiB,", MAX_EDITABLE_FILE_BYTES / (1024 * 1024));
+        assert!(TOO_LARGE.contains(&limit), "{TOO_LARGE}");
+    }
 
     struct ResetSync;
     impl Drop for ResetSync {

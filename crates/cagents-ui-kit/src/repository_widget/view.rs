@@ -5848,6 +5848,10 @@ fn read_only_state(
                 ..
             }
     );
+    // Neither an editor nor the file manager here reaches a device's files.
+    if runtime.files_on_device() || runtime.selected.is_none() {
+        return state.into();
+    }
     let editor = runtime
         .external_editors
         .first()
@@ -5860,14 +5864,11 @@ fn read_only_state(
                 editor_id: editor.id.clone(),
             },
         )
-    } else if !runtime.files_on_device() && runtime.selected.is_some() {
+    } else {
         (
             "Show in file manager".to_owned(),
             RepositoryAction::ShowInFileManager { card },
         )
-    } else {
-        // This computer's file manager can't show a device's files.
-        return state.into();
     };
     state
         .action(crate::ui_controls::button::secondary(label).on_press(action))

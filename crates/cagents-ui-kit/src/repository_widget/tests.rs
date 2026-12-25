@@ -8482,12 +8482,13 @@ fn a_file_that_cannot_be_shown_offers_the_way_on_that_reaches_it() {
             (opens_elsewhere, !opens_elsewhere),
             "{reason:?}"
         );
-        assert_eq!(ways(false, false, true), (false, false), "{reason:?}");
-        assert_eq!(
-            ways(false, true, true),
-            (opens_elsewhere, false),
-            "{reason:?}"
-        );
+        for editor in [false, true] {
+            assert_eq!(
+                ways(false, editor, true),
+                (false, false),
+                "nothing here reaches a device's file: {reason:?}"
+            );
+        }
     }
 }
 
