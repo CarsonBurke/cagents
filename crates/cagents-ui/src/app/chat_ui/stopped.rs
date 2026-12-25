@@ -440,8 +440,9 @@ impl Runtime {
                 };
             }
             // What it waited for answers again, and its attempt is
-            // already on its way: a press would only make the same one.
-            reattach::Rejoin::Rejoining => {
+            // already on its way: a press would only make the same one. So it
+            // is in the moment before anything is said of the loss.
+            reattach::Rejoin::Quiet | reattach::Rejoin::Rejoining => {
                 return Stopped {
                     guidance: format!(
                         "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
@@ -552,10 +553,11 @@ impl Runtime {
         }
         // The window is bringing it back, and nothing here can hurry it.
         if self.disconnected
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Rejoining | reattach::Rejoin::OutOfReach
-            )
+            && match self.rejoin {
+                reattach::Rejoin::Quiet => !self.sends_by_reconnecting(),
+                reattach::Rejoin::Rejoining | reattach::Rejoin::OutOfReach => true,
+                _ => false,
+            }
         {
             return Some((
                 SendRefusal::Reconnecting,
@@ -611,7 +613,11 @@ impl Runtime {
     /// that needs an answer of the reader's, or still holds a message whose
     /// connection was lost with it, asks for that first.
     pub(super) fn sends_by_reconnecting(&self) -> bool {
-        self.connection_offer_stands()
+        self.only_misses_its_connection()
+            && matches!(
+                self.rejoin,
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
+            )
             && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
@@ -644,11 +650,17 @@ impl Runtime {
     /// connected and leaves the way back to the reader. It then discloses why
     /// under Details, which the transcript would only repeat.
     pub(super) fn connection_offer_stands(&self) -> bool {
-        self.disconnected
+        self.only_misses_its_connection()
             && matches!(
                 self.rejoin,
                 reattach::Rejoin::Left | reattach::Rejoin::Lingering
             )
+    }
+
+    /// Whether this chat has lost its connection, and nothing else stands
+    /// between it and going on.
+    fn only_misses_its_connection(&self) -> bool {
+        self.disconnected
             && !self.closed_elsewhere
             && !self.is_draft()
             && self.start_blocked.is_none()

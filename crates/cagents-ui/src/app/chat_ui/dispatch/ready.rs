@@ -1103,8 +1103,11 @@ impl Cagents {
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    let quiet = runtime.reconnects_quietly();
                     self.end_idle_resume(target);
-                    self.observe_agent_activity_for_card(target.card, None);
+                    if !quiet {
+                        self.observe_agent_activity_for_card(target.card, None);
+                    }
                     if coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {
