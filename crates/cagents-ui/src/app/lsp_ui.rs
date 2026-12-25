@@ -416,6 +416,14 @@ impl Cagents {
         let state = self.lsp_ui.contexts.entry(card).or_default();
         state.dormant = false;
         state.path = Some(path.to_path_buf());
+        if [path, worktree]
+            .iter()
+            .any(|directory| self.project_ui.deleting_directory(directory))
+        {
+            // A server that runs there would keep the worktree from being
+            // deleted. If it stays, its editors are opened again.
+            return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
+        }
         let Some(language) = self.lsp_ui.manager.language_for(path) else {
             // No configured server claims this extension. That is a supported
             // configuration, not a failure, so the surface says the file has
