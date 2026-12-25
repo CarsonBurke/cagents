@@ -30,6 +30,8 @@ use crate::key_identity::KeyIdentity;
 enum Sent {
     /// No daemon has it.
     No,
+    /// Nor has the last one that got it, which did nothing with it.
+    TurnedAway,
     /// Over this connection, and not answered yet.
     Unanswered,
     /// Over one that ended with neither an answer nor the last word.
@@ -54,6 +56,10 @@ struct Kept {
 }
 
 impl Kept {
+    fn is_waiting(&self) -> bool {
+        matches!(self.sent, Sent::No | Sent::TurnedAway)
+    }
+
     /// Whether it counts among what was typed and isn't answered.
     fn is_open(&self) -> bool {
         self.sent != Sent::Taken && self.command.is_typed()
@@ -64,6 +70,21 @@ impl Kept {
 enum Held {
     Key(KeyIdentity),
     Button(MouseButton),
+}
+
+impl Held {
+    /// What `command` holds down, or lets go of.
+    fn by(command: &ClientCommand) -> Option<(Self, bool)> {
+        match command {
+            ClientCommand::Key(key) if key.action != KeyAction::Tap => {
+                Some((Self::Key(key.into()), key.action != KeyAction::Release))
+            }
+            ClientCommand::Mouse(mouse) => mouse
+                .button
+                .map(|button| (Self::Button(button), mouse.action != MouseAction::Release)),
+            _ => None,
+        }
+    }
 }
 
 /// What hearing from a daemon, or its silence, says of the things typed.
@@ -92,7 +113,7 @@ pub(super) struct Typist {
     execution: Option<Uuid>,
     /// The highest number of which the person knows that it may be missing.
     uncertain: u64,
-    /// What is held down, and the number of its press.
+    /// What is held down, and the number of its press, not of its repeats.
     down: Vec<(Held, u64)>,
     /// What came before this number is no business of the daemon met last.
     met: u64,
@@ -184,8 +205,8 @@ impl Typist {
             let (kept, dropped): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.kept)
                 .into_iter()
                 .partition(|kept| {
-                    kept.number <= known.uncertain
-                        || kept.press.is_some_and(|press| press <= known.uncertain)
+                    let had = known.uncertain.max(known.through);
+                    kept.number <= known.uncertain || kept.press.is_some_and(|press| press <= had)
                 });
             self.kept = kept;
             for kept in dropped {
@@ -194,7 +215,7 @@ impl Typist {
             }
         }
         // Turned away and settled all the same: an interrupt dropped it.
-        self.owe_again(|kept| kept.number <= known.through && kept.sent == Sent::No);
+        self.owe_again(|kept| kept.number <= known.through && kept.sent == Sent::TurnedAway);
         account.settled += self.settle(known.through);
         account
     }
@@ -219,7 +240,7 @@ impl Typist {
         Account {
             untaken: std::mem::take(&mut self.kept)
                 .into_iter()
-                .filter(|kept| kept.sent == Sent::No)
+                .filter(Kept::is_waiting)
                 .map(|kept| kept.command)
                 .collect(),
             ..Account::default()
@@ -245,7 +266,8 @@ impl Typist {
     }
 
     /// Numbers the releases anew that are among what an interrupt `dropped`.
-    /// Each is still owed for a press that wasn't dropped with it.
+    /// Each is still owed for a press that wasn't dropped with it, unless that
+    /// is down again by now.
     fn owe_again(&mut self, dropped: impl Fn(&Kept) -> bool) {
         let dropped: Vec<_> = self
             .kept
@@ -257,6 +279,7 @@ impl Typist {
             let owed =
                 press.is_some_and(|press| dropped.iter().all(|(number, _)| *number != press));
             if owed
+                && !self.is_pressed_after(*number)
                 && let Some(index) = self.position(*number)
                 && let Some(kept) = self.kept.remove(index)
             {
@@ -265,6 +288,18 @@ impl Typist {
                 self.queue(number, kept.command, kept.press);
             }
         }
+    }
+
+    /// Whether what `release` lets go of was pressed again after it.
+    fn is_pressed_after(&self, release: u64) -> bool {
+        let command = |number| Some(&self.kept[self.position(number)?].command);
+        let Some((held, _)) = command(release).and_then(Held::by) else {
+            return false;
+        };
+        self.down.iter().any(|(down, _)| *down == held)
+            || self.kept.iter().any(|later| {
+                later.number > release && Held::by(&later.command) == Some((held, true))
+            })
     }
 
     fn position(&self, number: u64) -> Option<usize> {
@@ -282,25 +317,19 @@ impl Typist {
     pub(super) fn keep(&mut self, command: ClientCommand) {
         let number = self.next;
         self.next += 1;
-        let held = match &command {
-            ClientCommand::Key(key) if key.action != KeyAction::Tap => {
-                Some((Held::Key(key.into()), key.action == KeyAction::Release))
-            }
-            ClientCommand::Mouse(mouse) => mouse
-                .button
-                .map(|button| (Held::Button(button), mouse.action == MouseAction::Release)),
-            _ => None,
-        };
-        let press = held.and_then(|(held, released)| {
+        let press = Held::by(&command).and_then(|(held, pressed)| {
             let earlier = self
                 .down
                 .iter()
                 .position(|(down, _)| *down == held)
                 .map(|index| self.down.swap_remove(index).1);
-            if released {
+            if !pressed {
                 return earlier;
             }
-            self.down.push((held, number));
+            let repeats =
+                matches!(&command, ClientCommand::Key(key) if key.action == KeyAction::Repeat);
+            self.down
+                .push((held, earlier.filter(|_| repeats).unwrap_or(number)));
             None
         });
         self.queue(number, command, press);
@@ -321,7 +350,7 @@ impl Typist {
     /// The next one that the daemon has to get, which counts as sent from here
     /// on.
     pub(super) fn send(&mut self, terminal: TerminalId) -> Option<(u64, Typing)> {
-        let index = self.kept.iter().position(|kept| kept.sent == Sent::No)?;
+        let index = self.kept.iter().position(Kept::is_waiting)?;
         let kept = &self.kept[index];
         let held = kept.press.is_some_and(|press| press < self.met);
         let input = match kept.command.clone() {
@@ -384,19 +413,31 @@ impl Typist {
 
     /// The daemon did nothing with it, as it lacks the one typed before. If
     /// that was refused for good, so is this one, and given back as such. Else
-    /// it is sent again.
+    /// it is sent again, as is what lets go of a key or button that the program
+    /// saw go down.
     pub(super) fn missing(&mut self, number: u64) -> Option<ClientCommand> {
-        if self.kept[self.position(number)?].orphaned {
-            return self.refused(number);
+        let kept = &self.kept[self.position(number)?];
+        if kept.orphaned {
+            if kept.press.is_none() {
+                return self.refused(number);
+            }
+            self.orphan(number);
         }
         self.turned_away(number);
         None
     }
 
+    /// What was sent to follow `number` was typed for what came before that.
+    fn orphan(&mut self, number: u64) {
+        for kept in &mut self.kept {
+            kept.orphaned |= kept.sent == Sent::Unanswered && kept.after == number;
+        }
+    }
+
     /// The daemon is ending or not yet up, and did nothing with it.
     pub(super) fn turned_away(&mut self, number: u64) {
         if let Some(index) = self.position(number) {
-            self.kept[index].sent = Sent::No;
+            self.kept[index].sent = Sent::TurnedAway;
         }
     }
 
@@ -405,8 +446,10 @@ impl Typist {
     pub(super) fn refused(&mut self, number: u64) -> Option<ClientCommand> {
         let index = self.position(number)?;
         self.release(number);
+        self.orphan(number);
         for kept in &mut self.kept {
-            kept.orphaned |= kept.sent == Sent::Unanswered && kept.after == number;
+            // The program never saw it go down.
+            kept.press = kept.press.filter(|press| *press != number);
         }
         self.kept.remove(index).map(|kept| kept.command)
     }
@@ -415,7 +458,11 @@ impl Typist {
     pub(super) fn disconnected(&mut self, left: bool) {
         for kept in &mut self.kept {
             if kept.sent == Sent::Unanswered {
-                kept.sent = if left { Sent::No } else { Sent::Unknown };
+                kept.sent = if left {
+                    Sent::TurnedAway
+                } else {
+                    Sent::Unknown
+                };
             }
         }
     }

@@ -651,9 +651,11 @@ impl Typed {
     /// even if this one gets no further.
     pub(super) fn overtake(&self) {
         let mut state = self.ledger.state();
-        if !state.frozen
-            && let Some(index) = state.position(self.writer)
+        if let Some(index) = state.position(self.writer)
             && state.writers[index].overtake(self.number)
+            // The next daemon may have the file by now, and hears of it from
+            // the writer.
+            && !state.frozen
         {
             state.store(index);
         }
@@ -1029,6 +1031,28 @@ mod tests {
         let second = terminal.open();
         assert_eq!(second.begin(writer, 1).unwrap().through, 1);
         assert!(is_taken(&second, number(writer, 1, 1)));
+    }
+
+    #[test]
+    fn what_an_interrupt_drops_as_the_terminal_goes_is_only_said() {
+        let terminal = Terminal::new();
+        let writer = Uuid::new_v4();
+        let first = terminal.open();
+        first.begin(writer, 1).unwrap();
+        let refused = take(&first, number(writer, 1, 1));
+        refused.refuse();
+        drop(refused);
+        let interrupt = take(&first, number(writer, 2, 1));
+        first.freeze();
+        interrupt.overtake();
+        assert_eq!(first.known(writer).through, 1);
+        drop(interrupt);
+
+        let second = terminal.open();
+        assert_eq!(second.begin(writer, 1).unwrap().through, 0);
+        // It heard, and keeps no more than the interrupt.
+        drop(take(&second, number(writer, 2, 2)));
+        assert_eq!(second.known(writer).through, 2);
     }
 
     #[test]
