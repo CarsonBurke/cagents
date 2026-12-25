@@ -3430,6 +3430,7 @@ mod tests {
                 resets,
                 true,
                 None,
+                MissingCliAction::OpenAccounts,
                 false,
                 false,
                 None,

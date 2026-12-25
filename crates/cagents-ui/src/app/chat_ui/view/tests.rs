@@ -673,6 +673,106 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
     assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
 }
 
+#[test]
+fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
+    use iced::advanced::{Layout, mouse};
+
+    let (runtime, _handle) = frame_cost::live_runtime(&[]);
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 800.0));
+    let text = "Claude Code isn't installed on this computer. Install it to start this chat.";
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: false },
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("local missing-CLI draft note offers Install");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button triggers account install: {messages:?}"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: true },
+            }),
+            true,
+        )
+        .unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Installing…").is_some(),
+        "in-progress install labels the draft note button as Installing…"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: "Claude Code isn't installed on fw16. Install it there to start this chat."
+                    .into(),
+                action: MissingCliAction::OpenAccounts,
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let accounts = button_bounds(&accessible, "Open Accounts")
+        .expect("remote missing-CLI draft note offers Open Accounts");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(accounts)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::OpenPane)]
+        ),
+        "accounts button opens Accounts pane: {messages:?}"
+    );
+}
+
 type TextState = iced::advanced::widget::text::State<
     <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
 >;
@@ -7863,6 +7963,7 @@ fn lay_out_in_transition(
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         runtime.send_refusal(true).map(|(_, note)| note),
