@@ -50,7 +50,7 @@ impl Call {
     /// Has everything said there passed to `hear`, on a thread of its own.
     pub fn begin(device: &Device, hear: impl FnMut(Heard) + Send + 'static) -> io::Result<Self> {
         validate(device)?;
-        let mut ssh = session_ssh(&shared_ssh::joining(&device.host));
+        let mut ssh = session_ssh(&shared_ssh::joining(&device.host), None);
         ssh.args(["--", &device.host])
             .arg(remote_cli_command(&device.executable, "network"));
         Self::over(ssh, device.host.clone(), hear)

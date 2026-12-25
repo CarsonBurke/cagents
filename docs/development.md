@@ -4910,6 +4910,16 @@ serves is the most, 2 s after a strike, and a command may take that much longer 
 twice what it took before. Updates from 0.2.19 are timed without a limit.
 `--report FILE` keeps every number, `--keep` the private user's files.
 
+`scripts/prove-network` presses Update on one of three linked private users, each
+with a release installed and a service of its own, and puts something in the way:
+a computer that sleeps or has no service, a new version that doesn't start here or
+there, and the way back. It takes two to three minutes for each of its scenarios,
+which `--help` lists.
+
+```sh
+scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+```
+
 ## Troubleshooting
 
 | Symptom | What to do |
@@ -5028,6 +5038,6 @@ included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
-`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+`scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 

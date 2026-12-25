@@ -22,6 +22,22 @@ pub(super) struct Chosen {
 }
 
 impl State {
+    /// Whether the conversation that was highlighted in the window's last
+    /// process may yet be listed.
+    pub(super) fn awaits_returning(&self) -> bool {
+        self.returning.is_some() && self.still_listing()
+    }
+
+    /// Whether more conversations, or more matches for the current search, may
+    /// yet arrive for this opening.
+    pub(super) fn still_listing(&self) -> bool {
+        self.accounts_unread
+            || self.indexing.is_some()
+            || self.ask_agents_when_writable
+            || !self.asking.is_empty()
+            || (!self.query.trim().is_empty() && self.listening.searching())
+    }
+
     /// What the reader chose in the window's last process, once it is listed.
     pub(super) fn returned_choice(&self) -> Option<Selection> {
         let chosen = self.returning.as_ref()?;
@@ -83,24 +99,46 @@ impl Cagents {
         self.resume_ui.replace = kept.replace;
         self.resume_ui.asked_from = kept.asked_from;
         let queried = self.update_resume(Action::Query(kept.query));
-        self.resume_ui.returning = kept.chosen;
+        self.resume_ui.returning = kept
+            .chosen
+            .filter(|chosen| chosen.card.is_some() || chosen.conversation.is_some());
         queried
+    }
+
+    /// Stops waiting for the account registry once reading it has failed or
+    /// ended without becoming ready, so a carried selection can fall back to
+    /// the best match.
+    pub(in crate::app) fn settle_resume_unread_accounts(&mut self) -> Option<Task<Message>> {
+        if !self.resume_ui.accounts_unread || self.account_ui.registry_ready {
+            return None;
+        }
+        self.resume_ui.accounts_unread = false;
+        if !self.resume_ui.open {
+            return None;
+        }
+        let selected = self.resume_ui.selection_to_keep();
+        self.resume_rows_changed(selected)
+            .then(|| self.reveal_resume_selection())
     }
 
     /// Lists again, once the window has read which accounts there are, for a
     /// picker opened before it had.
     pub(in crate::app) fn relist_resume(&mut self) -> Option<Task<Message>> {
-        let state = &mut self.resume_ui;
-        // Listing again would take what is being opened, and Undo for what was
-        // thrown away.
-        if !state.accounts_unread
-            || !self.account_ui.registry_ready
-            || state.loading
-            || !state.discarded.is_empty()
-        {
+        if !self.resume_ui.accounts_unread {
             return None;
         }
-        state.accounts_unread = false;
+        if !self.account_ui.registry_ready {
+            if self.account_ui.reading_registry() {
+                return None;
+            }
+            return self.settle_resume_unread_accounts();
+        }
+        // Listing again would take what is being opened, and Undo for what was
+        // thrown away.
+        if self.resume_ui.loading || !self.resume_ui.discarded.is_empty() {
+            return None;
+        }
+        self.resume_ui.accounts_unread = false;
         let kept = self.kept_resume()?;
         let listing = self.list_conversations(kept.scope.clone());
         Some(Task::batch([listing, self.take_up_resume(kept)]))

@@ -152,8 +152,18 @@ pub(super) struct WindowGeometry {
     pub(super) size_there: Option<iced::Size>,
     /// The one of them it had when it last didn't fill its screen.
     free_size: Option<iced::Size>,
-    /// Where the main window is, in the system's units. Wayland doesn't say.
+    /// The place the main window reported last, in the system's units.
+    /// Wayland doesn't say.
+    position_there: Option<iced::Point>,
+    /// Whether `position_there` was reported while the window filled its
+    /// screen, so leaving that state does not mistake the monitor's corner
+    /// for the window's own place before the restored move settles.
+    position_filled: bool,
+    /// Where the main window opens next time, in the system's units. Wayland
+    /// doesn't say.
     position: Option<iced::Point>,
+    /// Whether `query_window_filled` has answered for the current size.
+    fill_answered: bool,
     /// Whether a Wayland window state has arrived for the main window. Those
     /// events then report maximized and fullscreen, so only a backend without
     /// them, such as X11, needs `query_window_filled` on every resize.
@@ -182,7 +192,10 @@ impl Default for WindowGeometry {
             unasked: WindowFill::default(),
             size_there: None,
             free_size: None,
+            position_there: None,
+            position_filled: false,
             position: None,
+            fill_answered: false,
             state_observed: false,
             right_edge_tiled: false,
             tiled: false,
@@ -360,6 +373,7 @@ impl WindowGeometry {
         if self.state_observed || self.size_there != asked_at {
             return;
         }
+        self.fill_answered = true;
         self.observe_fill(fill);
         self.keep_free_size();
     }
@@ -388,16 +402,37 @@ impl WindowGeometry {
 
     fn keep_free_size(&mut self) {
         if !self.is_filled() {
-            self.free_size = self.size_there;
+            if let Some(size) = self.size_there {
+                self.free_size = Some(size);
+            }
+            if !self.position_filled
+                && let Some(position) = self.position_there
+            {
+                self.position = Some(position);
+            }
+        } else if let (Some(position), Some(size)) = (self.position_there, self.size_there) {
+            self.position_filled = true;
+            if self
+                .position
+                .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
+            {
+                self.position = Some(position);
+            }
         }
     }
 
     pub(super) fn observe_position(&mut self, position: iced::Point, ui_scale: f32) {
-        if !self.is_filled() {
-            self.position = Some(iced::Point::new(
-                (position.x * ui_scale).round(),
-                (position.y * ui_scale).round(),
-            ));
+        let position = iced::Point::new(
+            (position.x * ui_scale).round(),
+            (position.y * ui_scale).round(),
+        );
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
+        self.position_there = Some(position);
+        self.position_filled = false;
+        if self.state_observed || self.fill_answered {
+            self.keep_free_size();
         }
     }
 
@@ -418,6 +453,8 @@ impl WindowGeometry {
         }
         if self.state_observed {
             self.keep_free_size();
+        } else {
+            self.fill_answered = false;
         }
     }
 
@@ -1352,6 +1389,7 @@ impl Cagents {
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
         self.window_exit.window_close_save = None;
+        self.succession.closes();
         self.resolve_notice(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),

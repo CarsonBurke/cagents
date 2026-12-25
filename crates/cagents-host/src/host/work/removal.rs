@@ -54,10 +54,12 @@ pub(super) enum Care<'a> {
     /// agree. It goes only while all in it is as this found it.
     Unattended {
         allows: &'a dyn Fn() -> Result<Survey, String>,
-        /// The last word before its files start to go, which nothing stops
-        /// then.
-        begins: &'a dyn Fn() -> Result<(), String>,
-        /// Stops it until `begins` returned.
+        /// Runs under Git's locks before the folder is set aside.
+        verified: &'a dyn Fn() -> Result<(), String>,
+        /// The last word immediately before the removal is decided on disk,
+        /// once the folder is set aside and verified unchanged.
+        before_decide: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until `before_decide` returned.
         cancellation: &'a CancellationToken,
     },
 }
@@ -176,12 +178,16 @@ impl Handle {
                         error => error.to_string(),
                     })
                 })?;
-                if let Care::Unattended { begins, .. } = care {
-                    begins()?;
+                if let Care::Unattended { verified, .. } = care {
+                    verified()?;
                 }
                 checked
             },
             |aside| super::super::worktree_removal::ensure_left(aside, &[]),
+            || match care {
+                Care::Accepted(_) => Ok(()),
+                Care::Unattended { before_decide, .. } => before_decide(),
+            },
             matches!(care, Care::Accepted(_)),
         );
         if let Err(error) = removed {

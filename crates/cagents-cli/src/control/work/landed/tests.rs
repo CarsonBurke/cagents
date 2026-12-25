@@ -2,7 +2,7 @@ use super::super::tests::card;
 use super::*;
 use cagents::{
     work::Worktree,
-    worktree_content::{IgnoredEntry, Inspection, Verdict},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Verdict},
 };
 
 fn landed(branch: &str) -> Item {
@@ -45,6 +45,33 @@ fn plan(path: &str) -> RemovalPlan {
         },
         merged_pull_request: Some(7),
     }
+}
+
+/// The plan of a blocked worktree is itself the reason; any other is followed
+/// by what the person could do.
+#[test]
+fn a_refused_removal_gives_its_reason_once() {
+    let mut plan = plan("/repo/.worktrees/blocked");
+    let mut refused = |verdict| {
+        plan.inspection.verdict = verdict;
+        let described = plan_human(&plan);
+        refused_plan(&plan, &described, Keep::Nothing, false)
+    };
+    let blocked = refused(Verdict::Blocked(Blocker::Locked)).unwrap();
+    assert_eq!(
+        blocked.matches("Removal is refused").count(),
+        1,
+        "{blocked}"
+    );
+    assert!(blocked.contains("the worktree is locked"), "{blocked}");
+    let unsaved = refused(Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    })
+    .unwrap();
+    assert!(unsaved.ends_with("snapshot or discard it"), "{unsaved}");
+    assert_eq!(refused(Verdict::Landed), None);
 }
 
 #[test]

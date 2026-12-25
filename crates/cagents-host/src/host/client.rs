@@ -327,9 +327,15 @@ fn serve_with<R: Into<Answer>>(
     host: SharedHost,
     handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
 ) {
-    serve_connection(stream, client_id, host, |host, client, request, _, _| {
-        handle(host, client, request).map_err(WireFailure::from)
-    });
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        |host, client, request, _, _| handle(host, client, request).map_err(WireFailure::from),
+        |_| false,
+        // A named request wouldn't reach `handle`, which is to see what is typed.
+        Some(Capability::TerminalTyping),
+    );
 }
 
 fn serve_connection<R: Into<Answer>>(
@@ -351,6 +357,8 @@ fn serve_connection<R: Into<Answer>>(
         handle,
         #[cfg(test)]
         |_| false,
+        #[cfg(test)]
+        None,
     );
 }
 
@@ -378,6 +386,7 @@ pub(super) fn serve_with_fixture_user(
             answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
+        None,
     );
 }
 
@@ -466,6 +475,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
     #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+    #[cfg(test)] withheld: Option<Capability>,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -690,6 +700,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 // Any offer shows that the client reads what follows a reply.
                 offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
+            #[cfg(test)]
+            let capabilities = capabilities
+                .map(|agreed| withheld.map_or(agreed, |capability| agreed.without(capability)));
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
                 .and_then(|_| host.device_id());

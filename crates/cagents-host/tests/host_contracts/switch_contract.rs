@@ -98,11 +98,13 @@ impl Version {
     }
 
     /// Nobody can read the saved projects from when it starts until it has
-    /// noticed that it can't.
+    /// noticed that it can't. A service that is just opening them, as the one
+    /// before it may be, gives them their usual mode back, so they are shut
+    /// again and again.
     fn that_cannot_read_projects(service: &Service) -> Self {
         Self::by_script(&format!(
-            "chmod 000 '{projects}'\n(while kill -0 $$ && ! grep -q '{noticed}' '{log}'; do sleep 0.02; done; \
-             chmod 600 '{projects}') 2>/dev/null &\n",
+            "chmod 000 '{projects}'\n(while kill -0 $$ && ! grep -q '{noticed}' '{log}'; do \
+             chmod 000 '{projects}'; sleep 0.02; done; chmod 600 '{projects}') 2>/dev/null &\n",
             projects = service.projects().display(),
             noticed = "the shared workspace is unavailable",
             log = service.fixture.root.path().join("daemon.log").display(),

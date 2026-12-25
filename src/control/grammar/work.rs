@@ -31,7 +31,7 @@ pub enum WorkCommand {
     Pin {
         /// The card's branch, or its worktree's path.
         item: String,
-        /// active, in-progress, in-review, landed or stale.
+        /// active, started (or in-progress), in-review, landed or stale.
         column: Column,
         /// The open project the card belongs to, by name or path. The
         /// default is the project containing the current directory.
@@ -330,8 +330,8 @@ pub struct WorkListArgs {
     /// Every open project's cards.
     #[arg(long, conflicts_with = "project")]
     pub all: bool,
-    /// Only cards in this column: active, in-progress, in-review, landed or
-    /// stale.
+    /// Only cards in this column: active, started (or in-progress), in-review,
+    /// landed or stale.
     #[arg(long)]
     pub column: Option<Column>,
     /// Rescan the projects and poll GitHub first instead of reading the
