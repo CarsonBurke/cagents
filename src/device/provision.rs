@@ -1987,12 +1987,13 @@ impl Session {
             Ok(Handover::LinkLost) => progress(Step::LinkLost),
             // The command there gives up on a long wait before the update
             // does. At a terminal it may be the person who ended it.
-            Err(_)
-                if options.yes
-                    && self
-                        .look(cli)
-                        .is_ok_and(|look| matches!(look, Look::Updating(_))) => {}
-            Err(error) => return Err(error),
+            Err(error) if !options.yes => return Err(error),
+            Err(error) => match self.look(cli) {
+                Ok(Look::Updating(_)) => {}
+                Ok(_) => return Err(error),
+                // Without an answer, it may be going on.
+                Err(_) => progress(Step::LinkLost),
+            },
         }
         self.settle(device, cli, version, before, progress)
             .map(drop)

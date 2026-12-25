@@ -1024,9 +1024,9 @@ fn an_update_still_going_on_or_out_of_reach_is_not_called_a_failure() {
     };
     let (ending, _) = watched(None, vec![Ok(updating())], Duration::from_secs(60));
     assert_eq!(ending, Ending::Updating);
-    let updating = unsettled(ending);
-    assert!(!updating.lost);
-    assert_eq!(updating.to_string(), "build-host is already being updated.");
+    let going_on = unsettled(ending);
+    assert!(!going_on.lost);
+    assert_eq!(going_on.to_string(), "build-host is already being updated.");
 
     let (ending, asked) = watched(None, vec![Ok(updating()), no_route()], LOOK_EVERY);
     assert_eq!(ending, Ending::Unknown);
@@ -1373,45 +1373,53 @@ fn a_busy_device_is_followed_past_the_update_it_had_on_record() {
     assert_eq!((busy.lost, busy.before.as_deref()), (false, Some("old")));
 }
 
-/// The command there stops following a long wait before the update ends.
+/// The command there stops following a long wait before the update ends. The
+/// device then says that it goes on, or can't be asked for the moment.
 #[test]
 fn a_command_that_gives_up_on_a_wait_leaves_the_update_to_be_followed() {
-    let root = tempfile::tempdir().unwrap();
     let record = |phase, message| serde_json::json!({ "ok": true, "data": { "update": latest("new", phase, message) } });
     let before = serde_json::json!({ "ok": true, "data": { "update": null } });
-    // Asked before the handover, when its command fails, and to its end.
-    let session = session(
-        root.path(),
-        &format!(
-            "case $remote in\n\
-             'sh -s') cat >/dev/null; root=$(dirname \"$0\"); echo look >>\"$root/looks\"\n\
-             case $(wc -l <\"$root/looks\" | tr -d ' ') in\n\
-             1) echo '{before}' ;;\n\
-             2) echo '{}' ;;\n\
-             *) echo '{}' ;;\n\
-             esac ;;\n\
-             *) echo 'The update is still running' >&2; exit 1 ;;\n\
-             esac",
-            record(UpdatePhase::WaitingForIdle, "1 chat still finishing: api"),
-            record(UpdatePhase::Complete, "Updated"),
-        ),
-    );
-    let options = Options {
-        yes: true,
-        wait_for_idle: true,
-    };
-    session
-        .hand_over(
-            &device("cagents"),
-            "/opt/cagents",
-            OURS.version,
-            None,
-            options,
-            &mut |_| {},
-        )
-        .unwrap();
-    let looks = fs::read_to_string(root.path().join("looks")).unwrap();
-    assert_eq!(looks.lines().count(), 3);
+    let after = record(UpdatePhase::Complete, "Updated");
+    let waits = record(UpdatePhase::WaitingForIdle, "1 chat still finishing: api");
+    for (answer, lost) in [
+        (format!("echo '{waits}'"), false),
+        ("exit 255".to_owned(), true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        // Asked before the handover, when its command fails, and to its end.
+        let session = session(
+            root.path(),
+            &format!(
+                "case $remote in\n\
+                 'sh -s') cat >/dev/null; root=$(dirname \"$0\"); echo look >>\"$root/looks\"\n\
+                 case $(wc -l <\"$root/looks\" | tr -d ' ') in\n\
+                 1) echo '{before}' ;;\n\
+                 2) {answer} ;;\n\
+                 *) echo '{after}' ;;\n\
+                 esac ;;\n\
+                 *) echo 'The update is still running' >&2; exit 1 ;;\n\
+                 esac"
+            ),
+        );
+        let options = Options {
+            yes: true,
+            wait_for_idle: true,
+        };
+        let mut link_lost = false;
+        session
+            .hand_over(
+                &device("cagents"),
+                "/opt/cagents",
+                OURS.version,
+                None,
+                options,
+                &mut |step| link_lost |= matches!(step, Step::LinkLost),
+            )
+            .unwrap();
+        assert_eq!(link_lost, lost);
+        let looks = fs::read_to_string(root.path().join("looks")).unwrap();
+        assert_eq!(looks.lines().count(), 3);
+    }
 }
 
 /// Runs `$remote` in a home of its own, as the device's login shell would.
