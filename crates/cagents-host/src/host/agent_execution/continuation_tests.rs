@@ -4252,6 +4252,69 @@ fn a_limited_agent_takes_a_prompt_where_another_account_has_room() {
     agent.chat.assert_moved();
 }
 
+/// Codex doesn't count a turn it refuses before that begins. The prompt is new
+/// all the same, and nobody ended its work.
+#[test]
+fn a_limited_agent_goes_on_with_a_prompt_refused_before_a_turn_is_counted() {
+    if isolated("host::agent_execution::continuation::tests::a_limited_agent_goes_on_with_a_prompt_refused_before_a_turn_is_counted").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.stopped_and_undecided();
+    agent.interrupt();
+    agent.chat.hold(false);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+    let (host, id) = (&agent.chat.host, agent.chat.chat.id);
+    let courier = agent.chat.continuations();
+    // Claude does count it, so the turn that was ended has the number that the
+    // refused one gets.
+    let counted = {
+        let mut state = courier.continuations().state();
+        let ended = state.ended.get_mut(&id).unwrap();
+        assert!(ended.finished.is_some());
+        ended.turn.number += 1;
+        ended.turn
+    };
+    agent.chat.hold(true);
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN once more");
+    let handle = agent.chat.handle(id);
+    eventually("the run being held and its turn over", || {
+        agent.is_held(run) && handle.finished_at().is_some()
+    });
+    assert_eq!(Turn::of(host, id), Some(counted));
+    agent.chat.hold(false);
+    agent.chat.settled();
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+    assert_eq!(agent.chat.prompts().len(), 4, "it is asked once there");
+}
+
+/// One that is stopped while its provider has yet to answer stays stopped when
+/// that refuses it.
+#[test]
+fn a_prompt_interrupted_before_it_is_refused_stays_stopped() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_interrupted_before_it_is_refused_stays_stopped").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN LIMIT_ONCE_RELEASED");
+    let chat = &agent.chat;
+    eventually("the prompt being sent", || {
+        chat.root.join("turn-open").exists()
+    });
+    interrupted_by(&chat.host, chat.chat.id, Who::Owner);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    let ended = run_ended(&chat.host, run);
+    assert_ne!(ended.state, RunState::Succeeded, "{ended:?}");
+    chat.settled();
+    chat.assert_stays(2);
+    let courier = chat.continuations();
+    let state = courier.continuations().state();
+    assert!(state.ended[&chat.chat.id].finished.is_some());
+}
+
 /// It would be refused there at once, so its owner is told now.
 #[test]
 fn a_limited_agent_refuses_a_prompt_where_no_account_has_room() {

@@ -150,7 +150,7 @@ struct State {
     /// The stops being followed, by the conversation each stopped.
     stops: BTreeMap<TerminalId, Stop>,
     /// The turn up to which the person ended each conversation's work.
-    ended: BTreeMap<TerminalId, Turn>,
+    ended: BTreeMap<TerminalId, Ended>,
     /// The turn each conversation was in, or was in last, each time the
     /// person wrote to it lately, and when that was. A later turn is their
     /// own.
@@ -267,6 +267,30 @@ impl Turn {
     /// Whether ending the work up to `self` ends `turn`.
     fn ends(&self, turn: &Self) -> bool {
         self.instance == turn.instance && self.number >= turn.number
+    }
+}
+
+/// The last turn of the work someone ended.
+#[derive(Clone, Copy)]
+struct Ended {
+    turn: Turn,
+    /// When that turn finished, once it has. Codex doesn't count a turn it
+    /// refuses before that begins, so the number alone doesn't tell such a
+    /// turn from the one before it.
+    finished: Option<u64>,
+}
+
+impl Ended {
+    /// `turn` of `chat`, as it is now.
+    fn of(host: &SharedHost, chat: TerminalId, turn: Turn) -> Self {
+        let finished = host
+            .chat_presentation()
+            .handle(chat)
+            .and_then(|handle| handle.finished_at());
+        Self {
+            turn,
+            finished: finished.filter(|_| Turn::of(host, chat) == Some(turn)),
+        }
     }
 }
 
@@ -429,7 +453,7 @@ impl Continuations {
     /// The person ended the work of `chat` up to `turn`, or up to the turn a
     /// move carries on where its process is already gone. Returns the move
     /// the conversation is on its way with, if it is.
-    fn end(&self, chat: TerminalId, turn: Option<Turn>, how: Ending) -> Option<Arc<Done>> {
+    fn end(&self, chat: TerminalId, turn: Option<Ended>, how: Ending) -> Option<Arc<Done>> {
         let mut state = self.state();
         state.withdraw(chat);
         let moving = state
@@ -451,7 +475,13 @@ impl Continuations {
         if let Some(carried) = carried
             && (source != chat || turn.is_none())
         {
-            state.ended.insert(source, carried);
+            state.ended.insert(
+                source,
+                Ended {
+                    turn: carried,
+                    finished: None,
+                },
+            );
         }
         Some(done)
     }
@@ -510,20 +540,41 @@ impl Continuations {
         self.state()
             .ended
             .get(&chat)
-            .is_some_and(|ended| ended.ends(turn))
+            .is_some_and(|ended| ended.turn.ends(turn))
     }
 
     /// A run in `chat` ended at the limit in `turn`. Its owner was told so and
     /// decides what comes next, so nothing up to there is carried on, however
     /// the stop is seen from now on.
-    fn leave(&self, chat: TerminalId, turn: Turn) {
+    fn leave(&self, host: &SharedHost, chat: TerminalId, turn: Turn) {
+        let left = Ended::of(host, chat, turn);
         let mut state = self.state();
         if state
             .ended
             .get(&chat)
-            .is_none_or(|ended| !ended.ends(&turn))
+            .is_none_or(|ended| ended.turn == turn || !ended.turn.ends(&turn))
         {
-            state.ended.insert(chat, turn);
+            state.ended.insert(chat, left);
+        }
+    }
+
+    /// Notes when the turns finished that were ended while they ran.
+    fn note_finished(&self, host: &SharedHost) {
+        let running: Vec<_> = self
+            .state()
+            .ended
+            .iter()
+            .filter(|(_, ended)| ended.finished.is_none())
+            .map(|(chat, ended)| (*chat, ended.turn))
+            .collect();
+        for (chat, turn) in running {
+            let now = Ended::of(host, chat, turn);
+            if let Some(ended) = self.state().ended.get_mut(&chat)
+                && ended.turn == turn
+                && ended.finished.is_none()
+            {
+                ended.finished = now.finished;
+            }
         }
     }
 
@@ -613,7 +664,7 @@ impl Continuations {
             if next.is_none()
                 && let Some(run) = run
             {
-                self.leave(chat, stop.turn);
+                self.leave(host, chat, stop.turn);
                 if !give_up(host, run) {
                     due = sooner(due, after(now, RETRY));
                 }
@@ -706,7 +757,7 @@ impl Continuations {
             };
             let Some(next) = next else {
                 if let Some(turn) = self.last_turn_of_run(host, *chat, held.stopped_ms) {
-                    self.leave(*chat, turn);
+                    self.leave(host, *chat, turn);
                 }
                 if !give_up(host, held.run) {
                     due = sooner(due, after(now, RETRY));
@@ -728,6 +779,7 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Vec<(TerminalId, Stop)> {
+        self.note_finished(host);
         let presentation = host.chat_presentation();
         let stopped: Vec<_> = limits
             .keys()
@@ -738,11 +790,12 @@ impl Continuations {
                 }
                 let turn = Turn::of(host, *id)?;
                 let at = handle.finished_at()?;
+                let refused = refused_before_it_began(handle.failure().as_deref());
                 // `limits` was read earlier in the pass. A turn that began
                 // since, and may have ended, is not the one that ran out.
                 (super::directory::chat_limit(provider, &handle, || None, now).is_some()
                     && Turn::of(host, *id) == Some(turn))
-                .then_some((*id, turn, at))
+                .then_some((*id, turn, at, refused))
             })
             .collect();
         let mut state = self.state();
@@ -761,8 +814,21 @@ impl Continuations {
         let current: BTreeSet<_> = stopped.iter().map(|(id, ..)| *id).collect();
         state.stops.retain(|id, _| current.contains(id));
         let mut open = Vec::new();
-        for (id, turn, at) in stopped {
-            let ended = state.ended.get(&id).is_some_and(|ended| ended.ends(&turn));
+        for (id, turn, at, refused) in stopped {
+            // A prompt sent since the work was ended, and refused before its
+            // turn was counted. One that was ended while it had no answer yet
+            // has no earlier end.
+            if refused
+                && state.ended.get(&id).is_some_and(|ended| {
+                    ended.turn == turn && ended.finished.is_some_and(|finished| finished < at)
+                })
+            {
+                state.ended.remove(&id);
+            }
+            let ended = state
+                .ended
+                .get(&id)
+                .is_some_and(|ended| ended.turn.ends(&turn));
             let stop = state
                 .stops
                 .entry(id)
@@ -3075,6 +3141,11 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     interrupted_by(host, chat, Who::Person);
 }
 
+/// The work of `chat` as it is when someone ends it.
+fn ended_now(host: &SharedHost, chat: TerminalId) -> Option<Ended> {
+    Turn::of(host, chat).map(|turn| Ended::of(host, chat, turn))
+}
+
 /// [`interrupted`], by `who`.
 pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
@@ -3082,7 +3153,7 @@ pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     if let Some(courier) = host.services().mailbox() {
         courier
             .continuations()
-            .end(chat, Turn::of(host, chat), Ending::Interrupt);
+            .end(chat, ended_now(host, chat), Ending::Interrupt);
         waits::interrupted(&courier, host, chat);
     }
 }
@@ -3106,7 +3177,7 @@ pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Whe
 fn close(host: &SharedHost, chat: TerminalId, how: Ending) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
     let continuations = courier.continuations();
-    let end = |chat| continuations.end(chat, Turn::of(host, chat), how);
+    let end = |chat| continuations.end(chat, ended_now(host, chat), how);
     waits::closed(host, chat);
     // A move says where it went as it ends, so one looked for first can't be
     // missed in between.
@@ -3295,7 +3366,7 @@ pub(in crate::host) fn reported(
         Ok(true) => {}
         Ok(false) => {
             if let Some(courier) = host.services().mailbox() {
-                courier.continuations().leave(chat, turn);
+                courier.continuations().leave(host, chat, turn);
             }
         }
         Err(error) => {

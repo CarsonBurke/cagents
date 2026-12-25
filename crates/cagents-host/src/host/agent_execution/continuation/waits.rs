@@ -643,7 +643,7 @@ impl Continuations {
         };
         self.state().waits.remove(&lineage);
         if let Some((chat, turn)) = stopped {
-            self.leave(chat, turn);
+            self.leave(host, chat, turn);
         }
         if let Some(run) = wait.run {
             give_up(host, run);
