@@ -1102,7 +1102,7 @@ mod tests {
         ] {
             unlimited.agent = agent;
             let said = super::notice(&unlimited).unwrap();
-            assert!(said.contains("account is out of allowance"), "{said}");
+            assert!(said.contains("account is at its usage limit"), "{said}");
         }
         handed.agent = None;
         let value = delivery_json(&handed);

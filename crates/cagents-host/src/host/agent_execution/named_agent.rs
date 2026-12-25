@@ -159,7 +159,8 @@ mod tests {
         // closed agents with the same name.
         let open = agent(first_id, Some("qa"), parent_a.clone(), false);
         let closed = agent(second_id, Some("qa"), parent_b.clone(), true);
-        let found = resolve(&[closed, open], Some(&Origin::User), " QA ")
+        let agents = [closed, open];
+        let found = resolve(&agents, Some(&Origin::User), " QA ")
             .unwrap()
             .unwrap();
         assert_eq!(found.id, first_id.parse::<AgentId>().unwrap());

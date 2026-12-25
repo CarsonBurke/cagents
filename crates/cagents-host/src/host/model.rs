@@ -83,7 +83,7 @@ pub(super) use limit_waits::{
 pub(super) use mailbox::removal_reply_id;
 pub(super) use mailbox::{
     ClaimOutcome, ConversationClaim, DispatchTarget, HookClaim, LiveRetainedClaim, MESSAGE_RUN_KEY,
-    MessageHandoff,
+    MessageHandoff, OrphanedConversationClaim,
 };
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(in crate::host) use mailbox::{
@@ -98,8 +98,8 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement, PreparedNativeActorOwnership,
-    unknown_providers_owner,
+    ActorCensus, ActorMutationError, NativeActorOwnership, NativeActorRetirement,
+    PreparedNativeActorOwnership, unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{

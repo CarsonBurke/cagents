@@ -4,6 +4,7 @@
 use super::{
     control_gate::OwnedShared,
     model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
+    parting,
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -48,7 +49,7 @@ pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use observations::{flush_observations, observed};
+pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
 pub(super) mod sandbox;
@@ -525,6 +526,30 @@ fn ended_ceiling(
         }))
 }
 
+/// Whether a running Oh My Pi chat of `lineage` has finished opening.
+fn omp_chat_is_ready(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    lineage: Lineage,
+) -> Result<bool, String> {
+    let sources = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .lineage_succession(lineage)?
+            .into_iter()
+            .filter_map(|session| registry.retained_agent_authority_source(session).ok()?)
+            .collect::<Vec<_>>()
+    };
+    Ok(sources.iter().any(|source| {
+        matches!(source, HostedSession::Chat(chat)
+            if chat.launch.provider == crate::agent::Provider::Omp)
+            && host
+                .chat_presentation()
+                .handle(source.id())
+                .is_some_and(|handle| handle.is_ready())
+    }))
+}
+
 /// The ceiling of the lead of `lineage` now, or `None` when nothing is known of
 /// its mode any more. What of it is known counts: a terminal that shows no mode
 /// itself has that of the agent that started it, and one of which only a part
@@ -539,6 +564,9 @@ fn lead_ceiling(
     let depth = crate::agent_execution::MAX_PARENT_DEPTH + 1;
     let mut lineage = lead;
     for _ in 0..depth {
+        // Read first: a chat that becomes ready meanwhile isn't mistaken for
+        // one whose mode can't be read.
+        let omp_ready = omp_chat_is_ready(host, registry, lineage)?;
         if let Some(ceiling) = running_ceiling(host, lineage, depth)? {
             let in_terminal = || -> Result<bool, String> {
                 let sessions = registry
@@ -551,8 +579,14 @@ fn lead_ceiling(
                     .any(|session| state.terminal_is_live(session)))
             };
             // A chat that has reported no mode yet, as while it is opened
-            // again, has the one kept for it.
-            if ceiling.names_mode() || (ceiling != Ceiling::unknown() && in_terminal()?) {
+            // again, has the one kept for it. An Oh My Pi chat reports its
+            // mode before it is ready: one that is ready without a mode
+            // couldn't read its settings, which may be stricter than what was
+            // kept, so it asks.
+            if ceiling.names_mode()
+                || omp_ready
+                || (ceiling != Ceiling::unknown() && in_terminal()?)
+            {
                 return Ok(Some(ceiling));
             }
         }
@@ -3979,6 +4013,38 @@ pub(super) fn publish_automation_pane(
     Ok(())
 }
 
+pub(super) fn wake_slot_waiters(host: &SharedHost) {
+    super::automations::wake(host);
+    mailbox::wake(host);
+}
+
+/// Records that the provider process of `session` has exited or been retired,
+/// freeing any concurrency slot held by an unacknowledged interruption on that
+/// exact process without recording full attachment teardown (`process_end`).
+pub(in crate::host) fn note_interrupted_provider_ended(host: &SharedHost, session: &chat::Session) {
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let freed = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note_interrupted_process_gone(&HostedSession::Chat(session.clone()))
+    {
+        Ok(freed) => freed,
+        Err(error) => {
+            tracing::warn!(
+                chat = %session.id,
+                %error,
+                "cannot record that an interrupted agent's provider ended"
+            );
+            return;
+        }
+    };
+    if freed {
+        wake_slot_waiters(host);
+    }
+}
+
 pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     // Retain the connection mutex through delivery: an announcer that follows
     // this drain cannot overtake its scope revisions on the watcher socket.
@@ -4250,7 +4316,7 @@ fn admit_input(
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
         if continuation::arriving(host, chat) && !handle.is_completed() {
-            if Instant::now() < until {
+            if Instant::now() < until && !parting::is_last_moment(host) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -4266,7 +4332,7 @@ fn admit_input(
         // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
-            if taken_back && Instant::now() < until {
+            if taken_back && Instant::now() < until && !parting::is_last_moment(host) {
                 drop(state);
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -5375,12 +5441,22 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let handle = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => handle,
-                None => answerable_provider(host, &authority, id)?.2,
+            let (handle, decline_only) = match plain_chat(host, &authority, id)? {
+                Some((_, handle)) => (handle, None),
+                None => {
+                    let (agent, run, handle) = answerable_provider(host, &authority, id)?;
+                    let answerer = Answerer::of(host, &authority)?;
+                    let decline_only = (run.state.is_terminal() && !answerer.reaches_any())
+                        .then_some(agent.spec.provider);
+                    (handle, decline_only)
+                }
             };
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let requests = match decline_only {
+                Some(provider) => displayed_decline_only_requests(&handle, provider),
+                None => displayed_requests(&handle),
+            };
+            Ok(Reply::Requests(requests))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -5720,6 +5796,66 @@ fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
     requests
+}
+
+/// Pending requests for a caller that may only decline them (because the
+/// agent's standing run has already settled): keeps only actions the provider
+/// reads as declining and that do not outlast the chat.
+fn displayed_decline_only_requests(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+) -> Vec<chat::Request> {
+    let mut requests = displayed_requests(handle);
+    for request in &mut requests {
+        let request_id = &request.id;
+        let kind = request.kind;
+        request.actions.retain(|choice| {
+            action_declines(handle, provider, request_id, kind, choice)
+                && !crate::automations::prompts::outlasts_chat(choice)
+        });
+    }
+    requests
+}
+
+/// Whether `choice` is an action the provider reads as declining `request_id`.
+/// Uses the provider adapter's exact `answer_declines` reading when recorded;
+/// falls back only when a retained helper predates recording it.
+fn action_declines(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+    request_id: &str,
+    kind: chat::RequestKind,
+    choice: &chat::Choice,
+) -> bool {
+    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
+        return declines;
+    }
+    match handle.plain_answer(request_id, &choice.id) {
+        Some(chat::PlainAnswer::Refuse) => true,
+        Some(chat::PlainAnswer::Allow) => false,
+        None => {
+            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
+                false
+            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
+                choice.id == "cancel"
+            } else {
+                chat::declines(&choice.id)
+            }
+        }
+    }
+}
+
+/// Why a non-declining answer to a settled run's pending request was refused,
+/// and how the caller can proceed.
+fn settled_run_refusal(target: &Target) -> String {
+    let state = match target {
+        Target::Agent(_, run) => format!(" (latest run is {:?})", run.state),
+        Target::Chat(_) => String::new(),
+    };
+    format!(
+        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
+        chat::runtime::NOT_A_DECLINE
+    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6210,7 +6346,7 @@ fn control(
                     }
                     withheld
                         .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or(error)
+                        .unwrap_or_else(|| settled_run_refusal(&target))
                 })?;
             } else if limited {
                 handle.answer_by_agent(command)?;
@@ -6228,7 +6364,16 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
+    let mut requests = handle
+        .as_ref()
+        .map(|handle| {
+            if target.is_settled() && !answerer.reaches_any() {
+                displayed_decline_only_requests(handle, target.provider())
+            } else {
+                displayed_requests(handle)
+            }
+        })
+        .unwrap_or_default();
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }

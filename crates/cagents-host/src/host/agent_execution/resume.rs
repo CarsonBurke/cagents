@@ -15,7 +15,6 @@ use super::{
     EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
 };
 use crate::{
-    agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
         Submit,
@@ -872,10 +871,8 @@ pub(super) fn earlier_provider_ended(
 ) -> Result<bool, String> {
     const ENDS: Duration = Duration::from_secs(2);
     // A helper keeps what the others run in, and says itself how it ended.
-    if !matches!(
-        source.launch.provider,
-        Provider::Antigravity | Provider::Muse | Provider::Omp
-    ) || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
+    if !super::super::chat::ran_in_daemon(source.launch.provider)
+        || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
     {
         return Ok(false);
     }
