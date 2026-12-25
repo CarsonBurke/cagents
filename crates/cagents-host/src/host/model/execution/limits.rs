@@ -34,7 +34,7 @@ use crate::{
     },
     chat::{
         CODEX_REFUSED_PREFIX, LAST_ERROR_OUTPUT, Usage,
-        failure::{Failure, FailureKind, OMP_PROMPT_REFUSED, is_launch_failure},
+        failure::{Failure, FailureKind},
     },
     host::model::AccountWait,
     model::{AgentId, RunId, TerminalId},
@@ -73,8 +73,8 @@ const CUT_NOT_CARRIED_ON: &str = "cagents could not carry it on";
 /// The same, where it could but leaves that to someone.
 const CUT_LEFT: &str = "cagents did not carry it on by itself again";
 
-/// What about its account, executable, model or network stopped a run, which
-/// can go on once that has passed.
+/// What about its account, model or network stopped a run, which can go on once
+/// that has passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) enum Cause {
     /// The account's allowance is spent.
@@ -82,26 +82,16 @@ pub(in crate::host) enum Cause {
     Usage,
     /// The account is signed out.
     SignIn,
-    /// The provider's executable could not be started.
-    Start,
     /// The provider had no capacity for the model.
     Capacity,
     /// The provider could not be reached.
     Connection,
 }
 
-/// Whether the daemon carries on a run of `provider` under another account when
-/// its own account, model or network stops it.
+/// Whether the daemon carries on a run of `provider` that its account, model or
+/// network stopped.
 fn carries_on(provider: Provider) -> bool {
     matches!(provider, Provider::Claude | Provider::Codex)
-}
-
-/// Whether `diagnostic` says `provider` refused the turn because the login has
-/// no usage allowance at all (such as Muse's 402 without a subscription).
-fn is_no_allowance(provider: Provider, diagnostic: Option<&str>) -> bool {
-    diagnostic
-        .and_then(|diagnostic| Failure::parse(provider, diagnostic))
-        .is_some_and(|failure| failure.kind == FailureKind::NoAllowance)
 }
 
 impl Cause {
@@ -109,21 +99,18 @@ impl Cause {
         Self::of_failure(provider, result.diagnostic.as_deref()?)
     }
 
-    /// What of these made a provider fail with `diagnostic`, if any did.
+    /// What of these made a provider end a turn with `diagnostic`, if any did.
     pub(in crate::host) fn of_failure(provider: Provider, diagnostic: &str) -> Option<Self> {
-        if is_launch_failure(provider, diagnostic) {
-            return Some(Self::Start);
+        if !carries_on(provider) {
+            return None;
         }
         match Failure::parse(provider, diagnostic)?.kind {
-            FailureKind::AccountLimit | FailureKind::NoAllowance => Some(Self::Usage),
+            FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
-            FailureKind::NotInstalled => Some(Self::Start),
-            FailureKind::Capacity if carries_on(provider) => Some(Self::Capacity),
+            FailureKind::Capacity => Some(Self::Capacity),
             // What a process printed before it crashed may tell of a
             // connection to something else.
-            FailureKind::Connection
-                if carries_on(provider) && !diagnostic.contains(LAST_ERROR_OUTPUT) =>
-            {
+            FailureKind::Connection if !diagnostic.contains(LAST_ERROR_OUTPUT) => {
                 Some(Self::Connection)
             }
             _ => None,
@@ -132,10 +119,10 @@ impl Cause {
 
     /// How long to wait before the provider is asked again after the `stops`th
     /// such stop in a row, in milliseconds. `None` where what is known of the
-    /// account or executable says when.
+    /// account says when.
     fn asks_again_after(self, stops: u32) -> Option<u64> {
         match self {
-            Self::Usage | Self::SignIn | Self::Start => None,
+            Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
         }
     }
@@ -169,7 +156,7 @@ impl Cause {
     /// trouble, in milliseconds.
     fn recurs_within_ms(self) -> u64 {
         match self {
-            Self::Usage | Self::SignIn | Self::Start | Self::Capacity => RECURS_WITHIN_MS,
+            Self::Usage | Self::SignIn | Self::Capacity => RECURS_WITHIN_MS,
             Self::Connection => CONNECTION_RECURS_WITHIN_MS,
         }
     }
@@ -178,7 +165,7 @@ impl Cause {
     fn most_stops(self) -> u32 {
         match self {
             Self::Usage | Self::SignIn => MOST_STOPS,
-            Self::Start | Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
+            Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
         }
     }
 }
@@ -188,9 +175,6 @@ fn not_carried_on(cause: Option<Cause>) -> &'static str {
     match cause {
         Some(Cause::SignIn) => {
             "Stopped because its account was signed out, and cagents could not carry it on"
-        }
-        Some(Cause::Start) => {
-            "Stopped because its provider could not start, and cagents could not carry it on"
         }
         Some(Cause::Capacity) => {
             "Stopped because its model had no capacity, and cagents could not carry it on"
@@ -514,24 +498,16 @@ impl Stopped {
             }
             return (State::Interrupted, ended);
         }
-        if state == State::Failed
-            && let Some(prompt) = self.prompt.as_deref()
-        {
+        if state == State::Failed && self.prompt.is_some() {
             let reason = result.diagnostic.unwrap_or_default();
             let reason = reason.trim().trim_end_matches('.');
-            if prompt.is_empty() {
-                if !reason.is_empty() {
-                    give_reason(&mut ended, reason.to_owned());
-                }
+            let stopped = not_carried_on(self.cause);
+            let reason = if reason.is_empty() {
+                stopped.to_owned()
             } else {
-                let stopped = not_carried_on(self.cause);
-                let reason = if reason.is_empty() {
-                    stopped.to_owned()
-                } else {
-                    format!("{stopped}: {reason}")
-                };
-                give_reason(&mut ended, reason);
-            }
+                format!("{stopped}: {reason}")
+            };
+            give_reason(&mut ended, reason);
         }
         (state, ended)
     }
@@ -681,8 +657,7 @@ pub(super) fn goes_on_in(
     run: RunId,
 ) -> Result<Option<TerminalId>, ExecutionError> {
     db.query_row(
-        "SELECT session FROM agent_run_limits
-         WHERE run = ?1 AND prompt IS NOT NULL AND session != '' AND cut = 0",
+        "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL AND cut = 0",
         [run.to_string()],
         |row| row.get::<_, String>(0),
     )
@@ -739,12 +714,11 @@ pub(super) fn keep_over_update(
     Ok(())
 }
 
-/// Holds `run`, whose provider or launch reported it failed with `result`, if
-/// sign-in, usage/allowance, a missing/unexecutable provider, or (for
-/// automations) capacity/connection stopped it and the daemon may carry it on.
-/// As for a turn an update stops, nobody else may be deciding what its agent
-/// does next. Where someone chose the account of the agent, the run waits for
-/// that one.
+/// Holds `run`, whose provider reported it failed with `result`, if a usage
+/// limit stopped it and the daemon may carry it on. As for a turn an update
+/// stops, the conversation must have the work and nobody else may be deciding
+/// what its agent does next. Where someone chose the account of the agent, the
+/// run waits for that one.
 ///
 /// Where someone had asked it to stop before its provider said so, their stop
 /// stands: it ends as one does that they stop while it is held.
@@ -753,49 +727,30 @@ pub(super) fn hold(
     run: &Run,
     result: &ResultSummary,
     now_ms: u64,
-    settler: Settler,
 ) -> Result<Option<Run>, ExecutionError> {
-    if is_held(tx, run.id)? {
-        return Ok(None);
-    }
     let agent = read_agent(tx, run.agent)?;
-    let automation = matches!(agent.origin, Origin::Automation { .. });
-    let Some(cause) = Cause::of(agent.spec.provider, result).filter(|cause| match settler {
-        Settler::Daemon => !automation && *cause == Cause::Start,
-        Settler::Provider { .. } if automation => {
-            carries_on(agent.spec.provider)
-                && matches!(
-                    cause,
-                    Cause::Usage | Cause::SignIn | Cause::Capacity | Cause::Connection
-                )
-        }
-        Settler::Provider { .. } => {
-            matches!(cause, Cause::Usage | Cause::SignIn | Cause::Start)
-        }
-        Settler::PutAway | Settler::Close | Settler::Lost { .. } => false,
-    }) else {
-        return Ok(None);
-    };
     // One an earlier stop left had begun, whatever became of the prompt that
     // was to carry it on. So had one that gave any answer.
-    let resumes = resumes_after_update(tx, run.id)?;
-    let refused_before_turn = result.text.is_empty()
-        && result.diagnostic.as_deref().is_some_and(|diagnostic| {
-            (agent.spec.provider == Provider::Codex && diagnostic.starts_with(CODEX_REFUSED_PREFIX))
-                || (agent.spec.provider == Provider::Omp
-                    && diagnostic.starts_with(OMP_PROMPT_REFUSED))
-        });
-    let never_started = run.provider_key.is_none() && result.text.is_empty();
-    let unsent = !resumes && (never_started || refused_before_turn);
+    let unsent = agent.spec.provider == Provider::Codex
+        && result.text.is_empty()
+        && result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|diagnostic| diagnostic.starts_with(CODEX_REFUSED_PREFIX))
+        && !resumes_after_update(tx, run.id)?;
     if run.provider_key.is_none() && !unsent {
         return Ok(None);
     }
-    let session_id = match &agent.session {
-        Some(HostedSession::Chat(session)) => session.id.to_string(),
-        None if cause == Cause::Start && has_queued_behind(tx, run.id)? => String::new(),
-        _ => return Ok(None),
+    let automation = matches!(agent.origin, Origin::Automation { .. });
+    let Some(cause) =
+        Cause::of(agent.spec.provider, result).filter(|cause| automation || *cause == Cause::Usage)
+    else {
+        return Ok(None);
     };
-    if !may_go_on_with_cause(tx, &agent, cause)? {
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return Ok(None);
+    };
+    if !may_go_on(tx, &agent)? {
         return Ok(None);
     }
     let last = left(tx, run.id)?;
@@ -826,7 +781,7 @@ pub(super) fn hold(
          VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
         params![
             run.id.to_string(),
-            session_id,
+            session.id.to_string(),
             now_ms,
             stops,
             encode_left(result, trouble, prompt_key)?
@@ -840,21 +795,6 @@ pub(super) fn hold(
         result: ResultSummary::default(),
     };
     super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
-}
-
-/// Whether `run`'s agent has another accepted run waiting in its queue.
-fn has_queued_behind(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_runs r
-             JOIN agent_runs other ON other.agent = r.agent
-             WHERE r.id = ?1
-               AND other.id != r.id
-               AND other.state = 'accepted'
-         )",
-        [run.to_string()],
-        |row| row.get(0),
-    )?)
 }
 
 /// Whether someone is known to have asked that `run` stop, rather than only an
@@ -1222,21 +1162,7 @@ pub(in crate::host::model) fn work_so_far(
 
 /// Whether the daemon decides what `agent` does next in its conversation.
 fn may_go_on(db: &Connection, agent: &Agent) -> Result<bool, ExecutionError> {
-    may_go_on_with_cause(db, agent, Cause::Usage)
-}
-
-/// Whether the daemon decides what `agent` does next for `cause`. Launch
-/// failures can hold a run even before the agent binds its first chat session.
-fn may_go_on_with_cause(
-    db: &Connection,
-    agent: &Agent,
-    cause: Cause,
-) -> Result<bool, ExecutionError> {
-    if agent.closed {
-        return Ok(false);
-    }
-    let has_chat = matches!(agent.session, Some(HostedSession::Chat(_)));
-    if !has_chat && !(cause == Cause::Start && agent.session.is_none()) {
+    if agent.closed || !matches!(agent.session, Some(HostedSession::Chat(_))) {
         return Ok(false);
     }
     if let Origin::Automation { id } = agent.origin
@@ -1249,105 +1175,6 @@ fn may_go_on_with_cause(
         [agent.id.to_string()],
         |row| row.get(0),
     )?)
-}
-
-/// Concise, plain-English wait diagnostic for a held run, stating why it waits
-/// and what lets it go on (or how to withdraw it).
-fn format_wait_diagnostic(
-    provider: Provider,
-    cause: Cause,
-    raw: Option<&str>,
-    until_ms: Option<u64>,
-) -> String {
-    let name = provider.label();
-    match cause {
-        Cause::SignIn => {
-            if raw.is_some_and(|raw| crate::chat::sign_in_needs_update(provider, raw)) {
-                "Waiting for Antigravity sign-in (update Antigravity with `agy update`, then sign in under Accounts), or withdraw with `cagents agent interrupt`."
-                    .into()
-            } else if matches!(
-                provider,
-                Provider::Claude | Provider::Codex | Provider::Antigravity
-            ) {
-                format!(
-                    "Waiting for {name} sign-in. Sign in under Accounts and this run goes on by itself, or withdraw with `cagents agent interrupt`."
-                )
-            } else {
-                format!(
-                    "Waiting for {name} sign-in. Repair the {name} login and retry, or withdraw with `cagents agent interrupt`."
-                )
-            }
-        }
-        Cause::Usage => {
-            if is_no_allowance(provider, raw) {
-                let detail = raw
-                    .and_then(|raw| crate::chat::no_allowance_reason(provider, raw))
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default();
-                return format!(
-                    "Waiting because this {name} login has no usage allowance{detail}. Add a subscription or switch logins and retry, or withdraw with `cagents agent interrupt`."
-                );
-            }
-            let reset = until_ms
-                .and_then(crate::moment::timestamp_ms)
-                .and_then(|at| crate::moment::Calendar::now().until(at))
-                .or_else(|| {
-                    raw.and_then(|raw| Failure::parse(provider, raw))
-                        .and_then(|failure| failure.reset)
-                });
-            let resets = reset
-                .as_deref()
-                .map(|reset| format!(" (resets {reset})"))
-                .unwrap_or_default();
-            if matches!(
-                provider,
-                Provider::Claude | Provider::Codex | Provider::Antigravity
-            ) {
-                format!(
-                    "Waiting for {name} usage{resets}. This run goes on by itself once usage is back, or withdraw with `cagents agent interrupt`."
-                )
-            } else if reset.is_some() {
-                format!(
-                    "Waiting for {name} usage{resets}. This run goes on by itself once the reset passes, or withdraw with `cagents agent interrupt`."
-                )
-            } else {
-                format!(
-                    "Waiting for {name} usage. Wait for allowance to return or repair it and retry, or withdraw with `cagents agent interrupt`."
-                )
-            }
-        }
-        Cause::Start => {
-            let exe = provider.executable();
-            match raw.and_then(launch_detail) {
-                Some(detail) => format!(
-                    "Waiting because {name} could not start ({detail}). Install or fix `{exe}` and this run goes on by itself, or withdraw with `cagents agent interrupt`."
-                ),
-                None => format!(
-                    "Waiting because {name} could not start. Install or fix `{exe}` and this run goes on by itself, or withdraw with `cagents agent interrupt`."
-                ),
-            }
-        }
-        Cause::Capacity => format!(
-            "Waiting for {name} model capacity. This run goes on by itself once capacity returns, or withdraw with `cagents agent interrupt`."
-        ),
-        Cause::Connection => format!(
-            "Waiting for {name} connection. This run goes on by itself once the connection is back, or withdraw with `cagents agent interrupt`."
-        ),
-    }
-}
-
-fn launch_detail(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix("Cannot reopen the agent's conversation: ")
-        .map(str::trim_start)
-        .unwrap_or(trimmed);
-    if crate::chat::failure::not_installed_provider(inner).is_some() {
-        return Some("executable not found");
-    }
-    let (_, detail) = inner.strip_prefix("Cannot start ")?.split_once(": ")?;
-    let detail = detail.trim().trim_end_matches('.');
-    (!detail.is_empty()).then_some(detail)
 }
 
 /// A run that was cut off with its process and goes on by itself.
@@ -1375,22 +1202,16 @@ impl CutRun {
     }
 }
 
-/// A run stopped by usage, sign-in, launch failure, or (for automations)
-/// capacity/connection, for which nothing has decided yet how it goes on.
+/// A run a usage limit stopped, for which nothing has decided yet how it goes
+/// on.
 #[derive(Debug, Clone)]
 pub(in crate::host) struct HeldRun {
     pub run: RunId,
     pub agent: Agent,
-    /// The process it stopped in, where the agent already had one.
-    pub session: Option<TerminalId>,
+    /// The process it stopped in.
+    pub session: TerminalId,
     pub stopped_ms: u64,
-    pub stops: u32,
     pub cause: Cause,
-    /// Whether `cause == Cause::Usage` came from a login with no usage
-    /// allowance at all (such as Muse's 402 without a subscription).
-    pub no_allowance: bool,
-    /// The failure diagnostic that stopped the run, where known.
-    pub diagnostic: Option<String>,
     /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
     /// Whether the daemon still decides what the agent does next, not a
@@ -1441,32 +1262,21 @@ impl Registry {
             let (Some(agent), Some(_), Some(result)) = (
                 readable("agents", &id, decode::<Agent>(&agent)),
                 readable("agent_runs", &run, decode::<Run>(&record)),
-                readable("agent_run_limits", &run, decode::<ResultSummary>(&result)),
+                readable("agent_run_limits", &run, decode(&result)),
             ) else {
                 continue;
             };
-            let cause = Cause::of(agent.spec.provider, &result).unwrap_or_default();
-            let Some(may_go_on) =
-                readable("agents", &id, may_go_on_with_cause(&self.db, &agent, cause))
-            else {
+            let Some(may_go_on) = readable("agents", &id, may_go_on(&self.db, &agent)) else {
                 continue;
             };
-            let no_allowance = is_no_allowance(agent.spec.provider, result.diagnostic.as_deref());
-            let session = if session.is_empty() {
-                None
-            } else {
-                Some(session.parse().map_err(|_| "Invalid stored session ID")?)
-            };
+            let cause = Cause::of(agent.spec.provider, &result).unwrap_or_default();
             held.push(HeldRun {
                 run: run.parse().map_err(|_| "Invalid stored run ID")?,
                 may_go_on,
                 agent,
-                session,
+                session: session.parse().map_err(|_| "Invalid stored session ID")?,
                 stopped_ms,
-                stops,
                 cause,
-                no_allowance,
-                diagnostic: result.diagnostic,
                 again_ms: cause
                     .asks_again_after(stops)
                     .map(|wait| stopped_ms.saturating_add(wait)),
@@ -1476,8 +1286,8 @@ impl Registry {
         Ok(held)
     }
 
-    /// Whether `run` waits for the daemon to decide how it goes on past what
-    /// stopped it.
+    /// Whether `run` waits for the daemon to decide how it goes on past the
+    /// usage limit that stopped it.
     pub(in crate::host) fn agent_run_is_held(&self, run: RunId) -> Result<bool, String> {
         is_held(&self.db, run).map_err(Into::into)
     }
@@ -1489,79 +1299,7 @@ impl Registry {
             return Ok(false);
         }
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
-        let cause = left(&self.db, run)?
-            .and_then(|left| left.cause)
-            .unwrap_or_default();
-        may_go_on_with_cause(&self.db, &agent, cause).map_err(Into::into)
-    }
-
-    /// Why `run` is waiting, when `run` is `Accepted` and either `run` itself
-    /// or an earlier run of the same agent is held in `agent_run_limits`.
-    /// Returns `None` when the run itself is marked `WAITS_FOR_NEWER` (already
-    /// reported by `note_cut`), and never claims automatic continuation behind
-    /// a held run that waits for a newer cagents version.
-    pub(in crate::host) fn agent_run_wait_diagnostic(
-        &self,
-        run: &Run,
-    ) -> Result<Option<String>, String> {
-        if run.state != State::Accepted || holds::waits_for_newer(&self.db, run.id)? {
-            return Ok(None);
-        }
-        let held: Option<String> = self
-            .db
-            .prepare_cached(&format!(
-                "SELECT r.id FROM agent_runs r
-                 WHERE r.agent = ?1
-                   AND r.rowid <= (SELECT rowid FROM agent_runs WHERE id = ?2)
-                   AND {HELD}
-                 ORDER BY r.rowid LIMIT 1"
-            ))
-            .map_err(|error| error.to_string())?
-            .query_row(params![run.agent.to_string(), run.id.to_string()], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let Some(held_id) = held else {
-            return Ok(None);
-        };
-        let held_id: RunId = held_id.parse().map_err(|_| "Invalid stored run ID")?;
-        if holds::waits_for_newer(&self.db, held_id)? {
-            return Ok((held_id != run.id).then(|| {
-                format!(
-                    "Queued behind an earlier run: {}",
-                    crate::agent_execution::WAITS_FOR_NEWER
-                )
-            }));
-        }
-        let Some(stopped) = stopped(&self.db, held_id)? else {
-            return Ok(None);
-        };
-        let Some(cause) = stopped.cause else {
-            return Ok(None);
-        };
-        let agent = read_agent(&self.db, run.agent)?;
-        let until_ms = if cause == Cause::Usage
-            && let Some(HostedSession::Chat(session)) = &agent.session
-        {
-            self.limit_wait_of(session.id)
-                .ok()
-                .flatten()
-                .and_then(|wait| wait.goes_on_ms())
-        } else {
-            None
-        };
-        let reason = format_wait_diagnostic(
-            agent.spec.provider,
-            cause,
-            stopped.result.diagnostic.as_deref(),
-            until_ms,
-        );
-        Ok(Some(if held_id == run.id {
-            reason
-        } else {
-            format!("Queued behind an earlier run: {reason}")
-        }))
+        may_go_on(&self.db, &agent).map_err(Into::into)
     }
 
     /// Whether a run of `agent` that a usage limit refuses is
@@ -1645,39 +1383,6 @@ impl Registry {
         tx.execute(
             "UPDATE agent_run_limits SET prompt = ?2, session = ?3 WHERE run = ?1",
             params![run.to_string(), prompt, chat.to_string()],
-        )
-        .map_err(|error| error.to_string())?;
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(true)
-    }
-
-    /// Releases a held `run` so the queue dispatcher may launch or reopen its
-    /// conversation and run it again, with `prompt` where its provider had
-    /// already begun a turn (empty string when the prompt was never sent).
-    /// Clears the pinned session so `start_with_interrupt` can launch or
-    /// reopen the conversation rather than requiring the prior process.
-    pub(in crate::host) fn release_held_run(
-        &mut self,
-        run: RunId,
-        prompt: &str,
-    ) -> Result<bool, String> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        if !is_held(&tx, run)? {
-            return Ok(false);
-        }
-        let agent = read_agent(&tx, super::read_agent_run(&tx, run)?.agent)?;
-        let cause = left(&tx, run)?
-            .and_then(|left| left.cause)
-            .unwrap_or_default();
-        if !may_go_on_with_cause(&tx, &agent, cause)? {
-            return Ok(false);
-        }
-        tx.execute(
-            "UPDATE agent_run_limits SET prompt = ?2, session = '' WHERE run = ?1",
-            params![run.to_string(), prompt],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -2239,9 +1944,7 @@ impl Registry {
     /// What carries `run` on past the usage limit that stopped it, or after it
     /// was cut off, if either did.
     pub(in crate::host) fn held_run_prompt(&self, run: RunId) -> Result<Option<String>, String> {
-        Ok(stopped(&self.db, run)?
-            .and_then(|stopped| stopped.prompt)
-            .filter(|prompt| !prompt.is_empty()))
+        Ok(stopped(&self.db, run)?.and_then(|stopped| stopped.prompt))
     }
 }
 
