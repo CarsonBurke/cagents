@@ -2183,6 +2183,11 @@ pub struct UnsentText {
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
+    /// Automations and saved commands written in their forms.
+    #[serde(default)]
+    pub automations: Vec<crate::automations::UnsentAutomation>,
+    #[serde(default)]
+    pub commands: Vec<crate::commands::UnsentCommand>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,
@@ -2201,6 +2206,8 @@ impl UnsentText {
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
             && self.answers.is_empty()
+            && self.automations.is_empty()
+            && self.commands.is_empty()
             && self.chat.is_none()
     }
 }
