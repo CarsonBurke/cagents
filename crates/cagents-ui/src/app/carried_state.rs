@@ -18,6 +18,7 @@ use std::{rc::Rc, sync::Weak};
 mod editors;
 mod looks;
 mod typed;
+mod window;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
@@ -25,6 +26,8 @@ const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
     editors::PLACE,
+    window::VIEW,
+    window::STRIP,
     looks::PLACES,
     looks::LOOK,
 ];
@@ -69,6 +72,12 @@ pub(super) struct State {
     /// Where the editors were when that was last handed over.
     editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
+    /// What [`Cagents::window_view_stamp`] was when the window's view was last
+    /// handed over.
+    view: Option<u64>,
+    strip: Option<window::Strip>,
+    #[cfg(test)]
+    last_view: Option<serde_json::Value>,
 }
 
 impl State {
@@ -163,6 +172,7 @@ impl Cagents {
         store.hold();
         self.carry_typed();
         self.carry_editor_places();
+        self.carry_view();
         self.carry_looks();
         store.release();
     }
