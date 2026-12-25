@@ -1,3 +1,19 @@
+/// A press of `key`, or a repeat of it held down.
+fn press(key: cosmic::iced::keyboard::Key, repeat: bool) -> cosmic::iced::keyboard::Event {
+    use cosmic::iced::keyboard;
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat,
+    }
+}
+
 /// An Enter or Escape that rests does nothing pressed again or held down. Any
 /// other press ends that, and a Space, which types, never rests.
 #[test]
@@ -10,17 +26,6 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     use std::time::Duration;
 
     let second_press = Duration::from_secs(60);
-    let press = |key: Key, repeat: bool| keyboard::Event::KeyPressed {
-        key: key.clone(),
-        modified_key: key,
-        physical_key: keyboard::key::Physical::Unidentified(
-            keyboard::key::NativeCode::Unidentified,
-        ),
-        location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::empty(),
-        text: None,
-        repeat,
-    };
     let named = |key: Named| press(Key::Named(key), false);
     let note = |event: keyboard::Event| note_answer_key(&Event::Keyboard(event));
 
@@ -62,17 +67,21 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
 /// did something.
 #[test]
 fn an_answer_key_did_only_what_happened_right_after_it() {
-    use super::{ANSWER_KEY_LAST, AnswerKey, answer_key_pressed_last, answer_key_pressed_within};
-    use std::time::{Duration, Instant};
+    use super::{
+        AnswerKey, age_answer_key_for_test, answer_key_pressed_last, answer_key_pressed_within,
+        note_answer_key,
+    };
+    use cosmic::iced::Event;
+    use cosmic::iced::keyboard::{Key, key::Named};
+    use std::time::Duration;
 
     let second_press = Duration::from_secs(60);
     let escape = Some(AnswerKey::Escape);
-    ANSWER_KEY_LAST.set(Some((AnswerKey::Escape, Instant::now())));
+    note_answer_key(&Event::Keyboard(press(Key::Named(Named::Escape), false)));
     assert_eq!(answer_key_pressed_within(second_press), escape);
 
-    let earlier = Instant::now() - Duration::from_secs(1);
-    ANSWER_KEY_LAST.set(Some((AnswerKey::Escape, earlier)));
-    assert_eq!(answer_key_pressed_within(Duration::from_millis(500)), None);
+    age_answer_key_for_test(second_press);
+    assert_eq!(answer_key_pressed_within(second_press), None);
     assert_eq!(answer_key_pressed_last(), escape);
 }
 

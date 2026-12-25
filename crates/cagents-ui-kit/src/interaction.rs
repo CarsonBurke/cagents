@@ -1331,6 +1331,17 @@ pub fn answer_key_pressed_within(age: Duration) -> Option<AnswerKey> {
         .map(|(key, _)| key)
 }
 
+/// Makes the last press `age` older, as time does or a window that hangs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn age_answer_key_for_test(age: Duration) {
+    ANSWER_KEY_LAST.set(ANSWER_KEY_LAST.get().map(|(key, at)| {
+        (
+            key,
+            at.checked_sub(age).expect("a clock that ran for longer"),
+        )
+    }));
+}
+
 /// Has the Enter or Escape just pressed do nothing if it comes again within
 /// `second_press`, or for as long as it is held, where
 /// [`answer_key_rests`] is asked. Any other press ends that, so what is typed
