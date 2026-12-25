@@ -289,8 +289,11 @@ fn able(client: crate::control::ControlClient) -> Result<crate::control::Control
     }
 }
 
+/// Both [`Request::Look`] and [`Request::Replace`] read and hash whole files
+/// on the device's disk, so they share [`crate::control::FILE_DIGEST_DEADLINE`]
+/// rather than the ordinary 120-second operation budget.
 #[cfg(feature = "ui")]
-fn request(
+pub(super) fn request(
     client: &mut crate::control::ControlClient,
     request: Request,
     failed: impl FnOnce(crate::control::ControlError) -> Failure,
@@ -298,7 +301,7 @@ fn request(
     client
         .request_named_until(
             request,
-            std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
+            std::time::Instant::now() + crate::control::FILE_DIGEST_DEADLINE,
         )
         .map_err(failed)?
         .ok_or(Failure::Outdated)

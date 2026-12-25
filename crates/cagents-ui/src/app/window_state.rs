@@ -124,6 +124,7 @@ pub struct Startup {
     /// Nothing for a window that keeps nothing, and so goes to no other
     /// program.
     pub succession: Option<crate::take_over::Succession>,
+    pub(super) carried: super::carried_state::State,
 }
 
 impl Startup {

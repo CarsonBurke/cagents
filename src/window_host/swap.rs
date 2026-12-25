@@ -137,10 +137,10 @@ impl Swap {
                 self.failed(&why, true)
             }
             (Stage::Preparing | Stage::Held, Event::NewEnded) => {
-                self.failed("the new program ended before it was ready", true)
+                self.failed("its window ended before it was ready", true)
             }
             (Stage::Preparing, Event::Time) if late => {
-                self.failed("the new program was not ready in time", false)
+                self.failed("its window was not ready in time", false)
             }
 
             (Stage::LettingGo, Event::Old(Word::Gone(facts))) => {
@@ -185,10 +185,10 @@ impl Swap {
                 self.back(&why, true)
             }
             (Stage::LettingGo | Stage::Taking, Event::NewEnded) => {
-                self.back("the new program ended before its first picture", true)
+                self.back("its window ended before its first picture", true)
             }
             (Stage::Taking, Event::Time) if late => {
-                self.back("the new program showed no picture in time", false)
+                self.back("its window showed no picture in time", false)
             }
             _ => Vec::new(),
         }
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn before_the_old_one_lets_go_a_failure_changes_nothing() {
         for (event, why) in [
-            (Event::NewEnded, "the new program ended before it was ready"),
+            (Event::NewEnded, "its window ended before it was ready"),
             (Event::New(Word::Cant("No disk".into())), "No disk"),
         ] {
             let mut host = Host::preparing();
@@ -356,7 +356,7 @@ mod tests {
             [
                 Act::EndNew,
                 Act::TellOld(Word::Stay(ASK, None)),
-                untouched("the new program was not ready in time")
+                untouched("its window was not ready in time")
             ]
         );
     }
@@ -465,7 +465,7 @@ mod tests {
                 host.sees(Event::New(Word::Ready)),
                 [Act::TellOld(Word::LetGo(Some(2)))]
             );
-            let why = "the new program ended before its first picture";
+            let why = "its window ended before its first picture";
             assert_eq!(
                 host.sees(Event::NewEnded),
                 [
@@ -480,10 +480,7 @@ mod tests {
     #[test]
     fn the_old_one_has_the_window_again_when_the_new_one_fails() {
         for (event, why) in [
-            (
-                Event::NewEnded,
-                "the new program ended before its first picture",
-            ),
+            (Event::NewEnded, "its window ended before its first picture"),
             (Event::New(Word::Cant("No disk".into())), "No disk"),
         ] {
             for mut host in [Host::letting_go(), Host::taking()] {
@@ -509,7 +506,7 @@ mod tests {
             [
                 Act::EndNew,
                 Act::TellOld(Word::Stay(ASK, None)),
-                back("the new program showed no picture in time")
+                back("its window showed no picture in time")
             ]
         );
     }

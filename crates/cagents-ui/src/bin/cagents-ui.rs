@@ -875,6 +875,9 @@ fn open(
         inherited.hand_on(&mut command);
         return Err(command.exec().into());
     }
+    if let Some(how) = &inherited.crashed {
+        tracing::warn!(%how, "this window's program is started again");
+    }
     // A keeper speaks with every program of its window, also with one that
     // takes nothing over.
     let keeper = inherited.wayland.is_some();
@@ -1032,12 +1035,7 @@ fn open(
     let (hold, activation_rx, mut restored, termination, opening) = startup?;
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
-    if let Some(words) = &words {
-        let host = words.speaker.clone();
-        iced::runtime::frame::after_next(move || {
-            let _ = host.say(Word::Show);
-        });
-    }
+    let host = words.as_ref().map(|words| words.speaker.clone());
     if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
         iced::window::open_in_background();
     }
@@ -1114,6 +1112,11 @@ fn open(
                 iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
+            if let Some(host) = host.clone() {
+                iced::runtime::frame::after_next(window, move || {
+                    let _ = host.say(Word::Show);
+                });
+            }
             let open = if takes_over {
                 open.then(move |window| {
                     iced::window::set_mode(window, mode).chain(iced::Task::done(window))

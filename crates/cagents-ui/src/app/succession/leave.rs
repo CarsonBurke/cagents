@@ -7,7 +7,7 @@ use std::{
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
-use cagents_window_store::StateStore;
+use cagents_window_store::{CarriedBarrier, StateStore};
 
 use super::super::{
     Opening,
@@ -34,6 +34,8 @@ pub(super) struct Leaving {
     /// settings file that can't be written is no reason to stay.
     pub(super) settings_matter: bool,
     pub(super) store: Arc<StateStore>,
+    /// What is kept beside the store.
+    pub(super) carried: Option<CarriedBarrier>,
     pub(super) hold: Arc<Hold>,
     pub(super) opening: Option<Opening>,
     pub(super) host: Speaker,
@@ -66,6 +68,10 @@ impl Leaving {
         let unsaved = match (&settings, saved) {
             (_, Err(error)) => Some(error),
             (Err(error), Ok(())) if self.settings_matter => Some(error.clone()),
+            // Nothing is handed over any more by now.
+            _ if (self.carried.as_ref()).is_some_and(|carried| !carried.flush(SAVED)) => {
+                Some("its latest changes aren't on disk".into())
+            }
             _ => None,
         };
         let left = |how| Left { settings, how };
@@ -108,7 +114,12 @@ impl Leaving {
             });
         }
         match lent.take_back() {
-            Ok(true) => left(How::Kept),
+            Ok(true) => {
+                if let Some(carried) = &self.carried {
+                    carried.write_again();
+                }
+                left(How::Kept)
+            }
             Ok(false) => {
                 self.hold.let_go();
                 left(How::Lost)

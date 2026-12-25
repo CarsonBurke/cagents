@@ -128,6 +128,24 @@ elif args[0] == 'select-install':
     switch = prefix / '.select-fixture'
     switch.symlink_to(selected.relative_to(prefix))
     switch.replace(prefix / 'current')
+elif args[0] == 'take-over-update':
+    assert len(args) == 2
+    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    outcomes = os.environ.get('FIXTURE_TAKE_OVER')
+    if outcomes:
+        version_root = pathlib.Path(sys.argv[0]).resolve().parents[1]
+        assert (version_root / '.cagents-prepared-candidate-v1.json').is_file()
+        record('take-over', job=args[1], executable=str(version_root / 'bin/cagents'))
+        runs = sum(json.loads(line)['event'] == 'take-over' for line in log.read_text().splitlines())
+        outcome = outcomes.split()[runs - 1]
+        if outcome in ('updated', 'updated-then-killed'):
+            prefix = version_root.parents[1]
+            switch = prefix / '.select-fixture'
+            switch.symlink_to(version_root.relative_to(prefix))
+            switch.replace(prefix / 'current')
+        if outcome.endswith('killed'):
+            os.kill(os.getpid(), 9)
+        sys.exit(outcome == 'failed')
 elif args[0] == 'settle-editor-install':
     assert len(args) == 2 and os.environ.get('FIXTURE_COMPATIBLE_WORKER')
     record('settle-editor-install', previous=args[1])
@@ -361,6 +379,26 @@ class InstallerCoordinator(unittest.TestCase):
         for name in ("curl", "wget", "gh"):
             self.executable(self.tools / name, '#!/bin/sh\nexit 97\n')
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
+        # The installer keeps every version while a program that may be ours hides which one it is.
+        # Some tests start such a program, and the suite's parts run side by side, so each test sees
+        # only those that it started itself.
+        find, awk = (shutil.which(name, path=os.defpath) for name in ("find", "awk"))
+        self.executable(self.tools / "find", f"""#!/bin/sh
+[ "$1" = /proc ] || exec {find} "$@"
+{find} "$@" | {awk} -F '\\t' '
+    $2 == "" {{
+        pid = $1
+        sub(".*/", "", pid)
+        while (pid + 0 > 1 && pid + 0 != {os.getpid()}) {{
+            status = "/proc/" pid "/status"
+            pid = 0
+            while ((getline line < status) > 0) if (split(line, field) == 2 && field[1] == "PPid:") pid = field[2]
+            close(status)
+        }}
+        if (pid + 0 != {os.getpid()}) next
+    }}
+    {{ print }}'
+""")
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
         self.executable(
@@ -2477,6 +2515,29 @@ esac
                 marker.chmod(0o600)
                 (candidate / 'unexpected').unlink(missing_ok=True)
                 (candidate / 'bin\nshare').unlink(missing_ok=True)
+
+    def test_a_prepared_candidate_can_finish_the_update_in_place_of_the_older_updater(self):
+        for outcomes, runs, updated in (('updated', 1, True), ('updated-then-killed went-on', 2, True),
+                                        ('went-back', 1, False), ('failed', 1, False), ('killed killed', 2, False)):
+            with self.subTest(outcomes=outcomes):
+                self.environment['FIXTURE_TAKE_OVER'] = outcomes
+                self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+                self.environment['FIXTURE_WINDOWS_PREPARED'] = '1'
+                self.installed_cli(guarded=True)
+                candidate = self.prefix / 'versions' / VERSION
+                result = self.install('--prepare-candidate', JOB)
+                failed = outcomes.split()[-1] in ('failed', 'killed')
+                self.assertEqual(result.returncode != 0, failed, result.stdout + result.stderr)
+                self.assertEqual([(e['event'], e.get('job')) for e in self.events()],
+                                 [('verify', None)] + [('take-over', JOB)] * runs)
+                self.assertEqual(os.readlink(self.prefix / 'current'),
+                                 f'versions/{VERSION}' if updated else 'versions/old')
+                for name in ('.cagents-prepared-candidate-v1.json', '.cagents-prepared-manifest-v1'):
+                    self.assertEqual((candidate / name).exists(), not updated,
+                                     'only a version in use is an ordinary installed tree')
+                self.assertTrue((self.prefix / 'versions/old').is_dir(), 'the previous version stays')
+                self.calls.unlink()
+                shutil.rmtree(self.prefix)
 
     def test_unmarked_existing_candidate_cannot_be_claimed_by_an_ordinary_install(self):
         candidate = self.prepare_candidate()

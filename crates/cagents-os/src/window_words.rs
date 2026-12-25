@@ -388,11 +388,13 @@ pub struct Inherited {
     pub words: Option<UnixStream>,
     /// See [`TRIED`].
     pub tried: Option<u32>,
+    /// See [`AFTER_CRASH`].
+    pub crashed: Option<String>,
 }
 
 impl Inherited {
-    /// Takes what [`VARIABLE`] and [`TRIED`] say, once: nothing this program
-    /// starts sees them.
+    /// Takes what [`VARIABLE`], [`TRIED`] and [`AFTER_CRASH`] say, once:
+    /// nothing this program starts sees them.
     ///
     /// # Safety
     ///
@@ -406,6 +408,7 @@ impl Inherited {
             value
         };
         let tried = take(TRIED).and_then(|run| run.parse().ok());
+        let crashed = take(AFTER_CRASH);
         let (wayland, words) = take(VARIABLE).as_deref().map(numbers).unwrap_or_default();
         // A number that isn't a socket was meant for another program.
         let adopt = |number: Option<RawFd>| {
@@ -419,6 +422,7 @@ impl Inherited {
             wayland: adopt(wayland),
             words: adopt(words).map(UnixStream::from),
             tried,
+            crashed,
         }
     }
 
@@ -426,6 +430,9 @@ impl Inherited {
     pub fn hand_on(self, command: &mut std::process::Command) {
         if let Some(tried) = self.tried {
             command.env(TRIED, tried.to_string());
+        }
+        if let Some(crashed) = self.crashed {
+            command.env(AFTER_CRASH, crashed);
         }
         if self.wayland.is_some() || self.words.is_some() {
             pass(command, self.wayland, self.words.map(OwnedFd::from));
@@ -854,17 +861,21 @@ mod tests {
             "-c",
             &format!(
                 "IFS=,; for fd in ${VARIABLE}; do test -e /dev/fd/$fd && printf 'open '; done; \
-                 printf %s \"${TRIED}\""
+                 printf '%s %s' \"${TRIED}\" \"${AFTER_CRASH}\""
             ),
         ]);
         Inherited {
             wayland: Some(display.into()),
             words: Some(words),
             tried: Some(7),
+            crashed: Some("it fell over".into()),
         }
         .hand_on(&mut command);
         let output = command.output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "open open 7");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "open open 7 it fell over"
+        );
     }
 
     #[test]

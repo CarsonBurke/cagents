@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::window_words::{self, Heard, Listener, Program, Speaker, TRIED, Word};
+use crate::window_words::{self, AFTER_CRASH, Heard, Listener, Program, Speaker, TRIED, Word};
 use swap::{Act, Event, Outcome, Swap};
 
 mod swap;
@@ -78,17 +78,22 @@ pub fn watch(words: UnixStream, again: &Program, tried: Option<u32>) {
             Heard::End => break,
         }
     }
-    match start_again(again, tried) {
+    let crashed = "its window ended right after it opened";
+    match start_again(again, tried, Some(crashed)) {
         Ok(()) => tracing::warn!("a window's new program ended at once, so the one before it runs"),
         Err(error) => tracing::error!(%error, "could not start a window's program again"),
     }
 }
 
 /// Starts `program` for a window that no program has any more. It doesn't try
-/// to follow the service's run `tried` once more, see [`TRIED`].
-pub fn start_again(program: &Program, tried: Option<u32>) -> io::Result<()> {
+/// to follow the service's run `tried` once more, see [`TRIED`]. `crashed` is
+/// how the program ended that should have had the window.
+pub fn start_again(program: &Program, tried: Option<u32>, crashed: Option<&str>) -> io::Result<()> {
     let mut command = crate::control::window_program(program);
     tell_tried(&mut command, tried);
+    if let Some(crashed) = crashed {
+        command.env(AFTER_CRASH, crashed);
+    }
     command.spawn().map(drop)
 }
 
@@ -271,7 +276,7 @@ impl Host {
             // Heard like any other program that ends early.
             let _ = self.say.send(Said {
                 attempt: Some(self.attempt),
-                word: Some(Word::Cant(format!("the new program didn't start: {error}"))),
+                word: Some(Word::Cant(format!("its window didn't start: {error}"))),
             });
         }
     }
@@ -364,10 +369,15 @@ mod tests {
         };
         // SAFETY: nothing else here reads the environment or has taken what
         // it names.
-        let Inherited { words, tried, .. } = unsafe { Inherited::take() };
+        let Inherited {
+            words,
+            tried,
+            crashed,
+            ..
+        } = unsafe { Inherited::take() };
         let trace = std::env::var_os(TRACE).unwrap();
         if part == "again" {
-            std::fs::write(trace, format!("{tried:?}")).unwrap();
+            std::fs::write(trace, format!("{tried:?} {crashed:?}")).unwrap();
             return;
         }
         let words = words.unwrap();
@@ -457,7 +467,8 @@ mod tests {
 
     #[test]
     fn a_window_goes_to_the_next_program() {
-        for (part, again) in [("takes over", None), ("crashes", Some("Some(5)"))] {
+        let again = r#"Some(5) Some("its window ended right after it opened")"#;
+        for (part, again) in [("takes over", None), ("crashes", Some(again))] {
             let mut window = Window::asks_for(part);
             assert_eq!(window.hears(), Word::LetGo(None));
             window
@@ -474,7 +485,7 @@ mod tests {
         let mut window = Window::asks_for("fails");
         assert_eq!(window.hears(), Word::LetGo(None));
         window.speaker.say(Word::Gone(Facts::new())).unwrap();
-        let how = "the new program ended before its first picture (exit status: 3)";
+        let how = "its window ended before its first picture (exit status: 3)";
         assert_eq!(window.hears(), Word::Stay(None, Some(how.into())));
 
         window
