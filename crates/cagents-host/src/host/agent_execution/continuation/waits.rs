@@ -530,10 +530,30 @@ impl Continuations {
             .get(&wait.lineage)
             .and_then(|followed| followed.turn)
             .filter(|known| known.instance == turn.instance);
-        if let Some(known) = known {
-            return Ok(Some(known == turn));
+        if known == Some(turn) {
+            return Ok(Some(true));
         }
         let running = availability == Availability::Running;
+        if let Some(known) = known {
+            // The provider can have begun this turn by itself, for what its
+            // background work came to.
+            let stop = Stop::new(known, wait.stopped_ms);
+            if self.wrote_since(chat, &stop)
+                || self.has_ended(chat, &known)
+                || handle.snapshot(None).and_then(|snapshot| {
+                    let point = wait.point.as_ref()?;
+                    point.followed_in(wait.session.launch.provider, &snapshot)
+                }) != Some(false)
+            {
+                return Ok(Some(false));
+            }
+            if running && !handle.takes_courier() {
+                return Ok(None);
+            }
+            let mut state = self.state();
+            state.waits.entry(wait.lineage).or_default().turn = Some(turn);
+            return Ok(Some(true));
+        }
         let Some(snapshot) = handle
             .snapshot(None)
             .filter(|snapshot| !snapshot.history_loading && (snapshot.ready || !running))

@@ -454,6 +454,24 @@ while IFS= read -r frame; do
                 sleep 0.01
               done
               printf '{"type":"system","subtype":"task_notification","uuid":"limited-child-done","task_id":"limited-agent","tool_use_id":"limited-child","status":"completed","summary":"Done"}\n'
+              # Then begins a turn by itself to read what that came to, which
+              # the account refuses too where the test says so.
+              if [ -e "$HOME/../reads-reports" ]; then
+                attempts=0
+                while [ ! -e "$HOME/../report-turn" ]; do
+                  attempts=$((attempts + 1))
+                  [ "$attempts" -lt 1000 ] || exit 1
+                  sleep 0.01
+                done
+                printf '{"type":"stream_event","uuid":"report-start","event":{"type":"message_start","message":{"id":"report-message","usage":{"input_tokens":7}}}}\n'
+                failed=false
+                said=Read
+                if [ -s "$HOME/../report-turn" ]; then
+                  failed=true
+                  said=$limit
+                fi
+                printf '{"type":"result","uuid":"report-result","subtype":"success","is_error":%s,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$failed" "$said" "$session"
+              fi
               ;;
           esac
           continue

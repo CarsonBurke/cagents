@@ -1669,6 +1669,34 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     chat.assert_moved();
 }
 
+/// Nobody went on with the conversation when its provider began a turn to read
+/// what its subagent came to.
+#[test]
+fn a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    std::fs::write(chat.root.join("reads-reports"), "").unwrap();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEHIND_SUBAGENT");
+    let handle = chat.handle(chat.chat.id);
+    std::fs::write(chat.root.join("subagent-release"), "").unwrap();
+    eventually("the stop being saved", || {
+        chat.scan();
+        chat.wait().is_some()
+    });
+    let stopped = handle.turn_generation();
+    std::fs::write(chat.root.join("report-turn"), "").unwrap();
+    eventually("the provider's own turn ending", || {
+        handle.turn_generation() > stopped && handle.is_idle() && handle.finished_at().is_some()
+    });
+    chat.scan();
+    assert!(chat.wait().is_some(), "it still goes on");
+    chat.hold(false);
+    chat.assert_goes_on_where_it_is();
+}
+
 /// A first turn can be seen to run out before it confirms its conversation.
 #[test]
 fn a_conversation_confirmed_after_its_limit_goes_on() {

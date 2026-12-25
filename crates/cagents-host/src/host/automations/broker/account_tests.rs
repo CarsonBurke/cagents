@@ -1027,6 +1027,39 @@ fn a_run_waits_for_usage_across_a_restart() {
     assert!(on.contains("There is usage again."), "{on}");
 }
 
+/// Its provider begins a turn to read what the run's subagent came to, which
+/// the account refuses as well.
+#[test]
+fn a_run_still_waits_for_usage_after_a_turn_its_provider_began() {
+    if isolated("host::automations::broker::account_tests::a_run_still_waits_for_usage_after_a_turn_its_provider_began").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("USAGE_LIMIT LIMIT_BEHIND_SUBAGENT");
+    let default = &fixture.accounts.default;
+    std::fs::write(fixture.root.join("reads-reports"), "").unwrap();
+    let firing = fixture.fire();
+    fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
+    std::fs::write(fixture.root.join("subagent-release"), "").unwrap();
+    fixture.waits(&firing, AWAITING_USAGE);
+    let agent = fixture.saved(&firing).agent.unwrap();
+    let agent = fixture.handle.0.registry.lock().unwrap().agent(agent);
+    let Some(HostedSession::Chat(session)) = agent.unwrap().session else {
+        panic!("the agent runs in a chat");
+    };
+    let chat = fixture.host.chat_presentation().handle(session.id).unwrap();
+    let stopped = chat.turn_generation();
+    std::fs::write(fixture.root.join("report-turn"), "refused").unwrap();
+    eventually("the provider's own turn ending", || {
+        chat.turn_generation() > stopped && chat.is_idle() && chat.finished_at().is_some()
+    });
+    fixture.look();
+    assert_eq!(fixture.saved(&firing).waits_for(), Some(AWAITING_USAGE));
+
+    fixture.has_room(default);
+    fixture.due();
+    fixture.assert_went_on(&firing);
+}
+
 /// The same run is tried again, so its agent and its request stay the same.
 #[test]
 fn a_run_that_could_not_start_is_tried_again() {
