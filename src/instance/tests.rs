@@ -1993,6 +1993,144 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     }
 }
 
+/// Windows on their sockets, which give each `update-prepare` the answers
+/// listed for them in turn, and "ok" after those. `None` hangs up instead.
+/// Every request is logged in the order it came.
+struct AnsweringWindows {
+    runtime: tempfile::TempDir,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _leases: Vec<OwnedLock>,
+}
+
+impl AnsweringWindows {
+    fn new(windows: &[(&str, &[Option<&str>])]) -> Self {
+        let runtime = tempdir().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut leases = Vec::new();
+        for (slot, answers) in windows {
+            leases.push(
+                owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap(),
+            );
+            let listener =
+                crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
+            let slot = (*slot).to_owned();
+            let mut answers = answers
+                .iter()
+                .map(|answer| answer.map(str::to_owned))
+                .collect::<Vec<_>>()
+                .into_iter();
+            let log = std::sync::Arc::clone(&log);
+            // Ends with the test's process.
+            std::thread::spawn(move || {
+                while let Ok((stream, _)) = crate::descriptor::accept(&listener) {
+                    let action = read_capped_line(&stream).unwrap();
+                    let answer = if action == "update-prepare" {
+                        answers.next().unwrap_or(Some("ok".into()))
+                    } else {
+                        Some("ok".into())
+                    };
+                    log.lock().unwrap().push(format!("{slot} {action}"));
+                    if let Some(answer) = answer {
+                        let _ = writeln!(&stream, "{answer}");
+                    }
+                }
+            });
+        }
+        Self {
+            runtime,
+            log,
+            _leases: leases,
+        }
+    }
+
+    fn guard(&self) -> UiUpdateGuard {
+        let path = self.runtime.path();
+        UiUpdateGuard {
+            lock: Some(
+                owned_lock(
+                    &path.join(format!("{APPLICATION_LOCK_FILE}.update")),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+                .unwrap(),
+            ),
+            _legacy_fence: owned_lock(&path.join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap(),
+            runtime: path.into(),
+            prepared: Vec::new(),
+            closed: Vec::new(),
+            close: CloseEvidence::default(),
+            fallback_executable: None,
+            restore_policy: WindowRestorePolicy::Ordinary,
+        }
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+#[test]
+fn an_update_a_window_refuses_still_hears_the_others() {
+    let windows = AnsweringWindows::new(&[
+        (PRIMARY_WINDOW, &[Some("error: unsaved editor")]),
+        ("window-2", &[]),
+        ("window-3", &[Some("error: an open dialog")]),
+    ]);
+    let mut guard = windows.guard();
+    let refused = guard.prepare_windows(Duration::from_secs(5)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "window primary: unsaved editor\nwindow window-3: an open dialog"
+    );
+    drop(guard);
+    assert_eq!(
+        windows.asked(),
+        [
+            "primary update-prepare",
+            "primary update-cancel",
+            "window-2 update-prepare",
+            "window-2 update-cancel",
+            "window-3 update-prepare",
+            "window-3 update-cancel",
+        ]
+    );
+
+    // Each has said why, so the next start goes ahead.
+    let mut guard = windows.guard();
+    assert_eq!(
+        guard.prepare_windows(Duration::from_secs(5)).unwrap().len(),
+        3
+    );
+    assert_eq!(guard.prepared.len(), 3);
+}
+
+#[test]
+fn a_window_that_does_not_answer_after_a_refusal_ends_the_asking() {
+    let windows = AnsweringWindows::new(&[
+        (PRIMARY_WINDOW, &[Some("error: unsaved editor")]),
+        ("window-2", &[None]),
+        ("window-3", &[]),
+    ]);
+    let mut guard = windows.guard();
+    let refused = guard
+        .prepare_windows(Duration::from_secs(5))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.starts_with("window primary: unsaved editor\nwindow window-2: "),
+        "{refused}"
+    );
+    drop(guard);
+    assert_eq!(
+        windows.asked(),
+        [
+            "primary update-prepare",
+            "primary update-cancel",
+            "window-2 update-prepare",
+            "window-2 update-cancel",
+        ]
+    );
+}
+
 #[test]
 fn source_inspection_veto_cancels_all_prepared_windows_before_commit() {
     let runtime = tempdir().unwrap();
