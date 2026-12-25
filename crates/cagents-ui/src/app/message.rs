@@ -797,6 +797,8 @@ pub enum Message {
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },

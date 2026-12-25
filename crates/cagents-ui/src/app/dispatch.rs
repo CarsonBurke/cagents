@@ -2868,9 +2868,11 @@ impl Cagents {
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestCreated {
                 mut dialog,
+                submission,
                 generation,
                 result,
             } => {
+                self.resolve_notice(NoticeKey::PullRequestCreation(submission));
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {

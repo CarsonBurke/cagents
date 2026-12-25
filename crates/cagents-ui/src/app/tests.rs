@@ -5862,6 +5862,7 @@ fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
+        submission: uuid::Uuid::new_v4(),
         generation: app.dialogs.pull_request_generation,
         result,
     }
@@ -6891,6 +6892,70 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
     assert!(app.dialogs.pull_request.is_none());
 }
 
+/// The dialog is gone while GitHub answers, so a notice says what goes on
+/// until each creation has its own answer, whatever that is.
+#[test]
+fn creating_a_pull_request_shows_until_its_own_answer() {
+    let running = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::PullRequestCreation(submission)) => {
+                    assert_eq!(entry.notice.severity, NoticeSeverity::Progress);
+                    assert_eq!(entry.notice.message, "Creating the pull request…");
+                    Some(*submission)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let outcomes: [fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent>; 4] = [
+        || {
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(
+                    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                    7,
+                )
+                .unwrap(),
+                url: Url::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            })
+        },
+        not_created,
+        || {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown {
+                failure: pull_request_test_failure(1),
+            })
+        },
+        || Err(PullRequestNotSent::Refused("refused".into())),
+    ];
+    for outcome in outcomes {
+        let mut app = context_inspector_test_app(false);
+        let first_dialog = submitted_pull_request(&mut app);
+        let [first] = running(&app)[..] else {
+            panic!("one is being created");
+        };
+        let second_dialog = submitted_pull_request(&mut app);
+        let submissions = running(&app);
+        assert_eq!(submissions.len(), 2);
+        let second = *submissions.iter().find(|id| **id != first).unwrap();
+        let generation = app.dialogs.pull_request_generation;
+        for (dialog, submission, left) in [
+            (second_dialog, second, vec![first]),
+            (first_dialog, first, Vec::new()),
+        ] {
+            let _ = app.update(Message::PullRequestCreated {
+                dialog: Box::new(dialog),
+                submission,
+                generation,
+                result: outcome(),
+            });
+            assert_eq!(running(&app), left);
+        }
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
@@ -6921,6 +6986,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: not_created(),
     };
