@@ -1819,6 +1819,16 @@ impl Cagents {
                     Projection::Full,
                 );
             }
+            // An inline clone form on the start page closes on Escape and
+            // returns the keyboard to its opener.
+            if self.start_page().is_some() && self.start_ui.clone.is_some() {
+                return (
+                    self.dispatch(Message::Start(start_ui::Action::Clone(
+                        start_ui::clone::Action::Cancel,
+                    ))),
+                    Projection::Full,
+                );
+            }
             // Last, behind everything drawn in front of the pane.
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
