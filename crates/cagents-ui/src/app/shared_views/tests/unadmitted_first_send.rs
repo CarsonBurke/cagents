@@ -813,6 +813,55 @@ fn a_channel_that_stays_blocked_says_why_and_keeps_take_back() {
     );
 }
 
+/// What keeps a channel from loading that is no pane's or view's doing.
+#[test]
+fn a_line_says_that_the_disk_is_full_or_the_project_is_not_loaded() {
+    let mut window = seeding_channel();
+    let start = send(&mut window);
+    assert_held(&window, start);
+    let update = |window: &mut Window, full| {
+        drop(
+            window
+                .app
+                .apply_workspace_model_update(ModelUpdate::DiskFull(full)),
+        );
+        window.app.explain_first_send_holds();
+    };
+    update(&mut window, true);
+    assert_says(&mut window, "Waiting for this channel to load…");
+    wait_long(&mut window);
+    assert_says(
+        &mut window,
+        "The disk is full. This sends once there is space.",
+    );
+    assert!(press(&mut window, TAKE_BACK, 360.0).is_some());
+    // Once there is, the line no longer says so.
+    update(&mut window, false);
+    assert_says(
+        &mut window,
+        "This channel is taking a while to load. This sends once it does.",
+    );
+
+    let scope = window.scope.clone();
+    let waits = &mut window.app.shared_views.awaiting_saved_checkouts;
+    waits.insert(scope, SavedCheckoutWait::Project);
+    window.app.explain_first_send_holds();
+    assert_says(
+        &mut window,
+        "This channel's project hasn't loaded yet. This sends once it does.",
+    );
+
+    window
+        .app
+        .set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    window.app.explain_first_send_holds();
+    assert_says(
+        &mut window,
+        "Your projects are still loading. This sends once they have.",
+    );
+    assert!(window.app.first_send_held(window.card));
+}
+
 /// Puts `canonical`, with text of its own kept here, in the window's channel
 /// to take `alias`'s place, and has the window's chat wait behind the two.
 fn hold_behind_pane(window: &mut Window, alias: CardId, canonical: Pane) {

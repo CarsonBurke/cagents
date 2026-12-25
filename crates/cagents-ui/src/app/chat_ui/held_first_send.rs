@@ -11,7 +11,7 @@
 //! Loading is normally over in a moment. When it isn't, the waiting line says
 //! what holds the scope back, with a way to that where there is one (#3578).
 use super::*;
-use crate::app::shared_views::{PaneHold, ScopeBlocker};
+use crate::app::shared_views::{PaneHold, SavedCheckoutWait, ScopeBlocker};
 use crate::workspace_model::views::Scope;
 
 /// How long a first message waits before its line says why.
@@ -42,8 +42,14 @@ pub(super) struct Reason {
 /// What holds a first message back.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Cause {
+    /// The window is still bringing its saved work back.
+    Reopening,
     /// The daemon has yet to answer whether it has a registry.
     NoAnswer,
+    /// The disk has no room to record what loads here.
+    FullDisk,
+    /// The project of this saved channel isn't loaded.
+    Project,
     /// What this pane still has.
     Pane { pane: CardId, hold: PaneHold },
     /// What is kept for the shared pane that replaces this one, and which
@@ -69,8 +75,14 @@ impl Reason {
     pub(super) fn passes(&self) -> bool {
         match self.cause {
             Cause::Pane { hold, .. } => hold == PaneHold::UnderWay,
-            Cause::Successor(_) | Cause::Refused { .. } | Cause::NotOpen(_) => false,
-            Cause::NoAnswer | Cause::Loading(_) | Cause::Slow => true,
+            Cause::Successor(_) | Cause::Refused { .. } | Cause::NotOpen(_) | Cause::FullDisk => {
+                false
+            }
+            Cause::Reopening
+            | Cause::NoAnswer
+            | Cause::Project
+            | Cause::Loading(_)
+            | Cause::Slow => true,
         }
     }
 
@@ -86,7 +98,10 @@ impl Reason {
             Cause::Refused { retry, .. } => {
                 ("Retry", retry?.then_some(Message::RetrySharedViewSeeds))
             }
-            Cause::NoAnswer
+            Cause::Reopening
+            | Cause::NoAnswer
+            | Cause::FullDisk
+            | Cause::Project
             | Cause::Successor(_)
             | Cause::NotOpen(_)
             | Cause::Loading(_)
@@ -271,17 +286,24 @@ impl Cagents {
     fn first_send_hold_cause(&self, card: CardId, scope: &Scope) -> Option<Cause> {
         let shared = &self.shared_views;
         if self.workspace_write_held() {
-            return None;
+            return Some(Cause::Reopening);
         }
         if self.shared_registry_connecting() {
             return Some(Cause::NoAnswer);
         }
         if self.deleting_card_reason(card).is_some()
             || matches!(scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
-            || shared.awaiting_saved_checkouts.contains_key(scope)
-            || (shared.disk_full && shared.is_seeding(scope))
         {
             return None;
+        }
+        if shared.disk_full && shared.is_seeding(scope) {
+            return Some(Cause::FullDisk);
+        }
+        match shared.awaiting_saved_checkouts.get(scope) {
+            Some(SavedCheckoutWait::Project) => return Some(Cause::Project),
+            // The daemon is looking at its folder.
+            Some(SavedCheckoutWait::Publication { .. }) => return Some(Cause::Slow),
+            None => {}
         }
         Some(match shared.blockers.get(scope) {
             Some(&ScopeBlocker::Pane {
@@ -332,6 +354,13 @@ impl Cagents {
             format!("This {kind} shares a pane with {name}")
         };
         match cause {
+            Cause::Reopening => {
+                "Your projects are still loading. This sends once they have.".into()
+            }
+            Cause::FullDisk => format!("{} This sends once there is space.", Self::full_disk()),
+            Cause::Project => {
+                format!("This {kind}'s project hasn't loaded yet. This sends once it does.")
+            }
             Cause::NoAnswer => match crate::device::selected() {
                 Some(device) => {
                     format!(
