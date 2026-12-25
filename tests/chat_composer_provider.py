@@ -372,6 +372,29 @@ esac
         self.assertEqual(lines[1], b"\0" * 64)
         self.assertEqual(json.loads(lines[2])["parentUuid"], "prompt-0")
 
+    def test_a_transcript_ending_in_a_title_goes_on_from_its_last_message(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({**prompt(0), "sessionId": session, "parentUuid": None}) + "\n"
+                           + json.dumps({"type": "custom-title", "customTitle": "Check"}) + "\n")
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(history.read_text().splitlines()[2])["parentUuid"], "prompt-0")
+
+    def test_a_transcript_that_cannot_be_read_is_refused_and_left_alone(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        # Claude Code writes an origin as an object.
+        saved = json.dumps({**prompt(0), "origin": "human"}) + "\n"
+        history.write_text(saved)
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(history.read_text(), saved)
+
     def test_compact_starts_a_new_chain_that_a_resumed_provider_goes_on_from(self):
         session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         compact = {"type": "user", "uuid": "compact", "origin": {"kind": "human"},
@@ -554,6 +577,29 @@ esac
         self.assertEqual(
             [(frame.get("subtype"), frame.get("task_id"), frame.get("patch")) for frame in after],
             [("task_updated", "fixture-task-toolu_reviewer_1", {"status": "killed"})])
+
+    def test_a_stopped_command_leaves_the_list_of_what_runs_after_its_set_time(self):
+        (self.config / "fixture-stop-task-seconds").write_text("0.5\n")
+        tasks = [{"task_id": name, "task_type": "local_bash", "description": name}
+                 for name in ("serve", "follow")]
+        self.frames(*({"type": "system", "subtype": "task_started", "uuid": f"{task['task_id']}-@TURN@",
+                       "tool_use_id": f"call-{task['task_id']}", **task} for task in tasks),
+                    {"type": "system", "subtype": "background_tasks_changed",
+                     "uuid": "level-@TURN@", "tasks": tasks},
+                    {"type": "result", "uuid": "result-@TURN@", "subtype": "success",
+                     "is_error": False},
+                    {"_end": True})
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.result()
+        asked = time.monotonic()
+        peer.send(control("stop_task", "stop-1", task_id="serve"))
+        self.assertEqual(peer.response("stop-1")["response"]["subtype"], "success")
+        peer.until(lambda frame: frame.get("subtype") == "task_updated")
+        self.assertGreaterEqual(time.monotonic() - asked, 0.5)
+        level = peer.until(lambda frame: frame.get("subtype") == "background_tasks_changed")
+        self.assertEqual([task["task_id"] for task in level["tasks"]], ["follow"])
+        peer.finish()
 
     def test_a_stop_for_a_working_scene_agent_still_reports_it_stopped(self):
         (self.config / "fixture-subagents").touch()
@@ -912,6 +958,26 @@ esac
         _, answer, after = self.send_now("nothing_waiting")
         self.assertEqual(answer["send_now"], "nothing_waiting")
         self.assertFalse(any(frame.get("type") == "result" for frame in after), after)
+
+    def test_a_lost_send_now_goes_idle_without_the_queue_and_refuses_to_give_it_back(self):
+        (self.config / "fixture-send-now").write_text("lost\n0\n")
+        peer = self.start_peer()
+        peer.send(prompt(1), dict(prompt(2), uuid="queued-a"),
+                  control("interrupt", "now-1", send_now=True, message_uuid="queued-a"))
+        self.assertEqual(peer.response("now-1")["response"]["response"],
+                         {"still_queued": ["queued-a"], "send_now": "delivering"})
+        self.assertEqual(peer.result()["terminal_reason"], "aborted_streaming")
+        peer.until(lambda frame: frame.get("subtype") == "session_state_changed")
+        peer.send(control("cancel_async_message", "back-1", message_uuid="queued-a"))
+        self.assertEqual(peer.response("back-1")["response"]["error"], "Message not found in queue")
+        self.assertFalse(any(frame.get("isReplay") for frame in peer.frames), peer.frames)
+        # One queued since is still there, so it comes back; the lost one never does.
+        peer.send(prompt(3), dict(prompt(4), uuid="queued-b"),
+                  control("cancel_async_message", "back-2", message_uuid="queued-b"),
+                  control("cancel_async_message", "back-3", message_uuid="queued-a"))
+        self.assertEqual(peer.response("back-2")["response"]["subtype"], "success")
+        self.assertEqual(peer.response("back-3")["response"]["error"], "Message not found in queue")
+        peer.finish()
 
     def test_a_send_now_answer_that_is_not_one_is_refused(self):
         (self.config / "fixture-send-now").write_text("soon\n")

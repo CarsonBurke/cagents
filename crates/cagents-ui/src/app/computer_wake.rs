@@ -3,50 +3,35 @@
 //! Nothing a window waits on says so: its timers run on a clock that stops
 //! while the computer sleeps, so an attempt due a minute after it went to
 //! sleep is still a minute away once it wakes, and a connection the night
-//! took reports only that it closed. The wall clock does not stop. A short
-//! tick that finds far more wall time gone than its own was asleep, and the
-//! window asks again at once for what it lost meanwhile.
+//! took reports only that it closed. The clock that counts from boot does not
+//! stop. A short tick that finds far more of its time gone than its own was
+//! asleep, and the window asks again at once for what it lost meanwhile. The
+//! link to a device notices for itself, sooner (`device/multiplex.rs`).
 //!
 //! The tick only runs while something could be waiting on a wake: in a
 //! window on another device, whose link a sleep cuts, or while a
 //! conversation or a terminal waits to rejoin, the daemon can't be
 //! reached, or a live pane is open.
 use super::*;
-use std::time::{Duration, SystemTime};
+use crate::process::clock::SleepWatch;
+use std::time::Duration;
 
 /// How often the clocks are compared. A wake is noticed within this.
 const TICK: Duration = Duration::from_secs(10);
-/// How much more wall time than the tick's own counts as a sleep. A clock
-/// that a time server sets right moves by far less; one that moves by more
-/// costs at worst one early round of attempts.
+/// How long the computer has to have slept. A shorter sleep costs what waits
+/// here about as long as an ordinary pause.
 const SLEPT: Duration = Duration::from_secs(20);
-
-/// How long the computer slept between two readings of the clocks, if it did.
-fn slept(
-    (monotonic_then, wall_then): (Instant, SystemTime),
-    (monotonic_now, wall_now): (Instant, SystemTime),
-) -> Option<Duration> {
-    let wall = wall_now.duration_since(wall_then).ok()?;
-    let own = monotonic_now.saturating_duration_since(monotonic_then);
-    wall.checked_sub(own).filter(|gap| *gap >= SLEPT)
-}
 
 /// Each sleep this computer wakes from, as how long it slept.
 fn wakes() -> impl cosmic::iced::futures::Stream<Item = Duration> {
-    cosmic::iced::futures::stream::unfold(
-        (Instant::now(), SystemTime::now()),
-        |mut last| async move {
-            loop {
-                tokio::time::sleep(TICK).await;
-                let now = (Instant::now(), SystemTime::now());
-                let gap = slept(last, now);
-                last = now;
-                if let Some(gap) = gap {
-                    return Some((gap, last));
-                }
+    cosmic::iced::futures::stream::unfold(SleepWatch::new(SLEPT), |mut watch| async move {
+        loop {
+            tokio::time::sleep(TICK).await;
+            if let Some(slept) = watch.slept() {
+                return Some((slept, watch));
             }
-        },
-    )
+        }
+    })
 }
 
 impl Cagents {
@@ -94,40 +79,5 @@ impl Cagents {
             self.live_panes_owed(),
             self.catch_up_pull_requests(None),
         ])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sleep_is_wall_time_the_monotonic_clock_did_not_see() {
-        let monotonic = Instant::now();
-        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let then = (monotonic, wall);
-        // A tick on time, and one a busy scheduler ran a few seconds late.
-        assert_eq!(slept(then, (monotonic + TICK, wall + TICK)), None);
-        assert_eq!(
-            slept(
-                then,
-                (
-                    monotonic + TICK * 2,
-                    wall + TICK * 2 + Duration::from_secs(1)
-                )
-            ),
-            None
-        );
-        // A night asleep between two ticks.
-        let night = Duration::from_secs(8 * 3600);
-        assert_eq!(
-            slept(then, (monotonic + TICK, wall + TICK + night)),
-            Some(night)
-        );
-        // A wall clock set back is not a sleep.
-        assert_eq!(
-            slept(then, (monotonic + TICK, wall - Duration::from_secs(3600))),
-            None
-        );
     }
 }

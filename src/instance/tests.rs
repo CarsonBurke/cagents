@@ -1299,9 +1299,7 @@ fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launc
         // argv or environment policy to inherit.
         launch_window_at(
             &executable,
-            false,
-            Some(PRIMARY_WINDOW),
-            None,
+            PRIMARY_WINDOW,
             WindowRestorePolicy::Ordinary,
             #[cfg(target_os = "linux")]
             None,
@@ -1858,6 +1856,31 @@ fn device_window_relaunch_retains_target_and_missing_identity_fails_closed() {
 }
 
 #[test]
+fn a_running_window_tells_which_device_it_shows() {
+    let runtime = tempdir().unwrap();
+    let lease = |slot: &str| runtime.path().join(slot_lock_name(slot));
+    let slot = crate::device::scoped_window_slot("build-host", "primary");
+    assert_eq!(device_shown_by(&lease("primary")), None);
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("another computer"),
+        "a name that can't be read doesn't make it a window of this computer"
+    );
+    owned_lock(
+        &runtime.path().join(device_identity_file_name(&slot)),
+        libc::LOCK_EX,
+    )
+    .unwrap()
+    .file_mut()
+    .write_all(b"build-host")
+    .unwrap();
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("build-host")
+    );
+}
+
+#[test]
 fn saved_window_enumeration_retains_inactive_stores_and_refuses_excess() {
     let root = tempdir().unwrap();
     let primary = root.path().join("sessions.sqlite3");
@@ -1995,6 +2018,68 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     for worker in workers {
         assert_eq!(worker.join().unwrap(), ["update-prepare", "update-cancel"]);
     }
+}
+
+#[test]
+fn a_window_that_isnt_ready_is_asked_again_and_one_that_closes_is_left_out() {
+    let runtime = tempdir().unwrap();
+    let lock = owned_lock(
+        &runtime
+            .path()
+            .join(format!("{APPLICATION_LOCK_FILE}.update")),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+    .unwrap();
+    let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
+    let mut workers = Vec::new();
+    for (slot, answers) in [
+        (PRIMARY_WINDOW, vec!["error: Close the dialog.", "ok", "ok"]),
+        ("window-2", vec!["error: Close the dialog."]),
+    ] {
+        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+        let listener =
+            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
+        workers.push(std::thread::spawn(move || {
+            let mut actions = Vec::new();
+            for answer in answers {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                actions.push(read_capped_line(&stream).unwrap());
+                writeln!(&stream, "{answer}").unwrap();
+            }
+            drop(listener);
+            drop(lease);
+            actions
+        }));
+    }
+    let mut guard = UiUpdateGuard {
+        lock: Some(lock),
+        _legacy_fence: legacy,
+        runtime: runtime.path().into(),
+        prepared: Vec::new(),
+        closed: Vec::new(),
+        close: CloseEvidence::default(),
+        fallback_executable: None,
+        restore_policy: WindowRestorePolicy::Ordinary,
+    };
+    let mut reasons = Vec::new();
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_secs(10), |reason| {
+            reasons.push(reason.to_owned());
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW]);
+    assert_eq!(reasons, ["Close the dialog."; 2]);
+    drop(guard);
+    let asked = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        asked[0],
+        ["update-prepare", "update-prepare", "update-cancel"]
+    );
+    assert_eq!(asked[1], ["update-prepare"]);
 }
 
 #[test]

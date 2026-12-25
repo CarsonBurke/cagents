@@ -6646,6 +6646,36 @@ fn sidebar_content_clears_the_scrollbar_rail_inside_the_viewport() {
     }
 }
 
+/// A filter is saved with the window, so the field says how to be rid of it.
+/// Behind a dialog it takes no press, like the field itself.
+#[test]
+fn a_file_filter_with_text_can_be_cleared_in_its_field() {
+    use crate::ui_controls::accessibility_probe::press_field_end;
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::ToggleFilesFilter { key: main_key() });
+    let press = |state: &SidebarState, modal_open: bool| {
+        press_field_end(
+            || files_inspector_panel(&model, state, modal_open).body,
+            "Filter files",
+        )
+    };
+    assert!(press(&state, false).is_empty(), "there is nothing to clear");
+
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: main_key(),
+        query: "app".into(),
+    });
+    assert!(press(&state, true).is_empty());
+    let pressed = press(&state, false);
+    let [clear] = pressed.as_slice() else {
+        panic!("{pressed:?}")
+    };
+    state.apply(clear);
+    assert_eq!(state.files_query(), "");
+    assert!(state.files_filter_open(), "the field stays to type in");
+}
+
 #[test]
 fn hiding_file_filter_does_not_leave_an_invisible_query() {
     let mut state = SidebarState::default();

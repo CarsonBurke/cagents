@@ -51,7 +51,7 @@
 //! number reissued in the meantime; the pidfd confirms afterwards that the
 //! moved process was the one checked.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::CString,
     fs, io,
     io::Write,
@@ -71,6 +71,7 @@ use std::{
 use crate::daemon::{
     PinnedProcess,
     holder_registry::Process,
+    hosted_work::{HostedWork, Spared, note_left},
     process_scope::{CommandStop, CommandStopReporter, Killer},
 };
 
@@ -269,24 +270,122 @@ impl ProviderScope {
     /// spares its command leaves, and a command in a process group of its own
     /// outlives the provider's group signal, so it would run on, holding its
     /// memory, while the chat reads it as stopped. An undivided scope is left
-    /// to systemd, as before.
+    /// to systemd, as before. A daemon one of them started is not the
+    /// provider's, though it stays in this scope when it could not get its own.
     pub fn end(&mut self) -> io::Result<()> {
         // Stop moving processes before the scope ends under the sweeper.
         self.sweeper = None;
-        let Some(layout) = &self.layout else {
-            return Ok(());
-        };
-        match write_at(&layout.directory, "cgroup.kill", "1") {
-            // systemd removed the scope once it emptied.
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ENODEV) =>
-            {
-                Ok(())
+        self.layout
+            .as_ref()
+            .map_or(Ok(()), |layout| layout.end(&HostedWork::read()))
+    }
+}
+
+impl Layout {
+    /// Ends all in the scope but `hosted` and what runs below it.
+    fn end(&self, hosted: &HostedWork) -> io::Result<()> {
+        let ended = processes_under(&self.scope).and_then(|processes| {
+            if processes.iter().any(|&pid| runs_below(pid, hosted)) {
+                self.end_others(hosted)
+            } else {
+                write_at(&self.directory, "cgroup.kill", "1")
             }
+        });
+        match ended {
+            // systemd removed the scope once it emptied.
+            Err(error) if removed(&error) => Ok(()),
             result => result,
         }
     }
+
+    /// The kernel kills a cgroup whole, so these are killed one by one, until
+    /// a look finds none that is new: a killed process starts no other.
+    fn end_others(&self, hosted: &HostedWork) -> io::Result<()> {
+        let mut signalled = HashSet::new();
+        let mut suspected = HashMap::new();
+        let mut failure = None;
+        for _ in 0..DEPTH {
+            let mut found = false;
+            for pid in processes_under(&self.scope)? {
+                if signalled.contains(&pid) {
+                    continue;
+                }
+                if runs_below(pid, hosted) {
+                    if let Some(Spared::Suspected(reason)) = spared(pid, hosted) {
+                        suspected.insert(pid, reason);
+                    }
+                    continue;
+                }
+                let ended = PinnedProcess::open(pid).and_then(|process| {
+                    // Still in the scope once pinned, so still the one listed.
+                    let inside = membership(pid)?
+                        .strip_prefix(&self.scope_membership)
+                        .is_some_and(|leaf| leaf.starts_with('/'));
+                    if inside {
+                        process.signal(libc::SIGKILL)?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = ended
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    failure.get_or_insert(error);
+                }
+                found |= signalled.insert(pid);
+            }
+            if !found {
+                for (pid, reason) in suspected {
+                    note_left(pid as i32, reason);
+                }
+                return failure.map_or(Ok(()), Err);
+            }
+        }
+        Err(io::Error::other("commands kept starting others"))
+    }
+}
+
+/// Whether `pid` is a hosted process or runs below one, looking no further up
+/// than this process, which can itself be the daemon that owns the provider.
+fn runs_below(pid: u32, hosted: &HostedWork) -> bool {
+    let mut current = pid;
+    for _ in 0..DEPTH {
+        if current <= 1 || current == std::process::id() {
+            return false;
+        }
+        if spared(current, hosted).is_some() {
+            return true;
+        }
+        let Ok(next) = parent(current) else {
+            return false;
+        };
+        current = next;
+    }
+    false
+}
+
+fn spared(pid: u32, hosted: &HostedWork) -> Option<Spared> {
+    hosted.spares(&Process::read(pid as i32).ok()?)
+}
+
+/// Every process in the cgroup at `path` and in those below it.
+fn processes_under(path: &Path) -> io::Result<Vec<u32>> {
+    let mut processes = procs(&open_directory(path)?)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            match processes_under(&entry.path()) {
+                Ok(below) => processes.extend(below),
+                Err(error) if removed(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(processes)
+}
+
+/// Whether a cgroup was removed, as an emptied one is.
+fn removed(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
 }
 
 pub(super) fn cgroup_path(relative: &str) -> io::Result<PathBuf> {
@@ -1141,6 +1240,69 @@ mod tests {
         assert_eq!(leaves.changes().count(), 0);
         provider.kill().unwrap();
         provider.wait().unwrap();
+    }
+
+    /// `systemd-run` can fail, and the daemon then starts in the scope of the
+    /// command that started it.
+    #[test]
+    fn ending_a_scope_spares_a_daemon_started_in_it_and_what_runs_below() {
+        use crate::daemon::process_scope::HostedScope;
+        use std::{
+            io::BufRead,
+            os::unix::process::ExitStatusExt,
+            process::{Command, Stdio},
+        };
+
+        let Some(scope) = HostedScope::for_launch().unwrap() else {
+            eprintln!("command cgroups unqualified: no provable Linux user scope");
+            return;
+        };
+        // The daemon with a helper, then a command of the provider's own.
+        let mut provider = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read go; /bin/sh -c '/bin/sleep 600 & echo $$ $!; wait' & \
+                 /bin/sleep 601 & echo $!; wait",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_, divided) = scope.enroll_divided(provider.id()).unwrap();
+        let Some(layout) = divided.as_ref().and_then(|scope| scope.layout.as_ref()) else {
+            eprintln!("command cgroups unqualified: provider scope undivided");
+            provider.kill().unwrap();
+            provider.wait().unwrap();
+            return;
+        };
+        provider.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        let (mut hosted, mut ordinary) = (Vec::new(), Vec::new());
+        for line in io::BufReader::new(provider.stdout.as_mut().unwrap())
+            .lines()
+            .take(2)
+        {
+            let pins: Vec<_> = line
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| PinnedProcess::open(pid.parse().unwrap()).unwrap())
+                .collect();
+            if pins.len() == 2 {
+                hosted = pins;
+            } else {
+                ordinary = pins;
+            }
+        }
+        let daemon = Process::read(hosted[0].pid() as i32).unwrap();
+        layout.end(&HostedWork::with_daemon(daemon)).unwrap();
+        assert_eq!(provider.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(ordinary[0].wait_for_exit(Duration::from_secs(20)).unwrap());
+        for process in &hosted {
+            assert!(!process.exited().unwrap(), "the daemon's was killed");
+        }
+        layout.end(&HostedWork::default()).unwrap();
+        for process in &hosted {
+            assert!(process.wait_for_exit(Duration::from_secs(20)).unwrap());
+        }
     }
 
     #[test]

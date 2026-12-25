@@ -837,6 +837,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                 return;
             }
         }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
+            return;
+        }
         // An editor that became disabled while focused, such as a message
         // box whose conversation stopped taking messages, lets the focus go:
         // the native editor would go on drawing a caret where typing does

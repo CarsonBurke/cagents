@@ -137,10 +137,23 @@ fn summary(firing: &Firing) -> Result<SkippedOccurrences, String> {
     Ok(value)
 }
 
+/// Whether `firing` stands for every time in a range, which nobody counted.
+/// An overlap or a full precheck that skipped one time has its count before
+/// anything is joined to it.
+fn is_uncounted_range(firing: &Firing) -> bool {
+    firing.skipped_occurrences.is_none()
+        && matches!(
+            firing.skip,
+            Some(SkipReason::Overlap | SkipReason::Capacity)
+        )
+}
+
 fn merge(tx: &Transaction<'_>, previous: &mut Firing, next: &Firing) -> Result<bool, String> {
     if previous.automation != next.automation
         || previous.revision != next.revision
         || previous.skip != next.skip
+        || is_uncounted_range(previous)
+        || is_uncounted_range(next)
         || !measured_skip(tx, previous)?
         || !measured_skip(tx, next)?
     {
@@ -226,46 +239,6 @@ pub(super) fn insert_or_coalesce(
         let mut previous: Firing = decode(&raw)?;
         if merge(tx, &mut previous, firing)? {
             *firing = previous;
-        }
-    }
-    Ok(())
-}
-
-/// History from before groups has one row per occurrence, all ahead of a run
-/// still waiting for someone. Join them once with the rule that governs new
-/// skips; rows that remain apart stay eligible but merge nothing further.
-fn coalesce_ungrouped_skips(tx: &Transaction<'_>) -> Result<(), String> {
-    let ids = tx
-        .prepare(
-            "SELECT id FROM automation_firings
-             WHERE json_extract(record,'$.state')='skipped'
-               AND json_extract(record,'$.skipped_occurrences') IS NULL
-             ORDER BY rowid",
-        )
-        .map_err(|error| error.to_string())?
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| error.to_string())?;
-    for id in ids {
-        let next: String = tx
-            .query_row(
-                "SELECT record FROM automation_firings WHERE id=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT p.record FROM automation_firings f
-                 JOIN automation_firings p ON p.id=f.previous_firing WHERE f.id=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        if let Some(previous) = previous {
-            merge(tx, &mut decode(&previous)?, &decode(&next)?)?;
         }
     }
     Ok(())
@@ -438,7 +411,6 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         super::super::schema::require_current(&tx)?;
-        coalesce_ungrouped_skips(&tx)?;
         prune(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
