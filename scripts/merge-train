@@ -157,7 +157,6 @@ def repair(root, worktree):
     if not ((worktree / ".git").is_file()
             and git(worktree, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).returncode == 0):
         shutil.rmtree(worktree, ignore_errors=True)
-        git(root, "worktree", "prune")
         return
     for name in ("index.lock", "HEAD.lock"):
         lock = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", name).stdout.strip())

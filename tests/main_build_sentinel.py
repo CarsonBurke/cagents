@@ -3435,9 +3435,13 @@ class HandOverTests(unittest.TestCase):
     def test_a_removed_runner_is_checked_out_again(self):
         _, lock = self.watcher()
         lock.close()
-        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        subprocess.run(["rm", "-rf", str(self.runner), str(theirs)], check=True)
         script, _ = self.watcher()
         self.assertIn("first", script.read_text())
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
 
     def test_a_running_watcher_keeps_its_copy_in_place(self):
         self.watcher()
