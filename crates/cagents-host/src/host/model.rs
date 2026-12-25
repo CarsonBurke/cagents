@@ -76,7 +76,9 @@ pub(super) use execution::{
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
-pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
+pub(super) use mailbox::{
+    ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff, OrphanedConversationClaim,
+};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
 mod native_actor;
