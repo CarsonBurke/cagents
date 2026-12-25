@@ -8,11 +8,12 @@
 //! any port of theirs there.
 //!
 //! Only an address the window opens starts one, for that port alone: a link
-//! or a typed address, or a browser pane's saved page as the pane starts. It
-//! listens on loopback addresses only and lasts as long as the window. Each
-//! connection is an `ssh -W` of its own, through the master the window's
-//! sessions share, so nothing is left forwarding in a master that outlives
-//! the window, and nothing has to run on the device.
+//! or a typed address, the page a browser pane saved as the pane starts, or
+//! one it goes back or forward to. It listens on loopback addresses only and
+//! lasts as long as the window. Each connection is an `ssh -W` of its own,
+//! through the master the window's sessions share, so nothing is left
+//! forwarding in a master that outlives the window, and nothing has to run on
+//! the device.
 use super::*;
 use std::{
     collections::HashMap,
@@ -132,13 +133,7 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
 /// leads there as it is.
 pub fn open_shown(device: &Device, url: &Url) -> io::Result<Opened> {
     let shown = Destination::of(url).ok_or(io::ErrorKind::InvalidInput)?;
-    let stands = shown.address == "localhost"
-        && CARRIED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .any(|((host, _), &here)| *host == device.host && here == shown.port);
-    if !stands {
+    if stood_for(device, &shown).is_none() {
         return open(device, url);
     }
     Ok(Opened {
@@ -148,20 +143,42 @@ pub fn open_shown(device: &Device, url: &Url) -> io::Result<Opened> {
     })
 }
 
-/// `url`, which a browser here shows, as it is written on `device`: what
-/// [`open`] leads here from, now or in a window whose ports here differ.
-pub fn written(device: &Device, url: &Url) -> Url {
-    let Some(shown) = Destination::of(url).filter(|shown| shown.address == "localhost") else {
-        return url.clone();
+/// `url` as it leads to `device` from here already, or `None` for an address
+/// on its loopback whose port isn't carried. Opens nothing.
+pub fn carried(device: &Device, url: &Url) -> Option<Url> {
+    let Some(shown) = Destination::of(url) else {
+        return Some(url.clone());
     };
-    let there = CARRIED
+    let here = if stood_for(device, &shown).is_some() {
+        shown.port
+    } else {
+        *CARRIED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(device.host.clone(), shown))?
+    };
+    reaching(url, here).ok()
+}
+
+/// Where on `device` the port here of `shown` leads, if it stands for one of
+/// the device's.
+fn stood_for(device: &Device, shown: &Destination) -> Option<Destination> {
+    if shown.address != "localhost" {
+        return None;
+    }
+    CARRIED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .find(|((host, _), here)| *host == device.host && **here == shown.port)
-        .map(|((_, there), _)| there.clone());
+        .map(|((_, there), _)| there.clone())
+}
+
+/// `url`, which a browser here shows, as it is written on `device`: what
+/// [`open`] leads here from, now or in a window whose ports here differ.
+pub fn written(device: &Device, url: &Url) -> Url {
     let mut written = url.clone();
-    if let Some(there) = there {
+    if let Some(there) = Destination::of(url).and_then(|shown| stood_for(device, &shown)) {
         // Neither can fail: a web address takes any port, and any IP address.
         let _ = written.set_port(Some(there.port));
         if there.address != "localhost" {
@@ -556,8 +573,13 @@ mod tests {
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let there = taken.local_addr().unwrap().port();
         let link = url(&format!("http://localhost:{there}/a"));
+        assert_eq!(carried(&device, &link), None, "nothing is opened");
         let first = open_shown(&device, &link).unwrap();
         let here = first.url.port().unwrap();
+        assert_eq!(carried(&device, &link), Some(first.url.clone()));
+        assert_eq!(carried(&device, &first.url), Some(first.url.clone()));
+        let web = url("https://example.test/a");
+        assert_eq!(carried(&device, &web), Some(web));
         assert_eq!(first.moved, Some((there, here)));
         assert!(first.carry.is_some());
 

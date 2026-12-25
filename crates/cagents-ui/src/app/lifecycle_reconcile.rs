@@ -651,22 +651,26 @@ impl Cagents {
                         };
                         let (mut session, draft) =
                             self.browser_start(card, &session, profile.as_ref());
-                        tasks.push(Self::carry_saved_pages(&mut session));
-                        match spawn_browser(
-                            BrowserStart {
-                                session: &session,
-                                draft: draft.as_ref(),
-                                window: None,
-                            },
-                            profile,
-                            self.browser_driven(card),
-                            visible.contains(&card),
-                            effective_surface_scale(
-                                self.window_geometry.scale_factor,
-                                self.settings.ui_scale,
-                            ),
-                            Some(factory),
-                        ) {
+                        let (carried, reached) = Self::carry_saved_page(&mut session);
+                        tasks.push(carried);
+                        let started = reached.and_then(|()| {
+                            spawn_browser(
+                                BrowserStart {
+                                    session: &session,
+                                    draft: draft.as_ref(),
+                                    window: None,
+                                },
+                                profile,
+                                self.browser_driven(card),
+                                visible.contains(&card),
+                                effective_surface_scale(
+                                    self.window_geometry.scale_factor,
+                                    self.settings.ui_scale,
+                                ),
+                                Some(factory),
+                            )
+                        });
+                        match started {
                             Ok(runtime) => {
                                 self.browser_started(card);
                                 self.cards

@@ -264,12 +264,13 @@ and a notice says which.
 
 Only opening such an address does this, for that port alone. The port stays open
 to programs on this computer until the window closes. A browser pane saves the
-device's own address, so when it is restored, reopened or duplicated its port,
-and those of the pages in its history, open here again. A link that a page
-opens in its own pane, and what a page fetches by itself, still mean this
-computer unless the port is open already. To see a server on this computer, use
-a window of this computer. The device's SSH server must allow forwarding
-(`AllowTcpForwarding`), which it does by default.
+device's own address, so when it is restored, reopened or duplicated the port
+of the page it shows opens here again. The port of a page in its history opens
+once you go back or forward to it. A link that a page opens in its own pane,
+and what a page fetches by itself, still mean this computer unless the port is
+open already. To see a server on this computer, use a window of this computer.
+The device's SSH server must allow forwarding (`AllowTcpForwarding`), which it
+does by default.
 
 ## Starting a chat on another device
 

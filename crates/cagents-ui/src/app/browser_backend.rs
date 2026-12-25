@@ -1535,9 +1535,35 @@ mod action_tests {
         false
     }
 
+    /// Runs `act` with no descriptor to spare, so it can open no port.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn without_descriptors(act: impl FnOnce()) {
+        let limit = |soft: libc::rlim_t, hard: libc::rlim_t| {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            // SAFETY: setrlimit only reads the struct it is given.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        };
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes this valid struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
+        limit(0, before.rlim_max);
+        act();
+        limit(before.rlim_cur, before.rlim_max);
+    }
+
     /// A browser pane saves the device's own address, not the port that
     /// stands for it here until the window closes, and reaches the device
-    /// again when it is restored or duplicated.
+    /// again when it is restored or duplicated. Only the page it starts on
+    /// opens a port; one in its history does once the pane goes there.
     #[cfg(feature = "browser-protocol-fixture")]
     #[test]
     fn a_restored_panes_localhost_is_the_devices_in_its_window() {
@@ -1567,21 +1593,49 @@ mod action_tests {
         };
         let last = || spawns.spawns().last().unwrap().0.clone();
 
+        // A page before it, on another of the device's ports.
+        let taken_too = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let earlier = at(taken_too.local_addr().unwrap().port(), "a");
+        let device = crate::device::selected().unwrap();
+        let carried = |url: &Url| crate::device::loopback::carried(device, url);
+
         // As the window that saved it left it.
         let CardKind::Browser(saved) = &mut app.card_state_mut(page).unwrap().kind else {
             unreachable!()
         };
         saved.current_url = at(there, "b");
-        saved.history = vec![at(there, "a"), at(there, "b")];
+        saved.history = vec![earlier.clone(), at(there, "b")];
         saved.history_index = 1;
         let saved = saved.clone();
         app.remember_persons_browser(saved.id);
-        let _carried = app.retry_card(page);
+        // With no port to open here, its page can't start: the address would
+        // lead to this computer's own server.
+        without_descriptors(|| drop(app.retry_card(page)));
+        assert!(spawns.spawns().is_empty());
+        assert!(matches!(app.cards.get(&page), Some(CardRuntime::Failed(_))));
+        assert_eq!(session(&app, page), saved);
+        assert_eq!(carried(&at(there, "b")), None);
+
+        let _carrying = app.retry_card(page);
         let here = last().url.port().unwrap();
         assert_ne!(here, there, "that port is this computer's own server");
         assert_eq!(last().url, at(here, "b"));
-        assert_eq!(last().history, [at(here, "a"), at(here, "b")]);
+        assert_eq!(last().history, [earlier.clone(), at(here, "b")]);
         assert_eq!(session(&app, page), saved);
+        assert_eq!(carried(&earlier), None, "one port is open");
+
+        // Back opens the other, or stays.
+        without_descriptors(|| assert!(app.carry_history_step(page, -1).is_none()));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Couldn't open links-test's port on this computer."
+        );
+        assert_eq!(carried(&earlier), None);
+        assert!(app.carry_history_step(page, 1).is_some(), "no such page");
+        let _carrying_back = app.update(Message::BrowserBack(page));
+        let back = carried(&earlier).expect("Back opens its page's port");
+        assert_ne!(back.port(), earlier.port());
+        assert_eq!(back.path(), "/a");
 
         // Where its page goes is saved as the device writes it too, while the
         // address bar shows where it is here.
@@ -1589,16 +1643,13 @@ mod action_tests {
         drop(app.handle_browser_event(
             page,
             BrowserEvent::HistoryChanged {
-                entries: vec![at(here, "a"), at(here, "b"), at(here, "c")],
+                entries: vec![back, at(here, "b"), at(here, "c")],
                 current: 2,
             },
         ));
         let moved = session(&app, page);
         assert_eq!(moved.current_url, at(there, "c"));
-        assert_eq!(
-            moved.history,
-            [at(there, "a"), at(there, "b"), at(there, "c")]
-        );
+        assert_eq!(moved.history, [earlier, at(there, "b"), at(there, "c")]);
         assert_eq!(moved.history_index, 2);
         let Some(CardRuntime::Browser(browser)) = app.cards.get(&page) else {
             panic!("the restored pane has no page")

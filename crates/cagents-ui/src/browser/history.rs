@@ -140,13 +140,18 @@ impl NavigationState {
     }
 
     /// Moves one entry back (`-1`) or forward (`1`), or returns `None` at that
-    /// end of the history.
-    pub(super) fn traverse(&mut self, delta: isize) -> Option<HistoryStep> {
+    /// end of the history. An entry the engine doesn't hold is loaded at the
+    /// address `reach` answers for it, and the card stays where it is if
+    /// there is none.
+    pub(super) fn traverse(
+        &mut self,
+        delta: isize,
+        reach: impl FnOnce(&Url) -> Option<Url>,
+    ) -> Option<HistoryStep> {
         let (entries, current) = self.all_entries();
         let target = current
             .checked_add_signed(delta)
             .filter(|target| *target < entries.len() && *target != current)?;
-        self.url = entries[target].clone();
         if target + 1 == current
             && let Some(start) = self.stoppable_window()
         {
@@ -157,8 +162,22 @@ impl NavigationState {
                 .truncate(self.back.len() - (self.engine_index + 1 - start));
             self.window_start = start;
             self.pending = None;
+            self.url = entries[target].clone();
             return Some(HistoryStep::Stop);
         }
+        if self.pending.is_none()
+            && let Some(engine_target) = self.engine_index.checked_add_signed(delta)
+            && (self.window_start..self.engine.len()).contains(&engine_target)
+        {
+            self.engine_index = engine_target;
+            self.url = entries[target].clone();
+            return Some(if delta < 0 {
+                HistoryStep::Back
+            } else {
+                HistoryStep::Forward
+            });
+        }
+        self.url = reach(&entries[target])?;
         if let Some(pending) = &mut self.pending {
             let replaced = std::mem::replace(&mut pending.url, self.url.clone());
             pending.window_start = None;
@@ -168,16 +187,6 @@ impl NavigationState {
             // one, which commits after the same entry.
             pending.replaced.push(replaced);
             return Some(HistoryStep::Load(self.url.clone()));
-        }
-        if let Some(engine_target) = self.engine_index.checked_add_signed(delta)
-            && (self.window_start..self.engine.len()).contains(&engine_target)
-        {
-            self.engine_index = engine_target;
-            return Some(if delta < 0 {
-                HistoryStep::Back
-            } else {
-                HistoryStep::Forward
-            });
         }
         self.back = entries[..target].to_vec();
         self.forward = entries[target + 1..].to_vec();
@@ -358,6 +367,11 @@ mod tests {
         NavigationState::restored(&history[index], history, index)
     }
 
+    /// A step whose entry, if it has to be loaded, is reached as it is.
+    fn step(state: &mut NavigationState, delta: isize) -> Option<HistoryStep> {
+        state.traverse(delta, |url| Some(url.clone()))
+    }
+
     fn report(state: &mut NavigationState, paths: &[&str], current: usize) {
         state.engine_history_changed(urls(paths), current);
     }
@@ -380,18 +394,42 @@ mod tests {
         report(&mut state, &["a", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b"]), 1));
 
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
         assert_eq!(state.url(), &url("a"));
         assert_eq!(shown(&state), (urls(&["a", "b"]), 0));
         report(&mut state, &["a", "b"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b"]), 0));
-        assert_eq!(state.traverse(-1), None);
+        assert_eq!(step(&mut state, -1), None);
 
-        assert_eq!(state.traverse(1), Some(HistoryStep::Forward));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Forward));
         report(&mut state, &["a", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b"]), 1));
         assert_eq!(state.url(), &url("b"));
-        assert_eq!(state.traverse(1), None);
+        assert_eq!(step(&mut state, 1), None);
+    }
+
+    #[test]
+    fn an_entry_reached_at_another_address_is_shown_and_committed_there() {
+        let mut state = restored(&urls(&["a", "b"]), 1);
+        report(&mut state, &["b"], 0);
+        // Without an address the card stays on `b`.
+        assert_eq!(state.traverse(-1, |_| None), None);
+        assert_eq!(state.url(), &url("b"));
+        assert_eq!(shown(&state), (urls(&["a", "b"]), 1));
+
+        let step = state.traverse(-1, |entry| {
+            assert_eq!(entry, &url("a"));
+            Some(url("moved"))
+        });
+        assert_eq!(step, Some(HistoryStep::Load(url("moved"))));
+        assert_eq!(state.url(), &url("moved"));
+        assert_eq!(shown(&state), (urls(&["moved", "b"]), 0));
+        report(&mut state, &["b", "moved"], 1);
+        assert_eq!(shown(&state), (urls(&["moved", "b"]), 0));
+        // An entry the engine holds is not asked about.
+        report(&mut state, &["b", "moved", "c"], 2);
+        let step = state.traverse(-1, |_| panic!("the engine holds it"));
+        assert_eq!(step, Some(HistoryStep::Back));
     }
 
     #[test]
@@ -399,9 +437,9 @@ mod tests {
         let mut state = started_on_a();
         report(&mut state, &["a", "b"], 1);
         report(&mut state, &["a", "b", "c"], 2);
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), None);
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), None);
         report(&mut state, &["a", "b", "c"], 1);
         report(&mut state, &["a", "b", "c"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
@@ -415,21 +453,21 @@ mod tests {
         report(&mut state, &["b"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
 
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
         report(&mut state, &["b", "a"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
-        assert_eq!(state.traverse(-1), None);
+        assert_eq!(step(&mut state, -1), None);
 
         // `b` is in the engine, but before the page that replaced it: loading it
         // again keeps the card's order instead of the engine's.
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("b"))));
         report(&mut state, &["b", "a", "b"], 2);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("c"))));
         report(&mut state, &["b", "a", "b", "c"], 3);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 2));
-        assert_eq!(state.traverse(1), None);
+        assert_eq!(step(&mut state, 1), None);
     }
 
     #[test]
@@ -438,8 +476,8 @@ mod tests {
         report(&mut state, &["b"], 0);
         report(&mut state, &["b", "d"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "d"]), 2));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
     }
 
     #[test]
@@ -455,16 +493,16 @@ mod tests {
     fn navigating_after_back_discards_the_forward_entries() {
         let mut state = started_on_a();
         report(&mut state, &["a", "b"], 1);
-        state.traverse(-1);
+        step(&mut state, -1);
         report(&mut state, &["a", "b"], 0);
 
         state.navigate(url("typed"));
         assert_eq!(shown(&state), (urls(&["a", "typed"]), 1));
         report(&mut state, &["a", "typed"], 1);
         assert_eq!(shown(&state), (urls(&["a", "typed"]), 1));
-        assert_eq!(state.traverse(1), None);
+        assert_eq!(step(&mut state, 1), None);
         // The engine kept `a` in front of the typed page, so Back traverses to it.
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
@@ -474,8 +512,8 @@ mod tests {
         state.navigate(url("typed"));
         report(&mut state, &["b", "typed"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "typed"]), 2));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
     }
 
     #[test]
@@ -493,8 +531,8 @@ mod tests {
         report(&mut state, &["b", "d"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "d"]), 2));
         // Two quick Backs: the first is the engine's, the second leaves its list.
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
 
         // The engine reports the first Back only after the second was asked for.
         report(&mut state, &["b", "d"], 0);
@@ -502,7 +540,7 @@ mod tests {
         assert_eq!(state.url(), &url("a"));
         report(&mut state, &["b", "a"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "d"]), 0));
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("b"))));
     }
 
     #[test]
@@ -515,8 +553,8 @@ mod tests {
         assert_eq!(shown(&state), (urls(&["a", "b2", "x"]), 2));
         report(&mut state, &["a", "b2", "x"], 2);
         assert_eq!(shown(&state), (urls(&["a", "b2", "x"]), 2));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
@@ -526,9 +564,9 @@ mod tests {
         report(&mut state, &["article"], 0);
         report(&mut state, &["article", "home"], 1);
         assert_eq!(shown(&state), (urls(&["home", "article", "home"]), 2));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
         report(&mut state, &["article", "home"], 0);
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("home"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("home"))));
         // The engine's list after the load equals the one before it.
         report(&mut state, &["article", "home"], 1);
         assert_eq!(shown(&state), (urls(&["home", "article", "home"]), 0));
@@ -536,7 +574,7 @@ mod tests {
         // The load committed, so a link from it starts a fresh forward.
         report(&mut state, &["article", "home", "x"], 2);
         assert_eq!(shown(&state), (urls(&["home", "x"]), 1));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
@@ -548,7 +586,7 @@ mod tests {
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         report(&mut state, &["a", "y"], 1);
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
@@ -560,11 +598,11 @@ mod tests {
 
         // The engine still shows `b`, so the load stops rather than `b`
         // loading again.
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Stop));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Stop));
         assert_eq!(state.url(), &url("b"));
         assert_eq!(shown(&state), (urls(&["a", "b"]), 1));
         report(&mut state, &["a", "b"], 1);
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
@@ -572,25 +610,25 @@ mod tests {
         let mut state = started_on_a();
         report(&mut state, &["a", "b"], 1);
         state.navigate(url("x"));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Stop));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Stop));
         // `x` committed before the stop reached the engine.
         report(&mut state, &["a", "b", "x"], 2);
         assert_eq!(shown(&state), (urls(&["a", "b", "x"]), 2));
         assert_eq!(state.url(), &url("x"));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
     }
 
     #[test]
     fn a_replaced_load_the_engine_committed_anyway_leaves_the_card_s_order() {
         let mut state = restored(&urls(&["a", "b", "c"]), 2);
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("b"))));
         // `c` committed before the engine heard Back, then `b` after it.
         report(&mut state, &["c"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
         assert_eq!(state.url(), &url("b"));
         report(&mut state, &["c", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("c"))));
     }
 
     #[test]
@@ -602,9 +640,9 @@ mod tests {
             report(&mut state, &["c", "d", "e"], 2);
             assert_eq!(shown(&state), (urls(&["a", "b", "c", "d", "e"]), 4));
             // Three quick Backs: two in the engine, then one out of it.
-            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
-            assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+            assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+            assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
+            assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("b"))));
             if back_committed_first {
                 report(&mut state, &["c", "d", "e"], 1);
                 report(&mut state, &["c", "d", "b"], 2);
@@ -631,9 +669,9 @@ mod tests {
             // Back is still in flight (`reported_index` is still `c`) when a
             // typed address replaces it; Chromium drops the Back and starts
             // loading `x` from `c`, so stopping `x` would leave Chromium on `c`.
-            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+            assert_eq!(step(&mut state, -1), Some(HistoryStep::Back));
             state.navigate(url("x"));
-            assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+            assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("b"))));
             if back_committed_first {
                 report(&mut state, &["a", "b", "c"], 1);
                 report(&mut state, &["a", "b", "b"], 2);
@@ -659,23 +697,23 @@ mod tests {
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         report(&mut state, &["a", "x", "y"], 2);
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
     }
 
     #[test]
     fn back_during_a_restored_card_s_first_load_loads_the_neighbour() {
         let mut state = restored(&urls(&["a", "b", "c"]), 2);
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("b"))));
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
         // The engine dropped `c` and commits `b` as its first entry.
         report(&mut state, &["b"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
-        assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
+        assert_eq!(step(&mut state, -1), Some(HistoryStep::Load(url("a"))));
         // A second Back before `a` commits replaces that load too.
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("b"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("b"))));
         report(&mut state, &["b", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
-        assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+        assert_eq!(step(&mut state, 1), Some(HistoryStep::Load(url("c"))));
     }
 
     #[test]

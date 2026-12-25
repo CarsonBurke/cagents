@@ -2338,22 +2338,28 @@ impl Cagents {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
+                let Some(carried) = self.carry_history_step(card, -1) else {
+                    return Task::none();
+                };
                 let task =
                     browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
-                self.browser_toolbar_action(card, task)
+                Task::batch([carried, self.browser_toolbar_action(card, task)])
             }
             #[cfg(target_os = "linux")]
             Message::BrowserForward(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
+                let Some(carried) = self.carry_history_step(card, 1) else {
+                    return Task::none();
+                };
                 let task = browser_command(
                     &self.cards,
                     card,
                     |handle| handle.forward(),
                     &mut self.status,
                 );
-                self.browser_toolbar_action(card, task)
+                Task::batch([carried, self.browser_toolbar_action(card, task)])
             }
             #[cfg(target_os = "linux")]
             Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {

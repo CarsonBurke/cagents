@@ -1662,18 +1662,30 @@ impl Cagents {
         })
     }
 
-    /// Makes the `localhost` pages of `session`, a browser pane's saved one,
-    /// reach the device in a device's window, before the pane starts with
-    /// them. The task carries their ports, whether or not the pane starts.
+    /// Makes the page `session`, a browser pane's saved one, starts on reach
+    /// the device if it is its `localhost`, before the pane starts. Its other
+    /// pages wait until the pane goes to one: see
+    /// [`Self::carry_history_step`].
+    ///
+    /// The task carries the port, whether or not the pane starts, and must
+    /// run. A pane that gets an error must not start: the address leads to
+    /// this computer's own server, if anything.
     #[cfg(target_os = "linux")]
-    pub(super) fn carry_saved_pages(session: &mut BrowserSession) -> Task<Message> {
+    pub(super) fn carry_saved_page(
+        session: &mut BrowserSession,
+    ) -> (Task<Message>, Result<(), String>) {
         use crate::device::loopback;
 
         let Some(device) = crate::device::selected() else {
-            return Task::none();
+            return (Task::none(), Ok(()));
         };
+        // The browser opens on the entry; the address is the same page's.
+        let index = session
+            .history_index
+            .min(session.history.len().saturating_sub(1));
+        let entry = session.history.get_mut(index);
         let mut carried = Vec::new();
-        for url in std::iter::once(&mut session.current_url).chain(&mut session.history) {
+        for url in std::iter::once(&mut session.current_url).chain(entry) {
             if !loopback::is_loopback(url) {
                 continue;
             }
@@ -1687,11 +1699,49 @@ impl Cagents {
                     );
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "a saved page can't reach the device's port");
+                    let failed = format!("{}'s port can't open here: {error}", device.name);
+                    return (Task::batch(carried), Err(failed));
                 }
             }
         }
-        Task::batch(carried)
+        (Task::batch(carried), Ok(()))
+    }
+
+    /// Carries the port of the page `delta` entries from the one browser
+    /// pane `card` shows, before it goes there, if that is the device's
+    /// `localhost`. The browser loads an entry it doesn't hold afresh, and
+    /// only once its port is carried. `None` once it has said why that can't
+    /// be.
+    #[cfg(target_os = "linux")]
+    pub(super) fn carry_history_step(
+        &mut self,
+        card: CardId,
+        delta: isize,
+    ) -> Option<Task<Message>> {
+        use crate::device::loopback;
+
+        let saved = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Browser(session)) => Some(session),
+            _ => None,
+        };
+        let target = self
+            .browser_stand_in(card)
+            .or(saved)
+            .and_then(|session| {
+                let index = session.history_index.checked_add_signed(delta)?;
+                session.history.get(index)
+            })
+            .filter(|url| {
+                crate::device::selected()
+                    .is_some_and(|device| loopback::carried(device, url).is_none())
+            })
+            .cloned();
+        match target {
+            Some(url) => self
+                .carry_device_port(url, loopback::open_shown)
+                .map(|carried| carried.task),
+            None => Some(Task::none()),
+        }
     }
 
     /// Opens `url`, a browser pane's saved page, in the system browser.
