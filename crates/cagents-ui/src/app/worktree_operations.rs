@@ -102,10 +102,11 @@ impl ActiveWorktreeOperation {
     }
 
     /// Whether its branch existed before it, which the dialog had said.
-    pub(super) fn checks_out_existing(&self) -> bool {
+    pub(super) fn existing_branch(&self) -> Option<&str> {
         self.request
             .as_ref()
-            .is_some_and(CreateWorktreeRequest::checks_out_existing)
+            .filter(|request| request.checks_out_existing())
+            .map(|request| request.branch.as_str())
     }
 
     /// Why it stopped, unless the user stopped it: a cancellation needs no

@@ -233,6 +233,7 @@ fn sentence(message: &str) -> String {
 struct Resolution {
     id: OperationId,
     token: CancellationToken,
+    branch: String,
 }
 
 /// Worktree setup state shown inside the creation dialog when a repository
@@ -495,7 +496,7 @@ impl WorktreeDialog {
             return Ok(normalized);
         };
         if normalized.starts_with(prefix)
-            || self.told_existing()
+            || self.existing.as_deref() == Some(normalized.as_str())
             || self
                 .refs
                 .as_ref()
@@ -506,6 +507,7 @@ impl WorktreeDialog {
         crate::repository::ValidatedBranchName::parse(format!("{prefix}{normalized}"))
             .map(String::from)
     }
+
     /// What can be checked without Git: that there is a branch, and that it
     /// (plus any configured prefix) is one Git would accept.
     fn validate(&self) -> Result<(), WorktreeInputError> {
@@ -545,7 +547,8 @@ impl WorktreeDialog {
 
     /// Whether a request found the branch that is asked for.
     fn told_existing(&self) -> bool {
-        self.existing.as_deref() == Some(self.draft.requested_branch().trim())
+        self.existing.is_some()
+            && self.existing.as_deref() == self.resolved_branch_input().ok().as_deref()
     }
 
     /// Whether the branch exists, as far as is known here. A pull request's
@@ -554,9 +557,9 @@ impl WorktreeDialog {
         self.checkout_notice.is_none()
             && (self.told_existing()
                 || self
-                    .refs
-                    .as_ref()
-                    .and_then(|refs| refs.outcome(self.draft.requested_branch(), ""))
+                    .resolved_branch_input()
+                    .ok()
+                    .and_then(|branch| self.refs.as_ref()?.outcome(&branch, ""))
                     .is_some_and(|outcome| outcome.checks_out_existing()))
     }
 
@@ -1116,6 +1119,7 @@ impl Cagents {
         dialog.resolving = Some(Resolution {
             id: operation_id,
             token: token.clone(),
+            branch: resolved_branch.clone(),
         });
         let project_id = dialog.project_id;
         let save_prefix = dialog
@@ -1222,7 +1226,7 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        dialog.resolving = None;
+        let resolved_branch = dialog.resolving.take().map(|resolution| resolution.branch);
         match result {
             Ok(request) if dialog.names_existing() && !request.checks_out_existing() => {
                 dialog.refuse_missing(request.branch.as_str())
@@ -1242,7 +1246,9 @@ impl Cagents {
             // The line about the branch says what the refusal would, and the
             // next Create goes on without the base.
             Err(error) if error.branch_exists && dialog.checkout_notice.is_none() => {
-                dialog.existing = Some(dialog.draft.requested_branch().trim().to_owned());
+                dialog.existing = resolved_branch
+                    .or_else(|| dialog.resolved_branch_input().ok())
+                    .or_else(|| Some(dialog.draft.requested_branch().trim().to_owned()));
                 WorktreeField::Branch.focus()
             }
             Err(error) => dialog.show_error(error),
@@ -1269,7 +1275,7 @@ impl Cagents {
         if self.dialogs.worktree.is_some() {
             return Task::none();
         }
-        let Some((project_id, repository, draft, failure, existed)) =
+        let Some((project_id, repository, draft, failure, existed_branch)) =
             self.worktree_operations.get(&id).and_then(|operation| {
                 operation.reopenable_draft().map(|draft| {
                     (
@@ -1277,7 +1283,7 @@ impl Cagents {
                         operation.repository().map(Path::to_path_buf),
                         draft.clone(),
                         operation.failure().map(WorktreeInputError::recorded),
-                        operation.checks_out_existing(),
+                        operation.existing_branch().map(str::to_owned),
                     )
                 })
             })
@@ -1297,7 +1303,18 @@ impl Cagents {
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
         if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
-            dialog.existing = existed.then(|| dialog.draft.requested_branch().trim().to_owned());
+            dialog.existing = existed_branch.map(|branch| {
+                let normalized =
+                    crate::repository::worktree_branch_input(dialog.draft.requested_branch()).ok();
+                if normalized
+                    .as_deref()
+                    .is_some_and(|typed| typed == branch || typed.ends_with(&format!("/{branch}")))
+                {
+                    normalized.unwrap()
+                } else {
+                    dialog.resolved_branch_input().unwrap_or(branch)
+                }
+            });
         }
         if submit {
             Task::batch([focus, self.submit_worktree_dialog()])
@@ -2783,6 +2800,7 @@ mod tests {
 
         let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
         assert_eq!(dialog(&app).draft, draft);
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         assert_eq!(creation_notices(&app), 1, "nothing was created again yet");
         let retry = resolution(&app);
@@ -4764,8 +4782,7 @@ mod tests {
             None,
         );
         app.dialogs.worktree.as_mut().unwrap().refs_settled = true;
-        app.dialogs.worktree.as_mut().unwrap().default_parent =
-            Some(PathBuf::from("/repo/.worktrees"));
+        setup_read(&mut app, None);
 
         drop(app.update(Message::WorktreePrefixChanged("agent/".into())));
         drop(app.update(Message::WorktreeBranchChanged("task-one".into())));
@@ -4786,8 +4803,7 @@ mod tests {
         );
         assert_eq!(dialog(&app).active_branch_prefix(), Some("agent/"));
         app.dialogs.worktree.as_mut().unwrap().refs_settled = true;
-        app.dialogs.worktree.as_mut().unwrap().default_parent =
-            Some(PathBuf::from("/repo/.worktrees"));
+        setup_read(&mut app, None);
         drop(app.update(Message::WorktreePrefixChanged(String::new())));
         drop(app.update(Message::WorktreeBranchChanged("task-two".into())));
         drop(app.update(Message::SubmitWorktree));
@@ -4801,5 +4817,70 @@ mod tests {
             None,
         );
         assert_eq!(dialog(&app).active_branch_prefix(), None);
+    }
+
+    /// A project's branch prefix keeps existing prefixed branches recognized
+    /// across cached refs, unfetched remotes, prefix edits, and vanished checks.
+    #[test]
+    fn prefixed_existing_branch_warns_about_unused_base_and_keeps_its_prefix() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        drop(app.update(Message::WorktreePrefixChanged("agent/".into())));
+        drop(app.update(Message::WorktreeBranchChanged("task-one".into())));
+        drop(app.update(Message::WorktreeBaseChanged("main".into())));
+        // Cached refs know agent/task-one exists.
+        let refs = WorktreeRefs::for_tests(&["main", "agent/task-one"], &[], Some("main"));
+        drop(app.update(Message::WorktreeRefsLoaded {
+            project_id: project,
+            refs: Some(refs),
+        }));
+        assert_eq!(
+            dialog(&app).resolved_branch_input().as_deref(),
+            Ok("agent/task-one")
+        );
+        assert!(dialog(&app).names_existing());
+        assert!(dialog(&app).base_unused());
+        assert_eq!(dialog(&app).requested_base(), "");
+        assert_eq!(
+            dialog(&app).outcome().map(|outcome| outcome.say()),
+            Some("Checks out the existing branch agent/task-one.".into())
+        );
+
+        // Unfetched remote: agent/fresh is not in cached refs, so Submit sends
+        // the base and Git answers branch_exists; the dialog keeps agent/fresh
+        // instead of dropping the prefix.
+        drop(app.update(Message::WorktreeBranchChanged("fresh".into())));
+        assert!(!dialog(&app).names_existing());
+        drop(app.update(Message::SubmitWorktree));
+        let first = resolution(&app);
+        drop(app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id: first,
+            result: Err(WorktreeInputError {
+                field: Some(WorktreeField::Base),
+                message: "already exists".into(),
+                branch_exists: true,
+            }),
+        }));
+        assert_eq!(
+            dialog(&app).resolved_branch_input().as_deref(),
+            Ok("agent/fresh")
+        );
+        assert!(dialog(&app).told_existing());
+        assert!(dialog(&app).base_unused());
+        assert_eq!(
+            dialog(&app).outcome().map(|outcome| outcome.say()),
+            Some("Checks out the existing branch agent/fresh.".into())
+        );
+
+        // Editing the prefix clears the existing match for the old prefixed name.
+        drop(app.update(Message::WorktreePrefixChanged("other/".into())));
+        assert_eq!(
+            dialog(&app).resolved_branch_input().as_deref(),
+            Ok("other/fresh")
+        );
+        assert!(!dialog(&app).told_existing());
+        assert!(!dialog(&app).base_unused());
     }
 }
