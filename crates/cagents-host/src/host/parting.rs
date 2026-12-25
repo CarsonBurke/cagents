@@ -15,11 +15,11 @@ use super::{
 };
 use crate::{
     daemon::{
-        holder_registry::{Kind, holding_process},
+        holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
     },
     model::{HostSessionProof, TerminalId},
-    supervisor::{Line, Note},
+    supervisor::{Expected, Line, Note, Unwell},
     terminal::{TerminalHandle, stop_reading_output},
     terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, StartupState},
 };
@@ -131,7 +131,8 @@ pub(super) fn last_word(proof: &HostSessionProof) -> ServerEnvelope {
 pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
     let started = Instant::now();
     let polite = started + POLITE;
-    let stopping = || SERVICE.leaving() || host.is_shutting_down();
+    // The second is set before whoever stops it lets go of the gate.
+    let stopping = || SERVICE.leaving() || host.shutting_down();
     // One that is stopped after this ends at once, as if it had been killed
     // right after. The next start takes up its sessions.
     if stopping()
@@ -236,44 +237,64 @@ fn names_window(program: &Path) -> bool {
         .is_some_and(|name| name == "cagents-ui" || name.starts_with("cagents-ui "))
 }
 
-/// Tells the supervisor of a daemon on trial once everything the one before it
-/// had in hand goes on, or what doesn't.
-pub(super) fn watch_health(host: &SharedHost, note: Note, line: Arc<Line>) -> io::Result<()> {
+/// Sees whether what another daemon had in hand goes on in this one, and tells
+/// the supervisor what that means.
+pub(super) fn watch_health(
+    host: &SharedHost,
+    expected: Expected,
+    line: Arc<Line>,
+) -> io::Result<()> {
     let host = Arc::clone(host);
     thread::Builder::new()
         .name("cagents-trial".into())
         .spawn(move || {
-            let mut trial = Trial {
-                sessions: note
-                    .sessions
-                    .into_iter()
-                    .map(TerminalId::from_uuid)
-                    .collect(),
-                windows: note.windows.into_iter().collect(),
-                started: Instant::now(),
-            };
-            loop {
-                match trial.look(&host) {
+            let in_doubt = matches!(expected, Expected::InDoubt(_));
+            let mut waiting = Waiting::new(match expected {
+                Expected::ByTrial(Some(note)) | Expected::InDoubt(note) => note,
+                Expected::ByTrial(None) => Note {
+                    sessions: living_sessions(),
+                    windows: Vec::new(),
+                },
+            });
+            let health = loop {
+                match waiting.look(&host) {
                     Health::Coming => thread::sleep(HEALTH_CHECK),
-                    Health::Well => {
-                        tracing::info!(
-                            took_ms = trial.started.elapsed().as_millis() as u64,
-                            "everything goes on in this version"
-                        );
-                        return line.healthy();
-                    }
-                    Health::Unwell(why) => {
-                        tracing::error!(%why, "this version doesn't do");
-                        return line.unwell(why);
-                    }
+                    health => break health,
+                }
+            };
+            let took_ms = waiting.started.elapsed().as_millis() as u64;
+            match health {
+                Health::Unwell(_) if in_doubt => line.excuse(),
+                _ if in_doubt => line.blame(),
+                Health::Unwell(unwell) => {
+                    tracing::error!(why = %unwell.why, took_ms, "this version doesn't do");
+                    line.unwell(unwell);
+                }
+                _ => {
+                    tracing::info!(took_ms, "everything goes on in this version");
+                    line.healthy();
                 }
             }
         })
         .map(drop)
 }
 
+/// The sessions that go on in processes of their own, whoever had them.
+fn living_sessions() -> Vec<uuid::Uuid> {
+    [Kind::Terminal, Kind::Native]
+        .into_iter()
+        .flat_map(|kind| {
+            holder_registry::observed(kind).unwrap_or_else(|error| {
+                tracing::warn!(%error, ?kind, "what still runs can't be read");
+                Vec::new()
+            })
+        })
+        .map(|record| record.terminal.as_uuid())
+        .collect()
+}
+
 /// What is still to come back.
-struct Trial {
+struct Waiting {
     sessions: BTreeSet<TerminalId>,
     windows: BTreeSet<u32>,
     started: Instant,
@@ -283,14 +304,25 @@ struct Trial {
 enum Health {
     Coming,
     Well,
-    /// One clause for a person.
-    Unwell(String),
+    Unwell(Unwell),
 }
 
-impl Trial {
+impl Waiting {
+    fn new(note: Note) -> Self {
+        Self {
+            sessions: note
+                .sessions
+                .into_iter()
+                .map(TerminalId::from_uuid)
+                .collect(),
+            windows: note.windows.into_iter().collect(),
+            started: Instant::now(),
+        }
+    }
+
     fn look(&mut self, host: &SharedHost) -> Health {
         if let StartupState::Retained { detail } = host.startup_state() {
-            return Health::Unwell(detail);
+            return Health::Unwell(detail.into());
         }
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -312,20 +344,27 @@ impl Trial {
         if ready && self.sessions.is_empty() && self.windows.is_empty() {
             return Health::Well;
         }
-        if elapsed >= TAKING_UP && !self.sessions.is_empty() {
-            return Health::Unwell(match self.sessions.len() {
+        let why = if elapsed >= TAKING_UP && !self.sessions.is_empty() {
+            match self.sessions.len() {
                 1 => "a running session wasn't taken up".into(),
                 count => format!("{count} running sessions weren't taken up"),
-            });
-        }
-        if elapsed >= CONNECTING {
-            return Health::Unwell(match self.windows.len() {
+            }
+        } else if elapsed >= CONNECTING {
+            match self.windows.len() {
                 0 => "it didn't finish starting".into(),
                 1 => "a window didn't connect again".into(),
                 count => format!("{count} windows didn't connect again"),
-            });
-        }
-        Health::Coming
+            }
+        } else {
+            return Health::Coming;
+        };
+        Health::Unwell(Unwell {
+            why,
+            missing: Note {
+                sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
+                windows: self.windows.iter().copied().collect(),
+            },
+        })
     }
 }
 
@@ -423,25 +462,36 @@ mod tests {
     #[test]
     fn a_version_is_well_once_every_session_and_window_is_back() {
         let id = TerminalId::new();
-        let mut trial = Trial {
-            sessions: BTreeSet::from([id]),
-            windows: BTreeSet::from([1]),
-            started: Instant::now(),
-        };
-        assert_eq!(trial.judge(Duration::ZERO, true), Health::Coming);
+        let mut waiting = Waiting::new(Note {
+            sessions: vec![id.as_uuid()],
+            windows: vec![1],
+        });
+        assert_eq!(waiting.judge(Duration::ZERO, true), Health::Coming);
         assert_eq!(
-            trial.judge(TAKING_UP, true),
-            Health::Unwell("a running session wasn't taken up".into())
+            waiting.judge(TAKING_UP, true),
+            Health::Unwell(Unwell {
+                why: "a running session wasn't taken up".into(),
+                missing: Note {
+                    sessions: vec![id.as_uuid()],
+                    windows: vec![1],
+                },
+            })
         );
-        trial.sessions.clear();
-        assert_eq!(trial.judge(TAKING_UP, true), Health::Coming);
+        waiting.sessions.clear();
+        assert_eq!(waiting.judge(TAKING_UP, true), Health::Coming);
         assert_eq!(
-            trial.judge(CONNECTING, true),
-            Health::Unwell("a window didn't connect again".into())
+            waiting.judge(CONNECTING, true),
+            Health::Unwell(Unwell {
+                why: "a window didn't connect again".into(),
+                missing: Note {
+                    sessions: Vec::new(),
+                    windows: vec![1],
+                },
+            })
         );
-        trial.windows.clear();
-        assert_eq!(trial.judge(Duration::ZERO, false), Health::Coming);
-        assert_eq!(trial.judge(Duration::ZERO, true), Health::Well);
+        waiting.windows.clear();
+        assert_eq!(waiting.judge(Duration::ZERO, false), Health::Coming);
+        assert_eq!(waiting.judge(Duration::ZERO, true), Health::Well);
     }
 
     #[test]

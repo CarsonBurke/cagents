@@ -288,6 +288,33 @@ fn a_version_that_ends_in_its_trial_leaves_the_one_before() {
 }
 
 #[test]
+fn a_trial_goes_on_when_its_supervisor_is_killed() {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "20");
+    });
+    let supervisor = service.supervisor();
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+    let version = Version::that_works();
+
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+    kill_and_see_it_gone(supervisor);
+    // The next one is of the version on trial, and still brings the one from
+    // before back.
+    service.eventually("another supervisor", || {
+        Some(service.supervisor()).filter(|now| *now != supervisor)
+    });
+    kill_and_see_it_gone(second);
+    service.served_by_another_than(second);
+
+    assert_eq!(service.hello().tree, None);
+    let why = service.failure(version.tree());
+    assert!(why.starts_with("it ended"), "{why}");
+    echo.says_back(&service, "after");
+}
+
+#[test]
 fn a_version_that_does_not_start_changes_nothing() {
     let service = Service::start();
     let first = service.first.id();

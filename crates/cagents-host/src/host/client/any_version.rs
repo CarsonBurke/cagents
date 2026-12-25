@@ -435,6 +435,11 @@ fn stop(
     };
     match response {
         ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted { .. }) => {
+            // Before the answer, since whoever has it may end the daemon at
+            // once.
+            host.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stay_away();
             reply(stream, &accepted());
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

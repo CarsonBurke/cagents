@@ -2401,10 +2401,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         Vec::new()
     };
     let line = host.services().supervisor();
-    let replaces = supervision
+    let expected = supervision
         .successor()
-        .filter(|successor| successor.on_trial())
-        .map(|successor| successor.replaces().cloned().unwrap_or_default());
+        .and_then(supervisor::Successor::expects);
     let _supervised = supervision.serve(
         &listener,
         &lease,
@@ -2418,11 +2417,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             kept: Box::new(|| tracing::info!("this version stays")),
         },
     );
-    if let Some(note) = replaces
-        && let Err(error) = parting::watch_health(&host, note, line)
+    if let Some(expected) = expected
+        && let Err(error) = parting::watch_health(&host, expected, line)
     {
-        // The supervisor hears nothing, and has the version from before back.
-        tracing::error!(%error, "this version can't be watched during its trial");
+        // During a trial the supervisor hears nothing, and has the version
+        // from before back.
+        tracing::error!(%error, "nobody sees whether everything goes on in this daemon");
     }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
