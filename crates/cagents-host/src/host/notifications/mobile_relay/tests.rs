@@ -852,6 +852,18 @@ fn corrupt_ordinal_index(path: &Path) {
     crate::damaged_database::note(path);
 }
 
+/// Replaces the main journal file with corrupt bytes and removes any
+/// uncheckpointed WAL/SHM sidecars so SQLite cannot read page 1 from a
+/// lingering WAL held across an open read-only connection.
+fn corrupt_unrecoverable(path: &Path, payload: &[u8]) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+    fs::write(path, payload).unwrap();
+}
+
 #[test]
 fn reopens_and_delivers_after_live_journal_replacement() {
     let root = tempfile::tempdir().unwrap();
@@ -974,7 +986,7 @@ fn reopens_and_delivers_after_live_journal_replacement() {
     // `Delivery` keeps replacement latched across the failed poll, and ordinal
     // 1 on the rebuilt journal delivers once reads succeed.
     reader.reset();
-    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    corrupt_unrecoverable(&path, b"unrecoverable corrupt header");
     assert!(reader.at(&path).is_err());
     reader.reset();
 
@@ -1060,7 +1072,7 @@ fn reopens_and_delivers_after_live_journal_replacement() {
     assert_eq!(delivery.through, Some(2));
     drop(rebuilt);
 
-    fs::write(&path, b"second corrupt header").unwrap();
+    corrupt_unrecoverable(&path, b"second corrupt header");
     let mut rebuilt_empty = Journal::open_or_repair(&path).unwrap();
     let opened = reader.at(&path).unwrap();
     assert!(opened.replaced);
@@ -1144,7 +1156,7 @@ fn empty_rebuild_with_ordinals_at_or_above_through_delivers_new_alerts() {
     drop(writer);
 
     // Case 1: empty rebuild where `latest == through` (2 new notices before poll).
-    fs::write(&path, b"corrupt header equal through").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header equal through");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record_notice(&mut rebuilt, Kind::Waiting);
     record_notice(&mut rebuilt, Kind::Waiting);
@@ -1168,7 +1180,7 @@ fn empty_rebuild_with_ordinals_at_or_above_through_delivers_new_alerts() {
 
     // Case 2: empty rebuild where `latest > through` (3 > 2) and the trailing
     // ordinal 3 is non-alertable (`Interrupted`), while ordinals 1 and 2 wait.
-    fs::write(&path, b"corrupt header above through").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header above through");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record_notice(&mut rebuilt, Kind::Waiting);
     record_notice(&mut rebuilt, Kind::Waiting);
@@ -1343,7 +1355,7 @@ fn first_pass_failure_then_live_rebuild_delivers_rebuilt_notice() {
         reader.reset();
         drop(writer);
 
-        fs::write(&path, b"unrecoverable header during startup").unwrap();
+        corrupt_unrecoverable(&path, b"unrecoverable header during startup");
         let mut rebuilt = Journal::open_or_repair(&path).unwrap();
         record_notice(&mut rebuilt, Kind::Waiting);
 
@@ -1445,7 +1457,7 @@ fn replacement_while_batch_is_active_handles_salvage_and_rebuild() {
     assert!(delivery.batch.is_some());
     drop(writer);
 
-    fs::write(&path, b"corrupt during active batch").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt during active batch");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record_notice(&mut rebuilt, Kind::Waiting); // rebuilt ordinal 1
 
@@ -1510,7 +1522,7 @@ fn pre_lineage_journal_rebuilt_empty_delivers_rebuilt_notice() {
     assert_eq!(delivery.through, Some(2));
     assert_eq!(delivery.lineage, None);
 
-    fs::write(&path, b"corrupt pre-lineage header").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt pre-lineage header");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record_notice(&mut rebuilt, Kind::Waiting); // rebuilt ordinal 1
 

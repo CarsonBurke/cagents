@@ -1368,6 +1368,18 @@ fn corrupt_ordinal_index(path: &Path) {
     crate::damaged_database::note(path);
 }
 
+/// Replaces the main journal file with corrupt bytes and removes any
+/// uncheckpointed WAL/SHM sidecars so SQLite cannot read page 1 from a
+/// lingering WAL held across an open read-only connection.
+fn corrupt_unrecoverable(path: &Path, payload: &[u8]) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+    fs::write(path, payload).unwrap();
+}
+
 #[test]
 fn reopens_and_delivers_after_live_journal_replacement() {
     // 1. Salvaged replacement (same lineage, `latest >= through`): no duplicate
@@ -1442,7 +1454,7 @@ fn reopens_and_delivers_after_live_journal_replacement() {
     // 2. Empty rebuild (`latest == 0`, lineage changed): resets `through` to 0
     // and clears stale `shown`, emitting one `Wake::Clear` after
     // `QUIET_COALESCE` so the phone withdraws its orphaned notifications.
-    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    corrupt_unrecoverable(&path, b"unrecoverable corrupt header");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
 
     let after_empty = next + URGENT_COALESCE + MIN_INTERVAL;
@@ -1490,7 +1502,7 @@ fn reopens_and_delivers_after_live_journal_replacement() {
     // ordinals must be cleared, `clear` coalesces into `[Wake::Needs]` with no
     // extra `Wake::Clear`, and acknowledging new ordinal 1 must still clear.
     reader.reset();
-    fs::write(&path, b"second corrupt header").unwrap();
+    corrupt_unrecoverable(&path, b"second corrupt header");
     assert!(reader.at(&path).is_err());
     reader.reset();
 
@@ -1587,7 +1599,7 @@ fn empty_rebuild_with_ordinals_at_or_above_through_wakes_for_new_notices() {
     drop(writer);
 
     // Case 1: empty rebuild where `latest == through` (2 new notices before poll).
-    fs::write(&path, b"corrupt header equal through").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header equal through");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record(&mut rebuilt, Kind::Waiting);
     record(&mut rebuilt, Kind::Waiting);
@@ -1602,7 +1614,7 @@ fn empty_rebuild_with_ordinals_at_or_above_through_wakes_for_new_notices() {
 
     // Case 2: empty rebuild where `latest > through` (3 > 2) and trailing
     // ordinal 3 is non-wakeable (`Interrupted`), while ordinals 1 and 2 wait.
-    fs::write(&path, b"corrupt header above through").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header above through");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record(&mut rebuilt, Kind::Waiting);
     record(&mut rebuilt, Kind::Waiting);
@@ -1787,7 +1799,7 @@ fn first_pass_failure_then_live_rebuild_wakes_rebuilt_notice_and_clears_empty() 
     reader.reset();
     drop(writer);
 
-    fs::write(&path, b"corrupt header during startup").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header during startup");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     record(&mut rebuilt, Kind::Waiting);
 
@@ -1852,7 +1864,7 @@ fn first_pass_failure_then_live_rebuild_wakes_rebuilt_notice_and_clears_empty() 
 
     // 2. Restart directly onto an empty rebuilt journal whose lineage differs
     // from `phone-wakes.json`: emits one `Wake::Clear` for `owed.shown`.
-    fs::write(&path, b"corrupt header empty restart").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt header empty restart");
     let mut empty_rebuilt = Journal::open_or_repair(&path).unwrap();
     let mut wakes = Wakes {
         owed: Owed::load(&owed_path),
@@ -1936,7 +1948,7 @@ fn pre_lineage_journal_rebuilt_empty_wakes_rebuilt_notice() {
     assert_eq!(wakes.through, Some(2));
     assert_eq!(wakes.lineage, None);
 
-    fs::write(&path, b"corrupt pre-lineage header").unwrap();
+    corrupt_unrecoverable(&path, b"corrupt pre-lineage header");
     let mut rebuilt = Journal::open_or_repair(&path).unwrap();
     let new_one = record(&mut rebuilt, Kind::Waiting);
 
