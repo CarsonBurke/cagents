@@ -422,6 +422,11 @@ fn transaction<E: ProcessExecutor>(
             include_bytes!("check_new_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
     }
     fs::write(private.join("config-expected"), &plan.config).map_err(|error| error.to_string())?;
     if probe && private.join("probe").exists() {
@@ -525,7 +530,7 @@ fn transaction<E: ProcessExecutor>(
         .map_err(|error| error.to_string())?;
     let result = service
         .run_checked(&command, cancellation)
-        .map_err(|error| error.reported_detail());
+        .map_err(hook_refusal);
     drop(command);
     result?;
     if fs::read(private.join(if probe { "probe" } else { "effect-prepared" }))
@@ -544,6 +549,20 @@ fn transaction<E: ProcessExecutor>(
         );
     }
     Ok(())
+}
+
+/// Why a transaction failed. When its hook refuses, Git's own line says only
+/// that it did, below what the hook said about why.
+fn hook_refusal(mut failure: ProcessFailure) -> String {
+    let said = String::from_utf8_lossy(&failure.stderr)
+        .lines()
+        .take_while(|line| !(line.starts_with("fatal:") && line.contains("aborted by")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !said.trim().is_empty() {
+        failure.stderr = said.into_bytes();
+    }
+    failure.reported_detail()
 }
 
 /// What became of the operation's lease once its own commands had returned.
@@ -628,6 +647,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
@@ -948,7 +969,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             const LEFT_RUNNING: &str = "Something this checkout started is still running, such as a program left by a Git hook or Git's credential cache. It was not stopped, and may still change the worktree. Refresh and inspect the checkout before continuing";
             Err(match attempt {
                 Ok(()) => LEFT_RUNNING.to_owned(),
-                Err(detail) => format!("{detail}. {LEFT_RUNNING}"),
+                Err(detail) => format!("{}. {LEFT_RUNNING}", detail.trim_end_matches('.')),
             })
         }
     };
@@ -973,7 +994,8 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     if let Err(detail) = attempt {
         let current = state();
         let detail = format!(
-            "{detail}. {current}. Operation evidence: {}",
+            "{}. {current}. Operation evidence: {}",
+            detail.trim_end_matches('.'),
             retained_directory.display()
         );
         let _retained_path = private.keep();

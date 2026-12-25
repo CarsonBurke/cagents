@@ -234,6 +234,8 @@ mod tests {
             unknown: Some("unresolved receipt".into()),
             sent: None,
             comment: String::new(),
+            summary_by: None,
+            comment_by: None,
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();

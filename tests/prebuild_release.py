@@ -542,6 +542,17 @@ class Prebuild(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(unrelated.is_dir())
 
+    def test_a_checkout_removed_by_hand_is_made_again(self):
+        checkout = prebuild.prepare_checkout(self.repository, self.first)
+        theirs = self.repository / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs))
+        shutil.rmtree(theirs)
+        shutil.rmtree(checkout)
+        self.assertEqual(prebuild.prepare_checkout(self.repository, self.first), checkout)
+        self.assertTrue((checkout / ".git").exists())
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list"))
+
     def test_historical_builder_recovers_pending_cache_identities(self):
         # This checkout has the earlier build-cache helper. Its builder and
         # smoke preparation require a published identity for a nonempty cache.
@@ -1363,9 +1374,14 @@ class HandOverTests(unittest.TestCase):
     def test_a_removed_runner_is_checked_out_again(self):
         _, lock = self.runner_copy()
         lock.close()
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        shutil.rmtree(theirs)
         shutil.rmtree(self.runner)
         script, _ = self.runner_copy()
         self.assertIn("first", script.read_text())
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
 
     def test_a_running_prebuilder_keeps_its_copy_in_place(self):
         self.runner_copy()

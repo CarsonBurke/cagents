@@ -13,6 +13,7 @@
 //! optional fields, which the frames' own encoding cannot.
 
 use crate::{
+    git_lock,
     linear::IssuePreview,
     model::OperationId,
     process::{ProcessFailure, ProcessFailureKind},
@@ -95,8 +96,10 @@ pub enum Request {
         worktree: PathBuf,
         plan: SetupPlan,
     },
-    /// What checking a pull request out would do. Changes no checkout, though
-    /// it adds the pull request's source as a remote where none names it.
+    /// What checking a pull request out would do. It adds the pull request's
+    /// source as a remote where none names it. If an earlier checkout of it was
+    /// interrupted, it first finishes updating that worktree's files and
+    /// unlocks it. It changes no other checkout.
     PreparePullRequest(CheckoutTarget),
     /// Brings a confirmed existing checkout to the pull request's head.
     ReconcilePullRequest(Box<ExistingPrCheckoutPlan>),
@@ -240,7 +243,7 @@ impl Request {
             | Self::Start { .. }
             | Self::Cancel { .. }
             | Self::PrepareSetup { .. }
-            // Adds the pull request's source as a remote where none names it.
+            // Adds a remote, and finishes an interrupted checkout.
             | Self::PreparePullRequest(_)
             | Self::ReconcilePullRequest(_) => true,
         }
@@ -317,7 +320,7 @@ fn setup(repository: &Path, cancel: &CancellationToken) -> Result<Option<Setup>,
     if !repository.exists() {
         return Ok(None);
     }
-    let Ok(primary) = worktree_setup::primary_checkout(repository, cancel) else {
+    let Some(primary) = git_lock::primary_checkout(repository, cancel)? else {
         return Ok(None);
     };
     let Some(plan) = worktree_setup::load(&primary).map_err(|error| error.to_string())? else {
