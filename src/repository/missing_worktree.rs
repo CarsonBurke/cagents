@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     process::shell_quote,
-    worktree_content::{Operation, unfinished_operation},
+    worktree_content::{Operation, merge_autostash, unfinished_operation},
     worktree_snapshot::{KeptCommits, abandoned},
 };
 
@@ -14,6 +14,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedWork {
     Unfinished(Operation),
+    /// Uncommitted changes, in this commit.
+    SetAside(String),
     /// The logs of a reftable repository, which may be all that knows some
     /// commits.
     Reflogs,
@@ -29,11 +31,26 @@ impl fmt::Display for RecordedWork {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unfinished(operation) => write!(formatter, "an unfinished {operation}"),
+            Self::SetAside(_) => formatter.write_str("changes that a merge set aside"),
             Self::Reflogs => formatter.write_str("reflogs that cagents can't read"),
             Self::Ref(name) => write!(formatter, "the ref {name}"),
             Self::Submodules => formatter.write_str("the repositories of its submodules"),
             Self::Setting(name) => write!(formatter, "the setting {name}"),
             Self::Staged => formatter.write_str("staged changes"),
+        }
+    }
+}
+
+impl RecordedWork {
+    /// The command that keeps it without the worktree's folder, if one does. It
+    /// takes it out of the record `admin`, so that what else is there shows.
+    pub fn keeping_command(&self, admin: &Path) -> Option<String> {
+        match self {
+            Self::SetAside(commit) => Some(format!(
+                "git stash store {commit} && git --git-dir={} update-ref -d MERGE_AUTOSTASH",
+                quoted(admin)
+            )),
+            _ => None,
         }
     }
 }
@@ -50,6 +67,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Option<RecordedWork>, RepositoryError> {
         if let Some(operation) = unfinished_operation(admin) {
             return Ok(Some(RecordedWork::Unfinished(operation)));
+        }
+        let unreadable = |error: io::Error| ValidationError::Io(error.to_string());
+        if let Some(commit) = merge_autostash(admin).map_err(unreadable)? {
+            return Ok(Some(RecordedWork::SetAside(commit)));
         }
         // The answer of a command that says no with exit status 1.
         let answer = |arguments: &[&str]| -> Result<Option<Vec<u8>>, RepositoryError> {
@@ -84,7 +105,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let name = String::from_utf8_lossy(own_ref.stdout.trim_ascii_end()).into_owned();
             return Ok(Some(RecordedWork::Ref(name)));
         }
-        let unreadable = |error: io::Error| ValidationError::Io(error.to_string());
         if holds_submodules(admin).map_err(unreadable)? {
             return Ok(Some(RecordedWork::Submodules));
         }
@@ -156,7 +176,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// A setting that somebody gave the worktree at `admin` alone. Git writes
     /// some itself for a sparse checkout, whose patterns are chosen again as
     /// easily, and gives a new worktree a copy of the main one's.
-    fn own_setting(
+    pub fn own_setting(
         &self,
         admin: &Path,
         cancellation: &CancellationToken,
@@ -313,10 +333,19 @@ impl MissingWorktree {
             let bring_back = service
                 .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
+            let keep = work
+                .keeping_command(&admin)
+                .map(|command| {
+                    format!(
+                        "To move them to the stash, run this in the project, then try again:\n\
+                         {command}\n\n"
+                    )
+                })
+                .unwrap_or_default();
             return Err(format!(
                 "Git still keeps {work} of the worktree that was at {place}, which making a \
                  worktree there again would lose. {elsewhere}\n\n{bring_back}\n\n\
-                 To do without {work}, {discard}"
+                 {keep}To do without {work}, {discard}"
             ));
         }
         let abandoned =

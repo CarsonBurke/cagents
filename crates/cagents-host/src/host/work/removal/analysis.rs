@@ -8,7 +8,8 @@ use crate::{
     },
     repository::{KEEPING_REFS, RepositoryService, UnchangedCopies, git_read},
     worktree_content::{
-        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
+        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, merge_autostash,
+        unfinished_operation,
     },
     worktree_snapshot::{self, Contents, IDENTITY},
 };
@@ -1176,6 +1177,10 @@ fn analyze_with(
     };
     if let Some(operation) = unfinished_operation(&admin) {
         return Ok(blocked(path, Blocker::Operation(operation)));
+    }
+    // Not a `Blocker`, which an app from before it couldn't read.
+    if merge_autostash(&admin)?.is_some() {
+        return Err(ContentError::SetAside);
     }
     // Per-worktree refs live in the admin directory removal deletes.
     let own_ref = plain.read([

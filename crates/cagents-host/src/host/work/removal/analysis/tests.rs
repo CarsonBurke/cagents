@@ -959,6 +959,56 @@ fn in_progress_operations_block() {
     }
 }
 
+/// Only this file still names the changes, and nothing else tells of it.
+#[test]
+fn changes_that_a_merge_set_aside_block_until_they_are_in_the_stash() {
+    let fixture = Fixture::new();
+    write(&fixture.worktree, "a.txt", "feature\n");
+    commit(&fixture.worktree, "feature");
+    write(&fixture.worktree, "b.txt", "committed\n");
+    git(&fixture.worktree, &["add", "b.txt"]);
+    commit(&fixture.worktree, "another file");
+    write(&fixture.repository, "a.txt", "main\n");
+    commit(&fixture.repository, "main");
+    write(&fixture.worktree, "b.txt", "only here\n");
+    let merge = command(&fixture.worktree)
+        .args(["merge", "-q", "--squash", "--autostash", "main"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    git(
+        &fixture.worktree,
+        &["restore", "--staged", "--worktree", "."],
+    );
+    assert_eq!(git(&fixture.worktree, &["status", "--porcelain"]), "");
+    assert_eq!(git(&fixture.worktree, &["stash", "list"]), "");
+
+    let inspected = || inspect(&fixture.request(), &CancellationToken::new());
+    let error = inspected().unwrap_err();
+    assert!(matches!(error, ContentError::SetAside), "{error}");
+    assert!(error.to_string().contains("`git merge --quit`"), "{error}");
+
+    git(&fixture.worktree, &["merge", "--quit"]);
+    assert_eq!(
+        git(&fixture.worktree, &["show", "stash@{0}:b.txt"]),
+        "only here"
+    );
+    inspected().unwrap();
+
+    // That command does nothing about a damaged file, so another way is told.
+    let file = fixture.admin().join("MERGE_AUTOSTASH");
+    for damaged in ["", "damaged\n"] {
+        std::fs::write(&file, damaged).unwrap();
+        git(&fixture.worktree, &["merge", "--quit"]);
+        let error = inspected().unwrap_err().to_string();
+        assert!(error.contains("delete the file"), "{error}");
+        assert!(error.contains(file.to_str().unwrap()), "{error}");
+        assert!(!error.contains("merge --quit"), "{error}");
+        std::fs::remove_file(&file).unwrap();
+        inspected().unwrap();
+    }
+}
+
 #[test]
 fn unmerged_paths_block() {
     let fixture = Fixture::new();
