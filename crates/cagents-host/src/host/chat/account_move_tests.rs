@@ -79,6 +79,12 @@ impl Adapter for Idle {
     fn command(&mut self, command: Command) -> Result<Step, String> {
         match command {
             Command::SetModel { .. } => {}
+            Command::SetPermissionMode { mode } => {
+                return Ok(Step {
+                    events: vec![Event::PermissionMode(Some(mode))],
+                    ..Step::default()
+                });
+            }
             // The turn stays open.
             Command::Prompt { .. } => {
                 return Ok(Step {
@@ -209,6 +215,12 @@ while IFS= read -r frame; do
     case "$frame" in *'"type":"user"'*) printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/messages" ;; esac
     request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
     case "$frame" in *'"subtype":"interrupt"'*) printf '%s\n' '{{"type":"result","uuid":"interrupted","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"{CONVERSATION}"}}' ;; esac
+    case "$frame" in *'"subtype":"set_permission_mode"'*)
+        if [ -e "$CLAUDE_CONFIG_DIR/refuses-modes" ]; then
+            printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"not now"}}}}\n' "$request"
+            continue
+        fi ;;
+    esac
     if [ -n "$request" ]; then
         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"commands":[],"models":[]}}}}}}\n' "$request"
     fi
@@ -295,6 +307,17 @@ done
             _kept: (CloseOnDrop(handle.clone()), directory),
             handle,
         }
+    }
+
+    /// The person picks `mode` in the original, then sends from what it shows.
+    fn choose_mode(&mut self, mode: &str) {
+        self.handle
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        crate::test_timing::eventually("the chosen mode", || {
+            self.handle.permission_mode().as_deref() == Some(mode)
+        });
+        self.generation = self.handle.snapshot(None).unwrap().generation;
     }
 
     fn request(&self) -> ClientRequest {
@@ -496,6 +519,7 @@ fn a_switch_taken_back_before_it_starts_reserves_nothing() {
             until: Instant::now() + Duration::from_secs(5),
             withdrawn: &|| true,
             chosen: false,
+            keeps_settings: true,
         }),
         Default::default(),
     )
@@ -651,6 +675,89 @@ fn a_message_sent_after_a_move_reaches_the_new_accounts_provider_once() {
     assert_eq!(arrived.len(), 1, "{arrived:?}");
     assert!(arrived[0].contains("One more thing"), "{arrived:?}");
     assert!(chat.handle.is_completed());
+}
+
+fn send(host: &SharedHost, chat_id: TerminalId) -> Result<ServerResponse, ProtocolError> {
+    let command = Command::Prompt {
+        text: "One more thing".into(),
+        attachments: Vec::new(),
+        mode: chat::PromptMode::Send,
+    };
+    process_request(host, 1, ClientRequest::ChatCommand { chat_id, command })
+        .map(|(response, _, _)| response)
+}
+
+/// The process on the other account starts with what the conversation was
+/// launched with, which can allow more than the person has let it since.
+#[test]
+fn a_move_keeps_the_permission_mode_chosen_since_the_launch() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    // The window sends what the person typed only once it sees this.
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    send(&chat.host, session.id).unwrap();
+    crate::test_timing::eventually("the message arriving", || {
+        chat.alternate_home.join("messages").exists()
+    });
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// Where the new process doesn't take the mode, nothing the person sends runs
+/// in the one it was launched with.
+#[test]
+fn a_message_waits_while_the_chosen_permission_mode_is_missing_after_a_move() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let refuses = chat.alternate_home.join("refuses-modes");
+    std::fs::write(&refuses, "").unwrap();
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_ne!(snapshot.permission_mode.as_deref(), Some("plan"));
+    let refused = send(&chat.host, session.id).unwrap_err();
+    assert!(
+        refused.message.contains("Choose a permission mode"),
+        "{refused:?}"
+    );
+    let messages = chat.alternate_home.join("messages");
+    assert!(!messages.exists(), "the message ran in another mode");
+
+    std::fs::remove_file(refuses).unwrap();
+    send(&chat.host, session.id).unwrap();
+    crate::test_timing::eventually("the message arriving", || messages.exists());
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    assert_eq!(successor.permission_mode().as_deref(), Some("plan"));
+    successor.close().unwrap();
+}
+
+/// An original that isn't left is owed nothing: the person can choose another
+/// mode there, or approve a plan that does.
+#[test]
+fn a_move_that_is_refused_leaves_the_permission_mode_to_the_original() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let handle = chat.handle.clone();
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Closing {
+            let another = Command::SetModel {
+                model: "another".into(),
+                reasoning: None,
+            };
+            handle.command(another).unwrap();
+        }
+    });
+    assert_eq!(steps, STEPS[..2]);
+    assert_eq!(response.unwrap_err().code, ProtocolErrorCode::NotAdmitted);
+    chat.choose_mode("manual");
+    send(&chat.host, chat.source.id).unwrap();
+    assert_eq!(chat.handle.permission_mode().as_deref(), Some("manual"));
 }
 
 /// Starts a turn that stays open.
@@ -888,6 +995,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             until: Instant::now() + Duration::from_secs(30),
             withdrawn: &|| withdrawn.get(),
             chosen: false,
+            keeps_settings: true,
         }),
         Default::default(),
     )
