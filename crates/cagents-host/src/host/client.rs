@@ -1,4 +1,5 @@
 use std::{
+    cell::LazyCell,
     io::{self, Read},
     net::Shutdown,
     os::{
@@ -19,7 +20,8 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Capability, Hello, Trailer, read_hello},
+        any_version::{First, read_first},
+        capabilities::{Capabilities, Capability, Hello, Trailer},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -28,6 +30,7 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
+    parting,
     state::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
@@ -38,6 +41,7 @@ pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
+pub(super) mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
@@ -72,25 +76,27 @@ mod workspace_progress_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 struct HandshakeReader<'a> {
-    stream: &'a mut UnixStream,
+    stream: &'a UnixStream,
     deadline: Instant,
 }
 
 impl Read for HandshakeReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let timeout = remaining_handshake_timeout(self.deadline, Instant::now())?;
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.read(buffer)
+        let mut stream = self.stream;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(buffer)
     }
 }
 
 fn read_handshake_frame(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     deadline: Instant,
-) -> Result<Option<Hello<ClientEnvelope>>, FrameError> {
-    read_hello(
+) -> Result<Option<First<Hello<ClientEnvelope>>>, FrameError> {
+    read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
+        Hello::decode,
     )
 }
 
@@ -359,6 +365,79 @@ pub(super) fn serve_with_fixture_user(
     );
 }
 
+/// Who is at the other end of a connection.
+struct Peer {
+    pid: Option<u32>,
+    /// The person, typing in a shell they opened in one of this daemon's
+    /// terminals.
+    person_shell: bool,
+    /// Whether it is a hosted session's process, which may do only what that
+    /// session's authority allows.
+    requires_session_authority: bool,
+}
+
+/// Finds out who a connection is and keeps that for all its requests.
+fn record_peer(
+    host: &SharedHost,
+    client_id: ClientId,
+    reader: &UnixStream,
+    #[cfg(test)] fixture_user: &impl Fn(crate::daemon::PeerCredentials) -> bool,
+) -> Peer {
+    // After the first frame, Darwin's peer PID names the process that
+    // actually used the socket. Keep the connection's restriction
+    // through every subsequent request, even if its peer reparents.
+    let peer = crate::daemon::peer_credentials(reader)
+        .ok()
+        .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
+    let mut requires_session_authority = peer.is_none_or(|peer| {
+        #[cfg(test)]
+        if fixture_user(peer) {
+            return false;
+        }
+        crate::daemon::peer_requires_session_authority(reader, peer)
+    });
+    let process = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| crate::daemon::peer_process(reader, peer).ok());
+    // A process in one of the daemon's terminals is the person's
+    // when they typed it in a shell they opened, with no agent CLI
+    // between: it acts for them, as in a terminal outside cagents.
+    let presenter = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| super::agent_execution::presenter::observe(host, reader, peer));
+    let person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
+    if person_shell {
+        requires_session_authority = false;
+    }
+    let pid = peer.map(|peer| peer.pid);
+    let confinement = peer.map(|peer| crate::daemon::socket_peer_confinement(reader, peer));
+    let unconfined = match confinement {
+        Some(crate::daemon::Confinement::Unconfined) => true,
+        Some(crate::daemon::Confinement::Confined(reason)) => {
+            if requires_session_authority {
+                tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
+            }
+            false
+        }
+        None => false,
+    };
+    if host.watchers().contains_client(client_id) {
+        host.client_standing().record_peer(
+            client_id,
+            pid,
+            process,
+            requires_session_authority,
+            unconfined,
+            presenter,
+        );
+    }
+    Peer {
+        pid,
+        person_shell,
+        requires_session_authority,
+    }
+}
+
 fn serve_connection_inner<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
@@ -420,6 +499,10 @@ fn serve_connection_inner<R: Into<Answer>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    let Some(in_hand) = delivery.take() else {
+                        break;
+                    };
+                    let _request = parting::carry_out(in_hand);
                     if !named::serve(
                         &host,
                         client_id,
@@ -436,72 +519,50 @@ fn serve_connection_inner<R: Into<Answer>>(
                 _ => break,
             }
         } else {
-            let Ok(Some(Hello {
+            let Hello {
                 envelope,
                 capabilities,
                 device_id,
                 turn,
-            })) = read_handshake_frame(&mut reader, handshake_deadline)
-            else {
-                break;
+            } = match read_handshake_frame(&reader, handshake_deadline) {
+                Ok(Some(First::Ordinary(hello))) => hello,
+                Ok(Some(First::Ask(ask))) => {
+                    delivery.mute();
+                    let peer = LazyCell::new(|| {
+                        record_peer(
+                            &host,
+                            client_id,
+                            &reader,
+                            #[cfg(test)]
+                            &fixture_user,
+                        )
+                    });
+                    any_version::serve(&host, client_id, &reader, ask, &peer);
+                    break;
+                }
+                _ => break,
             };
             (envelope, capabilities, device_id, turn)
         };
+        // Until this round ends, the frame counts as in hand.
+        let Some(in_hand) = delivery.take() else {
+            break;
+        };
+        let carrying_out = parting::carry_out(in_hand);
         if protocol.is_none() {
-            // After the first frame, Darwin's peer PID names the process that
-            // actually used the socket. Keep the connection's restriction
-            // through every subsequent request, even if its peer reparents.
-            let peer = crate::daemon::peer_credentials(&reader)
-                .ok()
-                .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
-            let mut requires_session_authority = peer.is_none_or(|peer| {
+            let peer = record_peer(
+                &host,
+                client_id,
+                &reader,
                 #[cfg(test)]
-                if fixture_user(peer) {
-                    return false;
-                }
-                crate::daemon::peer_requires_session_authority(&reader, peer)
-            });
-            let process = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| crate::daemon::peer_process(&reader, peer).ok());
-            // A process in one of the daemon's terminals is the person's
-            // when they typed it in a shell they opened, with no agent CLI
-            // between: it acts for them, as in a terminal outside cagents.
-            let presenter = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| super::agent_execution::presenter::observe(&host, &reader, peer));
-            person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
-            if person_shell {
-                requires_session_authority = false;
-            }
-            let pid = peer.map(|peer| peer.pid);
-            let confinement =
-                peer.map(|peer| crate::daemon::socket_peer_confinement(&reader, peer));
-            let unconfined = match confinement {
-                Some(crate::daemon::Confinement::Unconfined) => true,
-                Some(crate::daemon::Confinement::Confined(reason)) => {
-                    if requires_session_authority {
-                        tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
-                    }
-                    false
-                }
-                None => false,
-            };
+                &fixture_user,
+            );
+            person_shell = peer.person_shell;
             #[cfg(feature = "development")]
             {
-                fixture_peer = pid;
+                fixture_peer = peer.pid;
             }
-            if host.watchers().contains_client(client_id) {
-                host.client_standing().record_peer(
-                    client_id,
-                    pid,
-                    process,
-                    requires_session_authority,
-                    unconfined,
-                    presenter,
-                );
-            }
-            older = older_client(envelope.version).filter(|_| pid.is_some_and(peer_runs_cli));
+            older = older_client(envelope.version).filter(|_| peer.pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
             }
@@ -803,9 +864,18 @@ fn serve_connection_inner<R: Into<Answer>>(
                     },
                     response => response,
                 };
+                if shutdown {
+                    // Before the answer, since whoever has it may end the
+                    // daemon at once.
+                    host.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .stay_away();
+                }
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
+                    // It is answered before the daemon says its last word.
+                    drop(carrying_out);
                     host.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .request_shutdown();
@@ -2742,11 +2812,15 @@ fn answer_later(
     request_id: u64,
     unanswered: super::chat::Unanswered,
 ) {
+    // Here too, until the client heard about a thread that didn't start.
+    let in_hand = Arc::new(parting::hand_over());
     let answering = {
         let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        let in_hand = Arc::clone(&in_hand);
         // A connection that closed meanwhile hears nothing. The outcome is
         // saved all the same, for whoever asks for the message next.
         move || {
+            let _in_hand = in_hand;
             let _ = match unanswered.settle() {
                 Ok(response) => {
                     push_response(&delivery, &current_proof(&host), request_id, response)
@@ -2779,6 +2853,7 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
             break;
         }
     }
+    delivery.finish_writing();
     let _ = stream.shutdown(Shutdown::Both);
 }
 

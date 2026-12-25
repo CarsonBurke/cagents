@@ -1320,6 +1320,8 @@ class TortureRun:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "CAGENTS_DEVELOPMENT_INSTANCE": self.instance,
+            # This starts the daemon again itself after each kill.
+            "CAGENTS_DAEMON_SUPERVISOR": "off",
             "PATH": base_path,
         }
         if extra:

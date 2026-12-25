@@ -1851,6 +1851,15 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    /// The processes that are connected.
+    pub(in crate::host) fn peer_pids(&self) -> BTreeSet<u32> {
+        self.lock()
+            .peers
+            .values()
+            .filter_map(|peer| peer.pid)
+            .collect()
+    }
+
     pub(in crate::host) fn peer_process(
         &self,
         client: ClientId,
@@ -2538,6 +2547,11 @@ impl HostState {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
+            return delivery;
+        }
+        // Whoever comes too late for this daemon asks the next one.
+        if self.control_gate.is_closed() {
+            delivery.part(super::parting::last_word(self.proof()));
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));
@@ -4070,6 +4084,11 @@ impl HostState {
         Ok(replay)
     }
 
+    /// Whether a chat or terminal is on its way that no listing shows yet.
+    pub(super) fn is_starting_sessions(&self) -> bool {
+        !self.spawning.is_empty() || !self.chat_spawning.is_empty()
+    }
+
     fn inventory_count(&mut self) -> u64 {
         self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
@@ -4211,7 +4230,7 @@ impl HostState {
         {
             return Err(INVENTORY_CHANGED.into());
         }
-        if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
+        if self.is_starting_sessions() {
             return Err(
                 "Sessions are still starting; wait for reservations to settle and retry".into(),
             );
@@ -4770,6 +4789,14 @@ impl HostState {
             return true;
         }
         !self.startup_custody.is_empty() || self.recovery_owns_work()
+    }
+
+    /// Somebody asked for the stop that follows, so the daemon doesn't come
+    /// back by itself, whatever ends it from now on.
+    pub(crate) fn stay_away(&self) {
+        if !self.startup_blocks_shutdown() {
+            crate::daemon::supervision::SERVICE.leave();
+        }
     }
 
     pub(crate) fn request_shutdown(&mut self) {
