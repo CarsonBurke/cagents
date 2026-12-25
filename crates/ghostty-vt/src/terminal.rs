@@ -816,6 +816,26 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_moves_only_to_columns_known_to_be_in_its_row() {
+        use crate::error::Error;
+        let mut terminal = terminal(1 << 20);
+        terminal.vt_write(b"abcdefgh\r\nijklmnop");
+        let at = |x| {
+            terminal
+                .grid_ref(Point::Screen(PointCoordinate { x, y: 1 }))
+                .unwrap()
+        };
+        let last = at(7);
+        for column in 0..8 {
+            assert_eq!(
+                last.at_column(column).unwrap().cell().unwrap(),
+                at(column).cell().unwrap()
+            );
+        }
+        assert!(matches!(at(3).at_column(4), Err(Error::InvalidValue)));
+    }
+
+    #[test]
     fn color_scheme_queries_are_answered() {
         let replies = RefCell::new(Vec::new());
         let mut terminal = terminal(0);
