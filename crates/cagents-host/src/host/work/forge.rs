@@ -835,7 +835,8 @@ fn read(
 /// a project with more branches without a pull request than a few polls can
 /// ask about would otherwise ask about the first of them forever. A refresh
 /// asks again about all but what merged at the very commit, which nothing
-/// undoes, those shown with an open pull request first.
+/// undoes, those shown with an open pull request first and those GitHub left
+/// unanswered last.
 fn look_up_others<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     checked_out: &[(PathBuf, String, String)],
@@ -920,7 +921,14 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             .others
             .get(*branch)
             .is_some_and(|found| found.state.0 == "OPEN");
-        (refresh && !shown_open, *asked)
+        // Asked about apart, one GitHub keeps failing on would take every
+        // refresh for itself. Those wait their turn among themselves.
+        let unanswered = memory.unanswered.contains_key(*branch);
+        (
+            refresh && unanswered,
+            refresh && !unanswered && !shown_open,
+            *asked,
+        )
     });
     let mut ask = Vec::new();
     let mut waiting = false;
@@ -1804,6 +1812,32 @@ mod tests {
             let (snapshot, _) = refresh(&mut memory, &open);
             assert_eq!(snapshot.others["open-2"].state.0, "OPEN");
         }
+    }
+
+    #[test]
+    fn a_branch_github_keeps_failing_on_does_not_take_every_refresh() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let mut open = look_up(
+            &gh,
+            &checkouts(["open-2".to_owned()]),
+            &mut Memory::default(),
+            vec![],
+        );
+        let shown = open.others.remove("open-2").unwrap();
+        let checked_out = checkouts(["stuck-1", "merged-1"].map(str::to_owned));
+        let mut memory = Memory::default();
+        memory.others.insert(
+            "stuck-1".into(),
+            (Instant::now(), "a".into(), Some((shown, None))),
+        );
+        let mut refresh = || look_up_as(&gh, &checked_out, &mut memory, Freshness::Fresh, vec![]);
+        // Together, then the one that fails alone, then the other.
+        for _ in 0..2 {
+            assert!(!refresh().others.contains_key("merged-1"));
+        }
+        let snapshot = refresh();
+        assert_eq!(snapshot.others["merged-1"].state.0, "MERGED");
+        assert_eq!(snapshot.others["stuck-1"].state.0, "OPEN");
     }
 
     #[test]
