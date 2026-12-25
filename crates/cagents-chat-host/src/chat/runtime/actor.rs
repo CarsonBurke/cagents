@@ -1625,6 +1625,12 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                ActorCommand::GoalStayedBehind(goal) => {
+                    let step = self.adapter.goal_stayed_behind(goal);
+                    let _ = reply.send(Ok(()));
+                    self.step(step)?;
+                    continue;
+                }
                 ActorCommand::ModeWait(wait) => {
                     let _ = wait.send(self.adapter.mode_wait());
                     let _ = reply.send(Ok(()));
@@ -1935,6 +1941,10 @@ impl Actor {
                         tracing::debug!(%message, "the provider refused a courier steer");
                     } else if scheduled_run {
                         tracing::debug!(%message, "the provider refused a scheduled run");
+                    } else if message == crate::chat::failure::delivery::TURN_BEGAN {
+                        // Whoever sent it is told, and may hold it for the next
+                        // turn; the one under way has not failed.
+                        tracing::debug!("a message met a turn that had just begun");
                     } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),

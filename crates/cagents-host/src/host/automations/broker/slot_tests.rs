@@ -96,6 +96,7 @@ impl SlotFixture {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -111,6 +112,7 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 now,
             )
@@ -413,6 +415,7 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
                     execution_revision: manual.execution_revision,
                     request,
                     confirmed: true,
+                    shown_command: None,
                 },
             },
         )
@@ -571,6 +574,7 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
                     execution_revision: manual.execution_revision,
                     request,
                     confirmed: true,
+                    shown_command: None,
                 },
             },
         )
@@ -653,6 +657,7 @@ fn claim_time_dispatch_refusal_fails_the_firing_and_frees_the_slot() {
             automation.execution_revision,
             Uuid::new_v4(),
             true,
+            None,
         )
         .unwrap();
     assert_eq!(firing.state, FiringState::Failed);

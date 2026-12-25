@@ -1678,6 +1678,27 @@ pub(super) fn stopping(
     handle: &crate::chat::runtime::Handle,
     interrupt: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
+    if let Some(chat) = chat {
+        ask_agent_to_stop(host, chat, true);
+    }
+    let interrupted = stopping_for_update(host, chat, handle, interrupt);
+    if matches!(interrupted, Err(Rejection::Refused(_)))
+        && let Some(chat) = chat
+    {
+        ask_agent_to_stop(host, chat, false);
+    }
+    interrupted
+}
+
+/// As [`stopping`], by a confirmed update, which has an agent go on once it is
+/// over. So nobody asked the agent to stop, and whether someone else did stays
+/// as it was.
+pub(super) fn stopping_for_update(
+    host: &HostLock,
+    chat: Option<TerminalId>,
+    handle: &crate::chat::runtime::Handle,
+    interrupt: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
     let unfinished = host.services().unfinished();
     let stopping = chat
         .zip(unfinished.as_ref())
@@ -1685,21 +1706,15 @@ pub(super) fn stopping(
     if stopping.is_some() {
         host.watchers().mobile_sessions_changed();
     }
-    if let Some(chat) = chat {
-        ask_agent_to_stop(host, chat, true);
-    }
     if let Some(unfinished) = &unfinished {
         unfinished.keep();
     }
     let interrupted = interrupt();
-    if matches!(interrupted, Err(Rejection::Refused(_))) {
-        if let Some((chat, unfinished)) = stopping {
-            unfinished.not_stopping(chat);
-            host.watchers().mobile_sessions_changed();
-        }
-        if let Some(chat) = chat {
-            ask_agent_to_stop(host, chat, false);
-        }
+    if matches!(interrupted, Err(Rejection::Refused(_)))
+        && let Some((chat, unfinished)) = stopping
+    {
+        unfinished.not_stopping(chat);
+        host.watchers().mobile_sessions_changed();
     }
     interrupted
 }
