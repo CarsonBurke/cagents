@@ -430,6 +430,28 @@ impl WorktreeDialog {
             .outcome(self.draft.requested_branch(), &self.draft.base)
     }
 
+    /// What a screen reader hears while the fields keep the keyboard: an
+    /// error, or what is known about the text. Nothing here follows each
+    /// letter, or the last answer would never be heard to its end.
+    fn words(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.message.clone());
+        }
+        if self.busy() {
+            return None;
+        }
+        let words = [
+            self.issue_words(),
+            // How many there are changes as they are narrowed down.
+            self.offered()
+                .map(|_| "Existing branches are offered below.".to_owned()),
+            self.outcome()
+                .map(|outcome| outcome_text(&outcome, &self.compared).0),
+        ];
+        let words: Vec<_> = words.into_iter().flatten().collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
     fn can_submit(&self) -> bool {
         !self.busy() && !self.create_when_answered && !self.draft.branch.trim().is_empty()
     }
@@ -1095,9 +1117,15 @@ impl Cagents {
             ],
         };
         let mut rows: Vec<Element<'_, Message>> = vec![
-            widget::column::with_children(heading)
-                .spacing(space::XS)
-                .into(),
+            // In one place whatever else comes and goes, so that a change of
+            // its words is a change to the same region.
+            widget::column::with_children(vec![
+                widget::column::with_children(heading)
+                    .spacing(space::XS)
+                    .into(),
+                crate::interaction::said(widget::Id::new("dialog.worktree.said"), dialog.words()),
+            ])
+            .into(),
             field(
                 "Branch or Linear issue",
                 input(
@@ -2474,6 +2502,89 @@ mod tests {
             said(app),
             ("Creates a new branch from origin/main.".into(), None)
         );
+    }
+
+    /// The lines around the Branch field change while the keyboard is in it.
+    /// Someone who can't see them hears what each answer means, and is not
+    /// talked over at every key.
+    #[test]
+    fn what_the_branch_would_make_is_said_once_and_not_at_each_key() {
+        use crate::repository::test_fixture::git::git;
+        use iced_accessibility::accesskit::Live;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(root, &["branch", "release/1.2"]);
+        let refs = RepositoryService::system("git")
+            .worktree_refs(root, &CancellationToken::new())
+            .unwrap();
+
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        drop(app.open_worktree_dialog(
+            fixture.project,
+            root.to_owned(),
+            WorktreeDraft::default(),
+            None,
+        ));
+        let id = dialog(app).id;
+        drop(app.update(Message::WorktreeRefsLoaded {
+            dialog: id,
+            result: Ok(Box::new(refs)),
+        }));
+        let said = |app: &Cagents| {
+            let (mut view, _) = app.worktree_dialog_view().unwrap();
+            crate::app::tests::accessible_nodes(
+                &mut view,
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(800.0, 800.0),
+            )
+            .iter()
+            .filter(|node| node.node().live() == Some(Live::Polite))
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect::<Vec<_>>()
+        };
+        let typed = |app: &mut Cagents, text: &str| {
+            drop(app.update(Message::WorktreeBranchChanged(text.into())));
+            said(app)
+        };
+        assert_eq!(said(app), Vec::<String>::new());
+
+        for text in ["f", "fi", "fix", "fix-1", "fix-12", "ENG-1", "ENG-12"] {
+            assert_eq!(
+                typed(app, text),
+                ["Creates a new branch from main."],
+                "{text}"
+            );
+        }
+        drop(app.update(Message::WorktreeIssueAnswered {
+            typed: "ENG-12".into(),
+            answer: Some(Box::new(IssueAnswer::Unknown(
+                "Linear has no issue ENG-12 you can see.".into(),
+            ))),
+        }));
+        assert_eq!(
+            said(app),
+            ["Linear has no issue ENG-12 you can see. Branch: ENG-12. \
+              Creates a new branch from main."]
+        );
+
+        for text in ["re", "rel"] {
+            assert_eq!(
+                typed(app, text),
+                ["Existing branches are offered below. Creates a new branch from main."],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            typed(app, "release/1.2"),
+            ["Checks out the existing branch release/1.2."]
+        );
+
+        typed(app, "feature..one");
+        drop(app.update(Message::SubmitWorktree));
+        assert_eq!(said(app), ["“feature..one” is not a valid branch name."]);
     }
 
     /// Work committed here and not pushed is missing from a worktree that
