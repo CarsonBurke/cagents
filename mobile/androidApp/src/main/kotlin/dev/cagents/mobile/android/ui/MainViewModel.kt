@@ -651,6 +651,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     private fun change(block: suspend () -> Unit) = act(explain = ::explainChange, block = block)
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
+    fun showLatest(session: String) = act { controller.showLatest(session) }
+
+    /** As [showLatest], for someone who didn't ask, so a failure isn't said either. */
+    fun followLatest(session: String) = viewModelScope.launch { failureOf { controller.showLatest(session, following = true) } }
 
     /**
      * Answers a request; [done] says whether the computer took it. Once it

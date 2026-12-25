@@ -714,6 +714,7 @@ pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDi
             socket_identity: (metadata.dev(), metadata.ino()),
             _directory: None,
             closed_snapshot: None,
+            closed_newest: None,
             retirement_published: false,
             published_exit_queue: None,
             session_stopping: false,
@@ -1788,13 +1789,27 @@ fn inspection_commits_the_exact_captured_alias_before_a_concurrent_reset() {
     );
 }
 
+pub(super) fn own_window(chat: crate::model::TerminalId, rows: u32) -> chat::own_window::Ask {
+    chat::own_window::Ask {
+        chat,
+        rows,
+        from: None,
+        before: None,
+        after: None,
+        more: false,
+        held: None,
+    }
+}
+
 #[test]
 fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_writes() {
     for method in [
         "inspect",
         "state",
         "snapshot",
+        "newest",
         "presentation",
+        "own_window",
         "resolve_source",
     ] {
         let mut fixture = resident_fixture();
@@ -1817,10 +1832,11 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         fault.execute_batch("CREATE TRIGGER refuse_publication BEFORE INSERT ON metadata WHEN NEW.key='published_sources' BEGIN SELECT RAISE(ABORT,'fixture publication refusal'); END;").unwrap();
         let invoke = |server: &mut Server| {
             let args = match method {
-                "inspect" => json!([]),
+                "inspect" | "newest" => json!([]),
                 "state" => json!([0]),
                 "snapshot" => json!([null]),
                 "presentation" => json!([source.id, null]),
+                "own_window" => json!([own_window(source.id, 256)]),
                 "resolve_source" => json!([source]),
                 _ => unreachable!(),
             };
@@ -3101,7 +3117,7 @@ fn acknowledged_install_cannot_be_reversed_by_an_inflight_precommit_observation(
         exited: true,
         ..Default::default()
     };
-    actor.publish_closed_inner(final_snapshot.clone(), Some(before));
+    actor.publish_closed_inner(final_snapshot.clone(), None, Some(before));
     assert!(actor.state().completed);
     assert!(actor.state().installed);
     assert_eq!(actor.state().native_continuity, installed.native_continuity);
@@ -3145,6 +3161,7 @@ fn retained_active_model_status_rejects_equal_clock_stale_revisions() {
             exited: true,
             ..Snapshot::default()
         },
+        None,
         Some(older),
     );
     let closed = actor.state();
@@ -3465,6 +3482,7 @@ fn a_closed_refresh_overtaken_by_a_newer_one_is_stale_not_a_failure() {
             exited: true,
             ..Default::default()
         },
+        None,
         Some(newer.clone()),
     );
     // Current, yet it contradicts the acknowledged installation.
@@ -3905,6 +3923,8 @@ struct ServedHelper {
     actor: RemoteActor,
     fixture: Arc<Mutex<Fixture>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    /// A method the helper predates.
+    lacks: Arc<Mutex<Option<&'static str>>>,
     stop: Arc<AtomicBool>,
     helper: Option<thread::JoinHandle<()>>,
 }
@@ -3918,9 +3938,11 @@ impl ServedHelper {
         let socket = fixture.server.socket.clone();
         let fixture = Arc::new(Mutex::new(fixture));
         let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let lacks = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let helper = {
             let (fixture, requests, stop) = (fixture.clone(), requests.clone(), stop.clone());
+            let lacks = lacks.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let mut fixture = fixture.lock().unwrap();
@@ -3940,8 +3962,26 @@ impl ServedHelper {
                         .unwrap()
                         .push((request.method.clone(), request.args.clone()));
                     // This deliberately models a pre-readiness protocol-2 helper.
-                    let response = if request.method == "watch" {
+                    let response = if request.method == "watch"
+                        || *lacks.lock().unwrap() == Some(request.method.as_str())
+                    {
                         Err(UNKNOWN_METHOD.into())
+                    } else if request.method == "own_window_binary" {
+                        let window = fixture.server.binary_own_window(request);
+                        let _ = deadline_io::send_binary_until(
+                            &control,
+                            &window,
+                            Instant::now() + TIMEOUT,
+                        );
+                        continue;
+                    } else if request.method == "presentation_binary" {
+                        let window = fixture.server.binary_presentation(request);
+                        let _ = deadline_io::send_binary_until(
+                            &control,
+                            &window,
+                            Instant::now() + TIMEOUT,
+                        );
+                        continue;
                     } else {
                         fixture.server.invoke(request)
                     };
@@ -3954,6 +3994,7 @@ impl ServedHelper {
             actor,
             fixture,
             requests,
+            lacks,
             stop,
             helper: Some(helper),
         }
@@ -3989,6 +4030,232 @@ impl Drop for ServedHelper {
             let _ = helper.join();
         }
     }
+}
+/// A helper with 300 messages, whose readers are shown the earliest.
+fn helper_shown_elsewhere() -> ServedHelper {
+    ServedHelper::new(|server| {
+        let mut store = server.actor.0.store.lock().unwrap();
+        for n in 0..300 {
+            store
+                .apply(chat::Event::Item(chat::Item {
+                    id: format!("message-{n}"),
+                    role: chat::Role::Assistant,
+                    content: chat::ItemContent::Text {
+                        text: format!("Message {n}"),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                }))
+                .unwrap();
+        }
+        store.seek(50).unwrap();
+    })
+}
+/// A reader keeps a window of its own beside the one a helper's readers
+/// share, in both encodings a helper answers in.
+#[test]
+fn a_helper_gives_one_reader_a_window_of_its_own() {
+    use chat::own_window::{Ask, Scope};
+    for binary in [true, false] {
+        let served = helper_shown_elsewhere();
+        if !binary {
+            // As a helper of another protocol version answers.
+            served.actor.0.own_window_codec.set(Some(false)).unwrap();
+        }
+        let held = served.actor.snapshot(None).unwrap();
+        assert!(held.has_later);
+        let chat = served.actor.0.source.id;
+        let read = |ask: &Ask| {
+            let (scope, response) = served.actor.own_window(ask).unwrap();
+            let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } = response.decode().unwrap()
+            else {
+                panic!("a window of one's own is whole");
+            };
+            (scope, snapshot)
+        };
+        let (scope, own) = read(&Ask {
+            after: Some(held.generation),
+            ..own_window(chat, 128)
+        });
+        assert!(matches!(scope, Scope::Own { full: false, .. }));
+        assert_eq!(own.items.len(), 128);
+        assert_eq!(own.items.last().unwrap().id, "message-299");
+        let (_, own) = read(&own_window(chat, 256));
+        assert_eq!(own.items[0].id, "message-44");
+        assert_eq!(own.items.last().unwrap().id, "message-299");
+        // One that leaves out the newest is not sent again as it was.
+        let moved = Ask {
+            before: Some("message-200".into()),
+            ..own_window(chat, 128)
+        };
+        let (scope, own) = read(&moved);
+        let Scope::Own { rows, .. } = scope else {
+            panic!("a window of one's own");
+        };
+        let last = own.items.last().unwrap().id.clone();
+        assert_eq!(last, "message-199");
+        let (scope, kept) = read(&Ask {
+            held: Some(chat::own_window::Held { last, rows }),
+            ..moved
+        });
+        assert_eq!(scope, Scope::Kept);
+        assert_eq!(kept.generation, own.generation);
+        assert!(kept.items.is_empty());
+        assert!(kept.text_copy_sources.conversation.is_empty());
+        assert_eq!(
+            served.actor.snapshot(None).unwrap().items,
+            held.items,
+            "the readers' window stays where it is"
+        );
+        let methods: Vec<_> = served
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .filter(|method| method.starts_with("own_window"))
+            .collect();
+        assert_eq!(
+            methods,
+            if binary {
+                [vec!["own_window_codec"], vec!["own_window_binary"; 4]].concat()
+            } else {
+                vec!["own_window"; 4]
+            }
+        );
+    }
+}
+/// A helper that predates a reader's own window gives the shared one, and
+/// says it is that, wherever it is.
+#[test]
+fn a_helper_without_own_windows_gives_the_one_its_readers_share() {
+    let served = helper_shown_elsewhere();
+    *served.lacks.lock().unwrap() = Some("own_window_codec");
+    let held = served.actor.snapshot(None).unwrap();
+    let ask = own_window(served.actor.0.source.id, 256);
+    for _ in 0..2 {
+        let (scope, response) = served.actor.own_window(&ask).unwrap();
+        assert_eq!(scope, chat::own_window::Scope::SharedOnly);
+        let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+            snapshot: Some(shown),
+            ..
+        } = response.decode().unwrap()
+        else {
+            panic!("the shared window");
+        };
+        assert_eq!(shown.items, held.items);
+    }
+    let asked = served
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _)| method == "own_window_codec")
+        .count();
+    assert_eq!(asked, 1, "a helper is asked what it has once");
+}
+#[test]
+fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
+    let served = helper_shown_elsewhere();
+    let shown = || {
+        let window = served.actor.snapshot(None).unwrap();
+        assert!(window.has_later);
+        window
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let held = shown();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
+    assert!(!newest.has_later);
+    assert_eq!(shown(), held, "the readers' window stays where it is");
+
+    // A helper that predates the read can give only the window its readers
+    // share. That is the newest messages once they are back at the end.
+    *served.lacks.lock().unwrap() = Some("newest");
+    let failure = served.actor.newest().unwrap_err();
+    assert!(!failure.transient, "{failure:?}");
+    served
+        .fixture
+        .lock()
+        .unwrap()
+        .server
+        .actor
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .latest();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
+}
+/// What a helper leaves holds the newest messages beside the window its
+/// readers share, which keeps its place.
+#[test]
+fn the_newest_messages_are_read_after_the_helper_ended_with_its_window_elsewhere() {
+    for published in [true, false] {
+        let served = helper_shown_elsewhere();
+        let (last, newest) = {
+            let fixture = served.fixture.lock().unwrap();
+            fixture.server.actor.close().unwrap();
+            fixture.server.final_windows().unwrap()
+        };
+        assert!(last.has_later);
+        let left = last.items.clone();
+        assert!(newest.is_some());
+        // As it leaves the helper; an older one leaves no such field.
+        let newest = serde_json::from_value(json!(newest.filter(|_| published))).unwrap();
+        served.actor.publish_closed_inner(last, newest, None);
+        assert_eq!(served.actor.snapshot(None).unwrap().items, left);
+        let read = served.actor.newest();
+        if published {
+            let read = read.unwrap();
+            assert_eq!(read.items.last().unwrap().id, "message-299");
+            assert_eq!(read.items.len(), 128);
+            assert!(read.has_earlier && !read.has_later);
+            assert_eq!(read.history.before, 172);
+            assert!(read.exited);
+        } else {
+            assert!(!read.unwrap_err().transient);
+        }
+        // A reader of a window of its own is given them too, and told that
+        // nothing more comes from the process that kept them.
+        let ask = own_window(served.actor.0.source.id, 128);
+        let (scope, response) = served.actor.own_window(&ask).unwrap();
+        assert_eq!(scope, chat::own_window::Scope::Ended);
+        let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+            snapshot: Some(shown),
+            ..
+        } = response.decode().unwrap()
+        else {
+            panic!("what the conversation left is whole");
+        };
+        if published {
+            assert_eq!(shown.items.last().unwrap().id, "message-299");
+            assert!(!shown.has_later);
+        } else {
+            assert_eq!(shown.items, left);
+            assert!(shown.has_later);
+        }
+    }
+}
+/// At the end already, the window its readers share is published alone.
+#[test]
+fn a_helper_that_ended_at_the_newest_messages_publishes_them_once() {
+    let served = helper_shown_elsewhere();
+    let fixture = served.fixture.lock().unwrap();
+    fixture.server.actor.0.store.lock().unwrap().latest();
+    fixture.server.actor.close().unwrap();
+    let (last, newest) = fixture.server.final_windows().unwrap();
+    assert_eq!(last.items.last().unwrap().id, "message-299");
+    assert!(newest.is_none());
 }
 #[test]
 fn replacement_proxy_reclaims_an_orphaned_unknown_receipt() {
