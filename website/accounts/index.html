@@ -16,7 +16,7 @@
           <p class="lede">
             Keep work and personal plans signed in side by side. cagents shows
             how much of each one's session and week is left, warns when one
-            will run out before it resets, and moves your next conversation to
+            will run out before it resets, and moves your conversations to
             another account when one does.
           </p>
           <!--feature-actions-->
@@ -32,15 +32,14 @@
         <header class="section-head">
           <h2 id="automatic-title">Automatic picks the account with room</h2>
           <p class="section-lede">
-            Automatic is the default. It stays on the current account until its
-            allowance runs out or its login needs attention, then moves to the
-            signed-in account with the most allowance left.
+            Automatic is the default. It picks an account with room for each new
+            chat, and moves a chat to another when its account runs out.
           </p>
         </header>
         <ul class="points">
           <li><h3>Chats, terminals and the CLI</h3><p>New chats, new terminals and agents started from the command line all start on the account Automatic picks.</p></li>
-          <li><h3>Switches between turns</h3><p>When an account runs out, your next message can go to another one, and the conversation goes with it.</p></li>
-          <li><h3>Never in the middle of work</h3><p>A running turn, queued messages, a pending approval or a working subagent keeps the conversation on its account.</p></li>
+          <li><h3>Finishes what was cut off</h3><p>When an account runs out during a turn, the conversation moves to another one and is asked once to finish the turn.</p></li>
+          <li><h3>Never in the middle of work</h3><p>The move first waits for the conversation's subagents, open questions and queued messages.</p></li>
           <li><h3>Only current usage counts</h3><p>Accounts whose usage is stale, unknown or conflicting are left out.</p></li>
         </ul>
       </section>
@@ -49,9 +48,10 @@
         <div class="feature-copy">
           <h2 id="pin-title">Pin an account where it matters</h2>
           <p>
-            Keep client work on the client's plan. Choose an account for one
-            conversation, as the default for a provider, or for everything in
-            a project.
+            Keep client work on the client's plan. Choose its account for one
+            conversation, or for everything in a project. A default account
+            only comes first: while it is out of usage or signed out, another
+            one stands in.
           </p>
           <ul class="points">
             <li><h3>For one conversation</h3><p>Pick an account from the chat's account picker before you send the first message.</p></li>
@@ -104,7 +104,7 @@
         <div class="faq-answers">
           <details><summary>Can I use work and personal plans at the same time?</summary><p>Yes. Each account is signed in to its own home, so a work plan and a personal plan stay signed in together, and you choose which one each conversation or project uses.</p></details>
           <details><summary>Does cagents store my tokens?</summary><p>No. Each agent's CLI keeps its own login in its own home and refreshes it itself. cagents starts the CLI in the right home rather than copying credentials.</p></details>
-          <details><summary>What happens when an account runs out in the middle of a conversation?</summary><p>With Automatic, your next message moves the conversation to the signed-in account with the most allowance left, between turns. A running turn or a pending approval keeps it on the current account; a running subagent holds the message until you stop it from the inspector's Agents section.</p></details>
+          <details><summary>What happens when an account runs out in the middle of a conversation?</summary><p>Unless you chose its account for the conversation or its project, the conversation moves to another account with usage left and finishes the turn by itself, without a message from you. The move first waits for its subagents, open questions and queued messages. With no account left to move to, it waits for the first that is back and then goes on by itself. If you chose its account, it waits for that one.</p></details>
           <details><summary>Does checking usage cost anything?</summary><p>No. Usage comes from what the provider reports; refreshing it requests usage without sending a paid prompt.</p></details>
         </div>
       </section>
