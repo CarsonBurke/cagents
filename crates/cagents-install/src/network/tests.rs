@@ -495,43 +495,48 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
 }
 
 #[test]
-fn a_later_version_is_followed_once_it_has_proven_itself() {
+fn what_is_ready_here_is_followed_once_it_has_proven_itself_there() {
     let there = Status {
         running: Some("0.2.21".into()),
         selected: Some("0.2.21".into()),
         serving: true,
         ..Status::default()
     };
-    let state = State::default();
-    let later = Some("0.2.21".to_owned());
-    assert_eq!(follows("0.2.20", &state, &there), later);
-    assert_eq!(follows("0.2.21", &state, &there), None);
-    assert_eq!(follows("0.2.22", &state, &there), None);
+    let offered = |version: &str| State {
+        checked: Some(crate::state::Checked {
+            at: 1,
+            version: Some(version.into()),
+            error: None,
+        }),
+        ..State::default()
+    };
+    let state = offered("0.2.21");
+    assert!(follows(&state, "0.2.21", &there));
+    // Nobody pressed for that one, here or there.
+    assert!(!follows(&offered("0.2.22"), "0.2.22", &there));
+    // It was asked for by name there, before everybody is offered it.
+    assert!(!follows(&offered("0.2.20"), "0.2.21", &there));
     let first_minute = Status {
         selected: Some("0.2.20".into()),
         ..there.clone()
     };
-    assert_eq!(follows("0.2.20", &state, &first_minute), None);
-    let source = Status {
-        running: Some("0.2.21+local".into()),
-        selected: Some("0.2.21+local".into()),
+    assert!(!follows(&state, "0.2.21", &first_minute));
+    let taken_back = Status {
+        withdrawn: vec!["0.2.21".into()],
         ..there.clone()
     };
-    assert_eq!(follows("0.2.20", &state, &source), None);
-
-    let asked = Asked::new();
-    let lock = asked.fixture.lock();
-    let install = asked.install();
-    let refuse = |pause| {
-        install
-            .refuse(&lock, &asked.trees[1], "you went back", pause)
-            .unwrap();
-        follows("0.2.20", &install.state(), &there)
+    assert!(!follows(&state, "0.2.21", &taken_back));
+    let went_back = State {
+        failed: vec![crate::state::Failed {
+            tree: "0.2.21-1".into(),
+            version: "0.2.21".into(),
+            reason: "you went back".into(),
+            at: 1,
+            retry: None,
+        }],
+        ..state
     };
-    assert_eq!(refuse(None), None);
-    assert_eq!(refuse(Some(Duration::from_secs(60))), None);
-    // What may be offered again may be followed again.
-    assert_eq!(refuse(Some(Duration::ZERO)), later);
+    assert!(!follows(&went_back, "0.2.21", &there));
 }
 
 #[test]

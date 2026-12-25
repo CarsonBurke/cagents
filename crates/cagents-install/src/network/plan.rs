@@ -2,7 +2,7 @@
 //! when this computer goes on by itself.
 
 use super::{Preparing, Status, is_release, later, reaches};
-use crate::{Install, Lock, Result, State, Target, Tree, Wanted, state::now};
+use crate::{Install, Lock, Result, State, Target, Tree, Wanted};
 use std::time::Duration;
 
 /// How far a linked computer is, in the words that windows are given.
@@ -180,20 +180,18 @@ pub fn press(
     })
 }
 
-/// The version of a linked computer that this one goes on to without being
-/// told: a later one that has proven itself there and hasn't failed here.
-pub fn follows(running: &str, state: &State, there: &Status) -> Option<String> {
-    let version = there.running.as_deref()?;
-    let proven = there.serving && there.selected.as_deref() == Some(version);
-    let refused =
-        state.failed.iter().any(|it| {
-            it.version == version && it.retry.is_none_or(|retry| now().as_secs() < retry)
-        }) || state.withdrawn.iter().any(|it| it.version == version)
-            || there.withdrawn.iter().any(|it| it == version);
-    let wanted = state.wanted.as_ref();
-    let wanted = wanted.is_some_and(|wanted| reaches(&wanted.version, version));
-    (proven && !refused && !wanted && is_release(version) && later(version, running))
-        .then(|| version.to_owned())
+/// Whether this computer goes on to `next`, which is ready here, without being
+/// told: that very version has proven itself on a linked one that says `there`.
+/// One that isn't offered to everybody stays with those who asked for it.
+pub fn follows(state: &State, next: &str, there: &Status) -> bool {
+    let offered = state.checked.as_ref();
+    let offered = offered.is_some_and(|it| it.version.as_deref() == Some(next));
+    let runs = |it: &Option<String>| it.as_deref() == Some(next);
+    let proven = there.serving && runs(&there.running) && runs(&there.selected);
+    let refused = state.failed.iter().any(|it| it.version == next)
+        || state.withdrawn.iter().any(|it| it.version == next)
+        || there.withdrawn.iter().any(|it| it == next);
+    offered && proven && !refused && is_release(next)
 }
 
 /// What a service has to do for the version somebody wants here.

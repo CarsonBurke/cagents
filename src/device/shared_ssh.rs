@@ -176,6 +176,13 @@ pub(super) fn joining(host: &str) -> Route {
         .map_or(Route::Alone, Route::Join)
 }
 
+/// When a session last reached `host`, or `None` if none did since this
+/// computer started.
+#[cfg(feature = "host")]
+pub(super) fn reached(host: &str) -> Option<SystemTime> {
+    Destination::of(host)?.read_reached()
+}
+
 /// One generation of a destination's shared master.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Master {
