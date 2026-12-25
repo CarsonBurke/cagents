@@ -446,7 +446,6 @@ impl Text {
 
 impl From<TextSnapshot> for Text {
     fn from(text: TextSnapshot) -> Self {
-        // Put together, it would stay so for as long as any buffer has it.
         Self::Snapshot(text.without_cached_text())
     }
 }
@@ -488,15 +487,11 @@ struct Copy {
 }
 
 impl Copy {
-    /// Removes `older`, which another copy took the place of, unless it is
-    /// still needed for another reason.
-    fn retire(&self, older: Option<PathBuf>) {
+    /// `older`, which another copy took the place of, unless it is still
+    /// needed for another reason.
+    fn unneeded(&self, older: Option<PathBuf>) -> Option<PathBuf> {
         let needed = [&self.written, &self.syncing, &self.synced];
-        if let Some(older) = older
-            && !needed.into_iter().flatten().any(|copy| *copy == older)
-        {
-            remove(&older);
-        }
+        older.filter(|older| !needed.into_iter().flatten().any(|copy| copy == older))
     }
 
     /// The copy to put on the disk itself now, if it is time to.
@@ -703,12 +698,12 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
         Ok(path)
     });
     let mut copy = lock(shared);
-    match written {
-        Ok(path) if copy.cleared != cleared => remove(&path),
+    let unneeded = match written {
+        Ok(path) if copy.cleared != cleared => Some(path),
         Ok(path) => {
             copy.sync_due = true;
             let older = copy.written.replace(path);
-            copy.retire(older);
+            copy.unneeded(older)
         }
         Err(error) => {
             tracing::warn!(%error, "could not keep a copy of unsaved text");
@@ -717,6 +712,11 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
             }
             return Turn::Failed;
         }
+    };
+    // Typing waits for the lock, so not for this.
+    drop(copy);
+    if let Some(unneeded) = unneeded {
+        remove(&unneeded);
     }
     Turn::Done
 }
@@ -738,21 +738,22 @@ fn sync_copy(shared: &Mutex<Copy>, path: &Path) {
     let Some(path) = copy.syncing.take_if(|syncing| syncing.as_path() == path) else {
         return;
     };
-    match synced {
+    let mut unneeded = Vec::new();
+    let older = match synced {
         Ok(()) => {
-            let older = copy.synced.replace(path);
-            copy.retire(older);
-            for recovered in std::mem::take(&mut copy.recovered) {
-                remove(&recovered);
-            }
+            unneeded = std::mem::take(&mut copy.recovered);
+            copy.synced.replace(path)
         }
         // Trying again says nothing: the system forgets what it could not
         // write. The next copy is written afresh.
         Err(error) => {
             tracing::warn!(%error, "an unsaved copy might not survive a power cut");
-            copy.retire(Some(path));
+            Some(path)
         }
-    }
+    };
+    unneeded.extend(copy.unneeded(older));
+    drop(copy);
+    unneeded.iter().for_each(|copy| remove(copy));
 }
 
 #[cfg(test)]
