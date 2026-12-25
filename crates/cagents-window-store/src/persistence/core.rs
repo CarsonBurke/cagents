@@ -3313,9 +3313,10 @@ const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 /// reporting rather than propagating failure.
 ///
 /// Checkpointing is pure housekeeping: every commit is already in the WAL,
-/// where the next open finds it, so a checkpoint that loses a race with another connection's reader must
-/// not turn into a save or shutdown error. `PRAGMA wal_checkpoint` reports that
-/// race in its `busy` column instead of failing, which is why the row is read.
+/// where the next open finds it, so a checkpoint that loses a race with
+/// another connection's reader must not turn into a save or shutdown error.
+/// `PRAGMA wal_checkpoint` reports that race in its `busy` column instead of
+/// failing, which is why the row is read.
 fn checkpoint_wal(connection: &Connection) {
     let outcome = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok((
