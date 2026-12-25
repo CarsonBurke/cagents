@@ -1757,7 +1757,7 @@ pub fn default_limitation(source: &Session) -> &'static str {
     if source.launch.session_id.is_some() {
         "Stopped for the update. This saved page is a transcript preview; Resume loads the full conversation. Your draft is kept."
     } else {
-        "Stopped for the update before a conversation was recorded. The captured transcript stays visible; start a new conversation to continue. Your draft is kept."
+        "This chat stopped for the update before it was saved, so it can't be resumed. Start a new chat to continue."
     }
 }
 

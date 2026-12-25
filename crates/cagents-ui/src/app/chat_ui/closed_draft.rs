@@ -1,6 +1,9 @@
 //! A remote close is proved by canonical view retirement, not by losing a socket.
 use super::*;
 
+const CLOSED_WITH_NOTHING_UNSENT: &str =
+    "Closed in another window. You can still read this chat here.";
+
 pub(in crate::app) fn closed_draft_source_matches(
     source: &chat::Session,
     current: &chat::Session,
@@ -161,6 +164,9 @@ impl Runtime {
     }
 
     pub(super) fn closed_draft_controls(&self, transitioning: bool) -> Element<'_, Message> {
+        if !self.has_unsent_words_or_attachments() {
+            return design::body(CLOSED_WITH_NOTHING_UNSENT).into();
+        }
         let target = self.target;
         let revision = self.revision;
         let has_text = self.has_unsent_text();
@@ -324,6 +330,19 @@ mod tests {
                 && !text.contains("explicit recovery is required"),
             "{text}"
         );
+    }
+
+    /// With nothing unsent there is no draft to speak of, copy or discard.
+    #[test]
+    fn a_chat_closed_elsewhere_speaks_of_a_draft_only_when_it_has_one() {
+        let (mut app, target, channel, _) = fixture("");
+        retire(&mut app, channel, target.card);
+        assert!(runtime(&app, target).closed_elsewhere);
+        let text = visible_text(&app, target.card).join("\n");
+        assert!(text.contains(CLOSED_WITH_NOTHING_UNSENT), "{text}");
+        for absent in ["unsent draft", "Copy draft", "Discard draft text"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
     }
 
     /// A close from another window can land while this window's first message

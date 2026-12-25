@@ -223,6 +223,24 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
+        if saved_history && self.reads_unrecorded_chat() {
+            let reason = snapshot.read_only_reason.as_deref().unwrap_or_default();
+            let close = ("Close", Press::Close, !transitioning);
+            return Stopped {
+                guidance: if fresh_available {
+                    format!("{reason} {}", blocked_recovery::UNRECORDED_FRESH_TRADEOFF)
+                } else {
+                    reason.to_owned()
+                },
+                primary: Some(if fresh_available {
+                    ("Start a new chat", Press::StartFresh, enabled)
+                } else {
+                    close
+                }),
+                secondary: fresh_available.then_some(close),
+                primary_labels: &[],
+            };
+        }
         if saved_history {
             return Stopped {
                 guidance: match snapshot.read_only_reason.as_deref() {
@@ -337,9 +355,15 @@ impl Runtime {
         // Attaching again would only bring back this same stopped actor, and
         // nothing here can start its provider on the conversation yet.
         Stopped {
-            guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the chat with Resume chat in the new tab (+) menu."
-            ),
+            guidance: if self.return_session().launch.session_id.is_some() {
+                format!(
+                    "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
+                )
+            } else {
+                format!(
+                    "{provider} stopped before this chat was saved, so it can't be started again. To continue, copy anything you need from here and open a new chat."
+                )
+            },
             primary: None,
             secondary: None,
             primary_labels: &[],

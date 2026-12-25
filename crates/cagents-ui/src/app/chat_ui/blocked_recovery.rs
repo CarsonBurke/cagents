@@ -7,11 +7,17 @@ pub(in crate::app) const RESTART_HEADLINE: &str =
 pub(super) const DRAFT_HEADLINE: &str = "This chat couldn't start.";
 pub(in crate::app) const REPLACED_ELSEWHERE: &str =
     "Another window started a new chat in this tab. The earlier chat is still in History.";
+/// The same, of a conversation that was never recorded.
+pub(in crate::app) const UNRECORDED_REPLACED_ELSEWHERE: &str =
+    "Another window started a new chat in this tab. The earlier chat wasn't saved.";
 pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
 pub(super) const REPLACED_CONVERSATION: &str =
     "This tab now shows a different chat. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
+/// What Start a new chat does to a conversation the update stopped before it
+/// was recorded: nothing else leads back to what its tab still shows.
+pub(super) const UNRECORDED_FRESH_TRADEOFF: &str = "The new chat takes this one's place in the tab, so copy anything you need from it first. Any unsent message is kept.";
 pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the chat here, with any unsent message.";
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =
@@ -1045,8 +1051,10 @@ impl Cagents {
     /// Whether `card` still shows a stopped conversation that its shared pane
     /// has since replaced, as Start a new conversation in another window
     /// does. The pane keeps its allocation, so only the conversation its
-    /// provider named tells the two apart. A start or close under way here
-    /// settles first; a live conversation is never taken down this way.
+    /// provider named tells the two apart, or, where the update stopped it
+    /// before it had one, that the pane now holds a draft. A start or close
+    /// under way here settles first; a live conversation is never taken down
+    /// this way.
     pub(in crate::app) fn chat_shows_replaced_conversation(
         &self,
         card: CardId,
@@ -1059,6 +1067,9 @@ impl Cagents {
             return false;
         }
         let shown = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.reads_unrecorded_chat() => {
+                return runtime.session.id == canonical.id && canonical.is_unstarted();
+            }
             Some(CardRuntime::Chat(runtime))
                 if runtime.start_blocked.is_some()
                     || runtime.disconnected
@@ -1085,6 +1096,8 @@ impl Cagents {
     /// carries no key: attaching the new conversation settles the card's
     /// attach notices, and this one explains that attachment.
     pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId, fresh: bool) {
+        let unrecorded = matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.reads_unrecorded_chat());
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
@@ -1108,7 +1121,9 @@ impl Cagents {
         }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);
-        let explanation = if fresh {
+        let explanation = if fresh && unrecorded {
+            UNRECORDED_REPLACED_ELSEWHERE
+        } else if fresh {
             REPLACED_ELSEWHERE
         } else {
             REPLACED_CONVERSATION
