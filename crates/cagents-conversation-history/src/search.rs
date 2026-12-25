@@ -74,6 +74,14 @@ impl Keys {
         }
     }
 
+    /// Also finds the conversation by `message`, which its summary lacks.
+    pub fn add_said(&mut self, message: &str) {
+        if !self.said.is_empty() {
+            self.said.push('\n');
+        }
+        self.said.push_str(&one_line(message).to_lowercase());
+    }
+
     /// Whether the title or the place has `word` as typed.
     fn name(&self, word: &str) -> bool {
         self.title.contains(word) || self.place.contains(word)
@@ -664,6 +672,18 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn an_added_message_is_found_as_one_that_was_said() {
+        let mut keys = keys("Tidy up", "shop", "check the invoice");
+        let fit = |keys: &Keys, query| Query::new(query).fit(keys);
+        assert_eq!(fit(&keys, "zürich ledger"), None);
+        keys.add_said("Send the LEDGER\nto ZÜRICH");
+        assert_eq!(fit(&keys, "zürich ledger"), Some(Fit::Together));
+        assert_eq!(fit(&keys, "ledger to"), Some(Fit::Said));
+        // One message ends as the next begins.
+        assert_eq!(fit(&keys, "invoice send"), Some(Fit::Words));
     }
 
     #[test]

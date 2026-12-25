@@ -1088,7 +1088,7 @@ impl Cagents {
         }
         self.persist();
         if kept {
-            self.report_kept_chat_work();
+            self.report_kept_chat_work(&[card]);
         }
         Task::batch([emptied, self.sync_chrome()])
     }
@@ -1728,7 +1728,7 @@ impl Cagents {
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
         if kept {
-            self.report_kept_chat_work();
+            self.report_kept_chat_work(&[id]);
         }
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.

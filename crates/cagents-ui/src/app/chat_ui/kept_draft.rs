@@ -453,11 +453,28 @@ impl Cagents {
         }
     }
 
-    pub(in crate::app) fn report_kept_chat_work(&mut self) {
-        self.report_notice(TransientNotice::success(
-            Raised::Asked,
-            "Unsent chat work kept in this window. Use Reopen closed pane or Resume chat to get it back.",
-        ));
+    /// Says that closing the panes `closed` kept what their chats had not
+    /// sent, and offers the chat back where it is only one.
+    pub(in crate::app) fn report_kept_chat_work(&mut self, closed: &[CardId]) {
+        let notice = match *closed {
+            [] => return,
+            [card] => {
+                // A terminal's chat keeps its work apart from the terminal.
+                let origin = self
+                    .card_state(card)
+                    .map_or(card, |state| self.returned_reopen_origin(state));
+                TransientNotice::success(Raised::Asked, "Your unsent message is kept.")
+                    .with_key(NoticeKey::KeptDraft(origin))
+            }
+            _ => TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "Unsent messages from {} chats are kept. Open Resume chat to get them back.",
+                    closed.len()
+                ),
+            ),
+        };
+        self.report_notice(notice);
     }
 
     /// Replace the original pane's last observed queue with the exact
@@ -794,6 +811,7 @@ impl Cagents {
             if !draft.has_saved_data() {
                 drafts.remove(origin);
             }
+            self.resolve_notice(NoticeKey::KeptDraft(*origin));
             ask |= !unconfirmed.is_empty();
             self.put_kept_text(card, text, attachments, unconfirmed, sent_after);
         }
@@ -1049,6 +1067,7 @@ impl Cagents {
 
     /// Gives `card` the unsent draft `source` holds without a runtime.
     pub(in crate::app) fn move_chat_draft(&mut self, source: CardId, card: CardId) {
+        self.resolve_notice(NoticeKey::KeptDraft(source));
         if self.durable.returned_chat_queues.contains_key(&source) {
             let queues = Arc::make_mut(&mut self.durable)
                 .returned_chat_queues
@@ -1419,7 +1438,7 @@ mod tests {
         assert!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+                .any(|entry| entry.notice.message == "Your unsent message is kept.")
         );
         finish_close(&mut app, card);
         // Simulate losing the in-memory reopen list on restart.
@@ -1429,6 +1448,47 @@ mod tests {
         assert_ne!(reopened, card);
         assert_eq!(chat_runtime(&app, reopened).composer.text(), "Unsent draft");
         assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    }
+
+    /// What the notices offer to reopen.
+    fn reopen_offer(app: &Cagents) -> Option<Message> {
+        app.notices
+            .recent()
+            .flat_map(|entry| app.logged_actions(entry))
+            .find(|action| action.label == "Reopen")
+            .map(|action| action.message)
+    }
+
+    #[test]
+    fn the_close_notice_reopens_its_own_chat_after_other_tabs_closed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = draft_chat_in(&mut app, Provider::Claude, directory.path());
+        write(&mut app, card, "Unsent draft");
+        close(&mut app, card);
+        let later = draft_chat_in(&mut app, Provider::Claude, directory.path());
+        close(&mut app, later);
+
+        let reopen = reopen_offer(&app).expect("the notice offers the chat back");
+        drop(app.update(reopen));
+        let reopened = app.workspace.focused().unwrap();
+        assert_eq!(chat_runtime(&app, reopened).composer.text(), "Unsent draft");
+        assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+        assert!(
+            reopen_offer(&app).is_none(),
+            "there is nothing left to offer"
+        );
+    }
+
+    #[test]
+    fn closing_several_chats_says_where_their_messages_are() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.report_kept_chat_work(&[CardId::new(), CardId::new()]);
+        assert!(app.notices.recent().any(|entry| {
+            entry.notice.message
+                == "Unsent messages from 2 chats are kept. Open Resume chat to get them back."
+        }));
+        assert!(reopen_offer(&app).is_none());
     }
 
     #[test]

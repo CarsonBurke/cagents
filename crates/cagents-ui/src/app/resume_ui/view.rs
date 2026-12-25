@@ -70,6 +70,8 @@ pub(super) fn header_height(places: bool) -> f32 {
 const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
 /// Lines of a prompt the preview shows in its bubble.
 const PROMPT_LINES: usize = 4;
+/// Lines of an unsent message it shows, which no transcript has.
+const UNSENT_LINES: usize = 12;
 
 pub(super) fn results_id() -> widget::Id {
     widget::Id::new("conversation-resume.results")
@@ -551,7 +553,7 @@ impl Cagents {
     }
 
     /// What a row says of the conversation's state, in the tone it says it.
-    fn row_state(
+    pub(super) fn row_state(
         &self,
         row: &Row,
     ) -> Option<(
@@ -562,6 +564,8 @@ impl Cagents {
             Some(("Open elsewhere", design::warning_text))
         } else if row.open {
             Some(("Open", design::accent_text))
+        } else if let Some(unsent) = &row.unsent {
+            Some((unsent.label(), design::accent_text))
         } else if self.resume_ui.missing.contains(&row.directory) {
             Some(("Folder missing", design::warning_text))
         } else if row.held {
@@ -611,7 +615,13 @@ impl Cagents {
                 .class(cosmic::theme::Text::Custom(style))
                 .into()
         }));
-        lines.extend(resume_exchange(row));
+        // The unsent message takes the place of one line of the last exchange,
+        // so there are as many as the panel keeps room for.
+        let unsent: Option<Element<'a, Message>> = row.unsent.as_ref().and_then(|unsent| {
+            let text = format!("{}: {}", unsent.label(), unsent.beginning()?);
+            Some(FadeText::caption(text).width(Length::Fill).into())
+        });
+        lines.extend(unsent.into_iter().chain(resume_exchange(row)).take(2));
         widget::column::with_children(lines)
             .spacing(space::XXS)
             .into()
@@ -700,7 +710,7 @@ impl Cagents {
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
-                    widget::container(self.resume_conversation(row))
+                    widget::container(self.resume_said(row))
                         .padding(design::with_vertical_rail(Padding::new(space::M)))
                         .width(Length::Fill),
                 )
@@ -758,6 +768,21 @@ impl Cagents {
         .padding([space::S, space::M])
         .width(Length::Fill)
         .into()
+    }
+
+    /// What the chosen chat had not sent, then how its conversation went.
+    fn resume_said<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+        let Some(unsent) = &row.unsent else {
+            return self.resume_conversation(row);
+        };
+        let mut parts = vec![unsent_card(unsent)];
+        if !row.never_started() {
+            parts.push(self.resume_conversation(row));
+        }
+        widget::column::with_children(parts)
+            .spacing(space::M)
+            .width(Length::Fill)
+            .into()
     }
 
     /// How the conversation went, as its pane shows it: the reader's first
@@ -968,6 +993,12 @@ impl<'a> Search<'a> {
         let said: Vec<_> = summary
             .into_iter()
             .flat_map(said)
+            .chain(
+                row.unsent
+                    .iter()
+                    .flat_map(|unsent| &unsent.words)
+                    .map(String::as_str),
+            )
             .chain(heard.map(|passage| passage.text.as_str()))
             .collect();
         passage(&said).or_else(|| {
@@ -1008,11 +1039,44 @@ fn bubble(text: FadeText<'_>) -> Element<'_, Message> {
     .into()
 }
 
+/// What a chat had not sent, set apart from what was said in it.
+fn unsent_card(unsent: &unsent::Unsent) -> Element<'_, Message> {
+    let mut parts: Vec<Element<'_, Message>> = vec![
+        design::caption(unsent.label())
+            .class(cosmic::theme::Text::Custom(design::accent_text))
+            .into(),
+    ];
+    parts.extend(unsent.messages.iter().map(|text| {
+        crate::ui_controls::fade_text(text.as_str())
+            .lines(UNSENT_LINES)
+            .into()
+    }));
+    if !unsent.files.is_empty() {
+        parts.push(
+            FadeText::caption(unsent.files.join(", "))
+                .lines(2)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    widget::container(
+        widget::column::with_children(parts)
+            .spacing(space::S)
+            .width(Length::Fill),
+    )
+    .class(design::surface(None, [design::RADIUS_M; 4], true))
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .into()
+}
+
 /// What may stop a conversation that is not open here from resuming as
 /// the reader expects: its folder is gone, or it may be running elsewhere.
 pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
     if missing {
-        return Some(if row.provider == Provider::Claude {
+        return Some(if row.unsent.is_some() {
+            "Its folder no longer exists, so its unsent message opens in a new chat.".to_owned()
+        } else if row.provider == Provider::Claude {
             "Its folder no longer exists, so it opens read-only. Restore the folder to continue it."
                 .to_owned()
         } else {
@@ -1028,6 +1092,10 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
                 row.provider.label()
             )
         });
+    }
+    // Its time is when this window closed it, not when it last ran.
+    if row.unsent.is_some() {
+        return None;
     }
     (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
         "Active moments ago. It may still be running in another window or terminal.".to_owned()
@@ -1052,8 +1120,13 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
+        let what = if row.unsent.is_some() {
+            "closed"
+        } else {
+            "active"
+        };
         facts.extend(
-            age(now, row.updated_at_unix_ms).map(|when| format!("active {}", when.in_sentence())),
+            age(now, row.updated_at_unix_ms).map(|when| format!("{what} {}", when.in_sentence())),
         );
     }
     facts

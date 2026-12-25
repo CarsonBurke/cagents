@@ -4677,3 +4677,288 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
         projections
     );
 }
+
+/// Lists what `app` keeps, as opening the picker does, up to the providers'
+/// own histories.
+fn list_kept(app: &mut Cagents) {
+    app.resume_ui.open = true;
+    let task = app.list_conversations(None);
+    let generation = app.resume_ui.generation;
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    loop {
+        let action = cosmic::iced::futures::executor::block_on(actions.next())
+            .expect("the listing says how much there is to read");
+        let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+            Message::ResumeConversation(Action::Indexed(_, progress)),
+        )) = action
+        else {
+            continue;
+        };
+        let progress = match progress {
+            Progress::Counted(_) => break,
+            // Without seeds no agent is asked for its conversations.
+            Progress::Saved { entries, error, .. } => Progress::Saved {
+                entries,
+                seeds: Arc::from([]),
+                homes: Vec::new(),
+                error,
+            },
+            progress => progress,
+        };
+        drop(app.update_resume(Action::Indexed(generation, progress)));
+    }
+    drop(app.update_resume(Action::Indexed(generation, Progress::Finished)));
+}
+
+/// A closed chat of `app` with `text` kept for it.
+fn closed_with(app: &mut Cagents, entry: &SavedConversation, text: &str) {
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: entry.card,
+        generation: durable.generation,
+        title: entry.title.clone(),
+        width_fraction: 0.5,
+        existence: project_ui::removed_existence("closed by user"),
+        kind: CardKind::Chat(entry.session.clone()),
+    });
+    if !text.is_empty() {
+        durable.kept_chat_drafts.insert(
+            entry.card,
+            crate::model::KeptChatDraft {
+                text: text.into(),
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn never_started(directory: &Path) -> SavedConversation {
+    let mut entry = saved(directory);
+    entry.session.launch.session_id = None;
+    entry.session.proof = None;
+    entry.title = "New chat".into();
+    assert!(entry.session.is_unstarted());
+    entry
+}
+
+fn row_label(app: &Cagents, card: CardId) -> Option<&'static str> {
+    let row = app.resume_ui.rows.iter().find(|row| row.card == card)?;
+    app.row_state(row).map(|(label, _)| label)
+}
+
+#[test]
+fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+    // The same conversation, closed again later with nothing unsent.
+    let again = SavedConversation {
+        card: CardId::new(),
+        ..entry.clone()
+    };
+    closed_with(&mut app, &again, "");
+
+    list_kept(&mut app);
+    assert_eq!(app.resume_ui.rows.len(), 1, "one conversation is one row");
+    assert_eq!(row_label(&app, entry.card), Some("Unsent message"));
+    assert_eq!(app.resume_ui.rows[0].title, entry.title);
+    let _ = app.update_resume(Action::Query("ZEPPELIN".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+
+    drop(app.update_resume(Action::Resume(entry.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.held_chat_draft(card).map(str::trim),
+        Some("Ask about the zeppelin invoice")
+    );
+    assert!(app.kept_chat_entry(entry.card).is_none());
+}
+
+#[test]
+fn chats_never_started_are_rows_that_open_with_their_text_unsent() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = never_started(directory.path());
+    let second = never_started(directory.path());
+    closed_with(&mut app, &first, "\n  Plan the garden\nthen the shed");
+    closed_with(&mut app, &second, "Compare the two quotes");
+    // Nothing was kept for this one, so there is nothing to list.
+    closed_with(&mut app, &never_started(directory.path()), "");
+
+    list_kept(&mut app);
+    let mut titles: Vec<_> = app
+        .resume_ui
+        .rows
+        .iter()
+        .map(|row| row.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Compare the two quotes", "Plan the garden"]);
+    assert_eq!(row_label(&app, first.card), Some("Unsent message"));
+
+    drop(app.update_resume(Action::Resume(first.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Plan the garden\nthen the shed"
+    );
+    assert!(!app.chat_start_began(card), "nothing is sent or started");
+    assert!(app.kept_chat_entry(first.card).is_none());
+    assert!(app.kept_chat_entry(second.card).is_some());
+
+    // The other one still opens as itself beside the one just reopened.
+    list_kept(&mut app);
+    assert_eq!(row_label(&app, first.card), None);
+    drop(app.update_resume(Action::Resume(second.card)));
+    let other = app.workspace.focused().unwrap();
+    assert_ne!(other, card);
+    assert_eq!(
+        app.chat_composer_text(other).unwrap().trim(),
+        "Compare the two quotes"
+    );
+}
+
+#[test]
+fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let here = root.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(&gone);
+    closed_with(&mut app, &entry, "Text from the removed folder");
+
+    app.active_workspace = None;
+    list_kept(&mut app);
+    assert!(app.resume_ui.missing.contains(&gone));
+    let row = &app.resume_ui.rows[0];
+    assert_eq!(
+        resume_warning(row, unix_millis(), true).as_deref(),
+        Some("Its folder no longer exists, so its unsent message opens in a new chat.")
+    );
+    drop(app.update_resume(Action::Resume(entry.card)));
+    assert!(app.resume_ui.open && app.resume_ui.error.is_some());
+    assert!(app.kept_chat_entry(entry.card).is_some(), "still kept");
+
+    app.active_workspace = Some(here.clone());
+    drop(app.update_resume(Action::Resume(entry.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Text from the removed folder"
+    );
+    assert_eq!(
+        saved_chat(&app, card)
+            .unwrap()
+            .launch
+            .recipe
+            .working_directory,
+        here
+    );
+    assert!(!app.chat_start_began(card));
+}
+
+#[test]
+fn unsent_text_stays_kept_while_the_agent_of_a_gone_folder_would_not_stop() {
+    use super::super::chat_ui::tests::{live_chat_in, write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let [runtime, checkout, here] = ["runtime", "checkout", "here"].map(|name| root.join(name));
+    for path in [&runtime, &checkout, &here] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections.use_fixture_runtime(runtime);
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        &checkout,
+        Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+    );
+    write(&mut app, card, "Only once");
+    drop(app.update(Message::CloseCard(card)));
+    let stop = app.background_close_for_test(card).unwrap();
+    drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+        stop,
+        Err("Stop was refused".into()),
+    ))));
+    std::fs::remove_dir(&checkout).unwrap();
+    app.active_workspace = Some(here);
+
+    list_kept(&mut app);
+    drop(app.update_resume(Action::Resume(card)));
+    assert!(app.kept_chat_entry(card).is_some());
+}
+
+#[test]
+fn unsent_text_past_its_time_or_of_a_chat_open_again_is_not_offered() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let old = never_started(directory.path());
+    closed_with(&mut app, &old, "Too old");
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .get_mut(&old.card)
+        .unwrap()
+        .closed_at_unix_ms = unix_millis() - crate::model::KeptChatDraft::RETENTION_MS - 1;
+    let entry = saved(directory.path());
+    closed_with(&mut app, &entry, "Waits for its chat to close");
+    let open = CardId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: open,
+        generation: durable.generation,
+        title: entry.title.clone(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Chat(entry.session.clone()),
+    });
+
+    list_kept(&mut app);
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert_eq!(app.resume_ui.rows[0].card, open);
+    assert_eq!(row_label(&app, open), Some("Open"));
+    assert!(app.kept_chat_entry(entry.card).is_some(), "still kept");
+}
+
+#[test]
+fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
+    let mut draft = crate::model::KeptChatDraft {
+        waiting: vec![chat::QueuedMessage::new(
+            "one".into(),
+            "Then the tests".into(),
+        )],
+        attachments: vec![chat::Attachment::file("/work/plan.txt")],
+        ..Default::default()
+    };
+    let work = unsent::Unsent::of(&draft, false).unwrap();
+    assert_eq!(work.messages, ["Then the tests"]);
+    assert_eq!(work.files, ["plan.txt"]);
+    assert_eq!(
+        work.label(),
+        "May not have been sent",
+        "nobody saw what became of the queue"
+    );
+    let returned = unsent::Unsent::of(&draft, true).unwrap();
+    assert!(returned.messages.is_empty(), "its queue already went back");
+    assert_eq!(returned.beginning().as_deref(), Some("plan.txt"));
+    assert_eq!(returned.label(), "Unsent message");
+    draft.text = "Go".into();
+    draft.sending = true;
+    let work = unsent::Unsent::of(&draft, true).unwrap();
+    assert_eq!(work.messages, ["Go"]);
+    assert_eq!(work.label(), "May not have been sent");
+    draft.text = "long ".repeat(1_000_000);
+    let work = unsent::Unsent::of(&draft, true).unwrap();
+    let kept: usize = work
+        .messages
+        .iter()
+        .chain(&work.words)
+        .map(String::len)
+        .sum();
+    assert!(kept < 20_000, "the preview and search hold {kept} bytes");
+    assert!(unsent::Unsent::of(&Default::default(), false).is_none());
+}

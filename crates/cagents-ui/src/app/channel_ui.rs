@@ -3735,7 +3735,7 @@ impl Cagents {
             self.channel_ui.emptied.retain(|emptied| emptied.id != id);
         }
         let mut freed_utility = false;
-        let mut kept = false;
+        let mut kept = Vec::new();
         for card in channel.cards {
             // A utility pane outlives the channel it was visiting: it leaves
             // with no channel, which every worktree strip shows, and opening
@@ -3793,7 +3793,9 @@ impl Cagents {
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
                 {
-                    kept |= self.keep_unsent_on_close(card);
+                    if self.keep_unsent_on_close(card) {
+                        kept.push(card);
+                    }
                 }
                 self.chat_discard(card);
             }
@@ -3802,9 +3804,7 @@ impl Cagents {
                 state.existence = super::project_ui::removed_existence(removal.reason());
             }
         }
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(&kept);
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,

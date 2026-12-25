@@ -300,7 +300,7 @@ fn a_draft_closed_during_daemon_trouble_stays_closed_and_new_chats_start() {
             told,
             vec![
                 super::super::pane_closed_here_kept_elsewhere(Some(&shown)),
-                "Unsent chat work kept in this window. Use Reopen closed pane or Resume chat to get it back.".into(),
+                "Your unsent message is kept.".into(),
             ],
             "{refusal}"
         );
