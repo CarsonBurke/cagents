@@ -17,7 +17,7 @@ mod connection;
 #[cfg(feature = "host")]
 pub use connection::connect_until;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Terminal,

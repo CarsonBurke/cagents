@@ -299,13 +299,20 @@ fn restore_ordinary_with(
     {
         return Err(detail.to_owned());
     }
-    publish_ready_effects(host, ready_capture)?;
+    // What it didn't reach is no session that ended, so nothing may be made of
+    // its absence.
+    let complete = !host.lifecycle().taking_up().is_interrupted();
+    if complete {
+        publish_ready_effects(host, ready_capture)?;
+    }
     if matches!(admission, Admission::Ordinary { .. }) {
         restored.finish(host)?;
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: optional archived proof", None);
-    publish_archived_proof(host);
+    if complete {
+        publish_archived_proof(host);
+    }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: complete", None);
     Ok(restored)
@@ -503,12 +510,16 @@ pub(super) fn publish_archived_proof(host: &SharedHost) {
         let Some(settled) = recovery::archived_discovery(&store.path, &daemon)? else {
             return Ok(());
         };
-        if host.startup_state() != crate::terminal_ipc::StartupState::Ready {
+        // Clients are told that it is ready once this is done too.
+        if host.lifecycle().startup_state_before_publication()
+            != crate::terminal_ipc::StartupState::Ready
+        {
             return Ok(());
         }
         let (serving, terminals, chats, aliases) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.startup_state() != crate::terminal_ipc::StartupState::Ready {
+            if state.startup_state_before_publication() != crate::terminal_ipc::StartupState::Ready
+            {
                 return Ok(());
             }
             (
@@ -569,6 +580,9 @@ fn restore_recovered(
         .collect();
     super::chat::restore_orphaned_native_preserving(host, &[], &preserved_chats)?;
     ensure_no_ambiguous_adoption(host)?;
+    if host.lifecycle().taking_up().is_interrupted() {
+        return Ok(true);
+    }
     super::chat::retained_actor::reconcile_retired_actors(host)?;
     super::chat::retained_actor::reconcile_startup_losses(host)?;
 

@@ -34,6 +34,7 @@ use super::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
     },
+    taking_up::Needs,
 };
 
 pub(super) mod older_clients;
@@ -498,6 +499,8 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut older = None;
     let mut negotiated = Capabilities::default();
     let mut person_shell = false;
+    // Whether the client's program may run in a session that isn't there yet.
+    let mut unplaced = false;
     let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
@@ -559,6 +562,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             (envelope, capabilities, device_id, turn)
         };
         if protocol.is_none() {
+            let starting = !host.lifecycle().taking_up().is_open();
             let peer = record_peer(
                 &host,
                 client_id,
@@ -567,6 +571,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 &fixture_user,
             );
             person_shell = peer.person_shell;
+            unplaced = starting && (peer.requires_session_authority || peer.person_shell);
             #[cfg(feature = "development")]
             {
                 fixture_peer = peer.pid;
@@ -621,6 +626,27 @@ fn serve_connection_inner<R: Into<Answer>>(
                 );
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
+            }
+            let taking_up = host.lifecycle().taking_up();
+            let admitted = if unplaced {
+                taking_up.wait_for(Needs::Everything)
+            } else {
+                taking_up.admit_resume(&resume)
+            };
+            if let Err(error) = admitted {
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            if unplaced {
+                // What it may do goes by the session it runs in.
+                person_shell = record_peer(
+                    &host,
+                    client_id,
+                    &reader,
+                    #[cfg(test)]
+                    &fixture_user,
+                )
+                .person_shell;
             }
             // An earlier turn counted these events, and this one's start over.
             if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
@@ -750,6 +776,13 @@ fn serve_connection_inner<R: Into<Answer>>(
         if let Err(error) = validate_proof(envelope.proof.as_ref(), &current_proof(&host)) {
             let _ = push_error(&delivery, &host, envelope.request_id, error);
             break;
+        }
+
+        if let Err(error) = host.lifecycle().taking_up().admit(&envelope.request) {
+            if push_error(&delivery, &host, envelope.request_id, error).is_err() {
+                break;
+            }
+            continue;
         }
 
         let request_id = envelope.request_id;

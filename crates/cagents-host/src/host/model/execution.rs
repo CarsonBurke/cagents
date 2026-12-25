@@ -14,6 +14,7 @@ pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 use super::super::chat::{CodexListenerRoots, replays};
 use super::{
     Registry,
+    native_actor_retirement::names_unknown_provider,
     records::{agent_over_stored, read_list, readable, run_over_stored},
     repository_key,
 };
@@ -1952,7 +1953,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }

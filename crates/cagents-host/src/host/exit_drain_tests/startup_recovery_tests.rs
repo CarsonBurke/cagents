@@ -1017,6 +1017,13 @@ fn a_silent_holder_leaves_the_other_terminal_adopted() {
         assert!(state.original_hold(originals[0].session.id).is_none());
         assert_eq!(state.startup_recovery(), None);
     }
+    // It isn't lost: whoever asks learns that one is still to come back.
+    let left = || host.lifecycle().taking_up().still_left(&host);
+    let silent = (
+        crate::daemon::holder_registry::Kind::Terminal,
+        originals[0].session.id,
+    );
+    assert_eq!(left(), BTreeSet::from([silent]));
     same_original(&host, &originals[1]);
 
     // Nor does another original whose own adoption is still under way.
@@ -1024,6 +1031,7 @@ fn a_silent_holder_leaves_the_other_terminal_adopted() {
         .unwrap()
         .await_startup_for_test(TerminalId::new());
     state::restore_orphaned_holders(&host).unwrap();
+    assert_eq!(left(), BTreeSet::new());
     for (original, pins) in originals.iter().zip(&mut pins) {
         assert_eq!(
             same_original(&host, original).close_checked(true),
@@ -1032,6 +1040,126 @@ fn a_silent_holder_leaves_the_other_terminal_adopted() {
         prove_foreign_reaped(&mut pins.0);
         prove_foreign_reaped(&mut pins.1);
     }
+}
+
+const TERMINALS: &str = "ordinary: restore terminal holders";
+const CHATS: &str = "ordinary: restore native holders";
+
+fn attach(rpc: &mut Rpc, original: &Original) -> Result<ServerResponse, ProtocolError> {
+    rpc.request(ClientRequest::Attach {
+        terminal_id: original.session.id,
+        after_generation: 0,
+        after_event_sequence: 0,
+    })
+}
+
+#[track_caller]
+fn assert_ask_again(refused: Result<ServerResponse, ProtocolError>) {
+    let error = refused.unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable
+    );
+    assert_eq!(error.message, crate::terminal_ipc::DAEMON_TAKING_OVER);
+    assert!(error.retryable);
+}
+
+/// Clients are let in before any session is back. What isn't there yet is
+/// never said to be missing, and what is there needs no wait for the rest.
+#[test]
+fn clients_are_answered_while_sessions_are_taken_up() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::clients_are_answered_while_sessions_are_taken_up";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, NAME, 2);
+    let paths = RuntimePaths::discover().unwrap();
+    let (before_terminals, before_chats) = (pause_start(TERMINALS), pause_start(CHATS));
+    let starting = start_host(fixture_admission());
+    before_terminals.wait();
+
+    let mut rpc = Rpc::connect(&paths.socket);
+    let restoring = |rpc: &mut Rpc| {
+        matches!(
+            rpc.request(ClientRequest::StartupState).unwrap(),
+            ServerResponse::StartupState(crate::terminal_ipc::StartupState::Restoring { .. })
+        )
+    };
+    assert!(restoring(&mut rpc));
+    assert_ask_again(attach(&mut rpc, &originals[0]));
+    assert_ask_again(rpc.request(ClientRequest::List));
+
+    before_terminals.resume();
+    before_chats.wait();
+    for original in &originals {
+        assert!(matches!(
+            attach(&mut rpc, original).unwrap(),
+            ServerResponse::Attached { terminal } if terminal.session.id == original.session.id
+        ));
+    }
+    assert!(restoring(&mut rpc));
+    // Chats are still to come, and a list can't say which.
+    assert_ask_again(rpc.request(ClientRequest::List));
+
+    before_chats.resume();
+    let (host, completed, running) = starting.ready();
+    let ServerResponse::Listed { terminals } = rpc.request(ClientRequest::List).unwrap() else {
+        panic!("a list was asked for");
+    };
+    assert_eq!(terminals.len(), originals.len());
+    assert!(!restoring(&mut rpc));
+    let handles = originals
+        .iter()
+        .map(|original| same_original(&host, original))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    running.join().unwrap();
+    for (handle, pins) in handles.iter().zip(&mut pins) {
+        assert!(handle.worker_joined_for_test());
+        prove_foreign_reaped(&mut pins.0);
+        prove_foreign_reaped(&mut pins.1);
+    }
+}
+
+/// The computer ends the daemon before it took up anything. It exits at once,
+/// and the sessions go on in their helpers for the next one.
+#[test]
+fn a_start_told_to_end_leaves_the_sessions_it_has_not_reached() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::a_start_told_to_end_leaves_the_sessions_it_has_not_reached";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
+        return;
+    }
+    let (originals, pins) = foreign_originals(&root, NAME, 2);
+    let paths = RuntimePaths::discover().unwrap();
+    let before_terminals = pause_start(TERMINALS);
+    let starting = start_host(fixture_admission());
+    before_terminals.wait();
+    // SAFETY: the daemon's own handler takes it, which only stores that it came.
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    wait_for(daemon::termination_requested);
+    before_terminals.resume();
+    let (host, completed, running) = starting.ready();
+    assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    running.join().unwrap();
+    assert!(host.lock().unwrap().terminals.is_empty());
+    prove_released(&paths);
+    for original in &originals {
+        assert!(original.owner.root.is_current() && original.owner.holder.is_current());
+    }
+    // Dropping the pins ends them.
+    drop(pins);
 }
 
 /// The failure of #8777: one terminal's agent could not be moved to the new
