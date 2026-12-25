@@ -202,11 +202,23 @@ pub struct ProcessSpec {
 }
 impl std::fmt::Debug for ProcessSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let arguments: Vec<_> = self
+            .arguments
+            .iter()
+            .map(|argument| {
+                // Settings or servers handed over whole may hold a key.
+                if argument.trim_start().starts_with('{') {
+                    "<redacted>"
+                } else {
+                    argument
+                }
+            })
+            .collect();
         formatter
             .debug_struct("ProcessSpec")
             .field("transport", &self.transport)
             .field("program", &self.program)
-            .field("arguments", &self.arguments)
+            .field("arguments", &arguments)
             .field("working_directory", &self.working_directory)
             .field("environment", &"<redacted>")
             .finish()

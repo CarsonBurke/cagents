@@ -216,6 +216,11 @@ pub enum Action {
     ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
+    /// The person has chats and automations in this project use this key or
+    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    UseProjectPayer(String, String),
+    /// That answer was kept, or why not.
+    ProjectPayerKept(Result<(), String>),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -546,6 +551,8 @@ pub enum Action {
     SideQuestionExpired(Target, String),
     DismissSideQuestion(Target),
     CopySideAnswer(Target),
+    ToggleSideQuestionHistory(Target),
+    RetrySideQuestion(Target),
     /// Moves a draft just opened on a provider Accounts finds missing, if it
     /// is still untouched.
     MoveDraftOffMissingProvider(Target),
@@ -1095,6 +1102,8 @@ impl Action {
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
             Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
+            Self::UseProjectPayer(..) => "UseProjectPayer",
+            Self::ProjectPayerKept(..) => "ProjectPayerKept",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1246,6 +1255,8 @@ impl Action {
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
             Self::CopySideAnswer(..) => "CopySideAnswer",
+            Self::ToggleSideQuestionHistory(..) => "ToggleSideQuestionHistory",
+            Self::RetrySideQuestion(..) => "RetrySideQuestion",
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
@@ -1434,6 +1445,7 @@ impl Action {
             | Self::Switch(..)
             | Self::Reconnect(..)
             | Self::AnswerProjectTrust(..)
+            | Self::UseProjectPayer(..)
             | Self::ResumeSaved(..)
             | Self::CopyClosedDraft(..)
             | Self::DiscardClosedDraft(..)
@@ -1515,6 +1527,8 @@ impl Action {
             | Self::ChangeLimitWait(..)
             | Self::DismissSideQuestion(..)
             | Self::CopySideAnswer(..)
+            | Self::ToggleSideQuestionHistory(..)
+            | Self::RetrySideQuestion(..)
             | Self::Dictate(..)
             | Self::DictationStop(..)
             | Self::DictationDiscard(..)
@@ -1667,6 +1681,7 @@ impl Action {
             | Self::LocalDraftStartPermissionChecked(..)
             | Self::ProjectTrustChecked(..)
             | Self::ProjectTrustListed(..)
+            | Self::ProjectPayerKept(..)
             | Self::HistoryResumeCheckpointed(..)
             | Self::PastedImage(..)
             | Self::PastedText(..)

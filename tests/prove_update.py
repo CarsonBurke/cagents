@@ -180,6 +180,22 @@ class Ending(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.version_of(pid, "a")
 
+    def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
+        run = object.__new__(proof.InstalledProof)
+        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
+        me = proof.os.getpid()
+        run.root, run.version = Path("/var/tmp/tr12345678"), "new"
+        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
+                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
+                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for name in ("old", "new"):
+                Path(folder, name).mkdir()
+                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
+            run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            with patch.object(proof.torture, "discover_root_processes", return_value=running):
+                self.assertEqual(run.window_versions(), ["old"])
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
@@ -300,7 +316,7 @@ class FakeProof:
             return 1, None, 0, "no\n"
         token = proof.counting.ASKED.search(arguments[-1])[2]
         self.note(100.0, token, "prompt_start", "prompt_done")
-        return 0, {"ok": True}, 0, ""
+        return 0, {"ok": True, "data": {"run": {"id": f"run of {token}"}}}, 0, ""
 
 
 class Others(unittest.TestCase):
@@ -316,6 +332,12 @@ class Others(unittest.TestCase):
             rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
             self.assertEqual(proof.outcome(rows, "t"), became)
 
+    def test_a_turn_that_finished_has_lost_its_result_when_its_run_says_otherwise(self):
+        events = [{"event": "prompt_done", "token": token} for token in "abc"] + [{"event": "prompt_cut", "token": "d"}]
+        runs = {token: f"run-{token}" for token in "abcd"}
+        states = {"run-a": "succeeded", "run-b": "interrupted", "run-d": "interrupted"}
+        self.assertEqual(proof.results_lost(events, runs, states), {"b": "interrupted", "c": None})
+
     def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
         run = FakeProof(refuses=("omp-1",))
         others = proof.OtherChats(run, ["codex", "omp"], 1)
@@ -327,6 +349,7 @@ class Others(unittest.TestCase):
         self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+        self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
@@ -428,6 +451,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 
@@ -508,9 +535,9 @@ class Families(unittest.TestCase):
 
 class Installers(unittest.TestCase):
     def test_another_installer_keeps_the_fence_once_it_has_it(self):
-        with tempfile.NamedTemporaryFile(dir="/var/tmp") as fence, patch.object(proof, "INSTALLER_SECONDS", 0.2):
+        with tempfile.NamedTemporaryFile(dir="/var/tmp") as fence:
             begun = threading.Event()
-            with open(fence.name, "r+b") as service, proof.Installer(fence.name, begun, 0.0) as installer:
+            with open(fence.name, "r+b") as service, proof.Installer(fence.name, begun, 0.0, 0.2) as installer:
                 fcntl.flock(service, fcntl.LOCK_EX)
                 begun.set()
                 time.sleep(0.1)
@@ -519,12 +546,13 @@ class Installers(unittest.TestCase):
                 time.sleep(0.1)
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(installer.at_work.wait(1.0))
             self.assertGreaterEqual(installer.since, freed)
             self.assertAlmostEqual(installer.until - installer.since, 0.2, delta=0.1)
             fcntl.flock(fence.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_switch_may_be_put_off_only_while_it_works(self):
-        installer = proof.Installer("fence", threading.Event(), 0.0)
+        installer = proof.Installer("fence", threading.Event(), 0.0, 2.0)
         self.assertFalse(installer.worked(1.0, 2.0))
         installer.since = 3.0
         self.assertFalse(installer.worked(1.0, 2.0))
@@ -534,13 +562,36 @@ class Installers(unittest.TestCase):
         self.assertFalse(installer.worked(6.0, 9.0))
 
     def test_it_met_a_switch_only_where_that_had_to_wait_for_it(self):
-        installer = proof.Installer("fence", threading.Event(), 0.0)
+        installer = proof.Installer("fence", threading.Event(), 0.0, 2.0)
         self.assertFalse(installer.met(1.0, 2.0))
         installer.since = 1.5
         self.assertFalse(installer.met(1.0, 2.0), "the new service had given the fence back by then")
         self.assertTrue(installer.met(1.7, 2.0))
         installer.until = 3.5
         self.assertTrue(installer.met(1.0, 3.6))
+
+    def test_a_run_that_failed_does_not_wait_for_the_installer(self):
+        with tempfile.NamedTemporaryFile() as fence:
+            begun = threading.Event()
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "over"):
+                with proof.Installer(fence.name, begun, 0.0, 30.0) as installer:
+                    begun.set()
+                    self.assertTrue(installer.at_work.wait(5.0))
+                    raise RuntimeError("the run is over")
+            self.assertLess(time.monotonic() - began, 5.0)
+            self.assertFalse(installer.is_alive())
+
+    def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
+        run = proof.Proof.__new__(proof.Proof)
+        for flushes, usable, found in ((False, 14.4, ["installer_ignored"]), (False, 15.2, []),
+                                       (False, 21.0, ["update_held_up"]), (True, 21.0, []),
+                                       (True, 14.4, ["installer_ignored"])):
+            with self.subTest(flushes=flushes, usable=usable):
+                run.options, failures, leg = SimpleNamespace(flushes=flushes), [], {"leg": 1}
+                run.record_failure = lambda kind, area, detail, kill_index: failures.append(kind)
+                self.assertEqual(run.verify_after_installer(leg, 15.0, usable), usable > 15.0)
+                self.assertEqual((failures, leg["after_installer_ms"]), (found, round((usable - 15.0) * 1000)))
 
 
 class Switching(unittest.TestCase):
@@ -573,6 +624,18 @@ class Switching(unittest.TestCase):
     def test_a_command_that_fails_ends_the_wait(self):
         with self.assertRaisesRegex(RuntimeError, "command"):
             self.run_on([(False, None)], asks_itself=False, rc=1)
+
+    def test_an_update_an_installer_held_up_is_waited_for_after_its_command_has_failed(self):
+        installer = SimpleNamespace(worked=lambda since, until: True)
+        run = proof.Proof.__new__(proof.Proof)
+        run.asks_itself, run.patience, run.legs = False, 5.0, [{"leg": 1}]
+        run.gave_up = lambda: True
+        said = [(False, None), (True, None)]
+        run.goes_on = lambda old: said.pop(0) if said else None
+        watch = SimpleNamespace(answers=[], serving=lambda but: None if said else (7.0, {"pid": 2}))
+        steps = iter(range(10_000))
+        with patch.object(proof.time, "sleep"), patch.object(proof.time, "monotonic", lambda: next(steps) * 0.01):
+            self.assertEqual(run.switched(run.legs[0], "next", watch, 0.0, 1, installer), (7.0, 2))
 
     def test_what_is_put_off_for_an_installer_is_asked_for_again(self):
         installer = SimpleNamespace(worked=lambda since, until: True)

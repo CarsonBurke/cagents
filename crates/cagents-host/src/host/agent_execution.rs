@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{ClaimCas, Forgone, Led, PreLaunchClaim, Registry, Sandbox, Selection},
+    model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -19,7 +19,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -43,6 +43,7 @@ pub(super) use directory::{
 };
 pub(super) mod holds;
 pub(super) mod mailbox;
+mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
@@ -1609,7 +1610,7 @@ fn start_with_interrupt(
                 .hosts_chat(source.id);
             // Before it opens, so that it has the mode from the start. Given
             // later, that would pass for the person's choice.
-            let owes = cut_off || (unseen && !resumes);
+            let owes = cut_off || unseen;
             if owes {
                 // What its last process changed to since counts.
                 continuation::last_look(host, source.id);
@@ -1748,6 +1749,15 @@ fn resume(
     Ok(session)
 }
 
+/// What [`resume`] does for an agent's next prompt.
+#[cfg(test)]
+pub(in crate::host) fn reopen_for_prompt(
+    host: &SharedHost,
+    source: &chat::Session,
+) -> Result<chat::Session, String> {
+    resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
+}
+
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
@@ -1770,7 +1780,7 @@ pub(super) fn reopen_parked(
         return reopen_parked_pane(host, &registry, id, expected);
     };
     let gate = start_gate(host, agent.id);
-    let Ok(_start) = gate.try_lock() else {
+    let Some(_start) = begin_start(&gate) else {
         return Ok(None);
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2014,7 +2024,8 @@ fn continues_after_update(
     Err(failed(reason.into()))
 }
 
-/// The usage limit that stops `agent`'s live conversation, if one does.
+/// The usage limit that stops `agent`'s live conversation, if one does and a
+/// run given to it now wouldn't go on under another account.
 fn usage_limit(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -2037,7 +2048,8 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(host, provider, &handle))
+    let limit = current_chat_limit(host, provider, &handle);
+    Ok(limit.filter(|_| !continuation::has_room_elsewhere(host, &agent)))
 }
 
 pub(super) fn current_chat_limit(
@@ -2576,6 +2588,13 @@ fn dispatch(
     dispatch_with_claim(host, accepted, directory, &mut staged_claim)
 }
 
+fn apply_confirmed_identity(session: &mut chat::Session, current: &chat::Session) {
+    if session.launch.session_id.is_none() && chat::is_confirmed_identity_update(session, current) {
+        session.launch.session_id = current.launch.session_id.clone();
+        session.native_continuity = current.native_continuity.clone();
+    }
+}
+
 fn dispatch_with_claim(
     host: &SharedHost,
     accepted: &Accepted,
@@ -2589,11 +2608,17 @@ fn dispatch_with_claim(
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host).map_err(before)?;
-    registry
+    let current = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .validate_agent_dispatch(accepted)
         .map_err(before)?;
+    let current = Accepted {
+        agent: current,
+        run: accepted.run.clone(),
+        created: accepted.created,
+    };
+    let accepted = &current;
     let resumes = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2640,7 +2665,9 @@ fn dispatch_with_claim(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
-    let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
+    let (mut session, handle) = if let Some(HostedSession::Chat(current_session)) =
+        &accepted.agent.session
+    {
         let ended = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2654,13 +2681,19 @@ fn dispatch_with_claim(
             })
         } else {
             host.chat_presentation()
-                .running_chat_for_process(session)
+                .running_chat_for_process(current_session)
                 // Its helper is gone, so it could take nothing.
                 .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
-            Ok(running) => running,
+            Ok((mut running_session, handle)) => {
+                // The presentation stream can keep the unnamed launch alias
+                // after the agent row learned its confirmed identity; carry
+                // the current session forward for downstream dispatch work.
+                apply_confirmed_identity(&mut running_session, current_session);
+                (running_session, handle)
+            }
             // A provider can end as soon as it is opened again.
             Err(error)
                 if waits_to_reopen(
@@ -3020,9 +3053,10 @@ fn dispatch_with_claim(
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
-    {
+    let current_agent = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent(accepted.agent.id).map_err(before)?.closed
+        let current_agent = registry.agent(accepted.agent.id).map_err(before)?;
+        if current_agent.closed
             || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
             || !automatic_dispatch_permitted
         {
@@ -3030,6 +3064,10 @@ fn dispatch_with_claim(
                 "Execution ownership changed while the provider initialized".into(),
             ));
         }
+        current_agent
+    };
+    if let Some(HostedSession::Chat(learned)) = &current_agent.session {
+        apply_confirmed_identity(&mut session, learned);
     }
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
@@ -3444,19 +3482,22 @@ fn lost_its_prompt(
     let at_risk = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent_run_prompt_at_risk(run)
+        .agent_run_prompt_at_risk(run, now())
         .map_err(failed)?;
-    let Some(key) = at_risk else {
+    let Some(PromptAtRisk { key, went_down }) = at_risk else {
         return Ok(false);
     };
     let chat = named_chat(registry, chat).map_err(failed)?;
     // Read outside the registry, as a long conversation takes a while.
-    Ok(
-        !transcript::has_prompt(host, &chat, &key).unwrap_or_else(|error| {
+    Ok(match transcript::has_prompt(host, &chat, &key) {
+        Ok(Some(has)) => !has,
+        // Then only a computer that is known to have gone down can have lost it.
+        Ok(None) => went_down,
+        Err(error) => {
             tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
-            false
-        }),
-    )
+            true
+        }
+    })
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed
@@ -4593,8 +4634,9 @@ fn adopt_successor(
 /// provider work, and recording the stop revokes any authority issued to it.
 /// The process itself is not proven to have exited, as an earlier boot would
 /// prove: it may still finish a step it had begun. The restart that runs
-/// `successor` beside it already accepted that, which is why a prompt alone
-/// never reopens such a conversation (`resume::Basis::Prompt`).
+/// `successor` beside it already accepted that. A prompt alone doesn't, so it
+/// reopens such a conversation only where the start itself proves the exit
+/// (`resume::Basis::Prompt`).
 /// That holds only for a provider nothing else kept: a live native holder, a
 /// retained provider, or a paired terminal or console may outlive the daemon,
 /// and those keep their own recovery. A pending launch or a closed agent is
@@ -4827,6 +4869,15 @@ pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Und
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
     host.execution().start_gate(id)
+}
+
+/// Holds the `gate` of an agent's starts, unless another start has it.
+pub(super) fn begin_start(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(start) => Some(start),
+        Err(TryLockError::Poisoned(start)) => Some(start.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {

@@ -4,6 +4,26 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Brings `window`, the application's main one, forward.
+pub(super) fn raise_window<M: Send + 'static>(
+    window: window::Id,
+    backend: Option<cosmic::app::cosmic::WindowingSystem>,
+    token: Option<String>,
+) -> Task<M> {
+    if backend == Some(cosmic::app::cosmic::WindowingSystem::Wayland) {
+        // Preserve the compositor's token decision on an actual Wayland
+        // surface. Compiling Wayland support does not make an X11 window
+        // capable of receiving that platform-specific activation command.
+        iced::Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(
+            token.unwrap_or_default(),
+        )))
+    } else {
+        iced::window::minimize(window, false)
+            .chain(iced::window::gain_focus(window))
+            .map(cosmic::Action::App)
+    }
+}
+
 /// What the pane strip was asked to do when it refused, for
 /// [`Cagents::report_strip_error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +98,8 @@ pub(super) struct ExitState {
     /// Set once the application has committed to exiting. No later close
     /// request may start the exit again.
     pub(super) exit: Option<ApplicationExit>,
+    /// Set once all exit steps completed and the final flush grace was scheduled.
+    pub(super) exit_finishing: bool,
 }
 
 impl ExitState {
@@ -1436,6 +1458,7 @@ impl Cagents {
         let permission_changes_finished = !self.prompt_answering.changes_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
+        self.window_exit.exit_finishing = false;
         self.window_exit.exit = Some(ApplicationExit {
             closing: close.as_ref().map(|(window, _)| *window),
             servers_reaped: false,
@@ -1479,15 +1502,73 @@ impl Cagents {
             return Task::none();
         };
         advance(exit);
-        if !exit.is_complete() {
+        if !exit.is_complete() || self.window_exit.exit_finishing {
             return Task::none();
         }
+        self.window_exit.exit_finishing = true;
         // The window's closed report and this exit can land in the very
         // event-loop pass that destroyed the window, and iced would then tear
         // down before winit flushed that destruction to the compositor.
-        iced::Task::future(async { tokio::time::sleep(EXIT_FLUSH_GRACE).await })
-            .discard()
-            .chain(iced::exit())
+        cosmic::task::future(async {
+            tokio::time::sleep(EXIT_FLUSH_GRACE).await;
+            Message::FinishApplicationExit
+        })
+    }
+
+    pub(super) fn finish_application_exit(&mut self) -> Task<Message> {
+        if self.window_exit.exit.is_none_or(|exit| !exit.is_complete()) {
+            return Task::none();
+        }
+        #[cfg(target_os = "macos")]
+        if macos_window::finish_exit() {
+            return Task::none();
+        }
+        iced::exit()
+    }
+
+    /// Whether the main window can close right now without asking a question,
+    /// is already closing/exiting, or must ask the person first.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn quit_readiness(&self) -> macos_termination::QuitReadiness {
+        use macos_termination::QuitReadiness;
+
+        if self.window_exit.exit.is_some() {
+            return QuitReadiness::ClosingOrExiting;
+        }
+        if self.window_exit.update_prepared
+            || self.dialogs.dirty_repository_close.is_some()
+            || self.dialogs.transient_work_close.is_some()
+        {
+            return QuitReadiness::NeedsQuestion;
+        }
+        if self.window_exit.window_close_save.is_some() {
+            return QuitReadiness::ClosingOrExiting;
+        }
+        if self.window_close_transient_blocker().is_some()
+            || self.has_unsent_changes_at_close()
+            || self.dirty_window_editors().next().is_some()
+        {
+            return QuitReadiness::NeedsQuestion;
+        }
+        QuitReadiness::CanClose
+    }
+
+    /// Routes a macOS `applicationShouldTerminate:` request through the main
+    /// window's close flow so saving, confirmation, and cleanup match a close.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn handle_macos_quit_request(&mut self) -> Task<Message> {
+        #[cfg(target_os = "macos")]
+        macos_window::quit_dispatched();
+        if self.window_exit.update_prepared {
+            return Task::none();
+        }
+        if let Some(window) = self.core.main_window_id() {
+            return self.dispatch(Message::WindowCloseRequested(window));
+        }
+        if self.window_exit.exit.is_some() {
+            return Task::none();
+        }
+        self.commit_application_exit(None)
     }
 
     /// Closes the main window while the application keeps running, or
@@ -1568,21 +1649,9 @@ impl Cagents {
         backend: Option<cosmic::app::cosmic::WindowingSystem>,
         token: Option<String>,
     ) -> Task<Message> {
-        let Some(window) = self.core.main_window_id() else {
-            return Task::none();
-        };
-        if backend == Some(cosmic::app::cosmic::WindowingSystem::Wayland) {
-            // Preserve the compositor's token decision on an actual Wayland
-            // surface. Compiling Wayland support does not make an X11 window
-            // capable of receiving that platform-specific activation command.
-            iced::Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(
-                token.unwrap_or_default(),
-            )))
-        } else {
-            iced::window::minimize(window, false)
-                .chain(iced::window::gain_focus(window))
-                .map(cosmic::Action::App)
-        }
+        self.core
+            .main_window_id()
+            .map_or_else(Task::none, |window| raise_window(window, backend, token))
     }
 
     /// What the person wrote outside the panes that is on its way to be saved
@@ -1897,9 +1966,11 @@ impl Cagents {
             // A read that failed says nothing against the repository known
             // before it. The request names that one, and gh answers for
             // whether it can be created there.
-            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
-                self.repository_load.read_repository(project)
-            }
+            Some(
+                GitHubAvailability::Failed { .. }
+                | GitHubAvailability::DeviceDisconnected { .. }
+                | GitHubAvailability::RateLimited { .. },
+            ) => self.repository_load.read_repository(project),
             Some(availability) => availability.repository_key(),
             None => None,
         };

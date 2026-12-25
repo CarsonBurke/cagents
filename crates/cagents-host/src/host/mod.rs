@@ -648,18 +648,17 @@ fn wait_for_daemon_admission<T>(
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
-    supervision: Supervision,
+    mut supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
-    #[cfg(target_os = "macos")]
+    let mut passed = supervision.take_fence();
     let acquire = || {
-        standby.map_or_else(
-            DaemonAdmissionGuard::acquire,
-            DaemonAdmissionGuard::acquire_for_standby,
-        )
+        #[cfg(target_os = "macos")]
+        if let Some(standby) = standby {
+            return DaemonAdmissionGuard::acquire_for_standby(standby);
+        }
+        DaemonAdmissionGuard::acquire_after(passed.take())
     };
-    #[cfg(not(target_os = "macos"))]
-    let acquire = DaemonAdmissionGuard::acquire;
     let admission = wait_for_daemon_admission(
         acquire,
         supervision.successor().is_some(),
@@ -2620,6 +2619,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         if let Err(error) = agent_execution::usage::start(&host) {
             tracing::warn!(%error, "what conversations use will not be counted");
+        }
+        // Reads the settings of every project once, after an update.
+        let payers_host = Arc::clone(&host);
+        if let Err(error) = std::thread::Builder::new()
+            .name("cagents-project-payers".into())
+            .spawn(move || chat::settle_payers(&payers_host))
+        {
+            tracing::warn!(%error, "what projects pay with is read when a chat starts");
         }
         // The first daemon of a boot, if the person opted in, resumes what
         // an earlier boot ran beside the accept loop.

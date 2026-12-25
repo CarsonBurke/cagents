@@ -305,3 +305,102 @@ fn what_a_chat_owed_that_became_a_terminal_stays_with_its_kept_draft() {
         }
     }
 }
+
+/// Attachments left for a chat whose place in the window is gone, and that
+/// carried no close time, record a close time on open and expire once
+/// `KeptChatDraft::RETENTION_MS` passes (including picture files and foreign
+/// entries).
+#[test]
+fn what_was_left_for_a_gone_chat_without_a_close_time_expires() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    write(&mut app, card, "Look at this");
+    let on_disk = picture(&app, "a picture");
+    app.owe_device_for_test(card, vec![on_disk], true);
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    window.save(&mut app);
+    window = window.killed(&mut app);
+    assert_eq!(window.pictures().len(), 1);
+    let before = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert!(before["closed_at_unix_ms"].is_null());
+    assert!(before.get("send").is_some_and(|value| !value.is_null()));
+
+    // An older version removes the chat from the window's store.
+    window.remove_card(card);
+    let mut app = window.open();
+    assert!(app.owed_to_devices().next().is_none());
+    window = window.killed(&mut app);
+    assert_eq!(window.carried_cards(ATTACHMENTS), [card]);
+    let stamped = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    let closed_at = stamped["closed_at_unix_ms"]
+        .as_i64()
+        .expect("missing close time is recorded");
+    assert!(stamped.get("send").is_none());
+
+    // Subsequent opens within retention do not reset the recorded close time.
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    let again = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(again["closed_at_unix_ms"].as_i64(), Some(closed_at));
+
+    // Once past retention, both the carried record and its picture file go.
+    let mut app = window.open();
+    let mut expired = again;
+    expired["closed_at_unix_ms"] =
+        serde_json::json!(unix_millis() - KeptChatDraft::RETENTION_MS - 1);
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &expired);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    has_pictures(&window, 0);
+    window = window.killed(&mut app);
+    assert!(window.carried_cards(ATTACHMENTS).is_empty());
+
+    // A foreign entry for a card with no place in the window also keeps its
+    // unknown payload while stamped, and expires once past retention.
+    let mut app = window.open();
+    let elsewhere = CardId::new();
+    let foreign = serde_json::json!({ "draft": true, "things": [{ "recording": "a.ogg" }] });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(elsewhere), ATTACHMENTS, &foreign);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    assert_eq!(window.carried_cards(ATTACHMENTS), [elsewhere]);
+    let stamped_foreign = window
+        .carried_json(CarriedKey::Card(elsewhere), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(stamped_foreign["things"][0]["recording"], "a.ogg");
+    assert!(stamped_foreign["closed_at_unix_ms"].is_i64());
+
+    let mut app = window.open();
+    let mut expired_foreign = stamped_foreign;
+    expired_foreign["closed_at_unix_ms"] =
+        serde_json::json!(unix_millis() - KeptChatDraft::RETENTION_MS - 1);
+    app.carried.store.as_ref().unwrap().keep(
+        CarriedKey::Card(elsewhere),
+        ATTACHMENTS,
+        &expired_foreign,
+    );
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    assert!(window.carried_cards(ATTACHMENTS).is_empty());
+}

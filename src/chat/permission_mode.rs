@@ -97,6 +97,12 @@ pub fn meaning(provider: Provider, mode: &str) -> &str {
         .map_or(mode, |(_, meaning)| meaning)
 }
 
+/// Whether both names mean the same permission mode of `provider`.
+pub fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
+    let means = |mode| meaning(provider, spec_mode(provider, mode));
+    means(one) == means(other)
+}
+
 /// Whether an agent of `provider` in `mode` never stops to have an action
 /// approved: it runs them all, or goes on without those it may not run.
 pub fn never_asks(provider: Provider, mode: &str) -> bool {
@@ -290,7 +296,6 @@ fn generic_description(mode: &str) -> &str {
 
 /// Whether `mode` is an approval policy and sandbox pair, as a Codex launch
 /// spells it.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn is_codex_pair(mode: &str) -> bool {
     codex_pair(mode).is_some()
 }

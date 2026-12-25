@@ -5057,6 +5057,77 @@ fn late_identity_confirmation_keeps_a_stopped_agent_stopped() {
     assert!(registry.agent_process_ended(codex.agent).unwrap());
 }
 
+/// 0.2.19 saves no name for an Oh My Pi conversation that no window shows, but
+/// tells it to the update that kills it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_is_given_the_name_a_killed_daemon_kept_to_itself() {
+    use crate::{
+        chat::{NativeContinuity, Session},
+        model::CardId,
+        update::EndedName,
+        workspace_model::views::Scope,
+    };
+    let bound = |chat: &Session| {
+        let (mut registry, directory, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let (agent, source) = (accepted.agent.id, HostedSession::Chat(chat.clone()));
+        registry.bind_agent(agent, None, source.clone()).unwrap();
+        registry.register_agent_authority(&source).unwrap();
+        let pane = CardId::from_uuid(agent.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+        (registry, directory, agent, pane)
+    };
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Omp;
+    unnamed.launch.session_id = None;
+    let (first, later) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let ended = |chat, provider, conversation: uuid::Uuid| EndedName {
+        chat,
+        provider,
+        conversation: conversation.to_string(),
+    };
+    let known = ended(unnamed.id, Provider::Omp, first);
+
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    let saved = |registry: &Registry| registry.agent(agent).unwrap().session;
+    for other in [
+        ended(TerminalId::new(), Provider::Omp, first),
+        ended(unnamed.id, Provider::Claude, first),
+    ] {
+        assert!(!registry.name_ended_conversation(&other).unwrap());
+    }
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(unnamed.clone())));
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some(first.to_string());
+    assert!(registry.name_ended_conversation(&known).unwrap());
+    // One that is saved stays.
+    let later = ended(unnamed.id, Provider::Omp, later);
+    assert!(!registry.name_ended_conversation(&later).unwrap());
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(named.clone())));
+    // A window opens the chat from its pane.
+    assert_eq!(
+        saved_chat_pane(&registry, pane),
+        (named, Some(first.to_string()))
+    );
+
+    // A helper that lives on is known by what it was started with.
+    unnamed.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    assert!(!registry.name_ended_conversation(&known).unwrap());
+    let kept = registry.agent(agent).unwrap().session;
+    assert_eq!(kept, Some(HostedSession::Chat(unnamed.clone())));
+    assert_eq!(saved_chat_pane(&registry, pane), (unnamed, None));
+}
+
 /// A Claude conversation can be cleared or replaced under the same process,
 /// so a write dropping a Claude pane's ID stands, and neither the pane nor
 /// its agent's record gives the ID back.
@@ -6185,7 +6256,8 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
         ClaimCas::Superseded
     );
 
-    // 3. Past mark_agent_launch_spawning (unadopted): restart fails closed.
+    // 3. Past mark_agent_launch_spawning, with a helper on disk that nobody
+    //    adopted: restart fails closed.
     let refreshed = Accepted {
         agent: registry.agent(staged.agent.id).unwrap(),
         run: retracted,
@@ -6224,6 +6296,7 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
                 current_proof: Some(new_proof.clone()),
                 allow_claim_recovery: true,
                 holder_scan_ok: true,
+                occupied_sessions: BTreeSet::from([spawning_session.id()]),
                 ..Retained::default()
             },
         )
@@ -8622,6 +8695,62 @@ fn conversations_ran_names_open_panes_and_dates_agents() {
     );
 }
 
+/// Every place a Claude chat may have run in is found, however many agents
+/// came after it, and also where the project is closed or has no agent.
+#[test]
+fn claude_directories_reach_past_the_newest_agents() {
+    use crate::workspace_model::views::Scope;
+    let (mut registry, directory, mut request) = fixture();
+    let project = directory.path().to_owned();
+    let old = project.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.target.directory = old.clone();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry
+        .db
+        .execute(
+            "WITH RECURSIVE newer(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 1100)
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT 'newer-' || n, origin,
+                 json_set(record, '$.spec.target.directory', iif(n % 2, '/newer', '/codex'),
+                     '$.spec.provider', iif(n % 2, 'Claude', 'Codex')), 1
+             FROM newer, agents",
+            [],
+        )
+        .unwrap();
+    let closed = directory.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: closed.clone(),
+            name: "Closed".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: closed.clone(),
+        })
+        .unwrap();
+    let HostedSession::Chat(open) = source() else {
+        unreachable!()
+    };
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![chat_pane(crate::model::CardId::new(), &open)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.claude_directories().unwrap(),
+        BTreeSet::from([project, old, closed, "/newer".into(), "/fixture".into()])
+    );
+}
+
 /// `request` as one that goes on with `conversation` from the provider's
 /// history, under `key`.
 fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
@@ -9131,7 +9260,7 @@ fn pre_launch_refuses_retraction_when_disk_holder_or_ownership_exists_or_scan_fa
 }
 
 #[test]
-fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interrupted() {
+fn spawning_binds_an_adopted_helper_and_starts_anew_only_where_none_is_left() {
     let old_proof = HostSessionProof {
         host_session_id: HostSessionId::new("host"),
         boot_id: BootId::new("boot"),
@@ -9400,9 +9529,21 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
         assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
     }
 
-    // Case 3: Unadopted helper stays Interrupted and preserves agent_launches.
-    {
-        let (mut registry, _dir, request) = fixture();
+    // Case 3: With no helper adopted, the run goes back to its queue where
+    // nothing is left of the launch. It stays Interrupted, and its launch
+    // recorded, where a helper may be left or Codex can't say.
+    for (left, provider, goes_on) in [
+        ("nothing", Provider::Claude, true),
+        ("a helper on disk", Provider::Claude, false),
+        ("a helper on its way back", Provider::Claude, false),
+        ("an unreadable folder", Provider::Claude, false),
+        ("an owned helper", Provider::Claude, false),
+        ("nothing", Provider::Codex, false),
+    ] {
+        let (mut registry, _dir, mut request) = fixture();
+        if let Destination::New(spec) = &mut request.destination {
+            spec.provider = provider;
+        }
         let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
         let mut claim = registry
             .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
@@ -9410,6 +9551,7 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
             .unwrap();
         let mut old_launch = source();
         if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.launch.provider = provider;
             chat.proof = Some(old_proof.clone());
         }
         assert_eq!(
@@ -9429,27 +9571,73 @@ fn spawning_with_adopted_helper_binds_and_requeues_while_unadopted_stays_interru
                 .unwrap(),
             ClaimCas::Applied
         );
+        let mut retained = Retained {
+            current_proof: Some(new_proof.clone()),
+            allow_claim_recovery: true,
+            holder_scan_ok: left != "an unreadable folder",
+            ..Retained::default()
+        };
+        let launched = BTreeSet::from([old_launch.id()]);
+        match left {
+            "a helper on disk" => retained.occupied_sessions = launched,
+            "a helper on its way back" => retained.returning = launched,
+            "an owned helper" => {
+                let HostedSession::Chat(mut chat) = old_launch.clone() else {
+                    unreachable!()
+                };
+                chat.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                let owner = crate::daemon::holder_registry::Record {
+                    version: 4,
+                    build: None,
+                    kind: crate::daemon::holder_registry::Kind::Native,
+                    application: crate::instance::APPLICATION_ID.into(),
+                    boot: old_proof.boot_id.clone(),
+                    terminal: chat.id,
+                    holder: crate::daemon::holder_registry::Process { pid: 50, start: 1 },
+                    root: crate::daemon::holder_registry::Process { pid: 51, start: 2 },
+                };
+                registry
+                    .register_pending_native_actor_ownership(
+                        Uuid::new_v4(),
+                        &owner,
+                        &chat,
+                        Err("fixture"),
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
         registry
-            .interrupt_unproven_agent_runs_except(
-                20,
-                &Retained {
-                    current_proof: Some(new_proof.clone()),
-                    allow_claim_recovery: true,
-                    holder_scan_ok: true,
-                    ..Retained::default()
-                },
-            )
+            .interrupt_unproven_agent_runs_except(20, &retained)
             .unwrap();
-        assert_eq!(
-            registry.agent_run(accepted.run.id).unwrap().state,
+        let run = registry.agent_run(accepted.run.id).unwrap();
+        let expected = if goes_on {
+            State::Accepted
+        } else {
             State::Interrupted
+        };
+        assert_eq!(run.state, expected, "{left}, {provider:?}");
+        assert_eq!(
+            registry.agent_run_is_queued(accepted.run.id).unwrap(),
+            goes_on,
+            "{left}, {provider:?}"
         );
         assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
-        assert!(
+        assert_eq!(
             registry
                 .pending_agent_launch(accepted.agent.id)
                 .unwrap()
-                .is_some()
+                .is_none(),
+            goes_on,
+            "{left}, {provider:?}"
+        );
+        // The daemon that ended can't go on with a run that was taken back.
+        assert_eq!(
+            registry
+                .bind_agent_for_claim(accepted.agent.id, accepted.run.id, &mut claim, old_launch)
+                .unwrap(),
+            ClaimCas::Superseded
         );
     }
 
@@ -9778,7 +9966,7 @@ fn pre_send_retracts_on_adopted_helper_and_fails_closed_on_same_boot_dead_provid
 }
 
 #[test]
-fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
+fn a_schedules_run_cut_before_its_chat_began_goes_on_and_keeps_the_schedule_on() {
     let (mut registry, _directory, request) = fixture();
     let Destination::New(spec) = request.destination else {
         unreachable!()
@@ -9828,7 +10016,7 @@ fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
             200,
         )
         .unwrap();
-    let accepted = claimed.accepted.expect("accepted automation run");
+    let mut accepted = claimed.accepted.expect("accepted automation run");
     let old_proof = HostSessionProof {
         host_session_id: HostSessionId::new("host"),
         boot_id: BootId::new("boot"),
@@ -9839,40 +10027,62 @@ fn pre_launch_retraction_keeps_automation_firing_accepted_and_enabled() {
         boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("new"),
     };
-    let _staged = registry
-        .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
-        .unwrap()
-        .expect("staged automation claim");
-
-    registry
-        .interrupt_unproven_agent_runs_except(
-            220,
-            &Retained {
-                current_proof: Some(new_proof),
-                allow_claim_recovery: true,
-                holder_scan_ok: true,
-                ..Retained::default()
-            },
-        )
-        .unwrap();
-    let reconciled = registry
-        .reconcile_automation_run(accepted.run.id, 225)
-        .unwrap()
-        .expect("firing reconciled");
-    assert_eq!(reconciled.state, crate::automations::FiringState::Accepted);
-    assert_eq!(reconciled.waits_for(), None);
-    assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
-
-    let saved = registry.automation(automation.id).unwrap();
-    assert!(saved.enabled);
-    assert_eq!(saved.blocked, None);
-    assert_eq!(saved.active_firing, Some(claimed.firing.id));
-    assert!(
-        registry
-            .unsent_automation_run(&reconciled)
+    for (spawning, at) in [(false, 210), (true, 230)] {
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, at)
             .unwrap()
-            .is_some()
-    );
+            .expect("staged automation claim");
+        if spawning {
+            let mut launch = source();
+            if let HostedSession::Chat(chat) = &mut launch {
+                chat.proof = Some(old_proof.clone());
+            }
+            let (agent, run) = (accepted.agent.id, accepted.run.id);
+            assert_eq!(
+                registry
+                    .reserve_agent_launch_for_claim(agent, run, &mut claim, &launch)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+            assert_eq!(
+                registry
+                    .mark_agent_launch_spawning(agent, run, &mut claim)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+        }
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                at + 10,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        let reconciled = registry
+            .reconcile_automation_run(accepted.run.id, at + 15)
+            .unwrap()
+            .expect("firing reconciled");
+        assert_eq!(reconciled.state, crate::automations::FiringState::Accepted);
+        assert_eq!(reconciled.waits_for(), None);
+        assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.blocked, None);
+        assert_eq!(saved.active_firing, Some(claimed.firing.id));
+        assert!(
+            registry
+                .unsent_automation_run(&reconciled)
+                .unwrap()
+                .is_some()
+        );
+        accepted.run = registry.agent_run(accepted.run.id).unwrap();
+    }
 }
 
 #[test]
@@ -10811,5 +11021,285 @@ fn drop_waiting_run_atomically_records_local_and_cross_device_removal_replies() 
             .pending_device_removal_replies("desktop")
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn same_dispatch_agent_accepts_confirmed_identity_learning_and_rejects_mutations() {
+    let agent_with = |session: Option<HostedSession>| {
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.session = session;
+        agent
+    };
+
+    // ACP providers (`ReconnectOnly`): first identity learning is allowed.
+    for provider in [Provider::Antigravity, Provider::Muse] {
+        {
+            let HostedSession::Chat(mut unnamed) = source() else {
+                unreachable!()
+            };
+            unnamed.launch.provider = provider;
+            unnamed.launch.recipe.program = provider.executable().into();
+            unnamed.launch.session_id = None;
+            unnamed.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+
+            let mut named = unnamed.clone();
+            named.launch.session_id = Some("acp-session-1".into());
+
+            let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+            let mut current = accepted.clone();
+            current.session = Some(HostedSession::Chat(named.clone()));
+            assert!(same_dispatch_agent(&current, &accepted));
+            assert!(dispatch_agent_differences(&current, &accepted).is_empty());
+
+            // Moving placement simultaneously with identity learning is still allowed.
+            let mut moved = current.clone();
+            moved.placement = Placement::Channel(ChannelId::new());
+            assert!(same_dispatch_agent(&moved, &accepted));
+            assert!(dispatch_agent_differences(&moved, &accepted).is_empty());
+
+            // Already-bound conversation changing to another ID is rejected.
+            let mut other = named.clone();
+            other.launch.session_id = Some("acp-session-2".into());
+            let mut rebound = current.clone();
+            rebound.session = Some(HostedSession::Chat(other));
+            assert!(!same_dispatch_agent(&rebound, &current));
+            assert_eq!(
+                dispatch_agent_differences(&rebound, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Clearing an already-bound conversation ID is rejected.
+            assert!(!same_dispatch_agent(&accepted, &current));
+            assert_eq!(
+                dispatch_agent_differences(&accepted, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Promoting an ACP session to Codex Durable continuity is rejected.
+            let mut durable_acp = named.clone();
+            durable_acp.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+            let mut bad_continuity = current.clone();
+            bad_continuity.session = Some(HostedSession::Chat(durable_acp));
+            assert!(!same_dispatch_agent(&bad_continuity, &accepted));
+            assert!(
+                dispatch_agent_differences(&bad_continuity, &accepted)
+                    .contains(&"session.native_continuity")
+            );
+        }
+    }
+
+    // Codex on its own listener: learning first UUID and optional Durable promotion.
+    let codex_unnamed = owned_codex();
+    let codex_accepted = agent_with(Some(HostedSession::Chat(codex_unnamed.clone())));
+    let mut codex_named = with_thread(&codex_unnamed, &Uuid::new_v4().to_string());
+    let mut codex_current = codex_accepted.clone();
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    codex_named.native_continuity = crate::chat::NativeContinuity::Durable {
+        provider_version: "0.157.1".into(),
+    };
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    // Codex without an owned listener cannot learn an identity.
+    let mut shared_codex = codex_unnamed.clone();
+    shared_codex.owned_codex_listener = None;
+    let mut shared_named = shared_codex.clone();
+    shared_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let shared_accepted = agent_with(Some(HostedSession::Chat(shared_codex)));
+    let mut shared_current = shared_accepted.clone();
+    shared_current.session = Some(HostedSession::Chat(shared_named));
+    assert!(!same_dispatch_agent(&shared_current, &shared_accepted));
+
+    // Claude / Omp retained actors: first UUID learning is allowed, changing an existing UUID is rejected.
+    for provider in [Provider::Claude, Provider::Omp] {
+        let HostedSession::Chat(mut unnamed) = source() else {
+            unreachable!()
+        };
+        unnamed.launch.provider = provider;
+        unnamed.launch.recipe.program = provider.executable().into();
+        unnamed.launch.session_id = None;
+        unnamed.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let mut first_named = unnamed.clone();
+        first_named.launch.session_id = Some(Uuid::new_v4().to_string());
+        let mut second_named = unnamed.clone();
+        second_named.launch.session_id = Some(Uuid::new_v4().to_string());
+
+        let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+        let mut current = accepted.clone();
+        current.session = Some(HostedSession::Chat(first_named));
+        assert!(same_dispatch_agent(&current, &accepted));
+
+        let mut switched = current.clone();
+        switched.session = Some(HostedSession::Chat(second_named));
+        assert!(!same_dispatch_agent(&switched, &current));
+        assert_eq!(
+            dispatch_agent_differences(&switched, &current),
+            vec!["session.launch.session_id"]
+        );
+    }
+
+    // Plain (non-retained) Claude cannot learn an identity.
+    let HostedSession::Chat(mut plain_claude) = source() else {
+        unreachable!()
+    };
+    plain_claude.launch.session_id = None;
+    let mut plain_named = plain_claude.clone();
+    plain_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let plain_accepted = agent_with(Some(HostedSession::Chat(plain_claude)));
+    let mut plain_current = plain_accepted.clone();
+    plain_current.session = Some(HostedSession::Chat(plain_named));
+    assert!(!same_dispatch_agent(&plain_current, &plain_accepted));
+
+    // Process, provider, recipe, ownership, spec, and unbound->bound changes must all fail.
+    let HostedSession::Chat(mut base_session) = source() else {
+        unreachable!()
+    };
+    base_session.launch.provider = Provider::Antigravity;
+    base_session.launch.recipe.program = Provider::Antigravity.executable().into();
+    base_session.launch.session_id = None;
+    let base = agent_with(Some(HostedSession::Chat(base_session.clone())));
+
+    let mut diff_terminal = base.clone();
+    let mut next = base_session.clone();
+    next.id = TerminalId::new();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_terminal.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_terminal, &base));
+    assert!(dispatch_agent_differences(&diff_terminal, &base).contains(&"session.id"));
+
+    let mut diff_proof = base.clone();
+    let mut next = base_session.clone();
+    next.proof = Some(HostSessionProof {
+        host_incarnation: HostIncarnation::new("other"),
+        ..base_session.proof.clone().unwrap()
+    });
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_proof.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_proof, &base));
+    assert!(dispatch_agent_differences(&diff_proof, &base).contains(&"session.proof"));
+
+    let mut diff_provider = base.clone();
+    let mut next = base_session.clone();
+    next.launch.provider = Provider::Muse;
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_provider.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_provider, &base));
+    assert!(dispatch_agent_differences(&diff_provider, &base).contains(&"session.launch.provider"));
+
+    let mut diff_cwd = base.clone();
+    let mut next = base_session.clone();
+    next.launch.recipe.working_directory = "/elsewhere".into();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_cwd.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_cwd, &base));
+    assert!(dispatch_agent_differences(&diff_cwd, &base).contains(&"session.launch.recipe"));
+
+    let mut diff_origin = base.clone();
+    diff_origin.origin = Origin::Automation { id: Uuid::new_v4() };
+    assert!(!same_dispatch_agent(&diff_origin, &base));
+    assert_eq!(
+        dispatch_agent_differences(&diff_origin, &base),
+        vec!["origin"]
+    );
+
+    let mut diff_spec = base.clone();
+    diff_spec.spec.target.directory = "/elsewhere".into();
+    assert!(!same_dispatch_agent(&diff_spec, &base));
+    assert_eq!(dispatch_agent_differences(&diff_spec, &base), vec!["spec"]);
+
+    let mut unbound = base.clone();
+    unbound.session = None;
+    assert!(!same_dispatch_agent(&base, &unbound));
+    assert_eq!(dispatch_agent_differences(&base, &unbound), vec!["session"]);
+}
+
+#[test]
+fn validate_and_claim_dispatch_accept_confirmed_identity_learning_and_return_current_agent() {
+    let (mut registry, _directory, mut request) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    let first = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Antigravity;
+    unnamed.launch.recipe.program = Provider::Antigravity.executable().into();
+    unnamed.launch.session_id = None;
+    let proof = unnamed.proof.clone().unwrap();
+
+    registry
+        .bind_agent(first.agent.id, None, HostedSession::Chat(unnamed.clone()))
+        .unwrap();
+    registry
+        .report_agent_run(
+            first.run.id,
+            first.run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let follow_up = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(first.agent.id),
+                prompt: "Retry first prompt".into(),
+                idempotency_key: "identity-learning-followup".into(),
+            },
+            3,
+        )
+        .unwrap();
+    assert_eq!(
+        follow_up.agent.session,
+        Some(HostedSession::Chat(unnamed.clone()))
+    );
+
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some("acp-confirmed-1".into());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Chat(unnamed)],
+                &HostedSession::Chat(named.clone()),
+            )
+            .unwrap()
+    );
+
+    let current = registry.validate_agent_dispatch(&follow_up).unwrap();
+    assert_eq!(current.session, Some(HostedSession::Chat(named.clone())));
+
+    let mut wrong_id = follow_up.clone();
+    let mut other = named;
+    other.launch.session_id = Some("acp-confirmed-2".into());
+    wrong_id.agent.session = Some(HostedSession::Chat(other));
+    assert!(registry.validate_agent_dispatch(&wrong_id).is_err());
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&wrong_id, &proof, 4)
+            .is_err()
+    );
+
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&follow_up, &proof, 5)
+            .unwrap()
+            .is_some()
     );
 }

@@ -645,6 +645,110 @@ fn orders_stale_and_missing_fallbacks_by_preference() {
 }
 
 #[test]
+fn an_account_on_a_key_comes_after_every_plan_that_takes_the_work() {
+    let system = Account::system(Provider::Claude).id();
+    let plan = Account::managed(Provider::Claude, uuid::Uuid::from_u128(1), "/plan".into()).id();
+    let variants = [variant(Provider::Claude)];
+    let mut key = reading([]);
+    key.charge_to_setting("ANTHROPIC_API_KEY");
+    let draining = reading([window(WindowKind::Weekly, 0.97, Some(6 * DAY))]);
+    let old = UsageSnapshot {
+        observed_at: NOW - schedule::DISPLAY_STALE_AFTER - 1,
+        ..reading([window(WindowKind::Weekly, 1.0, Some(DAY))])
+    };
+    for usage in [Some(&draining), Some(&old), None] {
+        let accounts = [
+            account(&system, Provider::Claude, Some(&key)),
+            account(&plan, Provider::Claude, usage),
+        ];
+        for autonomous in [false, true] {
+            let decision = route_command(&variants, &accounts, None, Proposal { autonomous }, NOW);
+            assert_eq!(decision.chosen().unwrap().account, plan, "{usage:?}");
+            // Named for the work, it takes it.
+            let pinned = std::slice::from_ref(&system);
+            let decision = route_command(
+                &variants,
+                &accounts,
+                Some(pinned),
+                Proposal { autonomous },
+                NOW,
+            );
+            assert_eq!(decision.chosen().unwrap().account, system);
+        }
+    }
+    let alone = [account(&system, Provider::Claude, Some(&key))];
+    let decision = route(&variants, &alone, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, system);
+
+    // A plan's own token is a plan, as one not read is.
+    let mut token = reading([]);
+    token.charge_to_setting("CLAUDE_CODE_OAUTH_TOKEN");
+    let mut profile = reading([]);
+    profile.charge_to_setting("ANTHROPIC_PROFILE");
+    for billed in [&key, &profile] {
+        let accounts = [
+            account(&system, Provider::Claude, Some(billed)),
+            account(&plan, Provider::Claude, Some(&token)),
+        ];
+        let decision = route(&variants, &accounts, None, NOW);
+        assert_eq!(decision.chosen().unwrap().account, plan);
+    }
+}
+
+/// Codex says itself that its sign-in is a key.
+#[test]
+fn a_codex_account_off_its_plan_comes_after_every_plan() {
+    let mut key = UsageSnapshot::state(UsageStatus::Unavailable, "", NOW);
+    key.off_plan = true;
+    assert_comes_after_a_plan(Provider::Codex, &key);
+}
+
+/// Where an account's settings send its requests elsewhere, what its login has
+/// left doesn't tell who pays.
+#[test]
+fn an_account_that_goes_elsewhere_comes_after_every_plan() {
+    for (provider, setting) in [
+        (Provider::Claude, "ANTHROPIC_BASE_URL"),
+        (Provider::Claude, "ANTHROPIC_CUSTOM_HEADERS"),
+        (Provider::Claude, "customHeadersHelper"),
+        (Provider::Claude, "forceLoginGatewayUrl"),
+        (Provider::Codex, "openai_base_url"),
+        (Provider::Codex, "model_provider"),
+    ] {
+        let mut elsewhere = reading([window(WindowKind::Weekly, 0.1, Some(6 * DAY))]);
+        elsewhere.key_setting = Some(setting.into());
+        assert!(
+            elsewhere.payer_unknown() && !elsewhere.plan_unused(),
+            "{setting}"
+        );
+        assert_comes_after_a_plan(provider, &elsewhere);
+    }
+}
+
+/// An account read as `last` gets work after a plan that is nearly spent, and
+/// gets it where it is named for the work or the only one.
+fn assert_comes_after_a_plan(provider: Provider, last: &UsageSnapshot) {
+    let system = Account::system(provider).id();
+    let plan = Account::managed(provider, uuid::Uuid::from_u128(1), "/plan".into()).id();
+    let draining = reading([window(WindowKind::Weekly, 0.97, Some(6 * DAY))]);
+    let variants = [variant(provider)];
+    let accounts = [
+        account(&system, provider, Some(last)),
+        account(&plan, provider, Some(&draining)),
+    ];
+    let setting = &last.key_setting;
+    let decision = route(&variants, &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, plan, "{setting:?}");
+    for (accounts, pinned) in [
+        (&accounts[..], Some(std::slice::from_ref(&system))),
+        (&accounts[..1], None),
+    ] {
+        let decision = route(&variants, accounts, pinned, NOW);
+        assert_eq!(decision.chosen().unwrap().account, system, "{setting:?}");
+    }
+}
+
+#[test]
 fn checks_antigravity_model_effort_and_only_its_pool() {
     fn bucket(id: &str, kind: WindowKind, used: f32, time_left: Option<u64>) -> UsageWindow {
         UsageWindow {
