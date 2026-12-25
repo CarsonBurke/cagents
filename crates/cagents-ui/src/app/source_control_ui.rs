@@ -405,8 +405,8 @@ impl Cagents {
         Some(wait.max(poll))
     }
 
-    /// Brings a device's next read forward for a search that failed after it
-    /// was owed.
+    /// Brings a device's next read forward for a search that failed, or whose
+    /// pane came into view, after it was owed.
     pub(super) fn expedite_device_search(&mut self) {
         if crate::device::is_remote()
             && let Some(wait) = self.device_search_wait()

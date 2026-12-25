@@ -1327,7 +1327,10 @@ impl Cagents {
             .then(|| {
                 let sources = self.sync_inspector_sources();
                 if crate::device::is_remote() {
-                    Task::batch([sources, self.schedule_device_source_read()])
+                    let read = self.schedule_device_source_read();
+                    // The read already owed may be a rare one.
+                    self.expedite_device_search();
+                    Task::batch([sources, read])
                 } else {
                     sources
                 }
@@ -2155,7 +2158,7 @@ mod tests {
     }
 
     /// A device that reports a change each time `version` moves.
-    fn a_reporting_device(version: &Arc<AtomicU64>) -> DeviceWatches {
+    fn a_reporting_device(version: &Arc<AtomicU64>) -> Arc<DeviceWatches> {
         let version = Arc::clone(version);
         DeviceWatches::asking(move |request, cancel| {
             loop {
@@ -2271,6 +2274,17 @@ mod tests {
             }
             assert!((at_least..=at_most).contains(&wait(&app)));
         }
+
+        // A pane that comes into view brings the rare read forward, once.
+        let mut catch_up_with_a_rare_read_owed = || {
+            app.refresh_ui.source_reload = SourceReload::default();
+            let at = Instant::now() + Duration::from_secs(5 * 60);
+            app.refresh_ui.source_reload.poll(at);
+            let shown = app.catch_up_shown_changes().is_some();
+            (shown, wait(&app) > rare)
+        };
+        assert_eq!(catch_up_with_a_rare_read_owed(), (true, false));
+        assert_eq!(catch_up_with_a_rare_read_owed(), (false, true));
 
         // Once Git answers, the device is left alone again.
         move_head(
