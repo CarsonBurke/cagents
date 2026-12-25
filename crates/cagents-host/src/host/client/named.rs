@@ -3,7 +3,6 @@
 use super::*;
 use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
-use crate::terminal_ipc::named::LimitWaitChange;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -17,17 +16,17 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
     ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
     ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
-    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -90,6 +89,7 @@ pub(super) fn serve(
         )
         .is_ok();
     }
+    let entered = Instant::now();
     let taking_up = host.lifecycle().taking_up();
     if !taking_up.has_everything()
         && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
@@ -118,7 +118,10 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            negotiated,
+            RequestMeta {
+                negotiated,
+                entered,
+            },
             pending_transcript,
         )
     }))
@@ -180,18 +183,26 @@ fn relays(
     }
 }
 
+struct RequestMeta {
+    negotiated: Capabilities,
+    entered: Instant,
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    negotiated: Capabilities,
+    request: RequestMeta,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match frame.capability().filter(|&name| negotiated.contains(name)) {
+    match frame
+        .capability()
+        .filter(|&name| request.negotiated.contains(name))
+    {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
@@ -229,7 +240,9 @@ fn dispatch(
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
-        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
+        Some(LimitWaits::CAPABILITY) => {
+            chats::limit_waits(host, client_id, frame, proof, request.entered)
+        }
         Some(ChatContinueOn::CAPABILITY) => chats::continue_on(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
@@ -303,7 +316,7 @@ fn dispatch(
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof, negotiated)
+            worktrees::delete(host, client_id, frame, proof, request.negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {

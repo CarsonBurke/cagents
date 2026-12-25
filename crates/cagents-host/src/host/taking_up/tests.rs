@@ -321,3 +321,23 @@ fn stopping_an_adopted_chat_does_not_wait_for_other_sessions() {
     assert_ask_again(at_once(taking_up, Needs::of(&interrupt_waiting)));
     assert_ask_again(at_once(taking_up, Needs::of(&prompt_adopted)));
 }
+
+#[test]
+fn wait_for_until_respects_an_already_elapsed_or_tight_deadline() {
+    let host = super::super::service::test_host();
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.begin();
+    let began = Instant::now();
+    assert_ask_again(taking_up.wait_for_until(&host, Needs::Everything, began));
+    assert_ask_again(taking_up.wait_for_until(
+        &host,
+        Needs::Everything,
+        Instant::now() + Duration::from_millis(20),
+    ));
+    assert!(began.elapsed() < FOR_ONE);
+
+    taking_up.open();
+    taking_up
+        .wait_for_until(&host, Needs::Everything, began)
+        .unwrap();
+}

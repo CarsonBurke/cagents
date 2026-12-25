@@ -75,6 +75,7 @@ pub(super) fn limit_waits(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    entered: Instant,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
     let waits = loop {
@@ -105,9 +106,11 @@ pub(super) fn limit_waits(
                 Err(error) => return Err(error),
             }
         }
-        host.lifecycle()
-            .taking_up()
-            .wait_for(host, Needs::Everything)?;
+        host.lifecycle().taking_up().wait_for_until(
+            host,
+            Needs::Everything,
+            entered + crate::host::taking_up::FOR_ALL,
+        )?;
     };
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }

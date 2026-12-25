@@ -55,7 +55,7 @@ use crate::{
 const FOR_ONE: Duration = Duration::from_secs(2);
 /// How long one waits for all of them: as long as clients of every version
 /// wait for an answer ([`crate::control::IO_TIMEOUT`]), less time to give it.
-const FOR_ALL: Duration = Duration::from_secs(4);
+pub(super) const FOR_ALL: Duration = Duration::from_secs(4);
 /// How long the start waits in all for helpers that don't answer, before mail,
 /// schedules and automations go on without their sessions. Time spent on those
 /// that do answer doesn't count.
@@ -422,7 +422,18 @@ impl TakingUp {
             Needs::Everything => FOR_ALL,
             _ => FOR_ONE,
         };
-        self.wait_here(host, needs, Instant::now() + longest)
+        self.wait_for_until(host, needs, Instant::now() + longest)
+    }
+
+    /// As [`Self::wait_for`], capped at `deadline` so a request that waits
+    /// twice never exceeds its client's timeout.
+    pub(super) fn wait_for_until(
+        &self,
+        host: &SharedHost,
+        needs: Needs,
+        deadline: Instant,
+    ) -> Result<(), ProtocolError> {
+        self.wait_here(host, needs, deadline)
     }
 
     /// [`Self::wait_until`], which for a session that was left has its helper
