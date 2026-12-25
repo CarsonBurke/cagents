@@ -1405,6 +1405,7 @@ pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
 pub fn forget_presses_for_test() {
     POINTER_PRESSED_LAST.set(false);
     ANSWER_KEY_LAST.set(None);
+    ANSWER_KEY_SPENT.set(false);
     ANSWER_KEY_RESTS.set(None);
 }
 

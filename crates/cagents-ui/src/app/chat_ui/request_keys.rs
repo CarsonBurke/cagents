@@ -1438,15 +1438,19 @@ mod tests {
         let twice = || [keys([escape(false)]), keys([escape(false)])];
 
         // Pressed twice in an empty note.
-        chat.does(open.clone());
+        chat.does(open);
         let (asked, _) = chat.plays(focus(field), twice());
         assert_eq!(asked, ["CloseDenialNote", "RequestKeyIgnored"]);
         assert!(chat.runtime().commands.is_idle());
 
         // From an answer, with a note half written: it is put away, and
-        // refusing would then leave it out.
+        // refusing would then leave it out. The Enter that opened the note
+        // is another key, so the first Escape counts.
         chat.rests_no_more();
-        chat.does(open);
+        let opener = view::note_opener_id(chat.target, chat.serial("one"));
+        let (asked, _) = chat.plays(focus(opener), [keys([enter(false)])]);
+        assert_eq!(asked, ["DenialNote"]);
+        assert!(!chat.runtime().denial_notes.is_empty());
         chat.does(Action::Field(
             chat.target,
             "one".into(),
