@@ -819,25 +819,19 @@ impl Claude {
                         // The panel keeps the settings last reported, which
                         // the next read replaces.
                         self.permissions_asked = None;
-                        let what = if request.get("_cagents_permission_update").is_some()
-                            || request.get("_cagents_deferred_update").is_some()
-                        {
-                            chat::failure::permission::CHANGE_FAILED
-                        } else {
-                            chat::failure::permission::READ_FAILED
-                        };
                         step.events.push(Event::Error {
-                            message: format!("Claude {what}: {}", string(response, "error")),
+                            message: permission_failure(&request, string(response, "error")),
                             fatal: false,
                         });
                     } else if request["_cagents_automatic"] != true {
-                        let what = match string(&request, "subtype") {
-                            _ if request["send_now"] == true => "send now",
-                            "set_permission_mode" => chat::failure::permission::MODE_REFUSED,
-                            subtype => subtype,
+                        let error = string(response, "error");
+                        let message = match string(&request, "subtype") {
+                            _ if request["send_now"] == true => format!("Claude send now: {error}"),
+                            "set_permission_mode" => chat::failure::permission::mode_refused(error),
+                            subtype => format!("Claude {subtype}: {error}"),
                         };
                         step.events.push(Event::Error {
-                            message: format!("Claude {what}: {}", string(response, "error")),
+                            message,
                             fatal: string(&request, "subtype") == "initialize",
                         });
                     }
@@ -945,9 +939,8 @@ impl Claude {
                                             step.writes.extend(next.writes);
                                         }
                                         Some(Err(error)) => step.events.push(Event::Error {
-                                            message: format!(
-                                                "Claude {}: {error}",
-                                                chat::failure::permission::CHANGE_FAILED
+                                            message: chat::failure::permission::change_failed(
+                                                error,
                                             ),
                                             fatal: false,
                                         }),
@@ -959,16 +952,8 @@ impl Claude {
                                     // example from a background settings-watcher refresh)
                                     // must not fatally tear down the live conversation.
                                     self.permissions_asked = None;
-                                    let what =
-                                        if request.get("_cagents_permission_update").is_some()
-                                            || request.get("_cagents_deferred_update").is_some()
-                                        {
-                                            chat::failure::permission::CHANGE_FAILED
-                                        } else {
-                                            chat::failure::permission::READ_FAILED
-                                        };
                                     step.events.push(Event::Error {
-                                        message: format!("Claude {what}: {error}"),
+                                        message: permission_failure(&request, &error),
                                         fatal: false,
                                     });
                                 }

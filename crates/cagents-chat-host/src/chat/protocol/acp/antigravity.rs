@@ -11,7 +11,7 @@ use crate::agent::antigravity::{
     read_settings, selected_home, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
-use crate::chat::{self, Launch};
+use crate::chat::{self, Launch, failure::permission};
 use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -254,16 +254,12 @@ pub(super) fn pin_permission_settings(
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
         .filter(|path| path.is_absolute())
-        .ok_or(
-            "Antigravity needs an absolute account directory to keep the chosen permission mode.",
-        )?;
+        .ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
     let settings = match previous {
         Some(previous) => previous.clone(),
         None => {
             let mut settings = read_settings(&root.join("settings.json"))
-                .map_err(|error| {
-                    format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
-                })?
+                .map_err(permission::account_settings_unread)?
                 .unwrap_or_default();
             let carries_strict = terminal_settings_options(&launch.recipe.arguments)
                 .last()
@@ -306,9 +302,7 @@ pub(super) fn pin_permission_settings(
             .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
         Ok((directory, name))
     };
-    let (directory, name) = create_overlay().map_err(|error| {
-        format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
-    })?;
+    let (directory, name) = create_overlay().map_err(permission::mode_not_preserved)?;
     arguments.extend(["--cli_dir_name".into(), name]);
     Ok(PermissionSettings {
         _directory: directory,
@@ -553,7 +547,10 @@ mod tests {
         }
         std::fs::write(source, b"{").unwrap();
         let mut arguments = vec!["acp".into()];
-        assert!(pin_permission_settings(&launch, &mut arguments, None).is_err());
+        assert!(
+            pin_permission_settings(&launch, &mut arguments, None)
+                .is_err_and(|error| permission::is_reported(&error))
+        );
         assert_eq!(arguments, ["acp"]);
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
     }

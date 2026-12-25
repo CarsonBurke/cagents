@@ -670,6 +670,7 @@ mod tests {
     #[test]
     fn the_panel_shows_only_errors_of_permissions() {
         use super::super::tests::{chat_runtime, live_app_for, publish, settle};
+        use chat::failure::{permission, setting};
         let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         app.chat_runtime_mut(target)
@@ -695,21 +696,26 @@ mod tests {
         // What the chat host reports of permissions, though this window
         // asked for no change, as when the chat is open in another one.
         for reported in [
-            "Claude couldn't change its permission settings: \
-             Only this conversation's permission entries can be removed",
-            "Claude did not apply the permission rule. Check the entry's syntax and \
-             Claude's policy, then try again. The panel shows Claude's actual settings.",
-            "Claude didn't confirm the permission settings change; \
-             the panel shows the settings it reports now",
-            "Claude set_permission_mode: unavailable",
-            "Antigravity could not save its current permission mode: disk full. \
-             The conversation will reopen in a safer mode.",
+            permission::change_failed("no such rule"),
+            permission::read_failed("no reply"),
+            permission::change_unconfirmed(),
+            permission::not_applied("permission rule"),
+            permission::not_removed("permission rule"),
+            permission::mode_refused("unavailable"),
+            permission::mode_not_saved("disk full"),
+            permission::mode_unprotected("disk full"),
+            setting::not_changed("Muse", setting::MODE, "onRequest", "unavailable"),
         ] {
             publish(&mut app, target, &handle, |snapshot| {
-                snapshot.error = Some(reported.into());
+                snapshot.error = Some(reported.clone());
             });
-            assert!(shows(&app, reported), "{reported}");
+            assert!(shows(&app, &reported), "{reported}");
         }
+        let model = setting::not_changed("Muse", "model", "spark", "unavailable");
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(model.clone());
+        });
+        assert!(!shows(&app, &model));
 
         // A mode refused in the provider's own words alone.
         publish(&mut app, target, &handle, |snapshot| snapshot.error = None);

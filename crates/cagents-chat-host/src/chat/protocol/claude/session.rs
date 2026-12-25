@@ -116,10 +116,7 @@ impl Claude {
         });
         if changed {
             step.events.push(Event::Error {
-                message: format!(
-                    "Claude {}; the panel shows the settings it reports now",
-                    chat::failure::permission::CHANGE_UNCONFIRMED
-                ),
+                message: chat::failure::permission::change_unconfirmed(),
                 fatal: false,
             });
         }
