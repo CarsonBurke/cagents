@@ -283,10 +283,17 @@ impl Cagents {
     }
 
     /// [`Self::focused_pane`] as `event`, the latest key press, meets it, which
-    /// may have gone to the sidebar or an inspector.
+    /// may have gone to the sidebar or an inspector. A terminal that has just
+    /// ended keeps the chords typed for its shell.
     pub(super) fn pressed_pane(&self, event: &keyboard::Event) -> workspace_widget::FocusedPane {
-        self.focused_pane()
-            .with_keyboard(self.input_focus.input_trace.keyboard(event))
+        let pane = if self.shell_just_ended() {
+            workspace_widget::FocusedPane::Terminal {
+                keeps_shell_keys: self.settings.terminal_keeps_shell_keys,
+            }
+        } else {
+            self.focused_pane()
+        };
+        pane.with_keyboard(self.input_focus.input_trace.keyboard(event))
     }
 
     /// Whether the find field of `card`'s terminal has the keyboard.
@@ -358,6 +365,7 @@ impl Cagents {
             action
         };
         let narrow = narrow_review(self.pull_request_card_width(card));
+        let holds_keyboard = self.card_holds_keyboard(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -416,6 +424,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
         ];
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        // Someone typing in another pane goes on there.
+        if holds_keyboard {
+            tasks.push(
+                applied
+                    .focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App),
+            );
+        }
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
@@ -975,7 +992,7 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         let card = open_review(&mut app);
         app.cards.remove(&card);
-        app.status = None;
+        app.notices.clear();
         let answered = |outcome| Message::PullRequestReview {
             card,
             action: Action::ViewedApplied {
@@ -985,12 +1002,15 @@ mod tests {
             },
         };
         drop(app.update(answered(ViewedOutcome::Applied)));
-        assert!(app.status.is_none());
+        assert!(app.notices.is_empty());
         let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
         drop(app.update(answered(refused)));
+        let said: Vec<_> = (app.notices.recent())
+            .map(|entry| entry.notice.message.as_str())
+            .collect();
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
-            Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+            said,
+            ["Pull request #7: Could not mark a.rs as viewed. GitHub refused."]
         );
     }
 

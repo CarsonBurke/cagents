@@ -50,14 +50,14 @@ pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -1801,6 +1801,16 @@ fn dispatch_accepted_with_options(
         .claim_agent_dispatch(&accepted, now());
     if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
         account_selection::release_run(host, accepted.run.id, false);
+        let ended = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run(accepted.run.id)?
+            .state
+            .is_terminal();
+        if ended {
+            // Its scheduler has yet to let go of its agent.
+            announce(host, &registry);
+        }
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -5343,7 +5353,7 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
-                    use crate::pull_request_signals::shell_quote;
+                    use crate::process::shell_quote;
                     return Err(format!(
                         "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),

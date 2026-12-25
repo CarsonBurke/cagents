@@ -2710,18 +2710,12 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
         app.durable.returned_chat_queues[&entry.card][&key],
         Some(inert)
     );
-    let now = unix_millis();
+    // The record of returning it ages out with the entry it is kept on.
     let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-    for index in 0..=crate::model::KeptChatDraft::LIMIT {
-        drafts.insert(
-            CardId::new(),
-            crate::model::KeptChatDraft {
-                text: format!("independent draft {index}"),
-                closed_at_unix_ms: now + index as i64,
-                ..Default::default()
-            },
-        );
-    }
+    let kept = drafts
+        .get_mut(&entry.card)
+        .expect("the returned queue leaves its receipt");
+    kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
     let snapshot = app.persistent_workspace();
     let boot = crate::model::BootId::new("fixture-boot");
     let path = directory.path().join("state.sqlite3");
@@ -2740,10 +2734,6 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
 
     let store = crate::persistence::StateStore::open(&path, boot).unwrap();
     let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
-    assert_eq!(
-        read.kept_chat_drafts.len(),
-        crate::model::KeptChatDraft::LIMIT
-    );
     assert!(!read.kept_chat_drafts.contains_key(&entry.card));
     assert_eq!(read.returned_chat_queues[&entry.card][&key], None);
     let original = store

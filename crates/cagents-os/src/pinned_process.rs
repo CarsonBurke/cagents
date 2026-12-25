@@ -431,8 +431,22 @@ impl PinnedProcess {
         self.while_running(self.pin.holds_open(self.pid, expected))
     }
 
-    /// The arguments the pinned process was started with, each followed by a
-    /// NUL, the program first: what Linux's `/proc/<pid>/cmdline` holds.
+    /// The pinned process's arguments and environment, and whether it wrote
+    /// over them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the process has exited, so the answer can never
+    /// describe a successor.
+    #[cfg(all(target_os = "macos", feature = "host"))]
+    pub fn arguments(&self) -> io::Result<crate::process::inspect::Arguments> {
+        self.while_running(crate::process::inspect::arguments(self.pid).map_err(vanished))
+    }
+
+    /// The pinned process's arguments, each followed by a NUL, the program
+    /// first: what Linux's `/proc/<pid>/cmdline` holds. A process that renamed
+    /// itself shows that name instead, so to conclude anything from what is
+    /// missing here, read [`Self::arguments`].
     ///
     /// # Errors
     ///
@@ -440,7 +454,7 @@ impl PinnedProcess {
     /// describe a successor.
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn command_line(&self) -> io::Result<Vec<u8>> {
-        self.while_running(imp::command_line(self.pid))
+        self.arguments().map(|read| read.command_line())
     }
 
     #[cfg(all(target_os = "linux", feature = "host"))]
@@ -949,14 +963,6 @@ mod imp {
     #[cfg(feature = "host")]
     pub(super) fn open_files(pid: u32) -> io::Result<Vec<crate::process::inspect::OpenFile>> {
         crate::process::inspect::open_files(pid, usize::MAX).map_err(vanished)
-    }
-
-    /// `pid`'s arguments, each followed by a NUL, the program first.
-    #[cfg(feature = "host")]
-    pub(super) fn command_line(pid: u32) -> io::Result<Vec<u8>> {
-        crate::process::inspect::arguments(pid)
-            .map(|arguments| arguments.command_line())
-            .map_err(vanished)
     }
 
     /// When a process started, in `mach_absolute_time` ticks since boot, which
