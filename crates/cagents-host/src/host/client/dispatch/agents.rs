@@ -32,6 +32,26 @@ pub(super) fn command(
     Ok((ServerResponse::Command(response), Vec::new(), false))
 }
 
+pub(in crate::host::client) fn hook(
+    host: &SharedHost,
+    client_id: ClientId,
+    authority: crate::agent_execution::Authority,
+    hook: crate::agent_execution::mailbox::Hook,
+) -> Result<Answer, ProtocolError> {
+    let peer = host.client_standing().peer_pid(client_id);
+    let delivery =
+        crate::host::agent_execution::mailbox::take_for_hook(host, &authority, hook, peer, None)
+            .map_err(agent_acceptance_refusal)?;
+    let response = ServerResponse::Agent(crate::agent_execution::Reply::Hook(delivery.text));
+    Ok(match delivery.claim {
+        Some(claim) => Answer::HookReply {
+            response: response.into(),
+            claim,
+        },
+        None => Answer::Now(response.into()),
+    })
+}
+
 pub(super) fn process(
     host: &SharedHost,
     client_id: ClientId,

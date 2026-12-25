@@ -3365,6 +3365,7 @@ fn hand_over_with(
                     execution_environment: recovery.execution_environment.clone(),
                     execution_recipe: recovery.execution_recipe.clone(),
                     archived_history: None,
+                    launched_ceiling: recovery.launched_ceiling.clone(),
                 }
             } else if archive_reference {
                 recovery.clone()
@@ -3513,8 +3514,12 @@ fn hand_over_with(
         // A rollback daemon reads directly but does not publish read offsets.
         history.invalidate();
     }
-    if proposed.is_some() {
-        *recovery = proposed;
+    if let Some(mut proposed) = proposed {
+        // What the terminal was allowed at its start stays as it was noted
+        // then, whatever the daemon taking it over makes of it.
+        let launched = recovery.take().and_then(|held| held.launched_ceiling);
+        proposed.launched_ceiling = launched.or(proposed.launched_ceiling);
+        *recovery = Some(proposed);
     }
     Ok(Some(Handover {
         protective,

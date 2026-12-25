@@ -546,6 +546,20 @@ pub struct Navigation {
     pub worktrees: Vec<NavigationWorktree>,
 }
 impl Navigation {
+    /// Whether this answers for the project kept under `folder` with the
+    /// repository in that folder's own `.git`.
+    pub fn is_of_checkout(&self, folder: &std::path::Path) -> bool {
+        crate::project_location::main_checkout_of(&self.repository) == Some(folder)
+    }
+
+    /// Whether this answers for a plain folder.
+    pub fn is_folder(&self) -> bool {
+        matches!(self.worktrees.as_slice(), [only] if *only == NavigationWorktree {
+            path: self.repository.clone(),
+            ..Default::default()
+        })
+    }
+
     /// A primary checkout that differs from the location implied by the key.
     /// The first row can stand for unresolved metadata, or a bare repository.
     pub fn separate_primary_checkout(&self) -> Option<&std::path::Path> {
@@ -953,7 +967,17 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     use crate::repository::RepositoryService;
     let directory = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    if kind == crate::model::ProjectKind::Folder {
+    // A folder that has become a repository's main checkout is read as one.
+    // The answer names the `.git` inside it, which tells the client so.
+    // A client also asks this way for a Git project whose `.git` may be gone,
+    // which a key that is itself a Git directory never is.
+    if kind == crate::model::ProjectKind::Folder
+        && !crate::project_location::is_main_checkout(&directory)
+        && !matches!(
+            crate::project_location::recorded_repository(&directory),
+            Ok(Some(repository)) if repository == directory
+        )
+    {
         if !directory.is_dir() {
             return Err("Project directory is unavailable".into());
         }
@@ -1199,7 +1223,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             created = Some(
@@ -1217,7 +1241,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             let command =
@@ -2860,6 +2884,28 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates on the computer this window shows, newest first.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
+    editor_client()?
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
+/// [`request_open_candidates`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates_unless(
+    cancel: &crate::process::CancellationToken,
+) -> Result<Vec<crate::candidates::Candidate>, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
 /// [`request_worktree_deletion`] for a review, which changes nothing, so
 /// `cancel` ends the wait for it at any time.
 #[cfg(feature = "ui")]
@@ -2873,7 +2919,6 @@ pub fn request_worktree_deletion_unless(
         .worktree_deletion(request)
         .map_err(WorktreeDeletionError::after_asking)
 }
-
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
@@ -4525,5 +4570,18 @@ mod navigation_contract_tests {
             result.worktrees[0].path,
             root.path().canonicalize().unwrap()
         );
+        assert!(result.is_folder());
+
+        // Asked as a folder, one with a repository of its own answers with it
+        // for as long as it has it, and a Git directory always with itself.
+        let folder = repo.canonicalize().unwrap();
+        let ask = || navigation(repo.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert!(ask().is_of_checkout(&folder));
+        let metadata = folder.join(".git");
+        let result = navigation(metadata.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert_eq!(result.repository, metadata);
+        assert!(!result.is_folder());
+        std::fs::remove_dir_all(metadata).unwrap();
+        assert!(ask().is_folder());
     }
 }

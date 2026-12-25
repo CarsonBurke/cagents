@@ -77,7 +77,7 @@ impl Daemon {
                 .collect(),
             ..Record::default()
         };
-        next.restored(|id| hosted.contains(&id));
+        next.restored(|id| hosted.contains(&id), |id| hosted.contains(&id));
         Self(next, self.1)
     }
 
@@ -612,7 +612,7 @@ fn the_record_outlives_the_daemon() {
         drop(writer);
     }
     let (handle, writer) = Handle::at(&path).unwrap();
-    handle.restored(|_| false);
+    handle.restored(|_| false, |_| false);
     let host = crate::host::service::test_host();
     let chats = handle.chats(&host);
     let mut found: Vec<_> = chats
@@ -686,11 +686,16 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let mut store = store::Store::open(&path).unwrap();
     let entry = chat.0.entries.get(&chat.1.id).cloned();
     store
-        .write(&[(chat.1.id, entry)], &[], &[], &[], NOW)
+        .write(&[(chat.1.id, entry)], &[], &[], &[], &[], NOW)
         .unwrap();
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
+    // A start only passes over it, so that it doesn't wait for the disk.
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    drop(store);
+    drop(Handle::at(&path).unwrap());
+    assert_eq!(on_disk(&path, "unfinished"), 0);
 }
 
 /// A daemon restart keeps what each chat was asked and said.
@@ -858,6 +863,7 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         .write(
             &[],
             &[(chat, Some(Who::Person))],
+            &[(chat, Some(4))],
             &[(chat, Some(latest))],
             &[],
             now(),
@@ -868,14 +874,16 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         drop(Handle::at(path).unwrap_or_else(|error| panic!("{part} is damaged: {error}")));
         let mut store = store::Store::open(path).unwrap();
         let halted = store.load_halted().unwrap().contains_key(&chat);
+        let stopped = store.load_stopped().unwrap().get(&chat).copied();
         let latest = store.load_latest(now()).unwrap().len();
         let expected = match part {
-            "halted" => (false, 1),
-            "latest" => (true, 0),
-            "sqlite_schema" => (false, 0),
-            _ => (true, 1),
+            "halted" => (false, Some(4), 1),
+            "stopped" => (true, None, 1),
+            "latest" => (true, Some(4), 0),
+            "sqlite_schema" => (false, None, 0),
+            _ => (true, Some(4), 1),
         };
-        assert_eq!((halted, latest), expected, "{part}");
+        assert_eq!((halted, stopped, latest), expected, "{part}");
     });
 }
 
@@ -953,6 +961,7 @@ fn a_stop_is_written_together_with_what_it_ends() {
     handle.keep();
     assert_eq!(handle.lock().taken, writes + 1);
     assert_eq!(on_disk(&path, "halted"), 1);
+    assert_eq!(on_disk(&path, "stopped"), 1);
     assert_eq!(on_disk(&path, "unfinished"), 0);
 }
 
@@ -985,6 +994,123 @@ fn a_chat_being_closed_is_at_work_on_disk_only_if_it_stays() {
     assert!(chat.0.unwritten.contains(&id));
     assert_eq!(chat.0.on_disk(id).as_ref(), chat.0.entries.get(&id));
 }
+/// The stopped turn persists across daemon restarts without swallowing failures
+/// from refused stops or later unstopped turns on a halted chat.
+#[test]
+fn a_stopped_turn_outlives_the_daemon_without_swallowing_refusals_or_later_turns() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = session(None);
+
+    // Stop turn 4, persist, and reopen in a new daemon: turn 4 stays stopped.
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        let _ = handle.observe(&chat, Some(true), None);
+        handle.halt(chat.id, Who::Person);
+        assert!(handle.stop(chat.id, 4));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert_eq!(handle.known()[&chat.id].stopped, Some(4));
+        assert!(!handle.failed(&chat));
+        // A later unstopped turn clears `stopped` even while `halted` stays set.
+        let _ = handle.turn_started(chat.id, 5);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+        assert!(handle.is_halted(&[chat.id].into()));
+        assert!(handle.failed(&chat));
+        // A refused Stop clears `stopped` even while `halted` stays set.
+        let _ = handle.turn_started(chat.id, 6);
+        let _ = handle.observe(&chat, Some(true), None);
+        assert!(handle.stop(chat.id, 6));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+        handle.not_stopping(chat.id);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+        assert!(handle.failed(&chat));
+        // Removing the chat clears `stopped` on disk.
+        let _ = handle.turn_started(chat.id, 7);
+        let _ = handle.observe(&chat, Some(true), None);
+        assert!(handle.stop(chat.id, 7));
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 1);
+        let _ = handle.removed(chat.id);
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 0);
+    }
+
+    // Live upgrade / shutdown teardown (`exit_confirmed` + `removed` while
+    // `exiting`) preserves `stopped` on disk; `restored` prunes dead rows while
+    // keeping live and ending ones, and a subsequent `Working` observation
+    // after `Unknown` still initializes `stopping = true`.
+    let (live, ending, dead) = (session(None), session(None), session(None));
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        for chat in [&live, &ending, &dead] {
+            let _ = handle.observe(chat, Some(true), None);
+            assert!(handle.stop(chat.id, 8));
+        }
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 3);
+        handle.exit_confirmed();
+        for chat in [&live, &ending, &dead] {
+            let _ = handle.removed(chat.id);
+        }
+        handle.keep();
+        assert_eq!(on_disk(&path, "stopped"), 3);
+    }
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    handle.restored(|id| id == live.id, |id| id == live.id || id == ending.id);
+    handle.keep();
+    assert_eq!(on_disk(&path, "stopped"), 2);
+    assert_eq!(handle.known()[&live.id].stopped, Some(8));
+    assert_eq!(handle.known()[&ending.id].stopped, Some(8));
+    assert!(!handle.known().contains_key(&dead.id));
+
+    // A stopped turn that came to rest does not mark a later turn's `Working`
+    // observation (before `turn_started`) as `stopping`.
+    let mut next_turn = Daemon::new();
+    next_turn.works();
+    assert!(next_turn.0.stop(next_turn.1.id, 4));
+    next_turn.rests();
+    next_turn.works();
+    assert!(next_turn.ends(false));
+    assert_eq!(next_turn.shown(), Some(("crashed", None)));
+
+    // One-shot `reattaching_stopped` survives a commands-only observation while
+    // `ActivityState::Unknown`, then applies to the first `Working` observation.
+    let mut reattached = Daemon::new();
+    reattached.0.reattaching_stopped.insert(reattached.1.id);
+    reattached.runs(&["Watch CI"]);
+    assert!(reattached.0.reattaching_stopped.contains(&reattached.1.id));
+    reattached.works();
+    assert!(!reattached.0.reattaching_stopped.contains(&reattached.1.id));
+    reattached.runs(&[]);
+    assert!(!reattached.ends(false));
+    assert_eq!(reattached.shown(), None);
+}
+
+/// Stopping what was cut off waits until the settled state is on disk.
+#[test]
+fn stopped_after_cut_is_on_disk_before_it_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.restored(|_| false, |_| false);
+    handle.keep();
+    assert_eq!(on_disk(&path, "unfinished WHERE state = 'cut_off'"), 1);
+    on_a_busy_disk(&path, || {
+        handle.stopped_after_cut(&host, &[chat.id]);
+        assert_eq!(on_disk(&path, "unfinished WHERE state = 'settled'"), 1);
+    });
+}
 
 /// What was picked for a chat outlives the daemon, by whichever name its
 /// conversation had then. What was only seen is never taken for it.
@@ -998,7 +1124,7 @@ fn a_picked_mode_outlives_the_daemon() {
         let (handle, writer) = Handle::at(&path).unwrap();
         handle.mode_seen(&chat, instance(), "bypassPermissions");
         assert!(!handle.has_pick(&chat));
-        handle.pick_mode(&chat.id.to_string(), "acceptEdits");
+        handle.pick_mode(chat.id, &chat.id.to_string(), "acceptEdits");
         assert!(handle.is_picked(&chat, "acceptEdits"));
         assert!(!handle.is_picked(&chat, "bypassPermissions"));
         assert_eq!(handle.picked_mode(&chat), None, "it isn't in it yet");
@@ -1041,8 +1167,8 @@ fn a_pick_that_can_not_be_read_is_left_alone() {
     let (known, unknown) = (session(Some("known")), session(Some("unknown")));
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        handle.pick_mode("known", "acceptEdits");
-        handle.pick_mode("unknown", "acceptEdits");
+        handle.pick_mode(known.id, "known", "acceptEdits");
+        handle.pick_mode(unknown.id, "unknown", "acceptEdits");
         drop(writer);
     }
     let database = rusqlite::Connection::open(&path).unwrap();
@@ -1073,7 +1199,7 @@ fn planning_neither_picks_nor_drops_a_mode() {
     let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
     let chat = session(Some("conversation"));
     let process = uuid::Uuid::new_v4();
-    let pick = |mode| handle.pick_mode("conversation", mode);
+    let pick = |mode| handle.pick_mode(chat.id, "conversation", mode);
     pick("plan");
     handle.mode_seen(&chat, process, "plan");
     assert!(!handle.has_pick(&chat));
@@ -1089,6 +1215,93 @@ fn planning_neither_picks_nor_drops_a_mode() {
     }
 }
 
+/// The daemon looks at the chats' modes now and then, and a mode can be picked
+/// and be there while it does.
+#[test]
+fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let chat = session(Some("conversation"));
+    let process = uuid::Uuid::new_v4();
+    let looks = || handle.pick_of(&chat).unwrap();
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
+    let before = looks();
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Left for another one, and picked again.
+    let before = looks();
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Two picked in a row: that the first one came can be noted last.
+    handle.pick_mode(chat.id, "conversation", "auto");
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
+    for _ in 0..2 {
+        handle.picked_mode_came(&chat, process, "auto");
+    }
+    assert!(handle.is_picked(&chat, "bypassPermissions"));
+    handle.picked_mode_came(&chat, process, "bypassPermissions");
+    handle.picked_mode_came(&chat, process, "auto");
+    assert_eq!(
+        handle.picked_mode(&chat).as_deref(),
+        Some("bypassPermissions")
+    );
+
+    // With nothing picked since, the conversation has left it.
+    handle.mode_read(&chat, process, "manual", &looks());
+    assert!(!handle.has_pick(&chat));
+}
+
+/// A mode can be picked before a chat's provider has named its conversation,
+/// and another one right after.
+#[test]
+fn a_mode_picked_before_the_conversation_has_its_name_does_not_replace_a_later_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, writer) = Handle::at(&path).unwrap();
+    let mut chat = session(None);
+    let process = uuid::Uuid::new_v4();
+    handle.pick_mode(chat.id, &chat.id.to_string(), "acceptEdits");
+    handle.mode_seen(&chat, process, "acceptEdits");
+    chat.launch.session_id = Some("conversation".into());
+
+    // The first one stands again where the second is refused.
+    let before = handle.pick_mode(chat.id, "conversation", "auto");
+    assert!(handle.is_picked(&chat, "auto"));
+    handle.unpick_mode("conversation", before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
+    for _ in 0..2 {
+        handle.mode_seen(&chat, process, "bypassPermissions");
+        assert_eq!(
+            handle.picked_mode(&chat).as_deref(),
+            Some("bypassPermissions")
+        );
+    }
+
+    // One still picked under the chat's ID as the name came is the later one.
+    handle.pick_mode(chat.id, &chat.id.to_string(), "auto");
+    handle.mode_seen(&chat, process, "auto");
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("auto"));
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
+    handle.mode_seen(&chat, process, "bypassPermissions");
+
+    // Nor does the first one come back with the next start.
+    drop(writer);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    assert_eq!(
+        handle.picked_mode(&chat).as_deref(),
+        Some("bypassPermissions")
+    );
+    chat.launch.session_id = None;
+    assert!(!handle.has_pick(&chat));
+}
+
 /// One its provider never takes doesn't stay picked, and leaves the one before.
 #[test]
 fn a_mode_a_chat_never_takes_falls_away() {
@@ -1096,9 +1309,9 @@ fn a_mode_a_chat_never_takes_falls_away() {
     let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
     let mut chat = session(Some("conversation"));
     let process = uuid::Uuid::new_v4();
-    handle.pick_mode("conversation", "acceptEdits");
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
     handle.mode_seen(&chat, process, "acceptEdits");
-    let before = handle.pick_mode("conversation", "auto");
+    let before = handle.pick_mode(chat.id, "conversation", "auto");
     assert!(handle.is_picked(&chat, "auto"));
     assert_eq!(handle.picked_mode(&chat), None);
     // It says no.
@@ -1106,7 +1319,7 @@ fn a_mode_a_chat_never_takes_falls_away() {
     assert!(!handle.is_picked(&chat, "auto"));
     assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
     // Or nothing: the first look can come before it answers.
-    handle.pick_mode("conversation", "auto");
+    handle.pick_mode(chat.id, "conversation", "auto");
     handle.mode_seen(&chat, process, "acceptEdits");
     assert!(handle.is_picked(&chat, "auto"));
     handle.mode_seen(&chat, process, "acceptEdits");
@@ -1121,7 +1334,7 @@ fn a_mode_a_chat_never_takes_falls_away() {
 
     // A Codex thread keeps its mode, so another process says as much.
     chat.launch.provider = Provider::Codex;
-    handle.pick_mode("conversation", "yolo");
+    handle.pick_mode(chat.id, "conversation", "yolo");
     handle.mode_seen(&chat, process, "yolo");
     handle.mode_seen(&chat, uuid::Uuid::new_v4(), "workspaceWrite");
     assert!(!handle.has_pick(&chat));

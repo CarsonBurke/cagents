@@ -538,24 +538,33 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         attach_repository_process(parse_path_line(&output.stdout, "primary_worktree"), &output)
     }
 
-    /// Checks that the repository uses Git's loose and packed files backend.
-    pub fn uses_files_ref_storage(
+    /// Classifies the repository's `extensions.refStorage` backend.
+    pub fn ref_storage(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<RefStorage, RepositoryError> {
         let command = self.git_read(
             repository,
             ["config", "--local", "--get", "extensions.refStorage"],
         );
         let output = self.run(&command, cancellation)?;
         if output.exit_code == Some(1) {
-            return Ok(true);
+            return Ok(RefStorage::Files);
         }
         if output.success {
-            return Ok(trim_one_line_ending(&output.stdout) == b"files");
+            return Ok(RefStorage::from_config_value(Some(&output.stdout)));
         }
         Err(git_failure(&command, output).into())
+    }
+
+    /// Checks that the repository uses Git's loose and packed files backend.
+    pub fn uses_files_ref_storage(
+        &self,
+        repository: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self.ref_storage(repository, cancellation)? == RefStorage::Files)
     }
 
     /// The canonical common directory of `repository`, the one a creation

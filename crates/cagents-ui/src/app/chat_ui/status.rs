@@ -257,9 +257,7 @@ impl Runtime {
     /// so itself, and none does before the Stop reaches it.
     pub(in crate::app) fn stopping_turn(&self) -> bool {
         self.snapshot.busy
-            && (self.snapshot.stopping()
-                || self.commands.stopping()
-                || self.stop_of_this_turn().is_some())
+            && (self.snapshot.stopping() || self.stopping() || self.stop_of_this_turn().is_some())
     }
 
     /// The Stop pressed here for the turn the snapshot shows.
@@ -306,7 +304,7 @@ impl Runtime {
         // Claude Code is sent no further Stop once it has accepted one, which
         // reads the same as one it is yet to answer.
         let accepted = self.session.launch.provider == Provider::Claude && self.snapshot.stopping();
-        Some(if stop.again || accepted || self.commands.stopping() {
+        Some(if stop.again || accepted || self.stopping() {
             OverdueStop::EndChat
         } else {
             OverdueStop::Again {

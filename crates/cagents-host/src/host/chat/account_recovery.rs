@@ -696,9 +696,21 @@ fn start_successor(
                 && !stopping()
                 && let Some(carried) = carried
             {
+                // Codex confirms a thread before it has the mode it was asked
+                // for. Refused only then, that is refused all the same. A
+                // thread that shows its mode goes on without one it doesn't
+                // take.
+                let opening =
+                    source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
                 carried.give(host, id, &handle, TAKES_SETTINGS);
                 #[cfg(test)]
                 given();
+                if opening
+                    && carried.lacks_mode(&handle)
+                    && let Some(failure) = handle.failure()
+                {
+                    return Ok(Err(failure));
+                }
             }
             Ok(confirmed)
         },

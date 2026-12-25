@@ -1648,7 +1648,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
                     mode: super::super::PromptMode::Send,
                 },
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -1661,7 +1661,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
         .commands
         .send(CommandRequest::Actor(
             ActorCommand::CheckUpdateReadiness(result),
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2642,7 +2642,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 by_agent: false,
                 command: Command::Compact,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2661,7 +2661,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 including_subagents: false,
                 by_owner: true,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -8119,6 +8119,91 @@ for line in sys.stdin:
     }
 }
 
+/// End chat stops the prompt itself. One that hasn't started can't once its
+/// provider has ended, so closing doesn't wait to see whether it does.
+#[test]
+fn ending_an_omp_chat_does_not_wait_for_a_stopped_prompt_to_start() {
+    use crate::agent_execution::{State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+
+    for (image, stopped_first) in [(false, false), (true, false), (true, true)] {
+        let (send, receive) = crossbeam_channel::unbounded();
+        let run = RunId::new();
+        let (directory, handle) = omp_pipe(
+            r#"import json
+import sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+send({"type": "ready"})
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["type"]
+    data = {}
+    if command == "get_state":
+        data = {"sessionId": "f13a9c71-2175-43dc-ab54-6cc7246ab6bd"}
+    elif command == "get_messages_page":
+        data = {"messages": [], "nextCursor": None}
+    send({"type": "response", "command": command, "id": request["id"],
+          "success": True, "data": data})
+"#,
+            None,
+            move |update| {
+                if let Update::Execution {
+                    run: finished,
+                    update: ExecutionUpdate::Finished { state, result },
+                } = update
+                    && finished == run
+                {
+                    let _ = send.send((state, result.diagnostic));
+                }
+            },
+        );
+        until(&handle, |snapshot| snapshot.ready);
+        let attachments = if image {
+            let path = directory.path().join("screenshot.png");
+            std::fs::write(
+                &path,
+                crate::chat::attachment_assets::fixture_bytes("screenshot"),
+            )
+            .unwrap();
+            vec![super::super::Attachment::file(path)]
+        } else {
+            Vec::new()
+        };
+        handle
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Look at this".into(),
+                    attachments,
+                    mode: crate::chat::PromptMode::Send,
+                },
+            )
+            .unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        if stopped_first {
+            handle.command(Command::Interrupt).unwrap();
+            until(&handle, |snapshot| {
+                snapshot.detail == crate::chat::TURN_STOPPING
+            });
+        }
+        let closing = Instant::now();
+        handle.close().unwrap();
+        let took = closing.elapsed();
+        assert_eq!(handle.failure(), None);
+        // The shortest wait for a stopped prompt to start is five seconds.
+        assert!(took < Duration::from_secs(5), "closing took {took:?}");
+        assert_eq!(
+            receive
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap(),
+            (State::Cancelled, None)
+        );
+    }
+}
+
 #[test]
 fn claude_automatically_refreshes_context_only_when_shown() {
     let (_directory, handle) = claude_initialization_pipe(
@@ -9696,6 +9781,15 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
+    assert_eq!(handle.answer_declines(&request.id, "cancel"), Some(true));
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_once"),
+        Some(false)
+    );
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_always"),
+        Some(false)
+    );
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
@@ -9746,6 +9840,7 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
+    assert!(answered.request_declines.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -9834,7 +9929,7 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
 }
 
 /// A provider that asks everything under one id of its own, and keeps what
-/// it is answered.
+/// it is answered. A file `sandboxed` where it starts puts it in a sandbox.
 struct Reusing {
     answered: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// It moves to a new process next.
@@ -9950,6 +10045,16 @@ impl Adapter for Reusing {
     }
     fn answer_lasts(&self, request_id: &str, _: &str) -> Option<bool> {
         (request_id == "0").then_some(false)
+    }
+    fn delegation_restrictions(
+        &self,
+        process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        let sandboxed = process.working_directory.join("sandboxed").exists();
+        sandboxed
+            .then_some(crate::agent_execution::permission::Restriction::Sandbox)
+            .into_iter()
+            .collect()
     }
     fn take_restart(&mut self) -> Option<Result<super::super::protocol::ProviderRestart, String>> {
         std::mem::take(&mut self.restarts).then(|| {
@@ -10101,6 +10206,37 @@ fn a_prompt_keeps_its_id_through_a_reload_and_no_longer() {
     handle.command(allow(&restarted)).unwrap();
     until(&handle, |snapshot| snapshot.requests.is_empty());
     assert_eq!(*answered.lock().unwrap(), ["0 allow"]);
+}
+
+/// The settings that restrict a process are read as it starts. Its agent can
+/// edit them from then on, which counts for the next process alone.
+#[test]
+fn what_restricts_a_process_is_read_as_it_starts() {
+    use crate::agent_execution::permission::Restriction;
+    let directory = tempfile::tempdir().unwrap();
+    let sandboxed = directory.path().join("sandboxed");
+    std::fs::write(&sandboxed, "").unwrap();
+    let mut spec = json_lines_spec(Vec::new(), "/bin/cat");
+    spec.working_directory = directory.path().into();
+    let mut adapter = Reusing::new(&Default::default());
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    let restart = || {
+        let command = "restart".into();
+        handle.command(Command::Slash { command }).unwrap();
+    };
+    until(&handle, |snapshot| snapshot.ready);
+    std::fs::remove_file(&sandboxed).unwrap();
+    assert_eq!(handle.delegation_restrictions(), [Restriction::Sandbox]);
+
+    restart();
+    until(&handle, |_| handle.delegation_restrictions().is_empty());
+    std::fs::write(&sandboxed, "").unwrap();
+    assert_eq!(handle.delegation_restrictions(), []);
+
+    restart();
+    until(&handle, |_| !handle.delegation_restrictions().is_empty());
 }
 
 /// A shared server outlasts the attachment that showed its prompt, and asks
@@ -10560,6 +10696,109 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
             .unwrap();
         until(&handle, |snapshot| snapshot.requests.is_empty());
     }
+}
+
+/// The actor records the provider adapter's exact `answer_declines` reading on
+/// each pending request, including opaque Codex `cancel` decisions and ACP
+/// options whose IDs or labels mislead by themselves.
+#[test]
+fn actor_records_exact_adapter_answer_declines() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "make", "availableDecisions": ["accept", "decline", "cancel"]}),
+    );
+    let (handle, _) = asking(codex, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "decision-0"), Some(false));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-1"), Some(true));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-2"), Some(true));
+    assert_eq!(handle.plain_answer(&shown.id, "decision-2"), None);
+
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: "/opt/fake-acp-agent".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (_spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let init = adapter.initialize().unwrap();
+    let opened = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": init.writes[0]["id"],
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": opened.writes[0]["id"],
+            "result": {"sessionId": "acp-session-1"}
+        }))
+        .unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "go".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let step = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp-session-1",
+                "toolCall": {"toolCallId": "t1"},
+                "options": [
+                    {"optionId": "cancel", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "always_refuse", "name": "Always refuse", "kind": "reject_once"},
+                    {"optionId": "reject_forever", "name": "Reject always", "kind": "reject_always"}
+                ]
+            }
+        }))
+        .unwrap();
+    let Some(Event::Request(request)) = step
+        .events
+        .into_iter()
+        .find(|event| matches!(event, Event::Request(_)))
+    else {
+        panic!("expected ACP permission request");
+    };
+    let (handle, _) = asking(adapter, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "cancel"), Some(false));
+    assert_eq!(
+        handle.answer_declines(&shown.id, "always_refuse"),
+        Some(true)
+    );
+    assert_eq!(
+        handle.answer_declines(&shown.id, "reject_forever"),
+        Some(true)
+    );
+    let always_refuse = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "always_refuse")
+        .unwrap();
+    let reject_forever = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "reject_forever")
+        .unwrap();
+    assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
+    assert!(crate::automations::prompts::outlasts_chat(reject_forever));
 }
 
 /// An agent gives the answers that hold for one request, never one that lasts.
