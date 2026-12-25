@@ -338,7 +338,7 @@ impl RolloutHead {
     /// Reads it from the start of a rollout. One that says nothing, as an
     /// empty file does, leaves everything out.
     pub fn read(rollout: impl std::io::Read) -> Self {
-        use std::io::{BufRead as _, Read as _};
+        use std::io::BufRead as _;
         const BYTES: u64 = 1024 * 1024;
         #[derive(serde::Deserialize)]
         #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
