@@ -45633,6 +45633,49 @@ fn a_pane_start_off_the_primary_is_blocked_not_retried() {
     assert_eq!(refused.recovery, chat::Recovery::Blocked);
 }
 
+/// A mail address in a conversation goes to the desktop's mail application,
+/// also where web links open in a browser pane, and nothing else does.
+#[test]
+fn a_mail_address_opens_in_the_mail_application() {
+    let (mut app, card, target) = live_app(Some("mail-link"));
+    app.settings.link_open_destination = crate::settings::LinkOpenDestination::IntegratedBrowser;
+    let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+    app.system_url_opener =
+        cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+    let panes = app.workspace.order().count();
+    let click = |app: &mut Cagents, action: Action| {
+        opened.lock().unwrap().clear();
+        app.status = None;
+        let task = app.handle_chat_ui(action);
+        crate::app::tests::current_thread_runtime().block_on(async {
+            use iced::futures::StreamExt;
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while stream.next().await.is_some() {}
+            }
+        });
+        assert_eq!(app.workspace.order().count(), panes);
+        std::mem::take(&mut *opened.lock().unwrap())
+    };
+    let mail = "mailto:someone@example.com?subject=Hello";
+    for action in [
+        Action::OpenSharedDocument(target, mail.into()),
+        // From a chat that doesn't say which folder it is in.
+        Action::OpenDocumentFrom(target, None, mail.into()),
+        Action::OpenSharedUrl(target, mail.into()),
+    ] {
+        assert_eq!(click(&mut app, action), [Url::parse(mail).unwrap()]);
+        assert!(app.status.is_none());
+    }
+    for action in [
+        Action::OpenSharedDocument(target, "tel:5550100".into()),
+        Action::OpenSharedUrl(target, "tel:5550100".into()),
+    ] {
+        assert!(click(&mut app, action).is_empty());
+        assert!(app.status.is_some(), "it says why nothing opened");
+    }
+    assert!(app.workspace.card(card).is_some());
+}
+
 /// A file the reader attached by its path, such as a spreadsheet, opens
 /// with the application the system opens it with. A pane on another device
 /// opens nothing from this computer and says why.

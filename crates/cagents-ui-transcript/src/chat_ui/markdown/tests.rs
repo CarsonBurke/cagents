@@ -42,6 +42,20 @@ fn answer(body: &str) -> Vec<(String, String, usize, bool)> {
 }
 
 #[test]
+fn bold_prices_are_shown_without_their_marks() {
+    for (body, shown, formulas) in [
+        ("**$20** to **$100** a month", "$20 to $100 a month", 0),
+        ("**$HOME** or\n**$PATH**", "$HOME or $PATH", 0),
+        ("**$20** for **$n$** units", "$20 for n units", 1),
+    ] {
+        let paragraphs = answer(body);
+        assert_eq!(paragraphs.len(), 1, "{body:?}");
+        assert_eq!(paragraphs[0].0, shown, "{body:?}");
+        assert_eq!(paragraphs[0].2, formulas, "{body:?}");
+    }
+}
+
+#[test]
 fn tex_delimiters_are_typeset_and_copy_as_written() {
     assert_eq!(
         answer("Energy \\(E = mc^2\\) and \\( \\alpha_i \\)."),

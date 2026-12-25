@@ -217,7 +217,6 @@ pub(super) fn build_terminal_content(
             .on_context(move |point, selection, link| {
                 Message::TerminalFind(terminal_ui::Action::Context(id, point, selection, link))
             })
-            .on_paste(move |text| Message::TerminalFind(terminal_ui::Action::Paste(id, text)))
             // A device's program can't read this computer's
             // clipboard for an image on Ctrl+V; a local one can.
             .on_clipboard_paste(env.is_remote, move |request| {
