@@ -288,6 +288,13 @@ class Environment(unittest.TestCase):
             with patch.object(proof.torture.TortureRun, "env", return_value={"CAGENTS_DAEMON_SUPERVISOR": "off"}):
                 self.assertEqual(run.env(), expected)
 
+    def test_proof_disables_torture_extra_providers_under_full_profile(self):
+        self.assertFalse(proof.Proof.include_extra_providers)
+        run = object.__new__(proof.Proof)
+        run.options = proof.build_parser().parse_args(["--version", "a=/tmp", "--route", "a,a"])
+        self.assertEqual(run.options.profile, "full")
+        self.assertEqual((run.codex_chat_count(), run.acp_chat_count()), (0, 0))
+
 
 class Past(unittest.TestCase):
     def test_the_past_is_copies_of_what_finished_under_ids_of_their_own(self):
