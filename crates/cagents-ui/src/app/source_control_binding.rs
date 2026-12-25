@@ -54,10 +54,11 @@ impl Cagents {
         self.history_ui.cancel();
         self.history_ui.next_page_request();
         let previous_primary = self.sidebar_model.source_control.take();
+        let failed = std::mem::take(&mut self.refresh_ui.source_failed);
         let Some(key) = self.sidebar_state.active_worktree().cloned() else {
             if let Some(previous) = previous_primary {
                 self.inspector_sources
-                    .store_demoted(previous.key.clone(), previous);
+                    .store_demoted(previous.key.clone(), previous, failed);
             }
             return self.sync_inspector_sources();
         };
@@ -65,7 +66,7 @@ impl Cagents {
             && previous.key != key
         {
             self.inspector_sources
-                .store_demoted(previous.key.clone(), previous);
+                .store_demoted(previous.key.clone(), previous, failed);
         }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
@@ -582,12 +583,7 @@ impl Cagents {
         let request = self.inspector_sources.next_generation();
         let cancellation = CancellationToken::default();
         if let Some(entry) = self.inspector_sources.entries.get_mut(&key) {
-            if let Some(previous) = entry.cancel.take() {
-                previous.cancel();
-            }
-            entry.generation = request;
-            entry.cancel = Some(cancellation.clone());
-            entry.dirty = false;
+            entry.read_started(request, cancellation.clone());
         }
         if self.folder_scope(&key) {
             let expanded = self
