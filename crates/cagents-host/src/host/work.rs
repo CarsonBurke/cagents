@@ -1713,6 +1713,17 @@ impl Handle {
         Ok((self.assemble(host, &selected), current))
     }
 
+    /// The board of the open project at `repository` as it stands: nothing is
+    /// waited for or read again.
+    pub(super) fn as_it_stands(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+    ) -> Result<Board, String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        Ok(self.assemble(host, &selected))
+    }
+
     /// Waits, within a bound, for what a board of `selected` needs: each
     /// project's first scan, and with `fresh` a scan and a forge poll that
     /// start after this call. It also has GitHub polled for projects that
@@ -2141,6 +2152,7 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                crate::worktree_cleanup::recover(&job.repository);
                 #[cfg(target_os = "linux")]
                 self.0
                     .dead_locks
@@ -2235,6 +2247,10 @@ impl Handle {
         if first {
             // The forge needs a checkout to resolve the repository from.
             self.0.forge.notify();
+            // What GitHub had when a daemon last ran now has its branches.
+            if let Some(host) = self.0.host.upgrade() {
+                super::automations::merges::listing_changed(&host);
+            }
         }
         // New plans for the watcher, and changes that waited for this scan.
         self.0.scanner.notify();
@@ -2450,6 +2466,9 @@ impl Handle {
             drop(shared);
             self.tie_items(&target.repository);
             self.changed();
+            if listing_changed && let Some(host) = self.0.host.upgrade() {
+                super::automations::merges::listing_changed(&host);
+            }
             if recovered {
                 self.listing_recovered();
             }

@@ -438,8 +438,7 @@ impl cosmic::Application for Reconnect {
     fn view(&self) -> Element<'_, ReconnectMessage> {
         let device = self.request.device.as_str();
         let committed = self.committed();
-        // Only a device that answered is known to keep its work running;
-        // nothing runs on one without cagents.
+        // Nothing runs on a device without cagents.
         let mut hosts_work = false;
         let waiting = |title: String| -> Element<'_, ReconnectMessage> {
             widget::row::with_children(vec![
@@ -523,9 +522,13 @@ impl cosmic::Application for Reconnect {
             }
         }
         if hosts_work {
+            // Linux ends them soon after the last sign-out, unless told to let
+            // the account's programs run on.
             rows.push(
-                design::caption(format!("Its terminals and chats keep running on {device}."))
-                    .into(),
+                design::caption(format!(
+                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+                ))
+                .into(),
             );
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })

@@ -250,12 +250,12 @@ pub struct GitHubHeadRepository {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only the first sentence of its description. A listing is held
+    /// Keeps only what its description opens with. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::first_sentence(&body);
+            self.summary = crate::work::opening(&body);
         }
     }
 
@@ -294,8 +294,7 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// The first sentence of its description, in a listing that kept no more
-    /// of it.
+    /// What its description opens with, in a listing that kept no more of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,
@@ -686,6 +685,10 @@ pub struct PullRequestConversation {
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
+    /// The account it was read as, whose pending comments are in it. A device
+    /// with an older version doesn't say.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2414,7 +2417,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 _ => "id author{login} body createdAt url viewerDidAuthor",
             };
             let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
             );
             let mut cursor: Option<String> = None;
             for page in 0..4 {
@@ -2423,6 +2426,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     variables.push(("cursor", cursor.as_str().into()));
                 }
                 let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+                if let Some(viewer) = data
+                    .pointer("/viewer/login")
+                    .and_then(serde_json::Value::as_str)
+                    && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
+                {
+                    return Err(GitHubError::Inspection(
+                        "The GitHub account changed while the discussion was read.".into(),
+                    ));
+                }
                 let connection = data
                     .pointer(&format!("/repository/pullRequest/{section}"))
                     .ok_or_else(|| {

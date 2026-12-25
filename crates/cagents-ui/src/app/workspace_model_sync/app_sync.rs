@@ -1,5 +1,15 @@
 use super::*;
 
+/// What this computer's background service left word of, when it replaced a
+/// damaged registry.
+fn registry_report() -> Option<crate::damaged_database::Report> {
+    if cfg!(test) || crate::device::selected().is_some() {
+        return None;
+    }
+    let data = crate::instance::project_dirs()?;
+    crate::damaged_database::take_report(&data.data_dir().join("workspace-model.sqlite3"))
+}
+
 impl Cagents {
     pub(super) fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
         self.chrome_ui.agent_labels.remove(&id);
@@ -1560,6 +1570,12 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
+        if old_seed_refusals.is_some()
+            && let Some(report) = registry_report()
+        {
+            self.notices
+                .record(super::notices::damaged_registry_notice(&report));
+        }
         if !self.workspace_write_held() {
             // Transient seed failures (such as a connection drop during a
             // daemon swap) should retry automatically once reconnected and
@@ -2860,7 +2876,11 @@ impl Cagents {
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        if let Some(existing) = self.card_state(card_id) {
+        // A chat a save only left out is shown again like one never seen.
+        if let Some(existing) = self
+            .card_state(card_id)
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+        {
             if !existing.existence.is_open() {
                 return None;
             }
@@ -2976,8 +2996,13 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
+        let position = self.card_index(card_id);
+        self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);
-        durable.cards.push(card.clone());
+        match position {
+            Some(position) => durable.cards.replace(position, card.clone()),
+            None => durable.cards.push(card.clone()),
+        }
         let scope_path = match placement {
             Placement::Worktree { path, .. } => path.clone(),
             Placement::Channel(_) => display
@@ -4035,8 +4060,9 @@ impl Cagents {
     pub(super) fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> bool {
+        request.unsent = self.unsent_change(&request.edit);
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

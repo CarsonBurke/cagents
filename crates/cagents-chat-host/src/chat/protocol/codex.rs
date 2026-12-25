@@ -740,6 +740,7 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            mode_unreported: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -783,6 +784,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
@@ -809,6 +811,8 @@ fn create_inner(
             direct_input: false,
             courier_steer: None,
             courier_refused_turn: None,
+            interrupted_turn: None,
+            closing: false,
             cursor: None,
             history_initialized: false,
             received_live_plan: false,
@@ -817,6 +821,7 @@ fn create_inner(
             queue_available: true,
             queue_delete_unsupported: false,
             queue_stale: false,
+            queue_empty: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
             skills_stale: false,
@@ -962,6 +967,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
 
+/// A stop, which leaves the queue for the reader. Codex starts nothing from it
+/// after an interrupted turn, not even a message added since, until asked for
+/// one by name; a message written since asks for all of it.
+struct Stopped {
+    /// The last request sent before it. One since that starts a turn ends it.
+    after: u64,
+    /// The `clientUserMessageId`s of the messages queued since.
+    written: Vec<String>,
+}
+
 #[derive(Clone)]
 enum Pending {
     LoginRecovery {
@@ -980,8 +995,11 @@ enum Pending {
     GoalStop {
         /// The turn that interrupt named.
         turn: Option<String>,
-        /// The interrupt waits for a `turn/start` to name its turn.
-        held: bool,
+        /// What becomes of a turn that begins before the answer.
+        next_turn: goal::NextTurn,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
@@ -1010,16 +1028,16 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
-        /// It carries a message steered into a turn that had ended, whose
-        /// sender waits for Codex's answer as for any steer's.
-        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A `thread/settings/update` for permissions, until Codex answers.
-    PermissionMode,
+    /// A `thread/settings/update` for the permission `mode`, until Codex
+    /// answers.
+    PermissionMode {
+        mode: String,
+    },
     /// The model and effort asked for the rest of `turn`, whose answer says
     /// whether Codex took them into it.
     TurnModel {
@@ -1027,6 +1045,8 @@ enum Pending {
         model: String,
         reasoning: Option<String>,
     },
+    /// The interrupt of this turn.
+    Interrupt(String),
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1114,6 +1134,9 @@ const SANDBOXES: [(&str, &str); 3] = [
 ];
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// How long a permission mode Codex took is still expected in its report.
+const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permission mode a thread's approval policy and sandbox make: a named
 /// mode for its pair, and otherwise the pair as a launch spells it, such as
@@ -1271,6 +1294,10 @@ struct Codex {
     goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    /// The mode Codex last took without reporting it yet, and when. Its
+    /// answer comes before the report, which may never come when the choice
+    /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
+    mode_unreported: Option<(String, std::time::Instant)>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -1339,6 +1366,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The stop of the running turn, or of the last, until another starts.
+    stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not
     /// replace it; they can arrive after a newer turn's start.
     turn_boundary: NamedTurnBoundary,
@@ -1379,12 +1408,16 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
     courier_refused_turn: Option<String>,
+    /// The turn last sent a `turn/interrupt`, answered or not.
+    interrupted_turn: Option<String>,
+    /// The chat is closing, which interrupts every turn that still starts.
+    closing: bool,
     cursor: Option<String>,
     history_initialized: bool,
     received_live_plan: bool,
@@ -1394,6 +1427,8 @@ struct Codex {
     /// The app-server has a queue but no way to take a message out of it.
     queue_delete_unsupported: bool,
     queue_stale: bool,
+    /// Whether the queue was last listed to its end and held nothing.
+    queue_empty: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
     /// Whether the catalog was invalidated again while a request for it was
@@ -1621,6 +1656,21 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 impl Codex {
+    /// The item for a failure this child reported in `turn`. Codex gives a
+    /// repeated error no ID of its own, so only the turn's first can be known
+    /// again in its history.
+    fn child_failed(&mut self, turn: &str, message: String) -> Event {
+        let first = self
+            .child_failure
+            .as_ref()
+            .is_none_or(|(failed, _)| failed != turn);
+        self.child_failure = Some((turn.to_owned(), message.clone()));
+        if first {
+            Event::Item(failed_marker(turn, message))
+        } else {
+            provider_error_notice(message)
+        }
+    }
     fn observe_thread_status(&mut self, status: &Value, step: &mut Step) -> bool {
         let kind = status["type"].as_str();
         if self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
@@ -1828,6 +1878,24 @@ fn status_detail(status: &Value) -> String {
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+}
+
+/// What turn `turn` failed on: one item, whether the turn is seen failing or
+/// read back from history.
+fn failed_marker(turn: &str, text: String) -> Item {
+    let mut failure = Item {
+        id: format!("codex-notice:failed:{turn}"),
+        role: Role::System,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Commentary,
+        },
+        started_at: None,
+        at: None,
+    };
+    chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
+    failure
 }
 
 /// A turn status as a line a reader can act on.

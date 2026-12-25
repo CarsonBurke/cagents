@@ -3975,6 +3975,85 @@ fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
     });
 }
 
+/// Nor does what the provider writes or suggests, or asking again for what was
+/// refused, stop a picture that is still loading.
+#[test]
+fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for way in [
+            "provider draft",
+            "permission retry",
+            "suggestion",
+            "provider writes",
+        ] {
+            let (mut app, card, target) = live_app(Some("session"));
+            let suggestion = chat::PromptSuggestion {
+                session_id: "session".into(),
+                source: "turn".into(),
+                turn_generation: 3,
+                text: "Run the tests".into(),
+            };
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let state = Arc::make_mut(&mut runtime.snapshot);
+            state.session_id = Some("session".into());
+            state.turn_generation = 3;
+            state.busy = false;
+            state.ready = true;
+            state.composer = (way != "provider writes").then(|| "from the provider".into());
+            state.prompt_suggestion = Some(suggestion.clone());
+            state.permission_denials.push(chat::PermissionDenial {
+                tool_use_id: "blocked".into(),
+                tool_name: "Bash".into(),
+                tool_input: Some(r#"{"command":"git status"}"#.into()),
+                reason: "Auto denied".into(),
+                reason_type: None,
+                agent_id: None,
+            });
+            if !matches!(way, "suggestion" | "provider writes") {
+                write(&mut app, card, "look at ");
+            }
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            let (action, expected) = match way {
+                "provider draft" => (
+                    Some(Action::AppendProviderDraft(target)),
+                    format!("look at {token} \nfrom the provider"),
+                ),
+                "permission retry" => (
+                    Some(Action::PermissionRetry(target, "blocked".into())),
+                    format!("look at {token} \n\nI authorize"),
+                ),
+                "suggestion" => (
+                    Some(Action::AcceptSuggestion(target, suggestion)),
+                    format!("Run the tests {token}"),
+                ),
+                _ => (None, format!("{token} from the provider")),
+            };
+            if let Some(action) = action {
+                drop(app.handle_chat_ui(action));
+            } else {
+                let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+                snapshot.generation += 1;
+                snapshot.composer = Some("from the provider".into());
+                show_chat_snapshot_for_test(&mut app, card, snapshot);
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(ticket.active(), "{way}: the picture goes on loading");
+            assert!(
+                runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]),
+                "{way}"
+            );
+            let text = runtime.composer.text();
+            assert!(text.starts_with(&expected), "{way}: {text:?}");
+            assert_eq!(runtime.attachments.len(), 1, "{way}");
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.
@@ -4453,8 +4532,20 @@ fn closing_the_window_waits_for_a_message_on_its_way_back() {
 /// replaced it leaves the message to come back once with the rest it held.
 #[test]
 fn a_message_on_its_way_back_survives_a_lost_connection() {
-    for (daemon, let_go) in [("fixture", true), ("old", true), ("old", false)] {
+    for (daemon, let_go, on_screen) in [
+        ("fixture", true, false),
+        ("fixture", true, true),
+        ("old", true, false),
+        ("old", false, false),
+    ] {
         let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        if on_screen {
+            drop(app.workspace.resize_viewport(1_200.0));
+        }
+        assert_eq!(
+            app.workspace.visibility(card) == Some(VisibilityClass::Visible),
+            on_screen
+        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.capabilities.queue_remove = true;
             snapshot.queued_messages = vec![provider_message("queued", "still waiting")];
@@ -4507,7 +4598,7 @@ fn a_message_on_its_way_back_survives_a_lost_connection() {
         assert_eq!(
             runtime.composer.text().trim(),
             "still waiting\ndraft",
-            "{daemon} let_go={let_go}"
+            "{daemon} let_go={let_go} on_screen={on_screen}"
         );
         assert!(runtime.recalling.is_empty());
         assert!(
@@ -4536,6 +4627,29 @@ fn a_message_taken_back_returns_to_a_chat_out_of_sight() {
     assert_eq!(runtime.composer.text().trim(), "still waiting");
     assert!(runtime.recalling.is_empty());
     assert!(!handle.is_visible_for_test());
+}
+
+/// Nobody waits any longer for an answer that was lost, so a chat out of
+/// sight isn't followed for it. What became of the message is taken once the
+/// chat is shown.
+#[test]
+fn a_lost_answer_to_a_take_back_is_looked_for_when_the_chat_is_shown() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::COMMAND_UNACKNOWLEDGED.into()),
+    );
+    app.chat_runtime_mut(target).unwrap().show(false);
+    assert!(!handle.is_visible_for_test());
+    provider_drops(&mut app, target, &handle, "queued", Some(true));
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "still waiting");
+    assert!(runtime.recalling.is_empty());
 }
 
 /// A refusal at the composer answers the draft it was tried on: whatever
@@ -8855,28 +8969,31 @@ fn send_now_takes_what_waits_for_usage_to_another_account() {
     assert!(chat_runtime(&app, card).followups.is_empty());
 }
 
-/// With no room anywhere, or a draft that would go too, it stays queued.
+/// With no room anywhere, or a draft or a file still waiting for its device
+/// that would go too, it stays queued.
 #[test]
 fn send_now_keeps_a_message_queued_that_has_nowhere_to_go() {
-    for draft in [false, true] {
+    for case in ["no room", "draft", "file"] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let (card, target) = queued_out_of_usage(&mut app, 0);
-        if draft {
-            write(&mut app, card, "Another thought");
-        } else {
-            let alternate = Account::managed(
-                Provider::Codex,
-                uuid::Uuid::from_u128(105),
-                std::path::PathBuf::new(),
-            );
-            report_codex_quota(&mut app, &alternate.id(), false);
+        match case {
+            "draft" => write(&mut app, card, "Another thought"),
+            "file" => app.leave_attachment_unsent(card),
+            _ => {
+                let alternate = Account::managed(
+                    Provider::Codex,
+                    uuid::Uuid::from_u128(105),
+                    std::path::PathBuf::new(),
+                );
+                report_codex_quota(&mut app, &alternate.id(), false);
+            }
         }
         drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));
         assert!(app.chat_ui.attempt(card).is_none());
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.followups.len(), 1);
-        assert!(runtime.commands.is_idle());
-        assert!(runtime.composer_note().is_some(), "it says why");
+        assert_eq!(runtime.followups.len(), 1, "{case}");
+        assert!(runtime.commands.is_idle(), "{case}");
+        assert!(runtime.composer_note().is_some(), "{case}: it says why");
     }
 }
 
@@ -14595,9 +14712,30 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+                    kind: chat::RequestKind::Question,
+                    id: "request".into(),
+                    title: "Questions".into(),
+                    description: String::new(),
+                    fields: vec![chat::Field {
+                        id: "question".into(),
+                        label: "Question".into(),
+                        description: String::new(),
+                        choices: Vec::new(),
+                        multiple: false,
+                        secret: false,
+                        initial: String::new(),
+                        choices_only: false,
+                    }],
+                    actions: Vec::new(),
+                    subject: None,
+                }];
                 runtime.answers.insert(
                     ("request".into(), "question".into()),
-                    vec!["partial answer".into()],
+                    FieldValue {
+                        chosen: Vec::new(),
+                        typed: "partial answer".into(),
+                    },
                 );
             }
         }
@@ -16401,8 +16539,8 @@ fn clipboard_png() -> clipboard_image::Image {
     clipboard_image::Image::try_from((bytes, "image/png".to_owned())).unwrap()
 }
 
-/// A pasted image on its way to a device, with a Send waiting for it.
-fn waiting_device_paste(
+/// A pasted image on its way to a device.
+fn loading_device_paste(
     app: &mut Cagents,
     target: Target,
 ) -> attachment_inserts::Work<draft_input::Image> {
@@ -16412,6 +16550,15 @@ fn waiting_device_paste(
         .attachment_inserts
         .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
+    job
+}
+
+/// A pasted image on its way to a device, with a Send waiting for it.
+fn waiting_device_paste(
+    app: &mut Cagents,
+    target: Target,
+) -> attachment_inserts::Work<draft_input::Image> {
+    let job = loading_device_paste(app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(
         runtime
@@ -16546,6 +16693,53 @@ fn cancelling_a_stuck_device_transfer_keeps_the_draft_and_its_image() {
     assert!(runtime.attachment_inserts.unsent.is_none());
     assert_eq!(runtime.composer.text(), "Look at this ");
     assert_eq!(runtime.attachment_loading_caption(), None);
+}
+
+/// A dictated message waits for its last words before it waits for its image.
+/// Stopped or failed by then, the transfer keeps the Send for Retry too.
+#[test]
+fn a_dictated_send_goes_with_the_image_a_device_is_sent_again() {
+    use dictation::tests::{SESSION, final_text, hear, listen_in, stopped};
+
+    if !on_fixture_device("a_dictated_send_goes_with_the_image_a_device_is_sent_again") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    for cancelled in [true, false] {
+        let (mut app, card, target) = draft_app();
+        listen_in(&mut app, card, SESSION, "Look at", 7);
+        let job = loading_device_paste(&mut app, target);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(chat_runtime(&app, card).has_deferred_dictation_send());
+        drop(app.update(Message::ChatUi(if cancelled {
+            Action::CancelAttachmentTransfers(target)
+        } else {
+            Action::ImageSaved(
+                job,
+                Err(clipboard_image::StagingError::Failed(
+                    "fixture stopped responding while the image was sent.".into(),
+                )),
+            )
+        })));
+        hear(&mut app, final_text("this"));
+        hear(&mut app, stopped(SESSION));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes without the image");
+        assert_eq!(runtime.composer.text().trim_end(), "Look at this");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+        assert!(
+            unsent
+                .caption()
+                .ends_with("The image wasn't sent, so neither was your message.")
+        );
+
+        drop(app.update(Message::ChatUi(Action::RetryUnsentAttachments(target))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    }
 }
 
 /// One image can fail while another is still on its way. Both are said, and
@@ -22569,6 +22763,34 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     );
 }
 
+/// A file that waited for its device meanwhile is for another message, so
+/// the refused one waits for the reader.
+#[test]
+fn a_send_refused_during_idle_retirement_takes_no_file_meant_for_the_next() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut ready = (*handle.snapshot()).clone();
+    ready.generation += 1;
+    ready.session_id = Some(KNOWN_THREAD.into());
+    ready.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    handle.publish_snapshot_for_test(ready);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    write(&mut app, card, "Continue the stopped conversation");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+    app.leave_attachment_unsent(card);
+
+    drop(app.handle_chat_ui(Action::ProviderParkedBeforeSend(target, id)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Continue the stopped conversation");
+    assert!(runtime.idle_resume.is_none());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+}
+
 fn parked_claude_chat() -> (Cagents, CardId, Target) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat_for_provider(&mut app, Provider::Claude, None);
@@ -23556,7 +23778,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
 }
 
 #[test]
-fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
+fn a_parked_chat_offers_its_composer_and_pane_actions() {
     // Verify enabled controls and zero "Press Resume conversation above" refusals at rest.
     let (app, card, target) = parked_claude_chat();
     let runtime = chat_runtime(&app, card);
@@ -23594,71 +23816,84 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
         ),
         None
     );
+}
 
-    // 1. Attachments + deferred send while parked: staging keeps chat parked, then send wakes with attachment.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        write(&mut app, card, "Read this file");
-        let insert = app
-            .chat_runtime_mut(target)
-            .unwrap()
-            .begin_attachment_insert();
-        assert!(app.chat_ui.attempt(card).is_none());
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        assert!(
-            chat_runtime(&app, card)
-                .attachment_inserts
-                .admission
-                .has_pending_send()
-        );
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(
-            insert,
-            Ok(vec![Attachment::file("notes.txt")]),
-        )));
-        assert!(
-            chat_runtime(&app, card)
-                .composer_note()
-                .is_none_or(|note| !note.contains("Resume chat"))
-        );
-        let _live = finish_parked_resume(&mut app, card, true);
-        let runtime = chat_runtime(&app, card);
-        assert!(runtime.composer.text().trim().is_empty());
-        assert!(runtime.attachments.is_empty());
-        assert!(!runtime.commands.is_idle());
-    }
+// Each action has a test of its own: an unoptimized one that held every
+// action's `Cagents` would outgrow a test thread's stack.
 
-    // 2. Plan / permission mode toggle wakes and applies SetPermissionMode.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        app.chat_runtime_mut(target).unwrap().permission_picker = true;
-        drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        let _live = finish_parked_resume(&mut app, card, true);
-        let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.mode_to_remember.as_deref(), Some("plan"));
-        assert!(!runtime.commands.is_idle());
-    }
+/// Staging a file keeps the chat parked; sending wakes it, with the file.
+#[test]
+fn a_parked_chat_wakes_to_send_with_an_attachment() {
+    let (mut app, card, target) = parked_claude_chat();
+    write(&mut app, card, "Read this file");
+    let insert = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
+    assert!(app.chat_ui.attempt(card).is_none());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .has_pending_send()
+    );
+    drop(app.handle_chat_ui(Action::AttachmentsPrepared(
+        insert,
+        Ok(vec![Attachment::file("notes.txt")]),
+    )));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_none_or(|note| !note.contains("Resume chat"))
+    );
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(runtime.attachments.is_empty());
+    assert!(!runtime.commands.is_idle());
+}
 
-    // 3. Model and reasoning selection wake and apply SetModel.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        drop(app.handle_chat_ui(Action::Model(target, "claude-opus".into())));
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        let _live = finish_parked_resume(&mut app, card, true);
-        assert!(!chat_runtime(&app, card).commands.is_idle());
+/// The chosen mode is applied once the chat is awake.
+#[test]
+fn a_parked_chat_wakes_to_change_its_permission_mode() {
+    let (mut app, card, target) = parked_claude_chat();
+    app.chat_runtime_mut(target).unwrap().permission_picker = true;
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.mode_to_remember.as_deref(), Some("plan"));
+    assert!(!runtime.commands.is_idle());
+}
 
-        let (mut app, card, target) = parked_claude_chat();
-        drop(app.handle_chat_ui(Action::Reasoning(
-            target,
-            "claude-sonnet".into(),
-            Some("high".into()),
-        )));
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        let _live = finish_parked_resume(&mut app, card, true);
-        assert!(!chat_runtime(&app, card).commands.is_idle());
-    }
+/// The chosen model is applied once the chat is awake.
+#[test]
+fn a_parked_chat_wakes_to_change_its_model() {
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::Model(target, "claude-opus".into())));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    let _live = finish_parked_resume(&mut app, card, true);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+}
 
-    // 4. Fast mode, Compact, Fork, RefreshPermissions, and slash command each wake and execute cleanly.
+/// So is the chosen effort.
+#[test]
+fn a_parked_chat_wakes_to_change_its_reasoning() {
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::Reasoning(
+        target,
+        "claude-sonnet".into(),
+        Some("high".into()),
+    )));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    let _live = finish_parked_resume(&mut app, card, true);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+}
+
+/// Fast mode, Compact, Fork, RefreshPermissions and a slash command each run.
+#[test]
+fn a_parked_chat_wakes_to_run_a_command() {
     for command in [
         Command::SetFastMode { enabled: true },
         Command::Compact,
@@ -23681,78 +23916,81 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
             assert!(runtime.fork_requested);
         }
     }
+}
 
-    // 4b. Opening the Permissions popover stays zero-wake, while a second action during an
-    // in-flight wake (including /btw or Command) never clobbers the first pending idle_resume.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-        assert!(
-            app.chat_ui.attempt(card).is_none(),
-            "opening permissions popover must not eagerly wake a parked chat"
-        );
-        assert_eq!(
-            chat_runtime(&app, card)
-                .observed_activity(crate::agent::ActivityState::Unknown)
-                .state,
-            crate::agent::ActivityState::Idle,
-            "parked chat reports Idle rather than Unknown to the sidebar"
-        );
+/// Opening the Permissions popover wakes nothing, and a second action during a
+/// wake, `/btw` included, never replaces the first.
+#[test]
+fn a_waking_chat_keeps_the_action_that_woke_it() {
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "opening permissions popover must not eagerly wake a parked chat"
+    );
+    assert_eq!(
+        chat_runtime(&app, card)
+            .observed_activity(crate::agent::ActivityState::Unknown)
+            .state,
+        crate::agent::ActivityState::Idle,
+        "parked chat reports Idle rather than Unknown to the sidebar"
+    );
 
-        write(&mut app, card, "/btw are you awake?");
-        drop(app.handle_chat_ui(Action::Command(target, Command::Compact)));
-        let first_pending = chat_runtime(&app, card).idle_resume.clone();
-        assert!(matches!(
-            first_pending,
-            Some((_, IdleResumeAction::Command(Command::Compact)))
-        ));
-        // A second command or /btw while Phase::Starting(Resume) is in flight must not overwrite it.
-        drop(app.handle_chat_ui(Action::Command(
-            target,
-            Command::SetFastMode { enabled: true },
-        )));
-        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
-        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
-        assert!(
-            chat_runtime(&app, card)
-                .composer_note()
-                .is_some_and(|note| note.contains("starting again"))
-        );
-    }
+    write(&mut app, card, "/btw are you awake?");
+    drop(app.handle_chat_ui(Action::Command(target, Command::Compact)));
+    let first_pending = chat_runtime(&app, card).idle_resume.clone();
+    assert!(matches!(
+        first_pending,
+        Some((_, IdleResumeAction::Command(Command::Compact)))
+    ));
+    // A second command or /btw while Phase::Starting(Resume) is in flight must not overwrite it.
+    drop(app.handle_chat_ui(Action::Command(
+        target,
+        Command::SetFastMode { enabled: true },
+    )));
+    assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains("starting again"))
+    );
+}
 
-    // 5. Opening Fork picker wakes with ListBranches.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
-        let _live = finish_parked_resume(&mut app, card, true);
-        assert!(!chat_runtime(&app, card).commands.is_idle());
-    }
+/// The picker needs the branches a live chat lists.
+#[test]
+fn a_parked_chat_wakes_to_open_its_fork_picker() {
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+}
 
-    // 6. `/btw` side question wakes, waits for `ready = true` on a follow-up wake, and asks cleanly.
-    {
-        let (mut app, card, target) = parked_claude_chat();
-        write(&mut app, card, "/btw what is this module?");
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        // Simulate a resumed actor that attaches before reporting `ready = true`.
-        let live = finish_parked_resume(&mut app, card, false);
-        let new_target = chat_runtime(&app, card).target;
-        assert!(
-            chat_runtime(&app, card).idle_resume.is_some(),
-            "side question must wait for ready rather than failing with still starting"
-        );
-        assert_eq!(chat_runtime(&app, card).composer_note(), None);
-        let mut ready = (*live.snapshot()).clone();
-        ready.generation += 1;
-        ready.ready = true;
-        live.publish_snapshot_for_test(ready);
-        drop(app.handle_chat_ui(Action::Wake(new_target, Wake::Changed)));
-        let runtime = chat_runtime(&app, card);
-        assert!(runtime.idle_resume.is_none());
-        assert!(runtime.side_question.is_some());
-        assert!(runtime.composer.text().trim().is_empty());
-    }
+/// `/btw` waits for the chat to be ready, and then asks.
+#[test]
+fn a_parked_chat_wakes_to_answer_a_side_question() {
+    let (mut app, card, target) = parked_claude_chat();
+    write(&mut app, card, "/btw what is this module?");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    // Simulate a resumed actor that attaches before reporting `ready = true`.
+    let live = finish_parked_resume(&mut app, card, false);
+    let new_target = chat_runtime(&app, card).target;
+    assert!(
+        chat_runtime(&app, card).idle_resume.is_some(),
+        "side question must wait for ready rather than failing with still starting"
+    );
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    let mut ready = (*live.snapshot()).clone();
+    ready.generation += 1;
+    ready.ready = true;
+    live.publish_snapshot_for_test(ready);
+    drop(app.handle_chat_ui(Action::Wake(new_target, Wake::Changed)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.idle_resume.is_none());
+    assert!(runtime.side_question.is_some());
+    assert!(runtime.composer.text().trim().is_empty());
 }
 
 #[test]
@@ -24357,6 +24595,7 @@ fn reopen_with(
             host: Some(daemon_proof(queue_daemon)),
             messages: waiting,
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         },
     );
@@ -24685,6 +24924,7 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
             host: Some(daemon_proof("fixture")),
             messages: saved_queue(),
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         })
     );
@@ -42437,6 +42677,74 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
     }
 }
 
+/// A chat went on in another session with a message on its way back, and this
+/// window closed before attaching there. By the time it opens again that
+/// session has ended, and its last queue, which never held the message, says
+/// nothing of it.
+#[test]
+fn an_ended_sessions_queue_leaves_a_message_asked_back_to_return() {
+    for refused_first in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        app.cards.remove(&card);
+        app.chat_ui.drafts.insert(card, "typed after".into());
+        let asked = provider_message("asked-1", "Asked back");
+        app.chat_ui.waiting.insert(
+            card,
+            SavedQueue {
+                messages: vec![provider_message("held-1", "Settled"), asked.clone()],
+                returning: vec![asked.id.clone()],
+                stopped: true,
+                ..SavedQueue::default()
+            },
+        );
+        let saved = app.persistent_workspace();
+        app.chat_ui = State::for_workspace(&saved);
+
+        let mut attempts = vec![true];
+        if refused_first {
+            attempts.insert(0, false);
+        }
+        for connects in attempts {
+            drop(app.start_chat(card, source.clone(), chat::Intent::Start, None, false));
+            let target = chat_runtime_attempt(&app, card);
+            let result = if connects {
+                Ok(fixture_handle(&app, card, Some(KNOWN_THREAD)))
+            } else {
+                Err(chat::StartFailure::retry("The start was refused"))
+            };
+            drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
+                target,
+                source.id,
+                Arc::new(Vec::new()),
+                Ready(Arc::new(Mutex::new(Some(result)))),
+            )));
+            if !connects {
+                let saved = app.persistent_workspace();
+                assert_eq!(
+                    saved.chat_waiting_messages[&card].messages,
+                    std::slice::from_ref(&asked)
+                );
+                assert_eq!(saved.chat_drafts[&card], "typed after");
+            }
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Asked back\ntyped after",
+            "refused_first={refused_first}"
+        );
+        assert_eq!(
+            runtime
+                .restored_waiting
+                .map(|notice| (notice.count, notice.delivery)),
+            Some((1, RecoveredDelivery::Uncertain))
+        );
+        assert!(!app.chat_ui.waiting.contains_key(&card));
+    }
+}
+
 #[test]
 fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
@@ -42971,7 +43279,7 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         chat_runtime(app, card)
             .answers
             .get(&("deploy".to_owned(), field.to_owned()))
-            .cloned()
+            .map(|value| value.saved().0)
             .unwrap_or_default()
     };
     assert_eq!(answer(&app, "target"), ["staging"]);
@@ -43006,6 +43314,62 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         ["staging"],
         "a field with a box to empty keeps its one choice"
     );
+}
+
+/// A form an agent filled in beforehand is nobody's work until it is changed:
+/// left as it came, it holds up neither the terminal nor an update.
+#[test]
+fn only_an_answer_the_person_gave_holds_up_leaving_a_chat() {
+    let (mut app, card, target) = live_app(Some("preset-form"));
+    let field = |id: &str, choices: &[&str], secret: bool, initial: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: choices
+            .iter()
+            .map(|id| chat::Choice {
+                id: (*id).into(),
+                label: (*id).into(),
+                description: String::new(),
+            })
+            .collect(),
+        multiple: false,
+        secret,
+        initial: initial.into(),
+        choices_only: false,
+    };
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "form".into(),
+        title: "Deploy".into(),
+        description: String::new(),
+        fields: vec![
+            field("target", &["staging", "production"], false, "staging"),
+            field("branch", &[], false, "main"),
+            field("token", &[], true, "preset"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    }];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    assert_eq!(chat_runtime(&app, card).transition_blocker(), None);
+    assert!(!app.shared_chat_has_local_work(card));
+
+    let blocked = |app: &mut Cagents, action: Action| {
+        drop(app.update(Message::ChatUi(action)));
+        chat_runtime(app, card).transition_blocker().is_some()
+    };
+    let choose =
+        |choice: &str| Action::Choice(target, "form".into(), "target".into(), choice.into());
+    let write =
+        |field: &str, text: &str| Action::Field(target, "form".into(), field.into(), text.into());
+    assert!(blocked(&mut app, choose("production")));
+    assert!(!blocked(&mut app, choose("staging")), "as it came");
+    assert!(blocked(&mut app, write("branch", "release")));
+    assert!(!blocked(&mut app, write("branch", "")), "cleared");
+    assert!(blocked(&mut app, write("token", "hunter2")));
 }
 
 /// A note for a refusal is written in a box opened for it and goes only with

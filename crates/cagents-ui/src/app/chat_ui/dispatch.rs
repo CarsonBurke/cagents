@@ -1633,7 +1633,7 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None);
+                    self.dictation_stop(id, None);
                     dictation::focus_composer(target)
                 } else {
                     Task::none()
@@ -1697,15 +1697,9 @@ impl Cagents {
             | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(provided) = &runtime.snapshot.composer
+                    && let Some(provided) = runtime.snapshot.composer.clone()
                 {
-                    let mut text = runtime.composer.text();
-                    if !text.trim().is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(provided);
-                    runtime.replace_draft(text_editor::Content::with_text(&text));
-                    runtime.adopt_recalled_prompt();
+                    runtime.append_to_draft(&provided, "\n");
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -2055,13 +2049,7 @@ impl Cagents {
                     .find(|denial| denial.tool_use_id == id)
                     && let Some(retry) = permissions::retry_draft(denial)
                 {
-                    let mut draft = runtime.composer.text();
-                    if !draft.trim().is_empty() {
-                        draft.push_str("\n\n");
-                    }
-                    draft.push_str(&retry);
-                    runtime.replace_draft(text_editor::Content::with_text(&draft));
-                    runtime.adopt_recalled_prompt();
+                    runtime.append_to_draft(&retry, "\n\n");
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
@@ -2932,7 +2920,7 @@ impl Cagents {
                 // Preserve any later draft or messages. The in-flight prompt
                 // itself is the first unsent entry until its refusal is applied.
                 let can_resubmit = pending.has_fresh_unsent_prompt()
-                    && !runtime.composer_has_draft()
+                    && runtime.composer_is_untouched()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -3231,7 +3219,7 @@ impl Cagents {
                     }
                     (Err(error), None)
                         if provider == Provider::Omp
-                            && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                            && chat::failure::omp_prompt_returned(&error) =>
                     {
                         if let Some(source) = pending.prompt_source.as_ref()
                             && source != runtime.history.recovery_source()
@@ -3248,6 +3236,14 @@ impl Cagents {
                             runtime.take_back_lined_up(later);
                         }
                         if let Some(outgoing) = pending.outgoing.take() {
+                            // A refusal is said in the transcript already.
+                            if error == chat::failure::OMP_PROMPT_STOPPED
+                                && pending.prompt_source.as_ref().is_none_or(|source| {
+                                    source == runtime.history.recovery_source()
+                                })
+                            {
+                                runtime.note_attempt(error);
+                            }
                             runtime.restore_refused_omp_prompt(
                                 outgoing.prompt,
                                 pending.prompt_source.take(),
@@ -3837,7 +3833,7 @@ impl Cagents {
             }
             Action::OpenArtifact(target, shown) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.open_artifact(&shown);
+                    return self.open_artifact(&shown, target.card);
                 }
             }
             Action::OpenDocument(target, raw) => {
@@ -3957,10 +3953,13 @@ impl Cagents {
                         _ => None,
                     });
                 if let Some(reference) = stored {
-                    return self.open_image_externally(images::External::Stored {
-                        reference,
-                        remote: crate::device::is_remote(),
-                    });
+                    return self.open_image_externally(
+                        images::External::Stored {
+                            reference,
+                            remote: crate::device::is_remote(),
+                        },
+                        Some(target.card),
+                    );
                 }
             }
             Action::OpenAttachedFile(target, row) => {
@@ -3970,7 +3969,7 @@ impl Cagents {
                     .and_then(|item| item.content.attached_file())
                     .map(PathBuf::from);
                 if let Some(path) = path {
-                    return self.open_in_system(path);
+                    return self.open_in_system(path, Some(target.card));
                 }
             }
             Action::OpenImage(..)
@@ -4610,17 +4609,11 @@ impl Cagents {
                                 .find(|candidate| candidate.id == field)
                         })
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        values.retain(|selected| {
-                            schema.choices.iter().any(|choice| &choice.id == selected)
-                        });
-                    } else {
-                        values.clear();
-                    }
-                    if !value.is_empty() {
-                        values.push(value);
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .write(schema, value);
                 }
             }
             Action::RequestRead(target, serial, drawn, theme) => {
@@ -4713,22 +4706,13 @@ impl Cagents {
                                 .iter()
                                 .find(|candidate| candidate.id == field)
                         })
-                    && schema.choices.iter().any(|choice| choice.id == value)
+                    && field_value::offers(schema, &value)
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        if let Some(index) = values.iter().position(|selected| selected == &value) {
-                            values.remove(index);
-                        } else {
-                            values.push(value);
-                        }
-                    } else if schema.choices_only && values.as_slice() == [value.as_str()] {
-                        // With no box to empty, choosing the answer again is
-                        // how the reader takes it back.
-                        values.clear();
-                    } else {
-                        *values = vec![value];
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .choose(schema, value);
                 }
             }
             Action::Answer(submission) => {

@@ -179,6 +179,12 @@ fn turn(method: &str, id: &str, status: &str) -> Value {
         "turn":{"id":id,"status":status,"items":[]}}})
 }
 
+/// The turn's first item, which no message began.
+fn works(turn: &str) -> Value {
+    json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":turn,"startedAtMs":1,
+        "item":{"type":"reasoning","id":"thought","summary":[],"content":[]}}})
+}
+
 fn slash(codex: &mut Codex, command: &str) -> Result<Step, String> {
     codex.command(Command::Slash {
         command: command.into(),
@@ -562,6 +568,109 @@ fn a_stop_while_the_goals_model_is_set_keeps_the_goal_from_codex() {
     }
 }
 
+/// A chat in turn "one" of its goal.
+fn in_a_goals_turn() -> Codex {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex
+}
+
+/// Turn "one" ends by itself, and Codex starts "two" for the goal.
+fn goes_on_to_the_next_turn(codex: &mut Codex) {
+    for frame in [
+        turn("turn/completed", "one", "completed"),
+        turn("turn/started", "two", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+}
+
+#[test]
+fn closing_interrupts_the_turn_a_goal_goes_on_to_once() {
+    let mut codex = in_a_goals_turn();
+    assert!(codex.unstopped_turn_runs());
+    let first = codex.interrupt_for_close().unwrap();
+    assert_eq!(first.writes[0]["params"]["turnId"], "one");
+    assert!(!codex.unstopped_turn_runs());
+
+    goes_on_to_the_next_turn(&mut codex);
+    assert!(codex.unstopped_turn_runs());
+    // Codex had ended the first turn, which is no error to show.
+    let refused = codex
+        .receive(json!({"id":first.writes[0]["id"],
+            "error":{"code":-32600,"message":"no active turn to interrupt"}}))
+        .unwrap();
+    assert!(refused.events.is_empty() && refused.writes.is_empty());
+
+    let second = codex.interrupt_for_close().unwrap();
+    assert_eq!(methods(&second), ["turn/interrupt"]);
+    assert_eq!(second.writes[0]["params"]["turnId"], "two");
+    assert!(!codex.unstopped_turn_runs());
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    assert!(!codex.unstopped_turn_runs());
+    assert!(
+        codex.goals.goes_on(),
+        "the goal is left for a reopened chat"
+    );
+}
+
+#[test]
+fn closing_after_a_stop_interrupts_the_goals_next_turn_once() {
+    let mut codex = in_a_goals_turn();
+    let stop = codex.interrupt_by_reader().unwrap();
+    codex.interrupt_for_close().unwrap();
+    goes_on_to_the_next_turn(&mut codex);
+    let closing = codex.interrupt_for_close().unwrap();
+    assert_eq!(closing.writes[0]["params"]["turnId"], "two");
+    codex
+        .receive(json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}}))
+        .unwrap();
+    // The stop would end this turn too, now that it shows as the goal's.
+    assert!(codex.receive(works("two")).unwrap().writes.is_empty());
+}
+
+#[test]
+fn an_interrupt_refused_while_its_turn_runs_is_said() {
+    let mut codex = in_a_goals_turn();
+    let step = codex.interrupt_for_close().unwrap();
+    let refused = codex
+        .receive(json!({"id":step.writes[0]["id"],
+            "error":{"code":-32600,"message":"not now"}}))
+        .unwrap();
+    assert!(
+        refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
+/// What follows can be a queued message's turn, which goes on.
+#[test]
+fn a_stop_that_came_after_its_turn_is_said() {
+    let mut codex = in_a_goals_turn();
+    codex.receive(updated("Fix the build", "paused")).unwrap();
+    let stop = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&stop), ["turn/interrupt"]);
+    goes_on_to_the_next_turn(&mut codex);
+    let refused = codex
+        .receive(json!({"id":stop.writes[0]["id"],
+            "error":{"code":-32600,"message":"no active turn to interrupt"}}))
+        .unwrap();
+    assert!(
+        refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
 #[test]
 fn an_interrupted_run_and_an_update_pause_the_goal() {
     let run = crate::model::RunId::new();
@@ -617,8 +726,97 @@ fn a_stop_reaches_the_turn_a_goal_had_just_begun() {
         .receive(json!({"id":stop.writes[0]["id"],
             "result":{"goal":goal_of("Fix the build", "paused")}}))
         .unwrap();
-    assert_eq!(methods(&answered), ["turn/interrupt"]);
-    assert_eq!(answered.writes[0]["params"]["turnId"], "two");
+    // It could be a queued message's, until its first item shows.
+    assert!(answered.writes.is_empty());
+    let shown = codex.receive(works("two")).unwrap();
+    assert_eq!(methods(&shown), ["turn/interrupt"]);
+    assert_eq!(shown.writes[0]["params"]["turnId"], "two");
+}
+
+/// The reader has Codex work on the goal again, whatever becomes of the stop.
+#[test]
+fn a_goal_typed_after_a_stop_keeps_its_turn() {
+    for typed in ["/goal resume", "/goal Fix the docs"] {
+        for answers in [true, false] {
+            let mut codex = adapter();
+            codex.receive(updated("Fix the build", "active")).unwrap();
+            let stop = codex.interrupt_by_reader().unwrap();
+            slash(&mut codex, typed).unwrap();
+            codex
+                .receive(turn("turn/started", "two", "inProgress"))
+                .unwrap();
+            codex.receive(works("two")).unwrap();
+            let settled = if answers {
+                codex
+                    .receive(json!({"id":stop.writes[0]["id"],
+                        "result":{"goal":goal_of("Fix the build", "paused")}}))
+                    .unwrap()
+            } else {
+                let deadline = codex.outcome_deadline().unwrap();
+                codex.expire_outcome(deadline).unwrap()
+            };
+            assert!(settled.writes.is_empty(), "{typed}, answers: {answers}");
+            assert!(
+                !settled
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
+            );
+            assert!(!codex.stop_unconfirmed());
+        }
+    }
+}
+
+/// What is sent waits for that turn anyway, and Codex may be busy ending it.
+#[test]
+fn a_stop_is_not_given_up_while_its_own_turn_runs() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert_eq!(codex.outcome_deadline(), None);
+    codex
+        .receive(turn("turn/completed", "one", "interrupted"))
+        .unwrap();
+    let deadline = codex.outcome_deadline().unwrap();
+    let given_up = codex.expire_outcome(deadline).unwrap();
+    assert!(given_up.writes.is_empty());
+    // The goal may still go on, so another stop asks again.
+    let again = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&again), ["thread/goal/set"]);
+    assert!(codex.outcome_deadline().is_some());
+}
+
+/// Neither wait hides the other's end.
+#[test]
+fn a_stop_and_a_fork_are_each_given_up_in_their_own_time() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    codex
+        .receive(turn("turn/completed", "one", "interrupted"))
+        .unwrap();
+    let stop = codex.outcome_deadline().unwrap();
+    let fork = stop + std::time::Duration::from_secs(1);
+    codex
+        .pending
+        .insert("fork".into(), Pending::Fork { deadline: fork });
+    let unbranched = |step: &Step| {
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Unbranched(_)))
+    };
+    assert_eq!(codex.outcome_deadline(), Some(stop));
+    assert!(!unbranched(&codex.expire_outcome(stop).unwrap()));
+    assert_eq!(codex.outcome_deadline(), Some(fork));
+    assert!(codex.expire_outcome(stop).is_none());
+    assert!(unbranched(&codex.expire_outcome(fork).unwrap()));
+    assert_eq!(codex.outcome_deadline(), None);
 }
 
 /// The stop names its turn once, whichever way it does.
