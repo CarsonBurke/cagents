@@ -92,7 +92,13 @@ impl Runtime {
 
         let token = token?;
         let rows = self.file_suggestions.candidates(checkout, &token.query);
-        let Some(index) = highlighted.and_then(|path| rows.iter().position(|row| row.name == path))
+        // Once the file typed out in full is listed, it takes the highlight
+        // from any other the reader did not go to.
+        let spelled =
+            !self.completion.browsed && rows.first().is_some_and(|row| row.name == token.query);
+        let Some(index) = highlighted
+            .filter(|_| !spelled)
+            .and_then(|path| rows.iter().position(|row| row.name == path))
         else {
             return self.completion.restart(false).then_some(0.0);
         };
