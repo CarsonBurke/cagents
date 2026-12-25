@@ -1772,6 +1772,152 @@ impl Cagents {
         self.worktree_owners.remove(&id);
     }
 
+    /// Lets a pane back in once the view that retired it lists it again, as
+    /// when an automation's agent waits anew after its pane was closed. Only
+    /// a newer revision of that same view shows this; any other listing may
+    /// be older than the close. `closes` are those of the edge that brings
+    /// `views`, which show what followed them: a window that hears of the
+    /// close and the wait together never holds the view in between.
+    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[View], closes: &[CardId]) {
+        if self.shared_views.closed.is_empty() {
+            return;
+        }
+        let reopened: Vec<CardId> = views
+            .iter()
+            .filter_map(|view| {
+                let held = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|held| held.scope == view.scope && held.revision < view.revision)?;
+                Some((held, view))
+            })
+            .flat_map(|(held, view)| {
+                view.panes
+                    .iter()
+                    .map(|pane| pane.id)
+                    .filter(move |id| held.retired.contains(id) || closes.contains(id))
+            })
+            .filter(|id| self.shared_views.closed.contains(id))
+            .collect();
+        for id in reopened {
+            self.shared_views.closed.remove(&id);
+            self.forget_returned_close(id);
+            if self.closed_here(id) {
+                self.let_closed_card_return(id);
+            }
+        }
+    }
+
+    /// The panes an edge closed, less those a view held here already lists
+    /// again: the publisher's receipt and the observer can each deliver a
+    /// close, the later one after the pane was reopened.
+    pub(in crate::app) fn closes_still_standing(
+        &self,
+        effects: &crate::workspace_model::delta::EditEffects,
+    ) -> Vec<CardId> {
+        effects
+            .closed
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self.workspace_model.views.iter().any(|held| {
+                    held.panes.iter().any(|pane| pane.id == *id)
+                        && effects.views.iter().any(|changed| {
+                            changed.scope == held.scope
+                                && changed.after.is_some_and(|after| after <= held.revision)
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the person can ask for the closed pane `id` back while a view
+    /// lists it. One whose close has yet to reach that view is only listed
+    /// until it does.
+    pub(in crate::app) fn closed_pane_can_return(&self, id: CardId) -> bool {
+        self.closed_here(id)
+            && !self.shared_views.closed.contains(&id)
+            && !self.durable.pending_pane_closes.contains_key(&id)
+            && !self.durable.deferred_pane_removals.contains_key(&id)
+            && !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == id)
+    }
+
+    /// Whether the seed of `scope` has yet to be answered. It names the panes
+    /// closed here, so until then the view may list one its answer removes.
+    pub(in crate::app) fn awaits_view_seed(&self, scope: &Scope) -> bool {
+        self.shared_views.seeding.contains(scope)
+            || !(self.shared_views.initialized.contains(scope)
+                || self.shared_views.scope_settled(scope))
+    }
+
+    /// Lets the terminal of an automation's agent back in where this window
+    /// closed it only by leaving it out of a save, as it does when a run is
+    /// over and its pane goes. A later run is shown in the same pane, which a
+    /// restart would otherwise keep closed. A chat left out returns without
+    /// this, and [`Self::return_detached_chat`] needs its card until then.
+    pub(in crate::app) fn admit_withdrawn_automation_terminals(
+        &mut self,
+        agents: &[crate::agent_execution::Agent],
+        displays: &views::ManagedDisplayIndex<'_>,
+    ) {
+        for agent in agents {
+            let id = CardId::from_uuid(agent.id.as_uuid());
+            if matches!(
+                agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            ) && !agent.closed
+                && self.card_state(id).is_some_and(|card| {
+                    cagents_window_store::is_snapshot_absence(&card.existence)
+                        && !cagents_window_store::chat_may_return(card)
+                })
+                && displays
+                    .resolve(agent)
+                    .is_some_and(|display| display.pane.is_some())
+            {
+                self.forget_closed_card(id);
+            }
+        }
+    }
+
+    /// Lets the pane of a card closed here be admitted again, because a new
+    /// wait or the person asks for it.
+    ///
+    /// Storage holds the close and never reopens it on a snapshot's word, so
+    /// what is typed in the pane would not be saved. A chat is therefore
+    /// recorded as reopened and kept as one a save left out, which storage
+    /// takes back; [`Self::return_detached_chat`] still needs the
+    /// conversation it held.
+    pub(in crate::app) fn let_closed_card_return(&mut self, id: CardId) {
+        if !matches!(
+            self.card_state(id).map(|card| &card.kind),
+            Some(CardKind::Chat(_))
+        ) {
+            self.forget_closed_card(id);
+            return;
+        }
+        if let Some(card) = self.card_state_mut(id) {
+            card.existence = super::super::project_ui::removed_existence(
+                cagents_window_store::SNAPSHOT_ABSENCE_REASON,
+            );
+        }
+        // Its admission lists it in its channel again.
+        self.remove_shared_channel_member(id);
+        self.shared_views.chat_returns.insert(id);
+    }
+
+    /// Drops the record of a closed card, so its pane is admitted as new.
+    pub(in crate::app) fn forget_closed_card(&mut self, id: CardId) {
+        Arc::make_mut(&mut self.durable)
+            .cards
+            .retain(|card| card.id != id);
+        self.remove_shared_channel_member(id);
+    }
+
     /// Lets a hidden run's chat return as `kind` holds it now, which may be
     /// another conversation than the one storage last saved for it.
     pub(in crate::app) fn return_detached_chat(&mut self, id: CardId, kind: &CardKind) {

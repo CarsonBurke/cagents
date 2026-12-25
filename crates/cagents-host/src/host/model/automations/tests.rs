@@ -2479,6 +2479,118 @@ fn a_waiting_background_run_the_person_ended_or_opened_stays_that_way() {
 }
 
 #[test]
+fn a_new_wait_brings_back_a_pane_closed_during_an_earlier_one() {
+    use crate::automations::Visibility;
+    use crate::{agent_execution::Update, model::CardId, workspace_model::views::Change};
+    for visibility in [Visibility::Headless, Visibility::Headfull] {
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.visibility = Some(visibility);
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let (_, agent, run) = started_run(&mut registry, &automation, 200);
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Waiting, 210)
+            .unwrap();
+        assert!(registry.show_new_automation_wait(run.id).unwrap());
+        let view = registry.pane_view(card).unwrap().unwrap();
+        let scope = view.scope.clone();
+        registry
+            .apply(&ModelEdit::ChangeView {
+                scope: view.scope,
+                expected_revision: view.revision,
+                operation: Uuid::new_v4(),
+                change: Change::Remove { id: card },
+            })
+            .unwrap();
+
+        // It stays closed for the rest of this wait, and once that is over.
+        assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 220)
+            .unwrap();
+        assert!(!registry.show_new_automation_wait(run.id).unwrap());
+        assert!(registry.pane_view(card).unwrap().is_none());
+
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Waiting, 230)
+            .unwrap();
+        assert!(registry.show_new_automation_wait(run.id).unwrap());
+        let shown = registry.pane_view(card).unwrap().unwrap();
+        assert_eq!(shown.scope, scope);
+        assert_eq!(shown.panes.len(), 1);
+        assert!(!shown.retired.contains(&card));
+        assert!(!registry.show_new_automation_wait(run.id).unwrap());
+    }
+}
+
+/// A window that quit while the pane was closed names it closed when it
+/// starts again, though the agent's next wait has listed it since.
+#[test]
+fn a_restarted_window_leaves_the_pane_a_new_wait_brought_back() {
+    use crate::{agent_execution::Update, model::CardId, workspace_model::views::Change};
+    for taken_over in [false, true] {
+        let (mut registry, _directory, definition) = fixture();
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let (_, agent, run) = started_run(&mut registry, &automation, 200);
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Waiting, 210)
+            .unwrap();
+        assert!(registry.show_new_automation_wait(run.id).unwrap());
+        let view = registry.pane_view(card).unwrap().unwrap();
+        let scope = view.scope.clone();
+        registry
+            .apply(&ModelEdit::ChangeView {
+                scope: view.scope,
+                expected_revision: view.revision,
+                operation: Uuid::new_v4(),
+                change: Change::Remove { id: card },
+            })
+            .unwrap();
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 220)
+            .unwrap();
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Waiting, 230)
+            .unwrap();
+        assert!(registry.show_new_automation_wait(run.id).unwrap());
+        if taken_over {
+            assert!(registry.claim_chat_interaction(&agent).unwrap());
+        }
+        assert_eq!(
+            registry.automation_chat_detached(agent.id).unwrap(),
+            taken_over
+        );
+
+        let shown = registry.pane_view(card).unwrap().unwrap();
+        let seed = ModelEdit::SeedView {
+            scope,
+            panes: vec![],
+            closed: vec![card],
+        };
+        let seeded = registry.apply_delta(&seed).unwrap();
+        assert!(!seeded.changed, "taken over: {taken_over}");
+        assert!(seeded.receipt.effects.closed.is_empty());
+        assert_eq!(registry.pane_view(card).unwrap().unwrap(), shown);
+
+        // Once the agent has closed, nothing it waits for can list the pane.
+        registry
+            .db
+            .execute(
+                "UPDATE agents SET closed=1 WHERE id=?1",
+                [agent.id.to_string()],
+            )
+            .unwrap();
+        registry.apply_delta(&seed).unwrap();
+        assert!(registry.pane_view(card).unwrap().is_none());
+    }
+}
+
+#[test]
 fn a_fresh_background_run_leaves_no_pane_behind_after_it_waited() {
     use crate::{agent_execution::Update, model::CardId};
     let (mut registry, _directory, mut definition) = fixture();

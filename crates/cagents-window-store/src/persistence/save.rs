@@ -947,7 +947,8 @@ fn save_closed_card(
     }
 }
 
-pub(super) const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
+/// Why a card a snapshot left out is closed, for [`is_snapshot_absence`].
+pub const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
 
 /// Whether a window snapshot omitted this card without a close operation.
 pub fn is_snapshot_absence(existence: &Existence) -> bool {
@@ -1917,6 +1918,45 @@ pub(super) fn adopt_chat_identity_transaction(
     transaction.execute(
         "UPDATE cards SET content_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
         params![to_json(canonical)?, now_unix_ms(), card_id.to_string()],
+    )?;
+    transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
+    Ok(())
+}
+
+/// Turns a chat card's stored close into the one a snapshot that left the card
+/// out would have stored. The generation stays, as with an adopted identity: it
+/// is the base the next snapshot is written against.
+pub(super) fn retract_chat_close_transaction(
+    transaction: &Transaction<'_>,
+    card_id: CardId,
+) -> Result<()> {
+    let Some((kind, existence)) = transaction
+        .query_row(
+            "SELECT kind_tag, existence_json FROM cards WHERE card_id = ?1",
+            [card_id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        // The snapshot following this operation stores the card as it is.
+        return Ok(());
+    };
+    if kind != PersistedCardKind::Chat.as_str()
+        || StoredExistence::parse(&existence)? != StoredExistence::Closed
+    {
+        return Ok(());
+    }
+    let timestamp = now_unix_ms();
+    let left_out = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: timestamp,
+            reason: Some(SNAPSHOT_ABSENCE_REASON.into()),
+        },
+    };
+    transaction.execute(
+        "UPDATE cards SET existence_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
+        params![to_json(&left_out)?, timestamp, card_id.to_string()],
     )?;
     transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
     Ok(())
