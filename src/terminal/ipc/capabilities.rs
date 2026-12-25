@@ -116,6 +116,7 @@ pub enum Capability {
     LinkedPrompts,
     DeviceSessions,
     StartUpdate,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -209,6 +210,7 @@ impl Capability {
         Self::LinkedPrompts,
         Self::DeviceSessions,
         Self::StartUpdate,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -306,6 +308,7 @@ impl Capability {
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
             Self::StartUpdate => "update.start.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 
