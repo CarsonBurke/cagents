@@ -206,6 +206,8 @@ pub enum Action {
     OpenPane(CardId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
+    /// Stop fetching the pull request this pane is to check out.
+    CancelPrCheckout(CardId),
 }
 
 /// What the row says.
@@ -312,19 +314,7 @@ impl Cagents {
                         .filter(|stop| stop.id == id)
                         .for_each(|stop| stop.put_away = true),
                 }
-                // The next one, if any, has its own control in the same
-                // place, for the pointer and the keyboard alike.
-                if self.standing_answers().is_empty()
-                    && let Some(card) = self.workspace.focused()
-                    && self.card_holds_keyboard(card)
-                {
-                    let target = self.card_keyboard_focus(card);
-                    return Task::batch([
-                        recorded,
-                        self.focus_unless_held_outside(target, None, None),
-                    ]);
-                }
-                return recorded;
+                return Task::batch([recorded, self.focus_after_answer()]);
             }
             Action::ToggleDetails(source) => return self.toggle_notice_details(source),
             Action::OpenPane(card) => {
@@ -338,6 +328,15 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.dispatch(Message::Palette(palette_ui::Action::OpenSettingsPage(page)));
+            }
+            Action::CancelPrCheckout(card) => {
+                self.stop_preparing_pr_checkout(card);
+                let listed = self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices);
+                return if listed {
+                    Task::batch([self.reconcile_notice_popup(), self.refocus_notices()])
+                } else {
+                    self.focus_after_answer()
+                };
             }
             Action::DismissAlike(id) => {
                 // Exactly those listed as one with it.
@@ -359,6 +358,20 @@ impl Cagents {
             }
         }
         Task::none()
+    }
+
+    /// Gives the focused pane the keyboard once the row has nothing left to
+    /// say. Until then the next answer has its own controls in the same place,
+    /// for the pointer and the keyboard alike.
+    fn focus_after_answer(&self) -> Task<Message> {
+        if self.standing_answers().is_empty()
+            && let Some(card) = self.workspace.focused()
+            && self.card_holds_keyboard(card)
+        {
+            self.focus_unless_held_outside(self.card_keyboard_focus(card), None, None)
+        } else {
+            Task::none()
+        }
     }
 
     /// The notices that say no more than that they failed for `shown`'s
@@ -534,6 +547,14 @@ impl Cagents {
                     "Open the Projects settings, to have finished worktrees deleted",
                     chrome_ui::notice_disk_settings_id(entry.id),
                     Message::NoticeRow(Action::OpenSettings(SettingsCategory::Projects)),
+                )]
+            }
+            Some(NoticeKey::PrCheckout(card)) if self.preparing_pr_checkouts.contains_key(card) => {
+                vec![NoticeAction::new(
+                    "Cancel",
+                    "Cancel checking out the pull request",
+                    chrome_ui::notice_cancel_checkout_id(entry.id),
+                    Message::NoticeRow(Action::CancelPrCheckout(*card)),
                 )]
             }
             Some(NoticeKey::UpdateVerification(_)) => {

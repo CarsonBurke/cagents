@@ -182,7 +182,7 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
-    /// Preparing to check out the pull request reviewed in this card.
+    /// Fetching the pull request reviewed in this card, to check it out.
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),

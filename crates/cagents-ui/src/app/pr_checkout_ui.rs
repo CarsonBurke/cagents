@@ -146,7 +146,7 @@ impl Cagents {
         self.status = Some(TransientNotice::progress(
             Raised::Asked,
             NoticeKey::PrCheckout(card),
-            "Preparing PR checkout…",
+            format!("Fetching pull request #{} to check it out…", target.number),
         ));
         cosmic::task::future(async move {
             let work = target.clone();
@@ -286,38 +286,56 @@ mod tests {
     use super::*;
     use crate::pull_request_review::{Action, test_support};
 
+    fn review(app: &mut Cagents, card: CardId, number: u64) -> u64 {
+        let mut loaded = test_support::loaded(Vec::new(), Vec::new());
+        loaded.pull_request = test_support::pull_request(number);
+        loaded.pull_request.head_repository =
+            Some(crate::github::GitHubHeadRepository { name: "r".into() });
+        loaded.pull_request.head_repository_owner = Some(crate::github::GitHubActor {
+            login: "o".into(),
+            name: None,
+            is_bot: false,
+        });
+        loaded.range.number = number;
+        let target = pull_request_review::ReviewTarget {
+            pull_request: Arc::new(loaded.pull_request.clone()),
+            ..test_support::target(number)
+        };
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+            panic!("review pane");
+        };
+        drop(pane.review.update(Action::Open(target)));
+        let generation = pane.review.selection_generation();
+        drop(pane.review.update(Action::Loaded {
+            generation,
+            load: 1,
+            result: Ok(Arc::new(loaded)),
+        }));
+        drop(pane.review.take_effects());
+        generation
+    }
+
+    fn notice(app: &Cagents, card: CardId) -> Option<String> {
+        match app.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                test_support::notice_text(&pane.review).map(str::to_owned)
+            }
+            _ => panic!("review pane"),
+        }
+    }
+
+    fn target(number: u64) -> pull_request_review::CheckoutTarget {
+        pull_request_review::CheckoutTarget::read_only(
+            "/repo".into(),
+            number,
+            crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        )
+    }
+
     #[test]
     fn only_the_active_checkout_preparation_can_end_its_notice() {
         let (mut app, project) = super::super::tests::pull_request_test_app(&[1, 2]);
         let (card, _) = app.add_pull_requests_card("/repo".into());
-        let review = |app: &mut Cagents, number| {
-            let mut loaded = test_support::loaded(Vec::new(), Vec::new());
-            loaded.pull_request = test_support::pull_request(number);
-            loaded.pull_request.head_repository =
-                Some(crate::github::GitHubHeadRepository { name: "r".into() });
-            loaded.pull_request.head_repository_owner = Some(crate::github::GitHubActor {
-                login: "o".into(),
-                name: None,
-                is_bot: false,
-            });
-            loaded.range.number = number;
-            let target = pull_request_review::ReviewTarget {
-                pull_request: Arc::new(loaded.pull_request.clone()),
-                ..test_support::target(number)
-            };
-            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-                panic!("review pane");
-            };
-            drop(pane.review.update(Action::Open(target)));
-            let generation = pane.review.selection_generation();
-            drop(pane.review.update(Action::Loaded {
-                generation,
-                load: 1,
-                result: Ok(Arc::new(loaded)),
-            }));
-            drop(pane.review.take_effects());
-            generation
-        };
         let checkout = || Message::PullRequestReview {
             card,
             action: Action::Checkout,
@@ -327,22 +345,11 @@ mod tests {
             preparation,
             project,
             generation,
-            target: Box::new(pull_request_review::CheckoutTarget::read_only(
-                "/repo".into(),
-                number,
-                crate::repository::Oid::parse("a".repeat(40)).unwrap(),
-            )),
+            target: Box::new(target(number)),
             result: Err("the fixture preparation ended".into()),
         };
 
-        let notice = |app: &Cagents| match app.cards.get(&card) {
-            Some(CardRuntime::PullRequests(pane)) => {
-                test_support::notice_text(&pane.review).map(str::to_owned)
-            }
-            _ => panic!("review pane"),
-        };
-
-        let first_generation = review(&mut app, 1);
+        let first_generation = review(&mut app, card, 1);
         drop(app.update(checkout()));
         let first = app.preparing_pr_checkouts[&card].id;
         let first_work = app.preparing_pr_checkouts[&card].cancellation.clone();
@@ -351,7 +358,7 @@ mod tests {
         assert_eq!(app.preparing_pr_checkouts[&card].id, first);
         assert!(!first_work.is_cancelled(), "asking again changes nothing");
 
-        let second_generation = review(&mut app, 2);
+        let second_generation = review(&mut app, card, 2);
         drop(app.update(checkout()));
         let second = app.preparing_pr_checkouts[&card].id;
         assert_ne!(second, first, "the review shown now is prepared at once");
@@ -360,13 +367,17 @@ mod tests {
         drop(app.update(finished(first, first_generation, 1)));
         assert_eq!(app.preparing_pr_checkouts[&card].id, second);
         assert!(app.notices.has(NoticeKey::PrCheckout(card)));
-        assert_eq!(notice(&app), None, "it was for the review left behind");
+        assert_eq!(
+            notice(&app, card),
+            None,
+            "it was for the review left behind"
+        );
         drop(app.update(finished(second, second_generation, 2)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
         // What was prepared is no longer what this review is of.
         assert_eq!(
-            notice(&app).as_deref(),
+            notice(&app, card).as_deref(),
             Some(
                 "Could not prepare PR checkout. The pull request changed while it was being prepared. Check it out again."
             )
@@ -385,6 +396,61 @@ mod tests {
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
     }
 
+    /// Cancel stands with the notice, in the row and in Notices, stops the
+    /// work itself, and leaves the control ready to be pressed again.
+    #[test]
+    fn fetching_a_pull_request_to_check_out_can_be_cancelled() {
+        let (mut app, project) = super::super::tests::pull_request_test_app(&[1]);
+        app.settings.show_status_bar = true;
+        app.notices.clear();
+        let (card, _) = app.add_pull_requests_card("/repo".into());
+        drop(app.workspace.focus(card));
+        let generation = review(&mut app, card, 1);
+        let checkout = || Message::PullRequestReview {
+            card,
+            action: Action::Checkout,
+        };
+        for listed in [false, true] {
+            drop(app.update(checkout()));
+            let preparing = &app.preparing_pr_checkouts[&card];
+            let (preparation, work) = (preparing.id, preparing.cancellation.clone());
+            assert_eq!(
+                app.notice_row_says(),
+                Some((
+                    "Fetching pull request #1 to check it out…".into(),
+                    vec!["Cancel".into()],
+                    0
+                ))
+            );
+            if listed {
+                drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
+            }
+            let entry = app.notices.recent().next().unwrap();
+            let [cancel] = &app.entry_actions(entry)[..] else {
+                panic!("Cancel alone: its pane is in front");
+            };
+            let cancel = cancel.message.clone();
+            assert!(!work.is_cancelled());
+            drop(app.update(cancel.clone()));
+            assert!(work.is_cancelled());
+            assert!(!app.preparing_pr_checkouts.contains_key(&card));
+            assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+            assert_eq!(app.notice_row_says(), None);
+            // Nor does its late answer, or a second press, say anything.
+            drop(app.update(cancel));
+            drop(app.update(Message::PullRequestCheckoutReady {
+                card,
+                preparation,
+                project,
+                generation,
+                target: Box::new(target(1)),
+                result: Err("The checkout was cancelled.".into()),
+            }));
+            assert_eq!(app.notice_row_says(), None);
+            assert_eq!(notice(&app, card), None);
+        }
+    }
+
     /// Preparing shows as work under way until it ends, however it ends:
     /// here for a review that was left behind meanwhile, whose outcome shows
     /// nowhere.
@@ -395,7 +461,7 @@ mod tests {
         app.report_notice(TransientNotice::progress(
             Raised::Background,
             NoticeKey::PrCheckout(card),
-            "Preparing PR checkout…",
+            "Fetching pull request #7 to check it out…",
         ));
         assert_eq!(app.notices.severity(), Some(NoticeSeverity::Progress));
         let target = pull_request_review::CheckoutTarget::read_only(

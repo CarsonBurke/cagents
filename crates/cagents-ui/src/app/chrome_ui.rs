@@ -662,6 +662,10 @@ pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
 
+pub(super) fn notice_cancel_checkout_id(id: u64) -> String {
+    format!("chrome.notices.cancel-checkout.{id}")
+}
+
 pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
