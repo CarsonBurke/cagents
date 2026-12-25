@@ -232,12 +232,12 @@ fn sessions(agents: &[Agent]) -> Vec<Session> {
     let mut sorted: Vec<&Agent> = agents.iter().collect();
     sorted.sort_by_cached_key(|agent| agent_order(agent));
     let mut sessions: Vec<Session> = Vec::new();
-    let mut alike: HashMap<(ChannelId, &str), usize> = HashMap::new();
+    let mut alike: HashMap<(ChannelId, Option<Provider>, &str), usize> = HashMap::new();
     for agent in sorted {
         if let Some(channel) = agent.channel
             && !matches!(agent.state, AgentState::Setup(_))
         {
-            match alike.entry((channel.id, agent.title.as_str())) {
+            match alike.entry((channel.id, agent.provider, agent.title.as_str())) {
                 hash_map::Entry::Occupied(index) => {
                     sessions[*index.get()].panes += 1;
                     continue;
@@ -1974,34 +1974,67 @@ impl<'a> View<'a> {
             AgentState::Agent(standing) => AttentionState::of_standing(standing),
             AgentState::Shell | AgentState::Setup(_) => None,
         };
-        let glyph: Element<'a, Action> = match (session.state, mark, session.provider) {
-            (AgentState::Setup(setup), ..) => setup.mark(),
-            (_, Some(AttentionState::Working), _) => {
-                crate::sidebar::attention_mark(AttentionState::Working, 12)
+        let mut content: Vec<Element<'a, Action>> = Vec::with_capacity(4);
+        match (session.state, mark, session.provider) {
+            (AgentState::Setup(setup), ..) => content.push(setup.mark()),
+            (_, Some(mark), Some(provider)) => {
+                let mark_size = if mark == AttentionState::Working {
+                    12
+                } else {
+                    design::COMPACT_ICON_SIZE
+                };
+                content.push(crate::sidebar::attention_mark(mark, mark_size));
+                content.push(
+                    widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
             }
-            (_, Some(mark), _) => crate::sidebar::attention_mark(mark, design::COMPACT_ICON_SIZE),
-            (_, None, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-            (_, None, None) => widget::icon(Icon::Terminal.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-        };
-        let mut description = format!("{}, {}", session.title, session.state.label());
+            (_, Some(mark), None) => {
+                let mark_size = if mark == AttentionState::Working {
+                    12
+                } else {
+                    design::COMPACT_ICON_SIZE
+                };
+                content.push(crate::sidebar::attention_mark(mark, mark_size));
+            }
+            (_, None, Some(provider)) => {
+                content.push(
+                    widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
+            }
+            (_, None, None) => {
+                content.push(
+                    widget::icon(Icon::Terminal.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
+            }
+        }
+        let mut description = session.title.clone();
+        if let Some(provider) = session.provider
+            && !session.title.eq_ignore_ascii_case(provider.label())
+        {
+            description.push_str(", ");
+            description.push_str(provider.label());
+        }
+        description.push_str(", ");
+        description.push_str(&session.state.label());
         if session.panes > 1 {
             description.push_str(&format!(", {} panes here", session.panes));
         }
-        let mut content = vec![
-            glyph,
-            // Every session is as wide as the others, so a long title fades
-            // at the same length as its neighbours'.
+        // Every session is as wide as the others, so a long title fades
+        // at the same length as its neighbours'.
+        content.push(
             crate::ui_controls::FadeText::caption(match session.state {
                 AgentState::Setup(setup) => setup.words(),
                 _ => session.title.as_str(),
             })
             .width(Length::Fill)
             .into(),
-        ];
+        );
         if session.panes > 1 {
             content.push(
                 design::caption(format!("×{}", session.panes))

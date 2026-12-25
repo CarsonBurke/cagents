@@ -58,6 +58,9 @@ pub struct RequestSummary {
     /// the whole request; see [`Request::quick_answers`].
     #[serde(skip)]
     pub quick: Vec<QuickAnswer>,
+    /// Unix milliseconds when this request was first observed, when known.
+    #[serde(skip)]
+    pub asked_at_ms: Option<u64>,
 }
 
 /// What an approval would do, as its provider states it from the call it
@@ -163,6 +166,7 @@ impl Request {
             id: self.id.clone(),
             token: self.token(),
             quick: self.quick_answers(whole, read),
+            asked_at_ms: None,
         })
     }
 

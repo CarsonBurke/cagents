@@ -2310,6 +2310,13 @@ impl RepositoryRuntime {
         Ok(Task::batch([shown, self.focus_editor(card)]))
     }
 
+    /// Whether showing a line of the buffer has to wait for a save or for a
+    /// comparison with the file on disk.
+    pub fn jump_waits(&self) -> bool {
+        self.current_disk_comparison().is_some()
+            || (!self.editable_surface_visible() && self.is_saving())
+    }
+
     /// Brings the buffer on screen for a jump the reader asked for, from
     /// Preview or Diff, before the caret moves there.
     ///
@@ -2326,9 +2333,7 @@ impl RepositoryRuntime {
             return Err(RevealRefusal::NotInBuffer);
         }
         // Refused before anything switches, so a refusal changes nothing.
-        if self.current_disk_comparison().is_some()
-            || (!self.editable_surface_visible() && self.is_saving())
-        {
+        if self.jump_waits() {
             return Err(RevealRefusal::Busy);
         }
         let mut tasks = Vec::new();

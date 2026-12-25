@@ -1086,6 +1086,89 @@ fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
     server.join().unwrap();
 }
 
+/// A Codex agent whose run succeeded, waited for while its listings say
+/// `listed`, one after the other.
+fn wait_for_codex(listed: Vec<State>, timeout: Duration) -> Waited {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let (_, reply) = running();
+    let ObservedStatus {
+        mut agent, mut run, ..
+    } = status_reply(reply).unwrap();
+    agent.spec.provider = Provider::Codex;
+    run.state = State::Succeeded;
+    run.finished_ms = Some(2);
+    let run_id = run.id;
+    let target = WaitTarget::Agent {
+        agent: agent.id,
+        run: run_id,
+    };
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+            ServerResponse::Agent(Reply::Status {
+                agent: agent.clone(),
+                run,
+            }),
+        );
+        for state in listed {
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent: agent.clone(),
+                    run: run_id,
+                    state,
+                }])),
+            );
+        }
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none(),
+            "nothing more is asked"
+        );
+    });
+    let mut client = ControlClient::from_stream(client_stream).unwrap();
+    let waited = client
+        .wait_agents(Authority::default(), &[target], false, false, timeout)
+        .unwrap();
+    drop(client);
+    server.join().unwrap();
+    waited
+}
+
+#[test]
+fn agent_wait_outlasts_the_moment_between_two_turns_of_a_goal() {
+    let waited = wait_for_codex(
+        vec![
+            State::Succeeded,
+            State::Running,
+            State::Succeeded,
+            State::Succeeded,
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(waited.ended_by(), "runs");
+    assert_eq!(waited.statuses[0].state, State::Succeeded);
+}
+
+#[test]
+fn agent_wait_that_ends_at_an_idle_codex_agent_has_not_timed_out() {
+    let waited = wait_for_codex(vec![State::Succeeded], Duration::from_millis(400));
+    assert!(!waited.timed_out);
+    assert_eq!(waited.ended_by(), "runs");
+}
+
 #[test]
 fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
     // Whether another prompt was queued behind it since the wait began.
@@ -5057,4 +5140,87 @@ fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rp
     );
     drop(session);
     server.join().unwrap();
+}
+
+#[test]
+fn requests_lines_and_json_include_wait_age_and_asked_at_ms_only_when_known() {
+    use cagents::chat::{Choice, Request, RequestKind};
+    let agent = AgentId::new();
+    let chat_id = TerminalId::new();
+    let other_chat = TerminalId::new();
+    let request = Request {
+        kind: RequestKind::Approval,
+        id: "r0123456789abcdef0123456789abcdef".into(),
+        title: "Bash: cargo test".into(),
+        description: "Run tests".into(),
+        fields: Vec::new(),
+        actions: vec![Choice {
+            id: "allow".into(),
+            label: "Allow".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    let other = Request {
+        id: "rfedcba9876543210fedcba9876543210".into(),
+        title: "Bash: cargo clippy".into(),
+        ..request.clone()
+    };
+
+    let now = 20 * 60_000;
+    let asked_at_ms = 8 * 60_000;
+    let times = BTreeMap::from([
+        ((chat_id, request.id.clone()), asked_at_ms),
+        ((other_chat, "shared".into()), 1_000),
+        ((chat_id, "shared".into()), 2_000),
+    ]);
+
+    // Exact chat_id lookup resolves even when another chat shares a raw id;
+    // unique request_id fallback resolves when chat_id is None; ambiguous raw
+    // id with chat_id None is left unknown.
+    let matched = request_asked_at_for(&[request.clone(), other.clone()], &times, Some(chat_id));
+    assert_eq!(matched.get(&request.id), Some(&asked_at_ms));
+    assert_eq!(matched.get(&other.id), None);
+    let fallback = request_asked_at_for(&[request.clone()], &times, None);
+    assert_eq!(fallback.get(&request.id), Some(&asked_at_ms));
+    let shared = Request {
+        id: "shared".into(),
+        ..request.clone()
+    };
+    assert!(request_asked_at_for(&[shared.clone()], &times, None).is_empty());
+    assert_eq!(
+        request_asked_at_for(&[shared], &times, Some(chat_id)).get("shared"),
+        Some(&2_000)
+    );
+
+    // Human output appends ` (waiting {elapsed})` only when timestamp is known.
+    let with_age = requests_lines_at(
+        agent,
+        &[request.clone(), other.clone()],
+        Handles::default(),
+        &matched,
+        now,
+    );
+    assert!(
+        with_age.contains(&format!(
+            "request {}: Bash: cargo test (waiting 12 min)\n",
+            request.id
+        )),
+        "{with_age}"
+    );
+    assert!(
+        with_age.contains(&format!("request {}: Bash: cargo clippy\n", other.id)),
+        "{with_age}"
+    );
+
+    let without_age = requests_lines(agent, std::slice::from_ref(&request), Handles::default());
+    assert!(
+        without_age.starts_with(&format!("request {}: Bash: cargo test\n", request.id)),
+        "{without_age}"
+    );
+
+    // JSON includes `asked_at_ms` when known and omits it when absent.
+    let json_rows = requests_json(&[request, other], &matched);
+    assert_eq!(json_rows[0]["asked_at_ms"], json!(asked_at_ms));
+    assert!(json_rows[1].get("asked_at_ms").is_none());
 }

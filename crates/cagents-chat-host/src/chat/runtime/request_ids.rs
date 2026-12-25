@@ -36,6 +36,8 @@ struct Open {
     raw: String,
     /// [`Request::token`], which any change to the prompt changes.
     token: String,
+    /// Unix milliseconds when this prompt was first observed, when known.
+    asked_at_ms: Option<u64>,
 }
 
 impl RequestIds {
@@ -61,14 +63,25 @@ impl RequestIds {
         };
     }
 
-    /// The id to show `request` under, and the id of the prompt it takes the
-    /// place of, when the provider asks something else under the same id.
-    pub(super) fn bind(&mut self, request: &Request) -> (String, Option<String>) {
+    /// The id to show `request` under, the id of the prompt it takes the
+    /// place of when the provider asks something else under the same id, and
+    /// when this prompt was first observed (`now_ms` for a new or replaced
+    /// prompt, or the preserved timestamp when re-emitted or restored after a
+    /// reset).
+    pub(super) fn bind(
+        &mut self,
+        request: &Request,
+        now_ms: Option<u64>,
+    ) -> (String, Option<String>, Option<u64>) {
         let token = request.token();
         let mut replaced = None;
         if let Some(index) = self.open.iter().position(|open| open.raw == request.id) {
             if self.open[index].token == token {
-                return (self.open[index].shown.clone(), None);
+                return (
+                    self.open[index].shown.clone(),
+                    None,
+                    self.open[index].asked_at_ms,
+                );
             }
             replaced = Some(self.open.remove(index).shown);
         }
@@ -80,8 +93,9 @@ impl RequestIds {
             let waiting = self.set_aside.remove(index);
             if waiting.token == token {
                 let shown = waiting.shown.clone();
+                let asked_at_ms = waiting.asked_at_ms;
                 self.open.push(waiting);
-                return (shown, replaced);
+                return (shown, replaced, asked_at_ms);
             }
         }
         let first = shown_id(&self.provider, request, 0);
@@ -95,8 +109,9 @@ impl RequestIds {
             shown: shown.clone(),
             raw: request.id.clone(),
             token,
+            asked_at_ms: now_ms,
         });
-        (shown, replaced)
+        (shown, replaced, now_ms)
     }
 
     /// The provider stopped waiting on its request `raw`; the id it was
@@ -147,8 +162,10 @@ pub(super) fn bind_published(
     provider: &str,
     requests: &mut [Request],
     readings: &mut BTreeMap<String, RequestReading>,
+    asked_at: &mut BTreeMap<String, u64>,
 ) -> BTreeMap<String, String> {
     let mut read = std::mem::take(readings);
+    let mut times = std::mem::take(asked_at);
     requests
         .iter_mut()
         .map(|request| {
@@ -156,6 +173,9 @@ pub(super) fn bind_published(
             let raw = std::mem::replace(&mut request.id, shown.clone());
             if let Some(reading) = read.remove(&raw) {
                 readings.insert(shown.clone(), reading);
+            }
+            if let Some(at) = times.remove(&raw) {
+                asked_at.insert(shown.clone(), at);
             }
             (shown, raw)
         })
@@ -232,12 +252,19 @@ mod tests {
     #[test]
     fn a_prompt_keeps_its_id_while_the_same_process_waits_on_it() {
         let request = asks("0", "ls");
-        let (shown, replaced) = of(7, 100).bind(&request);
+        let (shown, replaced, asked_at) = of(7, 100).bind(&request, Some(1_000));
         assert_eq!(replaced, None);
+        assert_eq!(asked_at, Some(1_000));
         // Another daemon attaches to the same process and reads it again.
         let mut again = of(7, 100);
-        assert_eq!(again.bind(&request), (shown.clone(), None));
-        assert_eq!(again.bind(&request), (shown.clone(), None));
+        assert_eq!(
+            again.bind(&request, Some(2_000)),
+            (shown.clone(), None, Some(2_000))
+        );
+        assert_eq!(
+            again.bind(&request, Some(3_000)),
+            (shown.clone(), None, Some(2_000))
+        );
         assert_eq!(again.raw(&shown), Some("0"));
         assert_eq!(again.raw("0"), None);
         assert_eq!(again.raw_request(&asks(&shown, "ls")), Some(request));
@@ -246,19 +273,19 @@ mod tests {
     #[test]
     fn another_process_prompt_or_time_makes_another_id() {
         let request = asks("0", "ls");
-        let (shown, _) = of(7, 100).bind(&request);
+        let (shown, _, _) = of(7, 100).bind(&request, Some(1_000));
         let mut ids = of(7, 100);
-        assert_ne!(of(8, 100).bind(&request).0, shown);
-        assert_ne!(of(7, 101).bind(&request).0, shown);
-        assert_ne!(RequestIds::new().bind(&request).0, shown);
-        assert_ne!(ids.bind(&asks("\"0\"", "ls")).0, shown);
-        assert_eq!(ids.bind(&request).0, shown);
+        assert_ne!(of(8, 100).bind(&request, Some(1_000)).0, shown);
+        assert_ne!(of(7, 101).bind(&request, Some(1_000)).0, shown);
+        assert_ne!(RequestIds::new().bind(&request, Some(1_000)).0, shown);
+        assert_ne!(ids.bind(&asks("\"0\"", "ls"), Some(1_000)).0, shown);
+        assert_eq!(ids.bind(&request, Some(1_000)).0, shown);
         // The same again after it was settled is another prompt each time.
         assert_eq!(ids.resolve("0"), Some(shown.clone()));
         assert_eq!(ids.resolve("0"), None);
-        let (second, _) = ids.bind(&request);
+        let (second, _, _) = ids.bind(&request, Some(2_000));
         assert_eq!(ids.resolve("0"), Some(second.clone()));
-        let (third, _) = ids.bind(&request);
+        let (third, _, _) = ids.bind(&request, Some(3_000));
         assert!(shown != second && second != third && shown != third);
         assert!([&shown, &second, &third].map(|id| names_one_prompt(id)) == [true; 3]);
         assert!(!["0", "\"0\"", "r0", ""].into_iter().any(names_one_prompt));
@@ -270,27 +297,38 @@ mod tests {
     #[test]
     fn a_prompt_that_changes_replaces_the_one_that_was_read() {
         let mut ids = of(7, 100);
-        let (listing, _) = ids.bind(&asks("0", "ls"));
-        let (removal, replaced) = ids.bind(&asks("0", "rm -r build"));
+        let (listing, _, asked_listing) = ids.bind(&asks("0", "ls"), Some(1_000));
+        assert_eq!(asked_listing, Some(1_000));
+        let (removal, replaced, asked_removal) = ids.bind(&asks("0", "rm -r build"), Some(5_000));
         assert_ne!(removal, listing);
         assert_eq!(replaced.as_deref(), Some(listing.as_str()));
+        assert_eq!(asked_removal, Some(5_000));
         assert_eq!(ids.raw(&listing), None);
         // Nor does the first id come back with what it named.
-        let (listing_again, replaced) = ids.bind(&asks("0", "ls"));
+        let (listing_again, replaced, asked_again) = ids.bind(&asks("0", "ls"), Some(9_000));
         assert_ne!(listing_again, listing);
         assert_eq!(replaced, Some(removal));
+        assert_eq!(asked_again, Some(9_000));
     }
 
     #[test]
     fn a_prompt_still_open_after_a_reset_keeps_its_id() {
         let mut ids = of(7, 100);
-        let (listing, _) = ids.bind(&asks("0", "ls"));
-        let (removal, _) = ids.bind(&asks("1", "rm -r build"));
-        for _ in 0..2 {
+        let (listing, _, listing_at) = ids.bind(&asks("0", "ls"), Some(1_000));
+        let (removal, _, removal_at) = ids.bind(&asks("1", "rm -r build"), Some(2_000));
+        assert_eq!(listing_at, Some(1_000));
+        assert_eq!(removal_at, Some(2_000));
+        for later in [5_000, 9_000] {
             ids.reset();
             assert_eq!(ids.raw(&listing), None);
-            assert_eq!(ids.bind(&asks("0", "ls")), (listing.clone(), None));
-            assert_eq!(ids.bind(&asks("1", "rm -r build")), (removal.clone(), None));
+            assert_eq!(
+                ids.bind(&asks("0", "ls"), Some(later)),
+                (listing.clone(), None, Some(1_000))
+            );
+            assert_eq!(
+                ids.bind(&asks("1", "rm -r build"), Some(later)),
+                (removal.clone(), None, Some(2_000))
+            );
             ids.end_reset();
         }
         assert_eq!(ids.raw(&listing), Some("0"));
@@ -300,22 +338,25 @@ mod tests {
     #[test]
     fn a_prompt_that_changes_settles_or_comes_later_after_a_reset_has_another_id() {
         let mut ids = of(7, 100);
-        let (listing, _) = ids.bind(&asks("0", "ls"));
+        let (listing, _, _) = ids.bind(&asks("0", "ls"), Some(1_000));
         ids.reset();
-        let (removal, replaced) = ids.bind(&asks("0", "rm -r build"));
+        let (removal, replaced, asked_removal) = ids.bind(&asks("0", "rm -r build"), Some(4_000));
         assert_ne!(removal, listing);
         assert_eq!(replaced, None);
+        assert_eq!(asked_removal, Some(4_000));
         assert_eq!(ids.raw(&listing), None);
 
         ids.reset();
         assert_eq!(ids.resolve("0"), None);
-        let (settled, _) = ids.bind(&asks("0", "rm -r build"));
+        let (settled, _, asked_settled) = ids.bind(&asks("0", "rm -r build"), Some(6_000));
         assert_ne!(settled, removal);
+        assert_eq!(asked_settled, Some(6_000));
 
         ids.reset();
         ids.end_reset();
-        let (later, _) = ids.bind(&asks("0", "rm -r build"));
+        let (later, _, asked_later) = ids.bind(&asks("0", "rm -r build"), Some(8_000));
         assert!(later != settled && later != removal);
+        assert_eq!(asked_later, Some(8_000));
         assert_eq!(ids.raw(&settled), None);
     }
 
@@ -324,20 +365,20 @@ mod tests {
         let request = asks("0", "ls");
         for reset in [false, true] {
             let mut ids = of(7, 100);
-            let (before, _) = ids.bind(&request);
+            let (before, _, _) = ids.bind(&request, Some(1_000));
             if reset {
                 ids.reset();
             }
             ids.follow(&Process { pid: 8, start: 200 });
             assert_eq!(ids.raw(&before), None);
-            assert_ne!(ids.bind(&request).0, before);
+            assert_ne!(ids.bind(&request, Some(2_000)).0, before);
             assert_eq!(ids.raw(&before), None);
         }
     }
 
     #[test]
     fn an_id_can_be_typed_in_a_shell_as_it_is() {
-        let (shown, _) = of(7, 100).bind(&asks("\"$(id)\"", "ls"));
+        let (shown, _, _) = of(7, 100).bind(&asks("\"$(id)\"", "ls"), Some(1_000));
         assert_eq!(shown.len(), 33);
         assert!(shown.starts_with('r'));
         assert!(
@@ -362,10 +403,10 @@ mod tests {
             }],
             ..asks("0", "Sign in")
         };
-        let (one, _) = of(7, 100).bind(&with("one"));
+        let (one, _, _) = of(7, 100).bind(&with("one"), Some(1_000));
         let mut ids = of(7, 100);
-        assert_eq!(ids.bind(&with("two")).0, one);
-        let (changed, replaced) = ids.bind(&with("one"));
+        assert_eq!(ids.bind(&with("two"), Some(1_000)).0, one);
+        let (changed, replaced, _) = ids.bind(&with("one"), Some(2_000));
         assert_ne!(changed, one);
         assert_eq!(replaced, Some(one));
     }
@@ -382,22 +423,55 @@ mod tests {
                         answers: BTreeMap::from([("allow".to_owned(), PlainAnswer::Allow)]),
                     },
                 )]),
+                BTreeMap::from([("0".to_owned(), 1_000), ("1".to_owned(), 2_000)]),
             )
         };
-        let (mut requests, mut readings) = published();
-        let raw = bind_published("helper:7:100", &mut requests, &mut readings);
+        let (mut requests, mut readings, mut asked_at) = published();
+        let raw = bind_published("helper:7:100", &mut requests, &mut readings, &mut asked_at);
         assert_eq!(raw[&requests[0].id], "0");
         assert_eq!(raw[&requests[1].id], "1");
         assert_eq!(readings.len(), 1);
         assert!(readings.contains_key(&requests[1].id));
-        let (mut again, mut readings) = published();
+        assert_eq!(asked_at.get(&requests[0].id), Some(&1_000));
+        assert_eq!(asked_at.get(&requests[1].id), Some(&2_000));
+        let (mut again, mut readings, mut asked_at) = published();
         assert_eq!(
-            bind_published("helper:7:100", &mut again, &mut readings),
+            bind_published("helper:7:100", &mut again, &mut readings, &mut asked_at),
             raw
         );
         assert_eq!(again, requests);
-        let (mut restarted, mut readings) = published();
-        bind_published("helper:8:100", &mut restarted, &mut readings);
+        let (mut restarted, mut readings, mut asked_at) = published();
+        bind_published("helper:8:100", &mut restarted, &mut readings, &mut asked_at);
         assert!(!raw.contains_key(&restarted[0].id));
+        assert_eq!(asked_at.get(&restarted[0].id), Some(&1_000));
+    }
+
+    #[test]
+    fn asked_at_is_stamped_once_preserved_across_reemit_and_reset_and_refreshed_on_replace() {
+        let mut ids = of(7, 100);
+        let (shown, replaced, first) = ids.bind(&asks("0", "cargo test"), Some(10_000));
+        assert_eq!(replaced, None);
+        assert_eq!(first, Some(10_000));
+
+        // Duplicate re-emit keeps original id and timestamp.
+        let (again, replaced, kept) = ids.bind(&asks("0", "cargo test"), Some(25_000));
+        assert_eq!(again, shown);
+        assert_eq!(replaced, None);
+        assert_eq!(kept, Some(10_000));
+
+        // Reset + re-emit preserves original id and timestamp.
+        ids.reset();
+        let (restored, replaced, kept_after_reset) =
+            ids.bind(&asks("0", "cargo test"), Some(40_000));
+        ids.end_reset();
+        assert_eq!(restored, shown);
+        assert_eq!(replaced, None);
+        assert_eq!(kept_after_reset, Some(10_000));
+
+        // Different content under same raw id gets a new id and refreshed timestamp.
+        let (next, replaced, refreshed) = ids.bind(&asks("0", "cargo clippy"), Some(55_000));
+        assert_ne!(next, shown);
+        assert_eq!(replaced, Some(shown));
+        assert_eq!(refreshed, Some(55_000));
     }
 }

@@ -17,13 +17,12 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    super::{directory, ownership},
-    Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept, LONGEST_RETRY, Lineage,
-    MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY,
-    SETTLING, SharedHost, State, Stop, Turn, Who,
-    account_selection::AccountSelection,
-    after, attempts, consoles, conversation_of, give_up, lineage_of, mailbox, narrowed_meanwhile,
-    network, now, owed_modes, resume, runtime, sooner, unfinished, with_registry,
+    super::ownership, Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept,
+    LONGEST_RETRY, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, Registry,
+    SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    account_selection::AccountSelection, after, attempts, consoles, conversation_of, give_up,
+    lineage_of, mailbox, narrowed_meanwhile, network, now, owed_modes, resume, runtime, sooner,
+    unfinished, with_registry,
 };
 use crate::{
     account::AccountId,
@@ -508,7 +507,13 @@ impl Continuations {
                 let Some(turn) = Turn::of(host, chat) else {
                     return Ok(Look::At(Some(after(now, RETRY))));
                 };
+                let phase = wait.phase;
                 match self.at_the_stop(host, &mut wait, chat, turn, availability, &handle)? {
+                    Some(true) if wait.phase != phase => {
+                        // The windows still say that it goes on by itself.
+                        self.stops_giving_way(wait.lineage);
+                        courier.plan_changed(sessions(host, &wait)?);
+                    }
                     Some(true) => {}
                     Some(false) => return Ok(Look::Over(wait.into(), None)),
                     None => return Ok(Look::At(Some(after(now, RETRY)))),
@@ -1453,7 +1458,11 @@ fn hosted(
 
 /// Every process the conversation has had, the latest first.
 fn sessions(host: &SharedHost, wait: &LimitWait) -> Result<Vec<TerminalId>, String> {
-    let mut sessions = with_registry(host, |registry| registry.lineage_succession(wait.lineage))?;
+    with_registry(host, |registry| sessions_in(registry, wait))
+}
+
+fn sessions_in(registry: &Registry, wait: &LimitWait) -> Result<Vec<TerminalId>, String> {
+    let mut sessions = registry.lineage_succession(wait.lineage)?;
     for id in [wait.session.id, wait.lineage.0] {
         if !sessions.contains(&id) {
             sessions.push(id);
@@ -1716,36 +1725,70 @@ fn holds_messages_until(wait: &LimitWait, now: u64) -> Option<u64> {
     (goes_on_with_usage(wait, now) && now <= at_most).then_some(at_most)
 }
 
-/// The usage limit that stopped the conversation of `chat`, for a process
-/// opened since, which reports none, and when it did. `None` where messages
-/// don't wait for the conversation, until a look found no account with room,
-/// and once the usage it waits for is due back.
-pub(in crate::host) fn saved_limit(
+/// What a listing says of a conversation that is out of usage until it goes on
+/// by itself. Its process may be one opened since, which reports no limit.
+#[derive(Clone, Copy)]
+pub(in crate::host::agent_execution) struct OutOfUsage {
+    /// When the limit stopped it.
+    pub(in crate::host::agent_execution) stopped_ms: u64,
+    /// When it can go on, where that is known.
+    pub(in crate::host::agent_execution) until_ms: Option<u64>,
+}
+
+impl OutOfUsage {
+    /// None for one whose usage is due back, or that only waits for its turn
+    /// under an account it moved to, which has usage.
+    fn of(wait: &LimitWait, now: u64) -> Option<Self> {
+        let waits_for = wait.waits_for.as_ref()?;
+        let has_usage = waits_for.until_ms.is_some_and(|until| until <= now);
+        (goes_on_with_usage(wait, now) && !has_usage).then_some(Self {
+            stopped_ms: wait.stopped_ms,
+            until_ms: waits_for.until_ms,
+        })
+    }
+
+    /// Whether that still stops the conversation in the process `handle` runs.
+    /// Once it took another turn it went on, which the courier has yet to see.
+    pub(in crate::host::agent_execution) fn stops(&self, handle: &runtime::Handle) -> bool {
+        !handle.turn_accepted()
+            && handle
+                .finished_at()
+                .is_none_or(|finished| finished <= self.stopped_ms)
+    }
+}
+
+/// Every conversation that is out of usage and goes on by itself.
+pub(in crate::host::agent_execution) fn out_of_usage(
     registry: &Registry,
-    chat: TerminalId,
     now: u64,
-) -> Option<(UsageLimit, u64)> {
-    let wait = registry.limit_wait_of(chat).unwrap_or_else(|error| {
-        tracing::warn!(%chat, %error, "cannot read whether a conversation waits for usage");
-        None
-    })?;
-    holds_messages_until(&wait, now)?;
-    let until = wait.waits_for.as_ref()?.until_ms;
-    if until.is_some_and(|until| until <= now) {
-        return None;
-    }
-    // Which limit it was isn't saved.
-    let mut limit = directory::usage_limit(
-        wait.session.launch.provider,
-        "Usage limit reached",
-        Some(wait.stopped_ms),
-        None,
-        now,
-    )?;
-    if let Some(until) = until {
-        directory::until_it_goes_on(&mut limit, until);
-    }
-    Some((limit, wait.stopped_ms))
+) -> Result<BTreeMap<Lineage, OutOfUsage>, String> {
+    Ok(registry
+        .limit_waits()?
+        .iter()
+        .filter_map(|wait| Some((wait.lineage, OutOfUsage::of(wait, now)?)))
+        .collect())
+}
+
+/// Those of [`out_of_usage`] by every process each has had. Reads no more than
+/// the waits where nothing waits.
+pub(in crate::host::agent_execution) fn chats_out_of_usage(
+    host: &SharedHost,
+    now: u64,
+) -> BTreeMap<TerminalId, OutOfUsage> {
+    with_registry(host, |registry| {
+        let mut chats = BTreeMap::new();
+        for wait in registry.limit_waits()? {
+            if let Some(out) = OutOfUsage::of(&wait, now) {
+                let sessions = sessions_in(registry, &wait)?;
+                chats.extend(sessions.into_iter().map(|chat| (chat, out)));
+            }
+        }
+        Ok(chats)
+    })
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot read which conversations wait for usage");
+        BTreeMap::new()
+    })
 }
 
 /// Whether a conversation goes on by itself once an account has usage again,
@@ -2124,6 +2167,11 @@ pub(super) fn mode_arrived(
     {
         return false;
     }
+    // Where nothing was kept, there was none for this one to take the place of,
+    // as where the agent only just began to plan.
+    if modes.row(&place.name).is_none() && place.starts_in_more(mode) {
+        held.has(mode, place.instance, true, None);
+    }
     if place.provider == Provider::Codex {
         held.confirms(mode.to_owned());
     }
@@ -2358,9 +2406,8 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
             state: match wait.phase {
                 // Why is said once the person has it go on.
                 _ if newer => LimitWaitState::Ended,
-                _ if going => LimitWaitState::Waiting,
-                WaitPhase::Waiting if overdue(&wait, now) => LimitWaitState::Overdue,
-                WaitPhase::Waiting => LimitWaitState::Waiting,
+                _ if going || goes_on_with_usage(&wait, now) => LimitWaitState::Waiting,
+                WaitPhase::Waiting => LimitWaitState::Overdue,
                 WaitPhase::Asking => LimitWaitState::Unsure,
                 WaitPhase::Ended => LimitWaitState::Ended,
             },
@@ -2504,6 +2551,7 @@ impl Continuations {
 #[cfg(test)]
 mod tests {
     use super::{super::Place, *};
+    use crate::model::LaunchRecipe;
 
     /// A mode of each provider that has them, and one that allows less.
     const MODES: [(Provider, &str, &str); 4] = [
@@ -2536,6 +2584,13 @@ mod tests {
                 name: String::new(),
                 instance: uuid::Uuid::new_v4(),
                 provider,
+                recipe: LaunchRecipe {
+                    program: String::new(),
+                    arguments: Vec::new(),
+                    working_directory: Default::default(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
                 launched: PermissionPreview::Known(launched.map(str::to_owned)),
             };
             assert!(place(Some(wide)).outlasts(narrow), "{provider:?}");

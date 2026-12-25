@@ -508,7 +508,9 @@ impl Actor {
             // Our close frame goes out only once nothing runs. A turn that starts
             // after it can't be interrupted here any more, and the peer hanging
             // up then loses nothing that closing waited for.
-            let busy = !close_sent && self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            let busy = !close_sent
+                && self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                && !(interrupt_sent && self.only_a_later_turn_runs());
             if closing.is_some()
                 && !close_sent
                 && !peer_closed
@@ -706,6 +708,7 @@ impl Actor {
             let settles = !close_sent && !peer_closed && !flushing;
             if settles && !read_again {
                 let now = Instant::now();
+                self.expire_task_stops(now);
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
@@ -739,7 +742,11 @@ impl Actor {
             };
             let now = Instant::now();
             let timeout = self.receipt_retries.poll_timeout(timeout, now);
-            let deadline = self.adapter.outcome_deadline().filter(|_| settles);
+            let deadline = [self.adapter.outcome_deadline(), self.task_stop_deadline()]
+                .into_iter()
+                .flatten()
+                .min()
+                .filter(|_| settles);
             let timeout = Self::poll_timeout_at(timeout, deadline, now);
             let command_stops = self
                 .native_holder
@@ -1486,5 +1493,84 @@ mod tests {
             "{error}"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An unanswered task stop on a WebSocket actor wakes its poll loop and
+    /// fails as unacknowledged while the connection stays open.
+    #[test]
+    fn an_unanswered_task_stop_times_out_on_websocket() {
+        use std::collections::BTreeMap;
+
+        struct SilentStop;
+        impl Adapter for SilentStop {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Err("fixture does not accept provider commands".into())
+            }
+
+            fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+                Ok(Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Pending(item.into())),
+                    ..Step::default()
+                })
+            }
+
+            fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codex.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            if let Ok(mut socket) = tungstenite::accept(stream) {
+                while socket.read().is_ok() {}
+            }
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/silent-stop-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let mut adapter: Box<dyn Adapter> = Box::new(SilentStop);
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.snapshot(None).unwrap().ready {
+            assert_eq!(handle.failure(), None);
+            assert!(Instant::now() < deadline, "the chat never became ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let reply = handle
+            .enqueue_actor_command(ActorCommand::StopTask("server".into()))
+            .unwrap();
+        assert!(matches!(
+            reply.recv_timeout(COMMAND_ACKNOWLEDGEMENT + Duration::from_secs(5)),
+            Ok(Err(Rejection::Unacknowledged(_)))
+        ));
+        assert_eq!(handle.failure(), None);
+        handle.close().unwrap();
+        server.join().unwrap();
     }
 }

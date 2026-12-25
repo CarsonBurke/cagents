@@ -129,6 +129,11 @@ impl State {
         })
     }
 
+    /// Whether the form that asks what to clone is open.
+    pub(super) fn asks_what_to_clone(&self) -> bool {
+        self.clone.is_some()
+    }
+
     /// Whether the sign-in that runs in `terminal` was started here.
     pub(super) fn signs_in_through(&self, terminal: TerminalId) -> bool {
         self.signing_in

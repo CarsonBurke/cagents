@@ -15,6 +15,8 @@ that short whole, and cuts a longer request. tests/fixture_workspace.py holds
 the scenes to that.
 """
 
+from __future__ import annotations
+
 import dataclasses
 
 # The longest request the app takes as a title whole; see SHORT_WHOLE in

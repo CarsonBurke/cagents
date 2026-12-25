@@ -609,6 +609,14 @@ pub enum Action {
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// Stops one command the agent left running, by the row that started it.
+    StopTask(Target, String),
+    /// How that Stop, pressed at the instant given, went.
+    TaskStopFinished(Target, String, Instant, chat::TaskStop),
+    /// The command has had time enough to go since that Stop.
+    TaskStopOverdue(Target, String, Instant),
+    /// Whether one command can be stopped alone is known, where it wasn't.
+    TaskStopsKnown(Target),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1286,6 +1294,10 @@ impl Action {
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::StopTask(..) => "StopTask",
+            Self::TaskStopFinished(..) => "TaskStopFinished",
+            Self::TaskStopOverdue(..) => "TaskStopOverdue",
+            Self::TaskStopsKnown(..) => "TaskStopsKnown",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1489,6 +1501,7 @@ impl Action {
             | Self::AppendProviderDraft(..)
             | Self::Command(..)
             | Self::Interrupt(..)
+            | Self::StopTask(..)
             | Self::CancelAutomaticSend(..)
             | Self::RetryUnconfirmed(..)
             | Self::DismissUnconfirmed(..)
@@ -1722,6 +1735,9 @@ impl Action {
             | Self::UnconfirmedBecame(..)
             | Self::AskDeliveringAgain(..)
             | Self::CommandsDue(..)
+            | Self::TaskStopFinished(..)
+            | Self::TaskStopOverdue(..)
+            | Self::TaskStopsKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)

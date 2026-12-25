@@ -108,7 +108,27 @@ impl State {
         if !self.offers_stewarding() {
             return None;
         }
-        let choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
+        let open = self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.pull_request.state.0 == "OPEN");
+        let mut choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
+        if !open {
+            // A merged or closed pull request can still be inspected or taken
+            // off the queue, never queued for stewarding anew.
+            choices.retain(|choice| {
+                !matches!(
+                    choice.command,
+                    Some(steward_ui::Command::Ask(Request::Mark { .. }))
+                )
+            });
+            if let Some(first) = choices.first_mut() {
+                first.divided = false;
+            }
+        }
+        if choices.is_empty() {
+            return None;
+        }
         Some(steward_ui::popover_rows(choices, Action::Steward))
     }
 
@@ -269,17 +289,43 @@ mod tests {
 
     #[test]
     fn a_closed_one_shows_what_became_of_it_and_is_not_offered_anew() {
-        let mut state = reviewing();
-        state.set_steward(Some(Arc::default()));
-        let target = state.target.as_mut().unwrap();
-        Arc::make_mut(&mut target.pull_request).state.0 = "MERGED".into();
-        assert!(!state.offers_stewarding());
-        let item = state.queue_item().unwrap();
-        state.set_steward(Some(Arc::new(Queue {
-            entries: vec![steward_ui::test_support::entry(item, Stage::Done)],
-        })));
-        assert!(state.offers_stewarding());
-        assert!(state.steward_note().is_some());
+        for closed_state in ["MERGED", "CLOSED"] {
+            let mut state = reviewing();
+            state.set_steward(Some(Arc::default()));
+            let target = state.target.as_mut().unwrap();
+            Arc::make_mut(&mut target.pull_request).state.0 = closed_state.into();
+            assert!(!state.offers_stewarding());
+            assert!(state.steward_choices().is_none());
+
+            let item = state.queue_item().unwrap();
+            for has_agent in [true, false] {
+                let mut entry = steward_ui::test_support::entry(item.clone(), Stage::Done);
+                entry.agent = has_agent.then(crate::model::AgentId::new);
+                state.set_steward(Some(Arc::new(Queue {
+                    entries: vec![entry],
+                })));
+                assert!(state.offers_stewarding());
+                assert!(state.steward_note().is_some());
+                let texts = crate::pull_request_review::tests::element_texts(
+                    state.more_choices(false, false),
+                );
+                assert!(
+                    texts.iter().any(|text| text == "Take off the queue"),
+                    "{closed_state} (has_agent={has_agent}): {texts:?}"
+                );
+                assert_eq!(
+                    texts.iter().any(|text| text == "Open its chat"),
+                    has_agent,
+                    "{closed_state} (has_agent={has_agent}): {texts:?}"
+                );
+                assert!(
+                    !texts
+                        .iter()
+                        .any(|text| text == "Steward" || text == "Steward and merge"),
+                    "{closed_state} (has_agent={has_agent}): {texts:?}"
+                );
+            }
+        }
     }
 
     #[test]

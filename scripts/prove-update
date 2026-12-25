@@ -707,12 +707,50 @@ class Windows(threading.Thread):
         """The longest time without a window, or without one that shows what `title` says."""
         longest, last = 0.0, self.seen[0][0] if self.seen else None
         for at, titles in self.seen:
-            if title in titles if title else titles:
+            if any(same_title(title, shown) for shown in titles) if title else titles:
                 longest = max(longest, at - last)
                 last = at
         if last is not None:
             longest = max(longest, self.seen[-1][0] - last)
         return round(longest * 1000.0)
+
+
+def back_since(seen):
+    """When there was a window again after the last time without one, in these looks at their titles."""
+    back = None
+    for (_, before), (at, titles) in zip(seen, seen[1:]):
+        if titles and not before:
+            back = at
+    return back
+
+
+class ChatBack(threading.Thread):
+    """Looks from the window's return on until it shows its chat again. A look reads a picture, so none is
+    taken while the service or the window is away, whose times it would change."""
+
+    def __init__(self, windows, shows_it):
+        super().__init__(daemon=True)
+        self.windows, self.shows_it = windows, shows_it
+        self.stopped = threading.Event()
+        self.after_ms = None  # how long it took at most: the look that found it is in it
+
+    def run(self):
+        while not self.stopped.wait(0.25):
+            if (back := back_since(self.windows.seen)) is None:
+                continue
+            try:
+                if self.shows_it():
+                    self.after_ms = round((time.monotonic() - back) * 1000.0)
+                    return
+            except (RuntimeError, ValueError, subprocess.SubprocessError):
+                pass  # verify_chat_in_window looks as well, and says so
+
+
+def same_title(one, other):
+    """Whether two titles name the same: each version shortens long ones its own way."""
+    one, other = (title.removesuffix(" — cagents") for title in (one, other))
+    short, long = sorted((one, other), key=len)
+    return one == other or short.endswith("…") and len(short) > 1 and long.startswith(short[:-1])
 
 
 def comes_true(condition, seconds):
@@ -735,7 +773,7 @@ def chat_to_open(seen):
 def chat_trouble(seen, over):
     """What is wrong with the chat in a window that shows these texts. It may still be trying unless all is `over`."""
     seen = "\n".join(seen.values())
-    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
+    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
 
@@ -866,6 +904,7 @@ class Proof(torture.TortureRun):
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
         self.patience += options.installer or 0.0
+        self.patience += 90.0 if options.flushes else 0.0  # strace slows a start with many chats to half a minute
         self.installer_hold = math.ceil(options.installer or 0)  # a turn has to outlast it to see the service change
         options.hold += self.installer_hold
         self.legs = []
@@ -1072,9 +1111,24 @@ class Proof(torture.TortureRun):
         self.allow_runs()
         super().seed_workload()
         self.others.seed()
+        self.talk()
         self.change_modes()
         if self.options.past:
             self.past = add_past(self.workspace_db_path, self.options.past)
+
+    def talk(self):
+        """Give each chat as many prompts and answers as one has that was in use for a while."""
+        for _ in range(self.options.talked):
+            told = self.others.tell_all(self.others.chats, "talked", 1, 0)
+            for name, (_, against) in told.items():
+                if against:
+                    self.others.fail("prompt_refused", f"{name}: {against}", 0)
+            tokens = [token for token, against in told.values() if not against]
+            tokens += self.send_all("talked", dict.fromkeys(self.chats, "steps=1 sleep=0"), 0).values()
+            if missing := self.others.wait_for(tokens, "prompt_done", 60.0):
+                self.record_failure("prompt_stuck", "chats", f"no answer within 60 s before the first switch: "
+                                    f"{', '.join(sorted(missing))}", kill_index=0)
+                return
 
     def before_chats(self):
         received = self.work_dir / "typed"
@@ -1159,9 +1213,11 @@ class Proof(torture.TortureRun):
             try:
                 answer = ask(self.socket_path, question, timeout=15.0)
             except (OSError, ValueError) as error:
-                if self.options.strikes:
-                    return pressed, asked  # the blow came first
-                raise RuntimeError(f"the update was not answered: {error}") from error
+                if not self.options.strikes:  # or else the blow came first
+                    self.record_failure("request_failed", "switch", f"the update was not answered: {error}",
+                                        kill_index=self.legs[-1]["leg"])
+                # Whether it began all the same shows in who serves next.
+                return pressed, asked
             if (answer.get("update") or {}).get("accepted"):
                 return pressed, asked
             final = not (answer.get("refused") or {}).get("retry")
@@ -1514,6 +1570,7 @@ class InstalledProof(Proof):
 
     root_is_prepared = True
     asks_itself = False  # its own command does
+    at_desktop = threading.Lock()  # one look or picture at a time
 
     def __init__(self, options):
         old, new = installed_versions(options.install, options.feed)
@@ -1629,7 +1686,9 @@ class InstalledProof(Proof):
 
     def seen(self):
         """The texts on the private desktop, each by the reference a click takes."""
-        return {text["ref"]: text["text"] for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
+        with self.at_desktop:
+            return {text["ref"]: text["text"]
+                    for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1674,13 +1733,16 @@ class InstalledProof(Proof):
             if titles := self.windows.now():
                 self.shown = titles[0]
                 self.windows.start()
+                self.chat_back = ChatBack(self.windows, lambda: not chat_trouble(self.seen(), over=True))
+                self.chat_back.start()
             else:
                 self.record_failure("window_missing", "windows", "none is left before this switch",
                                     kill_index=leg["leg"])
 
     def picture(self, name, kill_index):
         try:
-            self.rehearse("shot", name)
+            with self.at_desktop:
+                self.rehearse("shot", name)
         except (RuntimeError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
@@ -1704,10 +1766,21 @@ class InstalledProof(Proof):
                                 kill_index=kill_index)
         leg["without_window_ms"] = self.windows.longest_without_ms()
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
-        if (shows := self.windows.now()) != [shown]:
+        shows = self.windows.now()
+        if len(shows) != 1 or not same_title(shown, shows[0]):
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
+        self.wait_for_chat(kill_index)
         self.verify_chat_in_window(kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+
+    def wait_for_chat(self, kill_index):
+        """The chat waits for its provider, up to 55 s. One that comes after the picture gets one of its own."""
+        if self.chat_back.is_alive() and back_since(self.windows.seen) is not None:
+            self.chat_back.join(timeout=60.0)
+            self.picture(f"chat-{kill_index}", kill_index)
+        self.chat_back.stopped.set()
+        if back_since(self.windows.seen) is not None:
+            self.legs[-1]["chat_in_window_ms"] = self.chat_back.after_ms  # None: not within that time
 
     def verify_chat_in_window(self, kill_index=None):
         """After a switch the window mustn't have given its chat up. In the end it has to be connected and show it."""
@@ -1739,6 +1812,16 @@ class InstalledProof(Proof):
         if not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
             self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
                                 f"{self.window_versions(watchers=True)}")
+        self.look_at_second_window()
+
+    def look_at_second_window(self):
+        """Open another one last of all, only for its picture: whoever reads the report judges it."""
+        try:
+            self.rehearse("launch", "second")
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            return self.record_failure("window_unread", "harness", f"no second window: {error}")
+        time.sleep(8.0)
+        self.picture("second-window", None)
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""
@@ -2001,6 +2084,8 @@ def build_parser():
     parser.add_argument("--other-chats", type=int, default=2, metavar="N", help="of each of --providers (default: 2)")
     parser.add_argument("--past", type=int, default=0, metavar="N",
                         help="N agents closed long ago in the store, with 4.5 times as many runs (default: none)")
+    parser.add_argument("--talked", type=int, default=0, metavar="N",
+                        help="each chat has answered N prompts more before the first switch (default: none)")
     parser.add_argument("--term-interval", type=float)
     parser.add_argument("--hold", type=int, default=12, help="seconds the longest held turns take (default: 12)")
     parser.add_argument("--seed", type=int, help="repeat an earlier run's choices")
@@ -2016,8 +2101,8 @@ def main(argv=None):
     parser = build_parser()
     options = parser.parse_args(argv)
     torture.check_caller_authority()
-    if options.rounds < 1 or options.hold < 1 or options.other_chats < 1 or options.past < 0:
-        parser.error("--rounds, --hold and --other-chats are at least 1, and --past isn't negative")
+    if options.rounds < 1 or options.hold < 1 or options.other_chats < 1 or min(options.past, options.talked) < 0:
+        parser.error("--rounds, --hold and --other-chats are at least 1, and --past and --talked aren't negative")
     if unknown := sorted(set(options.providers) - set(counting.PROVIDERS)):
         parser.error(f"--providers doesn't know {', '.join(unknown)}")
     if options.strikes is not None and options.strikes < 1:
@@ -2117,7 +2202,7 @@ def tell(report):
               + (f"  wait {leg['longest_wait_ms']} ms" if "longest_wait_ms" in leg else "")
               + "".join(f"  {name.replace('_', ' ')} {leg[name]}" for name in
                         ("next_ready_ms", "press_to_serving_ms", "after_installer_ms", "update_ms", "old_ended_ms",
-                         "without_service_ms", "without_window_ms") if name in leg)
+                         "without_service_ms", "without_window_ms", "chat_in_window_ms") if name in leg)
               + (f"  {leg['flushes']['count']} flushes in {leg['flushes']['ms']} ms, "
                  f"{leg['flushes']['looks_through_processes']} looks through all processes" if "flushes" in leg else "")
               + (f"  put off {leg['put_off']} times" if "put_off" in leg else "")
