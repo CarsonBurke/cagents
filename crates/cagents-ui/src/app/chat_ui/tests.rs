@@ -41543,33 +41543,143 @@ fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry()
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
 
+/// Projects `change` of the pane the shared view lists, as the daemon's next
+/// publication of the conversation, and returns what it lists then.
+fn republish_live_shared_recovery(
+    f: &mut LiveSharedRecovery,
+    change: impl FnOnce(&mut chat::Session),
+) -> chat::Session {
+    f.model.sequence += 1;
+    f.model.views[0].revision += 1;
+    let CardKind::Chat(published) = &mut f.model.views[0].panes[0].kind else {
+        unreachable!()
+    };
+    change(published);
+    let published = published.clone();
+    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
+        super::super::workspace_model_sync::ModelUpdate::Read(f.model.clone()),
+    ))));
+    published
+}
+
+fn stored_recovery_chat(f: &LiveSharedRecovery) -> CardKind {
+    flush_session(&f.app);
+    f.app
+        .session
+        .as_ref()
+        .unwrap()
+        .operation_store()
+        .load_card(f.card, None)
+        .unwrap()
+        .unwrap()
+        .kind
+}
+
 #[test]
 fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     let mut f = live_shared_recovery_fixture_for_identity(None);
     let target = project_live_shared_recovery(&mut f);
     let handle = live_shared_recovery_handle(&f);
-    let mut model = f.model.clone();
-    model.sequence += 1;
-    model.views[0].revision += 1;
-    let CardKind::Chat(reissued) = &mut model.views[0].panes[0].kind else {
-        unreachable!()
-    };
-    reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
-    let reissued = reissued.clone();
-    drop(f.app.update(Message::WorkspaceModelObserved(Box::new(
-        super::super::workspace_model_sync::ModelUpdate::Read(model),
-    ))));
-    assert!(f.app.chat_ui.attempt(f.card).is_none());
-    drop(f.app.update(Message::ChatUi(Action::Ready(
-        target,
-        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
-    ))));
+    let reissued = republish_live_shared_recovery(&mut f, |session| {
+        session.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
+    });
+    // Only the daemon can say that the actor owns this draft, so it is asked
+    // for its exact grant again rather than attached to.
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the grant is asked");
+    assert!(matches!(&attempt.shared_attachment,
+        Some(SharedChatAttachment::Upgrade(session)) if session == &reissued));
+    let asked = attempt.target;
+    assert_ne!(asked, target);
+    answer_start(&mut f.app, target, Ok(handle));
+    assert_eq!(f.app.chat_ui.attempt(f.card).unwrap().target, asked);
+    assert_live_recovery_content(&f);
+
+    answer_start(&mut f.app, asked, Err("no such former chat".into()));
     assert!(f.app.chat_ui.attempt(f.card).is_none());
     assert!(matches!(
         f.app.cards.get(&f.card),
         Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
     ));
     assert_draft_kept_without_copy(&mut f, &reissued);
+}
+
+/// A new service publishes a chat it took over under its own proof first and
+/// with the conversation's name moments later. A window that never learned
+/// the name is still asking about the first by then.
+#[test]
+fn a_chat_named_while_its_upgrade_is_asked_about_reconnects_under_its_name() {
+    let mut f = live_shared_recovery_fixture_for_identity(None);
+    let target = project_live_shared_recovery(&mut f);
+    f.canonical = republish_live_shared_recovery(&mut f, |session| {
+        session.launch.session_id = Some(KNOWN_THREAD.into());
+    });
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the name is asked");
+    assert!(matches!(&attempt.shared_attachment,
+        Some(SharedChatAttachment::Upgrade(session)) if session == &f.canonical));
+    let asked = attempt.target;
+    assert_ne!(asked, target);
+    assert_live_recovery_content(&f);
+    assert_eq!(stored_recovery_chat(&f), CardKind::Chat(f.source.clone()));
+
+    let handle = live_shared_recovery_handle(&f);
+    let checkpoint = f.app.update(Message::ChatUi(Action::Ready(
+        asked,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    drop(f.app.update(account_commit_reply(checkpoint)));
+    assert_live_recovery_content(&f);
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, f.canonical);
+    f.app.persist();
+    assert_eq!(
+        stored_recovery_chat(&f),
+        CardKind::Chat(f.canonical.clone())
+    );
+    assert_eq!(f.app.session.as_ref().unwrap().last_error(), None);
+}
+
+/// Whatever keeps the window from reconnecting a chat, its store follows what
+/// the shared view lists. A store left behind refuses every later save of the
+/// pane, and a window with unsaved panes can't give way to a new version.
+#[test]
+fn a_chat_that_does_not_reconnect_after_an_upgrade_is_still_saved_as_its_view_lists_it() {
+    for superseded in [false, true] {
+        let mut f = live_shared_recovery_fixture_for_identity(None);
+        if superseded {
+            // Another launch is no upgrade of what this window holds.
+            project_live_shared_recovery(&mut f);
+            f.canonical = republish_live_shared_recovery(&mut f, |session| {
+                session.launch.session_id = Some(KNOWN_THREAD.into());
+                session
+                    .launch
+                    .recipe
+                    .arguments
+                    .push("--different-launch".into());
+            });
+        } else {
+            f.canonical.launch.session_id = Some(KNOWN_THREAD.into());
+            f.model.views[0].panes[0].kind = CardKind::Chat(f.canonical.clone());
+            let target = project_live_shared_recovery(&mut f);
+            answer_start(&mut f.app, target, Err("no such former chat".into()));
+        }
+        assert!(
+            matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
+            "superseded: {superseded}"
+        );
+        f.app.persist();
+        assert_eq!(
+            stored_recovery_chat(&f),
+            CardKind::Chat(f.canonical.clone()),
+            "superseded: {superseded}"
+        );
+        assert_eq!(
+            f.app.session.as_ref().unwrap().last_error(),
+            None,
+            "superseded: {superseded}"
+        );
+        assert_inert_live_recovery_copy(&f);
+    }
 }
 
 #[test]
