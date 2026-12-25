@@ -125,20 +125,22 @@ impl Acp {
             )),
             Command::Interrupt => {
                 let mut step = Step::default();
-                let Some(turn) = self
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.phase != TurnPhase::Cancelling)
-                else {
-                    // Stopped again, what was written since waits too.
-                    self.send_after_stop(false, &mut step);
+                let Some(turn) = &mut self.turn else {
                     return Ok(step);
                 };
-                turn.phase = TurnPhase::Cancelling;
+                let again = std::mem::replace(&mut turn.phase, TurnPhase::Cancelling)
+                    == TurnPhase::Cancelling;
+                // A cancel has no reply, so one the agent let pass shows only
+                // in the turn going on: each Stop sends its own.
                 step.writes.push(rpc::notification(
                     "session/cancel",
                     json!({"sessionId": self.session.as_deref().unwrap_or_default()}),
                 ));
+                if again {
+                    // What was written since waits too.
+                    self.send_after_stop(false, &mut step);
+                    return Ok(step);
+                }
                 self.cancel_requests(
                     "Stopped before it was answered",
                     self.profile.cancel_stops_background,

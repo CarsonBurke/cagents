@@ -1530,8 +1530,13 @@ fn stopping_answers_open_approvals_cancelled_and_waits_for_the_prompt_reply() {
             .any(|event| matches!(event, Event::RequestResolved { .. }))
     );
     assert!(acp.outcome_pending());
-    // A second stop sends nothing more.
-    assert!(acp.command(Command::Interrupt).unwrap().writes.is_empty());
+    // The agent may have let the first pass, so a second stop tells it again.
+    let again = acp.command(Command::Interrupt).unwrap();
+    assert_eq!(
+        only_write(&again),
+        &json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})
+    );
+    assert!(again.events.is_empty(), "{:?}", again.events);
     // Updates the agent sends before its reply still land.
     let step = acp
         .receive(update(
@@ -1608,7 +1613,8 @@ fn a_prompt_cancelled_as_a_request_is_still_the_stop_the_reader_asked_for() {
         only_write(&stop),
         &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})
     );
-    assert!(acp.interrupt_by_reader().unwrap().writes.is_empty());
+    let again = acp.interrupt_by_reader().unwrap();
+    assert_eq!(only_write(&again), only_write(&stop));
     let step = acp
         .receive(refusal(&request, -32800, "Request cancelled"))
         .unwrap();
@@ -2328,7 +2334,7 @@ fn a_message_written_while_a_turn_stops_sends_the_queue_after_it() {
         assert_eq!(holds(&step), Some(false));
         if stopped_again {
             let step = acp.command(Command::Interrupt).unwrap();
-            assert!(step.writes.is_empty());
+            assert_eq!(only_write(&step)["method"], "session/cancel");
             assert_eq!(holds(&step), Some(true));
         }
         let step = acp

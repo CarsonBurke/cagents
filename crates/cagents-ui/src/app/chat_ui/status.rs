@@ -7,6 +7,50 @@ use std::sync::Weak;
 
 type Label = (Option<Icon>, String);
 
+/// How long a stopped turn has to end before the chat says it hasn't.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// A turn that Stop was pressed for in this window.
+#[derive(Clone, Copy)]
+pub(super) struct StoppedTurn {
+    /// The turn's generation.
+    turn: u64,
+    /// When Stop was last pressed for it.
+    pressed: Instant,
+    /// Stop was pressed for it before that too.
+    again: bool,
+    /// [`STOP_PATIENCE`] has passed since.
+    overdue: bool,
+}
+
+/// What is left to try with a turn that hasn't ended since it was stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverdueStop {
+    /// Another Stop. A draft takes the button's place, leaving its key.
+    Again { button: bool },
+    /// Stopping it again made no difference, or the Stop is still on its way.
+    EndChat,
+}
+
+impl OverdueStop {
+    /// Says only that the turn goes on: a provider can have heard the Stop
+    /// and still be ending what the turn runs.
+    fn words(self, provider: Provider) -> String {
+        let provider = provider.label();
+        match self {
+            Self::Again { button } => {
+                let press = if button { "Stop" } else { "Esc" };
+                format!(
+                    "{provider} hasn't stopped yet · Press {press} again, or End chat in the tab's menu"
+                )
+            }
+            Self::EndChat => {
+                format!("{provider} hasn't stopped yet · End chat in the tab's menu ends it")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Scope {
     Own,
@@ -41,6 +85,7 @@ struct State {
     /// Whether the turn was told to stop, by the provider's account or by a
     /// Stop of the reader's it has yet to act on.
     stopping: bool,
+    overdue_stop: Option<OverdueStop>,
     activity: &'static str,
     finished: Option<view::TurnOutcome>,
     draft: bool,
@@ -213,7 +258,57 @@ impl Runtime {
         self.snapshot.busy
             && (self.snapshot.stopping()
                 || self.commands.stopping()
-                || self.stopped_turn == Some(self.snapshot.turn_generation))
+                || self.stop_of_this_turn().is_some())
+    }
+
+    /// The Stop pressed here for the turn the snapshot shows.
+    fn stop_of_this_turn(&self) -> Option<StoppedTurn> {
+        self.stopped_turn
+            .filter(|stop| stop.turn == self.snapshot.turn_generation)
+    }
+
+    /// Notes that Stop was pressed for `turn`, and looks once more when it
+    /// has had time to end.
+    pub(super) fn stop_pressed(&mut self, turn: u64) -> Task<Message> {
+        let pressed = Instant::now();
+        self.stopped_turn = Some(StoppedTurn {
+            turn,
+            pressed,
+            again: self.stopped_turn.is_some_and(|stop| stop.turn == turn),
+            overdue: false,
+        });
+        let target = self.target;
+        cosmic::task::future(async move {
+            tokio::time::sleep(STOP_PATIENCE).await;
+            Message::ChatUi(Action::StopOverdue(target, pressed))
+        })
+    }
+
+    /// The Stop made at `pressed` has had its time, unless its turn ended or
+    /// Stop was pressed again since.
+    pub(super) fn stop_overdue(&mut self, pressed: Instant) {
+        if let Some(stop) = &mut self.stopped_turn
+            && stop.pressed == pressed
+        {
+            stop.overdue = true;
+        }
+    }
+
+    /// When Stop was last pressed for the turn under way.
+    #[cfg(test)]
+    pub(super) fn stop_pressed_at(&self) -> Option<Instant> {
+        self.stopped_turn.map(|stop| stop.pressed)
+    }
+
+    fn overdue_stop(&self) -> Option<OverdueStop> {
+        let stop = self.stop_of_this_turn().filter(|stop| stop.overdue)?;
+        Some(if stop.again || self.commands.stopping() {
+            OverdueStop::EndChat
+        } else {
+            OverdueStop::Again {
+                button: !self.composer_has_draft(),
+            }
+        })
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -305,6 +400,7 @@ impl Runtime {
             limited: self.usage_limit.is_some() || self.goes_on_after_limit(),
             busy: snapshot.busy,
             stopping: self.stopping_turn(),
+            overdue_stop: self.overdue_stop(),
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
                 self.finished_stamp
@@ -503,6 +599,13 @@ impl State {
         {
             return (glyph, label.to_owned());
         }
+        // The way back from a subagent has room only for the state itself.
+        let label = match self.overdue_stop {
+            Some(overdue) if label == chat::TURN_STOPPING && !matches!(scope, Scope::Own) => {
+                Cow::Owned(overdue.words(self.provider))
+            }
+            _ => Cow::Borrowed(label),
+        };
         let Children {
             working,
             waiting,
@@ -551,7 +654,7 @@ impl State {
             || self.wait.is_some()
             || (working == 0 && waiting == 0 && on_background_work == 0 && failed == 0)
         {
-            parts.push(label.to_owned());
+            parts.push(label.into_owned());
         }
         // Neither a failure nor a subagent's hides that commands go on.
         if let Some(background) = self.background.as_deref()

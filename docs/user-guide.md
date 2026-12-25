@@ -2605,6 +2605,10 @@ after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
+A turn still going 10 seconds after you stopped it says so in the chat's status
+line. Some work takes that long to end. Press **Stop** again, or `Esc` if you
+have a draft, or choose **End chat** in the tab's menu to end the agent.
+
 ### Branches and child agents
 
 In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to

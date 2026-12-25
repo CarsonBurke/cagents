@@ -597,6 +597,74 @@ mod tests {
         assert_ne!(status(&app), chat::TURN_STOPPING);
     }
 
+    /// A turn that goes on past its Stop says so once, and what is left to
+    /// try, until Stop is pressed again or the turn ends.
+    #[test]
+    fn a_stop_that_ends_nothing_says_so_and_what_is_left_to_try() {
+        let (mut app, card, target) = live_app_for(Provider::Antigravity, Some("overdue"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 4;
+        });
+        let press = |app: &mut Cagents| {
+            drop(app.handle_chat_ui(Action::Interrupt(target)));
+            chat_runtime(app, card).stop_pressed_at().unwrap()
+        };
+        let wait = |app: &mut Cagents, pressed| {
+            drop(app.handle_chat_ui(Action::StopOverdue(target, pressed)));
+        };
+        let status = |app: &Cagents| chat_runtime(app, card).conversation_status(false).1;
+        let ends = "Antigravity hasn't stopped yet · End chat in the tab's menu ends it";
+
+        // While the Stop is on its way, pressing it again does nothing.
+        let first = press(&mut app);
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, first);
+        assert_eq!(status(&app), ends);
+        settle(&mut app, card, Ok(()));
+        let again =
+            "Antigravity hasn't stopped yet · Press Stop again, or End chat in the tab's menu";
+        assert_eq!(status(&app), again);
+        assert_eq!(
+            chat_runtime(&app, card)
+                .closing_activity(false, None)
+                .map(|(_, label)| label)
+                .as_deref(),
+            Some(again)
+        );
+        assert_eq!(
+            chat_runtime(&app, card).own_conversation_status().1,
+            chat::TURN_STOPPING
+        );
+        // A draft takes the button's place.
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("typed since"));
+        assert_eq!(status(&app), again.replace("Press Stop", "Press Esc"));
+
+        // Another Stop gets its own time, which the first one's end leaves be.
+        let second = press(&mut app);
+        settle(&mut app, card, Ok(()));
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, first);
+        assert_eq!(status(&app), chat::TURN_STOPPING);
+        wait(&mut app, second);
+        assert_eq!(status(&app), ends);
+
+        // Nothing of it outlasts the turn, whichever number the next has.
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+        assert!(!status(&app).contains("hasn't stopped"));
+        wait(&mut app, second);
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+        assert!(!status(&app).contains("hasn't stopped"));
+    }
+
     /// What was said of a waiting message is still there once more has been
     /// typed, until the next try or Dismiss.
     #[test]
