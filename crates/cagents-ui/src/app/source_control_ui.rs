@@ -326,11 +326,16 @@ impl Cagents {
         self.schedule_device_source_read()
     }
 
+    /// Whether anything on screen shows the changes or files of a worktree.
+    pub(super) fn any_source_on_screen(&self) -> bool {
+        self.source_control_on_screen() || !self.inspector_sources.entries.is_empty()
+    }
+
     /// Has the device report changes to the shown Changes or Files, and owes
     /// them another read for when it doesn't: soon at first, then less often
     /// while nothing changes, and rarely once it reports.
     pub(super) fn schedule_device_source_read(&mut self) -> Task<Message> {
-        if !self.workspace_shown() {
+        if !self.any_source_on_screen() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
             self.refresh_ui.device_source_watch.release();
@@ -347,25 +352,28 @@ impl Cagents {
         {
             return;
         }
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| !source.busy())
-        else {
+        let bound = self.sidebar_model.source_control.as_ref();
+        let others = self.inspector_sources.entries.values();
+        let mut shown = (bound
+            .filter(|_| self.source_control_on_screen())
+            .into_iter())
+        .chain(others.map(|entry| &entry.model))
+        .peekable();
+        if shown.peek().is_none() || bound.is_some_and(SourceControlModel::busy) {
             return;
-        };
+        }
         // A folder project's filter searches all of it. Its results stand
         // until the filter changes or the window regains focus rather than
         // being searched for again each time.
-        if source
-            .folder_listing()
+        if bound
+            .and_then(SourceControlModel::folder_listing)
             .is_some_and(|listing| !listing.query.is_empty())
         {
             return;
         }
         // One that failed is tried again without waiting for a change.
-        let wait = if source.failure().is_none() && self.refresh_ui.device_source_watch.reports() {
+        let failed = shown.any(|source| source.failure().is_some());
+        let wait = if !failed && self.refresh_ui.device_source_watch.reports() {
             DEVICE_SOURCE_READ_WATCHED
         } else {
             self.refresh_ui
@@ -400,7 +408,7 @@ impl Cagents {
     /// Changes restore the normal interval, without delaying a sooner read
     /// or interrupting one in flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote() || !self.workspace_shown() {
+        if !crate::device::is_remote() || !self.any_source_on_screen() {
             return;
         }
         self.reset_device_source_poll();
@@ -862,6 +870,7 @@ impl Cagents {
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
         let moved = checkout_moved(Some(&entry.model), &result);
+        let found = result.is_ok().then_some(moved);
         let status = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
@@ -889,6 +898,10 @@ impl Cagents {
         }
         let panes = self.device_checkout_read(&key, moved);
         let amended = self.load_amended_message(&key);
+        // Otherwise the bound worktree's reads set the pace.
+        if !self.source_control_on_screen() {
+            self.refresh_ui.device_source_poll.finished(found);
+        }
         if dirty_during_read {
             self.refresh_ui.source_reload.owe(Instant::now(), false);
         }

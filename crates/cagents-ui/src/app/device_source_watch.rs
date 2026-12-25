@@ -176,7 +176,7 @@ impl Cagents {
     pub(super) fn device_sources_watched(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.refresh_ui.device_source_watch.armed(id);
         if !self.refresh_ui.device_source_watch.reports() {
-            // The bound worktree's next read catches these up with it.
+            // The next read owed catches these up too.
             for entry in self.inspector_sources.entries.values_mut() {
                 entry.dirty = true;
             }
@@ -187,7 +187,7 @@ impl Cagents {
     /// Reads the panels again because the device said that something changed.
     pub(super) fn device_sources_changed(&mut self, id: uuid::Uuid) {
         // What was under way when the panel closed is no news.
-        if !self.refresh_ui.device_source_watch.is(id) || !self.workspace_shown() {
+        if !self.refresh_ui.device_source_watch.is(id) || !self.any_source_on_screen() {
             return;
         }
         for entry in self.inspector_sources.entries.values_mut() {

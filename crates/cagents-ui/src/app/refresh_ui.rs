@@ -780,6 +780,14 @@ impl Cagents {
         }
         let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
+        if remote {
+            self.refresh_ui.device_source_poll.started();
+            let reports = self.refresh_ui.device_source_watch.reports();
+            for entry in self.inspector_sources.entries.values_mut() {
+                entry.dirty |=
+                    entry.cancel.is_none() && (!reports || entry.model.failure().is_some());
+            }
+        }
         let secondary = self.reload_dirty_secondary_sources();
         if self.refresh_ui.source_cancel.is_some() {
             return Task::batch([panes, secondary]);
@@ -798,14 +806,14 @@ impl Cagents {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
-            Some(key) => {
-                if remote {
-                    self.refresh_ui.device_source_poll.started();
-                }
-                self.source_control_snapshot_task(key)
-            }
+            Some(key) => self.source_control_snapshot_task(key),
             None => {
                 self.refresh_ui.source_reload.forget();
+                if !shown {
+                    // The other worktrees' reads are all there is to catch
+                    // up with what the device watches.
+                    self.refresh_ui.device_source_watch.read_started();
+                }
                 // A filter's search owed when the panel went away is not
                 // under way, so the panel must not say it is.
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
@@ -2149,6 +2157,15 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_some());
         finish(&mut app);
 
+        // A read that failed is tried again without waiting for a change.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+
         drop(app.set_pane_inspector_open(card, false));
         app.settle_pane_inspectors();
         drop(app.load_deferred_files());
@@ -2240,6 +2257,18 @@ mod tests {
         let after_reopen = app.refresh_ui.source_reload.due().unwrap();
         assert!(after_reopen >= start + Duration::from_secs(3));
         assert!(after_reopen <= Instant::now() + Duration::from_secs(3));
+
+        // A diff's worktree that the panel doesn't show is read along.
+        let other = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        (app.inspector_sources)
+            .store_demoted(other.clone(), SourceControlModel::loading(other.clone()));
+        app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
+        drop(app.update_refresh(Action::SourceReload(after_reopen)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
     }
 
     /// A path written over and over that no read finds anything new in, such
