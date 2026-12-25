@@ -1,17 +1,31 @@
-//! The whole of a change too large for its request to carry.
+//! What a waiting request may hold, and the whole of a change too large for it.
 //!
 //! A request is part of the conversation's state, which every window is sent
-//! again as it changes, so its patches are bounded. A person asked to allow
-//! what was left out has to be able to read it: it goes to a private file on
-//! this device, which the request names, for as long as the request waits.
+//! again as it changes, and a state past its limit ends the conversation. So
+//! the requests that wait share a bound. A person asked to allow what was left
+//! out has to be able to read it: a change goes to a private file on this
+//! device, which the request names, for as long as the request waits.
 
-use crate::chat::{ChangeKind, FileChange, Request, subject};
+use super::{ByteCounter, STATE_LIMIT};
+use crate::chat::{ChangeKind, FileChange, Request, Subject, subject};
 use std::{borrow::Cow, io::Write as _};
 
 /// Outside `TMPDIR`, which is often backed by RAM.
 const DIRECTORY: &str = "/var/tmp";
 /// The most an editor pane opens; see [`crate::device_service`].
 const MAX_BYTES: usize = crate::device_service::MAX_TEXT_BYTES as usize;
+
+/// What the requests that wait may hold together, as the state counts it.
+const WAITING: usize = STATE_LIMIT / 2;
+/// What each may hold however many wait beside it: enough to say what it asks
+/// and to name its files.
+const LEAST: usize = 8 * 1024;
+/// The same for a request without parts, such as a plan. It has nothing to
+/// say that part of it is missing but its own text.
+const LEAST_AS_TEXT: usize = 128 * 1024;
+
+/// Said of a request that is cut short.
+const TOO_LONG: &str = "This is too long to show in full here.";
 
 /// Heads a file that isn't the exact patch, above its first header, where a
 /// patch may say anything.
@@ -23,36 +37,125 @@ const SPELLED_OUT: &str =
 pub(crate) struct ChangeFiles(Vec<(String, tempfile::TempPath)>);
 
 impl ChangeFiles {
-    /// Bounds the patches `request` carries. What that leaves out is written
-    /// to a file the request then names, or said to be impossible to show.
-    /// `pending` are the requests that wait beside it.
+    /// Bounds what `request` carries. Patches that leaves out are written to a
+    /// file the request then names, or said to be impossible to show, and a
+    /// text it cuts says so. `pending` are the requests that wait beside it.
     pub(super) fn carry(&mut self, request: &mut Request, pending: &[Request]) {
-        let Some(subject) = &mut request.subject else {
-            return;
+        let beside: usize = pending
+            .iter()
+            .filter(|other| other.id != request.id)
+            .map(counted)
+            .sum();
+        let least = if request.subject.is_some() {
+            LEAST
+        } else {
+            LEAST_AS_TEXT
         };
-        let carried: usize = subject.changes.iter().map(|change| change.diff.len()).sum();
-        if carried <= subject::MAX_CARRIED_PATCH {
-            return;
+        let room = WAITING.saturating_sub(beside).max(least);
+        // The parts come first: the description repeats them as one text.
+        let parts = room / 4 * 3;
+        if let Some(subject) = &mut request.subject {
+            let patches: usize = subject.changes.iter().map(|change| change.diff.len()).sum();
+            if patches > subject::MAX_CARRIED_PATCH || counted(&**subject) > parts {
+                self.shorten(&request.id, subject, pending, parts);
+            }
         }
+        let described = counted(&request.description);
+        let left = room
+            .saturating_sub(counted(&*request) - described)
+            .max(room / 4);
+        if described > left {
+            cut(&mut request.description, left);
+            // A surface reads the patch or the command from the first fence
+            // to the last.
+            if request.description.contains("```") {
+                request.description.push_str("\n```");
+            }
+            // Ahead of everything, where no cut and no text can hide it.
+            request.description.insert_str(0, "\n\n");
+            request.description.insert_str(0, TOO_LONG);
+        }
+    }
+
+    /// Leaves out of `subject` what `room` can't hold.
+    fn shorten(&mut self, id: &str, subject: &mut Subject, pending: &[Request], room: usize) {
         // A patch the adapter itself couldn't keep is in no file either.
         let complete = subject.changes.iter().all(|change| !change.patch_too_large);
         let whole = complete.then(|| written(&subject.changes));
-        subject::bound(&mut subject.changes);
-        let Some(whole) = whole.filter(|whole| whole.len() <= MAX_BYTES) else {
+        let (mut left, mut patches) = (room, subject::MAX_CARRIED_PATCH);
+        let mut omitted = false;
+        for change in &mut subject.changes {
+            if change.diff.is_empty() {
+                continue;
+            }
+            match (
+                left.checked_sub(counted(&change.diff)),
+                patches.checked_sub(change.diff.len()),
+            ) {
+                (Some(rest), Some(fewer)) => (left, patches) = (rest, fewer),
+                _ => {
+                    change.diff = String::new();
+                    change.patch_too_large = true;
+                    omitted = true;
+                }
+            }
+        }
+        let mut short = false;
+        for text in [&mut subject.literal, &mut subject.reason]
+            .into_iter()
+            .chain(&mut subject.notes)
+            .chain(subject.details.iter_mut().map(|detail| &mut detail.value))
+        {
+            short |= cut(text, left);
+            left = left.saturating_sub(counted(&*text));
+        }
+        if short {
+            if !subject.unshown.is_empty() {
+                subject.unshown.push(' ');
+            }
+            subject.unshown.push_str(TOO_LONG);
+        }
+        let Some(whole) = whole.filter(|whole| omitted && whole.len() <= MAX_BYTES) else {
             return;
         };
         // A person may still be reading a change they already answered, so
         // its file goes only once another needs one.
         self.0
-            .retain(|(id, _)| *id != request.id && pending.iter().any(|other| other.id == *id));
+            .retain(|(kept, _)| kept != id && pending.iter().any(|other| other.id == *kept));
         match save(&whole) {
             Ok(path) => {
                 subject.whole = path.to_str().map(str::to_owned);
-                self.0.push((request.id.clone(), path));
+                self.0.push((id.to_owned(), path));
             }
             Err(error) => tracing::warn!(%error, "cannot save a large change for review"),
         }
     }
+}
+
+/// How much of the conversation's state `value` takes up.
+fn counted<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// Cuts `text` to what [`counted`] puts within `room`, and says whether that
+/// left anything out.
+fn cut(text: &mut String, room: usize) -> bool {
+    // The quotes around it.
+    let mut used = 2;
+    let end = text.char_indices().find_map(|(at, character)| {
+        used += match character {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..' ' => 6,
+            character => character.len_utf8(),
+        };
+        (used > room).then_some(at)
+    });
+    if let Some(end) = end {
+        text.truncate(end);
+    }
+    end.is_some()
 }
 
 /// Every change as one patch, each file under its own header.
@@ -95,7 +198,7 @@ fn save(whole: &str) -> std::io::Result<tempfile::TempPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{LineOrigin, RequestKind, Subject};
+    use crate::chat::{LineOrigin, RequestKind};
 
     fn asks(id: &str, sizes: &[usize]) -> Request {
         let changes = sizes
@@ -189,5 +292,80 @@ mod tests {
         files.carry(&mut request, &[]);
         assert!(!request.subject.as_ref().unwrap().opens_whole());
         assert!(files.0.is_empty());
+    }
+
+    #[test]
+    fn many_large_changes_wait_together_within_the_state_they_share() {
+        let mut files = ChangeFiles::default();
+        let mut waiting: Vec<Request> = Vec::new();
+        for index in 0..12 {
+            let mut request = asks(&format!("edit-{index}"), &[200 * 1024]);
+            let patch = &request.subject.as_ref().unwrap().changes[0].diff;
+            request.description = format!("/work/0.rs\n\n```diff\n{patch}```");
+            files.carry(&mut request, &waiting);
+            waiting.push(request);
+        }
+        let held: usize = waiting.iter().map(counted).sum();
+        assert!(held <= STATE_LIMIT * 3 / 4, "{held}");
+        assert!(waiting[0].shows_whole());
+        assert!(waiting[0].description.starts_with("/work/0.rs"));
+        for request in &waiting[1..] {
+            let asked = request.subject.as_ref().unwrap();
+            assert!(!asked.is_whole() && asked.opens_whole());
+            assert_eq!(asked.changes[0].path, "/work/0.rs");
+            let whole = std::fs::read_to_string(asked.whole.as_ref().unwrap()).unwrap();
+            assert!(whole.contains(&"x".repeat(200 * 1024)));
+            let text = &request.description;
+            assert!(text.starts_with(&format!("{TOO_LONG}\n\n/work/0.rs\n\n```diff\n")));
+            assert!(text.ends_with("\n```"));
+        }
+        // Once they are answered there is room again.
+        let mut next = asks("next", &[200 * 1024]);
+        files.carry(&mut next, &[]);
+        assert!(next.shows_whole());
+    }
+
+    #[test]
+    fn a_command_too_long_for_the_state_is_never_taken_for_all_of_it() {
+        let mut files = ChangeFiles::default();
+        let command = "echo \"\u{1}\"\n".repeat(STATE_LIMIT / 8);
+        let mut request = asks("run", &[]);
+        request.subject.as_mut().unwrap().literal = command.clone();
+        request.description = format!("```sh\n{command}```");
+        files.carry(&mut request, &[]);
+        assert!(counted(&request) <= WAITING + LEAST);
+        let asked = request.subject.as_ref().unwrap();
+        assert!(!asked.literal.is_empty() && command.starts_with(&asked.literal));
+        assert_eq!(asked.unshown, TOO_LONG);
+        assert!(!request.shows_whole() && !asked.opens_whole());
+        assert!(request.description.starts_with(TOO_LONG));
+        assert!(files.0.is_empty());
+    }
+
+    #[test]
+    fn a_plan_is_not_cut_for_what_waits_beside_it() {
+        let mut files = ChangeFiles::default();
+        let mut edit = asks("edit", &[250 * 1024]);
+        edit.description = "x".repeat(200 * 1024);
+        files.carry(&mut edit, &[]);
+        let mut plan = asks("plan", &[]);
+        plan.kind = RequestKind::Plan;
+        plan.subject = None;
+        plan.description = "Do one thing, then the next.\n".repeat(4 * 1024);
+        let before = plan.clone();
+        files.carry(&mut plan, &[edit]);
+        assert_eq!(plan, before);
+    }
+
+    #[test]
+    fn a_text_is_cut_to_what_the_state_counts() {
+        for text in ["plain", "\"\\\n\r\t\u{8}\u{c}", "\0\u{1f}\u{7f}", "é漢🙂"] {
+            for room in 2..=counted(&text) {
+                let mut short = text.to_owned();
+                assert_eq!(cut(&mut short, room), room < counted(&text));
+                assert!(counted(&short) <= room);
+                assert!(text.starts_with(&short));
+            }
+        }
     }
 }
