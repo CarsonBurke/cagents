@@ -2713,9 +2713,11 @@ pub(super) fn worktree_group_row(
             modal_open,
         ));
     RowInteraction::worktree_disclosure(
-        grid.mount(crate::interaction::tooltip(
+        // Its name and whether it is open say what the tip does.
+        grid.mount(crate::interaction::tooltip_described(
             crate::interaction::expanded(control, expanded),
             tip,
+            "",
         )),
         project.id,
         !modal_open,
@@ -4691,9 +4693,11 @@ pub(super) fn in_progress_section(
         .on_press_maybe(gated(SidebarAction::ToggleInProgress, modal_open));
     let mut column = widget::column::with_capacity(1 + if collapsed { 0 } else { count })
         .width(Length::Fill)
-        .push(grid.mount(crate::interaction::tooltip(
+        // Its name and whether it is open say what the tip does.
+        .push(grid.mount(crate::interaction::tooltip_described(
             crate::interaction::expanded(header, !collapsed),
             tip,
+            "",
         )));
     if !collapsed {
         for row in rows {

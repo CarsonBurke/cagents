@@ -12808,6 +12808,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
         accessible_buttons(project_list(&model, state, compact, false))
             .iter()
             .find(|node| node.label() == Some("Working, 2 agents working"))
+            .inspect(|node| assert_eq!(node.description().unwrap_or_default(), ""))
             .and_then(|node| node.is_expanded())
     };
     assert_eq!(working_is_open(&state, false), Some(true));
@@ -13764,13 +13765,17 @@ fn rows_that_fold_say_whether_they_are_open() {
         let buttons = accessible_buttons(element);
         let button = buttons
             .iter()
-            .find(|node| node.label().is_some_and(|label| label.starts_with(name)));
-        button
+            .find(|node| node.label().is_some_and(|label| label.starts_with(name)))
             .unwrap_or_else(|| {
                 let names: Vec<_> = buttons.iter().map(|node| node.label()).collect();
                 panic!("{name}: {names:?}")
-            })
-            .is_expanded()
+            });
+        // Heard after "expanded", its tip's "Collapse" would only repeat that.
+        let described = button.description().unwrap_or_default();
+        for word in ["Expand", "Collapse"] {
+            assert!(!described.contains(word), "{name}: {described}");
+        }
+        button.is_expanded()
     }
 
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);

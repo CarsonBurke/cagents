@@ -1732,9 +1732,11 @@ fn panel_section<'a>(
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
-        crate::interaction::keyboard_list_row(crate::interaction::tooltip(
+        // Its name and whether it is open say what the tip does.
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip_described(
             crate::interaction::expanded(row, expanded),
             parts.action_name,
+            "",
         )),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
