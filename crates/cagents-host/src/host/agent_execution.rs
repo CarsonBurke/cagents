@@ -4,6 +4,7 @@
 use super::{
     control_gate::OwnedShared,
     model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
+    parting,
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -4303,7 +4304,7 @@ fn admit_input(
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
         if continuation::arriving(host, chat) && !handle.is_completed() {
-            if Instant::now() < until {
+            if Instant::now() < until && !parting::is_last_moment(host) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -4319,7 +4320,7 @@ fn admit_input(
         // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
-            if taken_back && Instant::now() < until {
+            if taken_back && Instant::now() < until && !parting::is_last_moment(host) {
                 drop(state);
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
