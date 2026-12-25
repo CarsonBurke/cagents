@@ -229,6 +229,13 @@ impl Cagents {
         self.any_modal_matching(|layer| layer != ModalLayer::Resume)
     }
 
+    /// Whether a dialog keeps a message on its way out from going. The one
+    /// that says why the window can't close yet doesn't: it may be waiting
+    /// for that very message.
+    pub(super) fn modal_holds_sends(&self) -> bool {
+        self.any_modal_matching(|layer| layer != ModalLayer::TransientWorkClose)
+    }
+
     pub(super) fn other_modal_is_open(&self) -> bool {
         self.any_modal_matching(|layer| layer != ModalLayer::UpdateConfirmation)
     }
