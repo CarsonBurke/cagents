@@ -141,6 +141,7 @@ fn a_run_that_ends_while_its_reader_is_far_up_is_saved_with_its_result() {
                     reuse_minutes: None,
                     account_chosen: false,
                     precheck: None,
+                    command: None,
                 },
                 now(),
                 identity,
