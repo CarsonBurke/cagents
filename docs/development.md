@@ -247,7 +247,10 @@ under its old paths and built with the shared library's features. The daemon's n
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses
 the same re-exports, so `crate::chat::protocol` still names it. Editing a
 provider adapter recompiles that package and the daemon, not the shared
-library. The terminal worker (`terminal::worker`, its reactor and service
+library. The process a Linux window belongs to while its program is replaced (`cagents
+keep-window`) is the `cagents-window-keeper` package in `crates/cagents-window-keeper`; it knows
+Wayland's messages and nothing of cagents, only the CLI depends on it, and `mise run test:lib --
+window-keeper` tests it alone. The terminal worker (`terminal::worker`, its reactor and service
 setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
 and the only package that resolves libghostty-vt. Preparing the next version in the
 background (finding, fetching, building and verifying it) is the `cagents-stage` package in
@@ -3747,7 +3750,9 @@ harness, it provides:
   reaches it except locale and terminal settings, `WGPU_BACKEND` (`gl` renders
   with the OpenGL fallback a machine without a working Vulkan driver gets, also
   through `--remote`; it is not remembered, so set it on every `start`,
-  `relaunch` and `open-window` of both sides), and where Cargo and rustup live. `claude` is the offline
+  `relaunch` and `open-window` of both sides), `CAGENTS_KEEPER` (`1` gives each
+  window a process that keeps it while its program is replaced; as little
+  remembered), and where Cargo and rustup live. `claude` is the offline
   [synthetic provider](chat-composer-fixture.md), the same file on both sides, and
   `gh` always fails unless `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge`
   exists, which makes it an offline, signed-in github.com with project avatars

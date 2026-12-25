@@ -12,15 +12,31 @@
 /// no one, and it draws in full once it can be seen again. A window that has
 /// never presented still draws: first-frame observers, such as the update
 /// probe that confirms a new version can show a window, wait for a present
-/// even when the app opens hidden, behind a locked screen or on another space.
+/// even when the app opens behind a locked screen or on another space.
 /// Wayland reports no occlusion; its compositors withhold frame callbacks
 /// instead.
+///
+/// A window opened with `Settings::visible` off is withheld: it has its
+/// surface and its renderer, and draws nothing until the application shows it
+/// with `window::set_mode`. Wayland has no hidden windows, a window is on the
+/// screen from its first frame on, so not drawing is what keeps it off there.
+/// Shown, it draws first and appears with that frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Visibility {
+    appearance: Appearance,
     occluded: bool,
     hidden: bool,
     presented: bool,
     reported_obscured: Option<bool>,
+}
+
+/// Whether the application has had the window appear.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Appearance {
+    #[default]
+    Shown,
+    Withheld,
+    WithNextFrame,
 }
 
 impl Visibility {
@@ -57,9 +73,33 @@ impl Visibility {
         }
     }
 
-    /// Records that the window presented a frame.
-    pub fn presented(&mut self) {
+    /// Keeps a newly opened window from drawing until [`Self::show`].
+    pub fn withhold(&mut self) {
+        self.appearance = Appearance::Withheld;
+    }
+
+    /// Lets a withheld window draw. Returns whether the window appears with
+    /// its first frame rather than now.
+    pub fn show(&mut self) -> bool {
+        if self.appearance == Appearance::Withheld {
+            self.appearance = Appearance::WithNextFrame;
+        }
+        self.appearance == Appearance::WithNextFrame
+    }
+
+    /// Records that the application hides the window. One that hasn't appeared
+    /// yet is withheld again.
+    pub fn hide(&mut self) {
+        if self.appearance == Appearance::WithNextFrame {
+            self.withhold();
+        }
+    }
+
+    /// Records that the window presented a frame. Returns whether the
+    /// platform is to show the window now, with this first frame.
+    pub fn presented(&mut self) -> bool {
         self.presented = true;
+        std::mem::take(&mut self.appearance) == Appearance::WithNextFrame
     }
 
     /// Whether either occlusion or window-manager hidden state currently
@@ -70,7 +110,7 @@ impl Visibility {
 
     /// Whether the window's next frame should be skipped.
     pub fn skips_frames(&self) -> bool {
-        self.is_obscured() && self.presented
+        self.appearance == Appearance::Withheld || (self.is_obscured() && self.presented)
     }
 
     /// Whether an application update leaves rebuilding the window's interface

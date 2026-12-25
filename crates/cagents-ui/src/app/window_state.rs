@@ -16,7 +16,7 @@ use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
-    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
+    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
     pane_inspector, pull_request_ui, slots,
 };
 
@@ -121,7 +121,18 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// Nothing for a window that keeps nothing, and so goes to no other
+    /// program.
+    pub succession: Option<crate::take_over::Succession>,
     pub(super) carried: super::carried_state::State,
+}
+
+impl Startup {
+    /// `settings` for this window, which opens as it was last. A program that
+    /// is replaced saves that right before.
+    pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
+        WindowFrame::of(self.window_view.as_ref()).placed(settings)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,6 +257,9 @@ pub(super) struct WindowView {
     /// from a window saved when closing a tab always closed the chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) put_away: Vec<CardId>,
+    /// Absent from a window saved before it kept its size and place.
+    #[serde(default, deserialize_with = "sidebar::known_or_default")]
+    pub(super) frame: WindowFrame,
 }
 
 /// Has a window open on Home rather than with the panes it showed last. They
@@ -393,26 +407,34 @@ pub(super) struct WorkspaceSave {
     pub(super) flush: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
-/// Saves the settings and the workspace, and says of each on its own whether
-/// it was: a settings file that can't be written holds back nothing else.
-pub(super) async fn flush_workspace(
-    save: Result<WorkspaceSave, String>,
-) -> (Result<SettingsSaved, String>, Result<(), String>) {
-    let outcome = tokio::task::spawn_blocking(move || {
-        let save = match save {
-            Ok(save) => save,
-            Err(error) => return (Err(error.clone()), Err(error)),
-        };
-        let saved = save.settings.and_then(SettingsSave::run);
-        let result = save
+impl WorkspaceSave {
+    /// Saves the settings and the workspace, and says of each on its own
+    /// whether it was: a settings file that can't be written holds back
+    /// nothing else. The workspace has to be saved `within`.
+    pub(super) fn run(
+        self,
+        within: Duration,
+    ) -> (Result<SettingsSaved, String>, Result<(), String>) {
+        let saved = self.settings.and_then(SettingsSave::run);
+        let result = self
             .view
             .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
-                save.flush
-                    .recv_timeout(Duration::from_secs(20))
+                self.flush
+                    .recv_timeout(within)
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
             });
         (saved, result)
+    }
+}
+
+/// [`WorkspaceSave::run`] off the event loop.
+pub(super) async fn flush_workspace(
+    save: Result<WorkspaceSave, String>,
+) -> (Result<SettingsSaved, String>, Result<(), String>) {
+    let outcome = tokio::task::spawn_blocking(move || match save {
+        Ok(save) => save.run(Duration::from_secs(20)),
+        Err(error) => (Err(error.clone()), Err(error)),
     })
     .await;
     outcome.unwrap_or_else(|error| {

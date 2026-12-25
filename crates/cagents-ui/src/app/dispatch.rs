@@ -398,6 +398,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
@@ -1363,6 +1364,7 @@ impl Cagents {
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
                 let report = Task::batch([
+                    self.begin_succession(),
                     self.begin_startup_gate(),
                     self.resume_stopping_chats(),
                     self.release_owed_terminals(),
@@ -2249,22 +2251,35 @@ impl Cagents {
             }
             Message::WindowEdgeState {
                 window,
-                filled,
+                fill,
+                tiled,
                 right_edge_tiled,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry
-                    .observe_edge_state(filled, right_edge_tiled);
-                Task::none()
+                self.window_observed(|geometry, _| {
+                    geometry.observe_edge_state(fill, tiled, right_edge_tiled);
+                })
             }
-            Message::WindowFilled(window, filled) => {
+            Message::WindowMoved { window, position } => {
+                projection = Projection::Unchanged;
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry.filled = filled;
-                Task::none()
+                self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_position(position, ui_scale);
+                })
+            }
+            Message::WindowFilled {
+                window,
+                fill,
+                asked_at,
+            } => {
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2278,7 +2293,9 @@ impl Cagents {
                     #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
-                self.window_geometry.observe_resize(size);
+                let kept = self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_resize(size, ui_scale);
+                });
                 // Full screen hides the traffic lights, and AppKit may move
                 // them as the titlebar changes.
                 let filled = self.query_window_filled();
@@ -2289,7 +2306,7 @@ impl Cagents {
                         cosmic::Action::App(Message::WindowControlsMeasured(controls))
                     }),
                 ]);
-                filled
+                Task::batch([filled, kept])
             }
             Message::ActivateUi { token } => Task::batch([
                 self.activate_main_window(token),

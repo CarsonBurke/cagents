@@ -53,6 +53,8 @@ use handshake::HandshakePolicy;
 pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
+#[cfg(feature = "ui")]
+pub(crate) use launch::window_program;
 pub use launch::{
     MAX_UI_LAUNCH_HANDSHAKE_BYTES, spawn_ui_process, staged_editor_executable, staged_ui_executable,
 };

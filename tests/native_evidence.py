@@ -1774,6 +1774,12 @@ class Evidence(EvidenceFixture):
             self.assertNotIn(f"{name}=caller", env)
         self.run_tool("stop")
 
+    def test_a_caller_can_ask_for_window_keepers(self) -> None:
+        self.built()
+        self.run_tool("start", "after", extra={"CAGENTS_KEEPER": "1"})
+        self.assertIn("CAGENTS_KEEPER=1", (self.logs / "runner-env").read_text().splitlines())
+        self.run_tool("stop")
+
     def test_a_tilde_left_by_fish_means_home(self) -> None:
         home = self.root / "h"
         home.mkdir()
@@ -4741,8 +4747,10 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         name = "CAGENTS_EVIDENCE_NATIVE_SLOTS"
         for command in (("start", "after"), ("status",)):
-            self.run_tool(*command, extra={name: "4"})
-            self.assertIn(f"{name}=4", (self.logs / "remote-env").read_text().splitlines())
+            self.run_tool(*command, extra={name: "4", "CAGENTS_KEEPER": "1"})
+            env = (self.logs / "remote-env").read_text().splitlines()
+            self.assertIn(f"{name}=4", env)
+            self.assertIn("CAGENTS_KEEPER=1", env)
             self.run_tool(*command)
             self.assertNotIn(name, (self.logs / "remote-env").read_text())
         refused = self.run_tool("status", extra={name: "9"}, check=False)

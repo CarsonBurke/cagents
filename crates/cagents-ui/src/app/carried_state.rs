@@ -11,7 +11,7 @@
 //! the disk together.
 
 use super::*;
-use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
+use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
@@ -131,6 +131,12 @@ impl State {
             Arc::make_mut(snapshot).carried = Some(changes);
             self.marked = Arc::downgrade(snapshot);
         }
+    }
+
+    /// What waits, on another thread, for all that was handed over to be on
+    /// disk.
+    pub(super) fn barrier(&self) -> Option<CarriedBarrier> {
+        self.store.as_ref().map(|store| store.barrier())
     }
 
     #[cfg(test)]
