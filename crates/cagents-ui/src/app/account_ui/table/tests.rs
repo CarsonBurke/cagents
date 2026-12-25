@@ -1765,6 +1765,84 @@ fn removal_menus_say_what_stays_and_send_the_confirmation() {
         }
     }
 }
+
+#[test]
+fn removal_menu_warns_for_default_account_and_shows_plan_failure_reason() {
+    use iced::advanced::widget::Operation;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Rectangle, Size};
+
+    #[derive(Default)]
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+            self.0.push(text.into());
+        }
+    }
+
+    let collect =
+        |app: &Cagents, id: &AccountId, project: Option<(crate::model::ProjectId, &str, &Path)>| {
+            let mut renderer = crate::app::tests::headless_renderer();
+            let account = app.account_ui.account(id).unwrap();
+            let element = menu(app, account, project, None);
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(500.0, 600.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut texts = Texts::default();
+            ui.operate(&renderer, &mut texts);
+            texts.0
+        };
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let managed = app.account_ui.add_managed_fixture(Provider::Codex, 1091);
+    let managed_account = app.account_ui.account(&managed).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| {
+        registry.set_default(&managed_account);
+        registry.set_project_default(Path::new("/work/cagents"), &managed_account);
+    });
+    app.account_ui.table.confirm_remove = Some(managed.clone());
+    app.account_ui.table.confirm_chats =
+        SavedChats::Unavailable("An account history entry is a symbolic link.".into());
+
+    let project = Some((
+        crate::model::ProjectId::new(),
+        "cagents",
+        Path::new("/work/cagents"),
+    ));
+    let texts = collect(&app, &managed, project);
+    assert!(
+        texts.iter().any(|text| {
+            text.contains("This is your default Codex account.")
+                && text.contains("New chats will use")
+                && text.contains("It is also the account for cagents.")
+        }),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| {
+            text == "Its saved chats couldn't be counted: An account history entry is a symbolic link. They stay with it."
+        }),
+        "{texts:?}"
+    );
+
+    // Adding a second alternative switches the fallback wording to automatic selection.
+    let _second = app.account_ui.add_managed_fixture(Provider::Codex, 1092);
+    let texts = collect(&app, &managed, None);
+    assert!(
+        texts.iter().any(|text| {
+            text.contains("This is your default Codex account.")
+                && text.contains("choose among your remaining accounts automatically")
+                && text.contains("1 project")
+        }),
+        "{texts:?}"
+    );
+}
 #[test]
 fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
     let session_of = |reported: &str, width: f32| {

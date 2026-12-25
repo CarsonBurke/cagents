@@ -9118,6 +9118,8 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
         Ok(Archived {
             revision: 9,
             moved: 12,
+            left_out: Vec::new(),
+            left_out_more: 0,
         })
     });
     assert!(app.account_ui.removing.contains(&source));
@@ -9145,6 +9147,104 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
     drop(app.update(lifecycle_message(task).await));
     assert!(app.account_ui.removing.is_empty());
     assert!(app.account_ui.account(&target).is_some());
+}
+
+#[tokio::test]
+async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason() {
+    use crate::account::remote::{Archived, LeftOutFile, LeftOutReason};
+
+    let mut app = context_inspector_test_app(false);
+    let source = app.account_ui.add_managed_fixture(Provider::Claude, 81);
+    let target = app.account_ui.add_managed_fixture(Provider::Claude, 82);
+
+    // A failed saved-chat count preserves the reason rather than dropping it.
+    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
+    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
+        id: source.clone(),
+        result: Err(RequestError::Failed(
+            "An account history entry is a symbolic link".into(),
+        )),
+    })));
+    assert_eq!(
+        app.account_ui.table.confirm_chats,
+        table::SavedChats::Unavailable("An account history entry is a symbolic link".into())
+    );
+
+    // Sidecar files left out of the copy are reported in a warning notice.
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
+        target.clone(),
+    )))));
+    let task = app.archive_account_via(source.clone(), |_| {
+        Ok(Archived {
+            revision: 11,
+            moved: 2,
+            left_out: vec![
+                LeftOutFile {
+                    name: "tool-results/output.txt".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+                LeftOutFile {
+                    name: "subagents/agent-link.jsonl".into(),
+                    reason: LeftOutReason::Link,
+                },
+            ],
+            left_out_more: 0,
+        })
+    });
+    drop(app.update(lifecycle_message(task).await));
+    let entries = app.notices.recent().collect::<Vec<_>>();
+    assert!(
+        entries.iter().any(|entry| {
+            entry.notice.severity == NoticeSeverity::Warning
+                && entry.notice.message.contains("Left out of the copy:")
+                && entry
+                    .notice
+                    .message
+                    .contains("tool-results/output.txt (couldn't be read)")
+                && entry
+                    .notice
+                    .message
+                    .contains("subagents/agent-link.jsonl (symbolic link)")
+        }),
+        "{:?}",
+        notice_messages(&app)
+    );
+
+    // A reply timeout says the removal is still running in the background,
+    // not "Couldn't finish removing".
+    drop(app.update(Message::AccountUi(Action::Remove(target.clone()))));
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
+        source.clone(),
+    )))));
+    let task = app.archive_account_via(target.clone(), |_| {
+        Err(RequestError::TimedOut(
+            "the daemon did not answer within 1800 s".into(),
+        ))
+    });
+    drop(app.update(lifecycle_message(task).await));
+    let latest = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::AccountRemove(target.clone())))
+        .expect("timeout notice");
+    assert_eq!(latest.notice.severity, NoticeSeverity::Warning);
+    assert!(
+        latest
+            .notice
+            .message
+            .contains("still running in the background"),
+        "{}",
+        latest.notice.message
+    );
+    assert!(
+        !latest.notice.message.contains("Couldn't finish removing"),
+        "{}",
+        latest.notice.message
+    );
+    assert_eq!(
+        latest.notice.details.as_deref(),
+        Some("the daemon did not answer within 1800 s")
+    );
 }
 
 #[tokio::test]

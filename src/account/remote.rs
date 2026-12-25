@@ -45,10 +45,78 @@ pub struct RemovalPlan {
     pub conversations: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Maximum number of left-out sidecar entries returned in one [`Archived`]
+/// reply so the response stays well within frame bounds.
+pub const MAX_LEFT_OUT_FILES: usize = 20;
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Why a file beside a copied conversation was left out of the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    Unreadable,
+    Link,
+}
+
+impl LeftOutReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unreadable => "couldn't be read",
+            Self::Link => "symbolic link",
+        }
+    }
+}
+
+/// A file beside a copied conversation that was left out of the copy.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LeftOutFile {
+    pub name: String,
+    pub reason: LeftOutReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Archived {
     pub revision: u64,
     pub moved: usize,
+    /// Files beside copied conversations that were left out of the copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutFile>,
+    /// Additional left-out files omitted beyond [`MAX_LEFT_OUT_FILES`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out_more: usize,
+}
+
+impl Archived {
+    /// A concise sentence naming the sidecar files left out of the copy, or
+    /// `None` when nothing was left out.
+    pub fn left_out_summary(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        let total = self.left_out.len() + self.left_out_more;
+        if total == 0 {
+            return None;
+        }
+        if self.left_out.is_empty() {
+            return Some(if total == 1 {
+                "1 file beside the chats was left out of the copy.".to_owned()
+            } else {
+                format!("{total} files beside the chats were left out of the copy.")
+            });
+        }
+        let mut items: Vec<String> = self
+            .left_out
+            .iter()
+            .take(SHOWN)
+            .map(|entry| format!("{} ({})", entry.name, entry.reason.label()))
+            .collect();
+        let remaining = total.saturating_sub(items.len());
+        if remaining > 0 {
+            items.push(format!("and {remaining} more"));
+        }
+        Some(format!("Left out of the copy: {}.", items.join(", ")))
+    }
 }
 
 #[cfg(feature = "host")]
@@ -294,4 +362,83 @@ pub fn login_recipe_with_path(
     };
     account.bind_home(&mut recipe)?;
     Ok(recipe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_json_defaults_and_left_out_summary() {
+        let legacy: Archived = serde_json::from_str(r#"{"revision":4,"moved":2}"#).unwrap();
+        assert_eq!(
+            legacy,
+            Archived {
+                revision: 4,
+                moved: 2,
+                left_out: Vec::new(),
+                left_out_more: 0,
+            }
+        );
+        assert_eq!(legacy.left_out_summary(), None);
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"revision": 4, "moved": 2})
+        );
+
+        let partial = Archived {
+            revision: 5,
+            moved: 1,
+            left_out: vec![
+                LeftOutFile {
+                    name: "tool-results/output.txt".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+                LeftOutFile {
+                    name: "subagents/agent-link.jsonl".into(),
+                    reason: LeftOutReason::Link,
+                },
+            ],
+            left_out_more: 0,
+        };
+        assert_eq!(
+            partial.left_out_summary().as_deref(),
+            Some(
+                "Left out of the copy: tool-results/output.txt (couldn't be read), subagents/agent-link.jsonl (symbolic link)."
+            )
+        );
+        let roundtrip: Archived =
+            serde_json::from_value(serde_json::to_value(&partial).unwrap()).unwrap();
+        assert_eq!(roundtrip, partial);
+
+        let truncated = Archived {
+            revision: 6,
+            moved: 1,
+            left_out: vec![
+                LeftOutFile {
+                    name: "a".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+                LeftOutFile {
+                    name: "b".into(),
+                    reason: LeftOutReason::Link,
+                },
+                LeftOutFile {
+                    name: "c".into(),
+                    reason: LeftOutReason::Unreadable,
+                },
+                LeftOutFile {
+                    name: "d".into(),
+                    reason: LeftOutReason::Link,
+                },
+            ],
+            left_out_more: 2,
+        };
+        assert_eq!(
+            truncated.left_out_summary().as_deref(),
+            Some(
+                "Left out of the copy: a (couldn't be read), b (symbolic link), c (couldn't be read), and 3 more."
+            )
+        );
+    }
 }
