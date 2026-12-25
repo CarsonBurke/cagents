@@ -1401,7 +1401,7 @@ fn requests_say_what_each_action_does() {
     );
     let text = requests_lines(agent, &[claude], Handles::default());
     assert!(
-        text.contains("  --field Which crash report?=…  Report\n"),
+        text.contains("  --field Report=…  Which crash report?\n"),
         "{text}"
     );
 
@@ -1462,6 +1462,131 @@ fn requests_say_what_each_action_does() {
     );
     assert!(
         text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn requests_shell_quote_multi_word_field_keys_and_prefer_unique_headers() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
+    let choice = |id: &str| Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let question = |id: &str, label: &str, description: &str, choices: Vec<Choice>| Field {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+        choices,
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let base = Request {
+        kind: RequestKind::Question,
+        id: "fw-qreq-1".into(),
+        title: "Claude questions".into(),
+        description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow"), choice("deny")],
+        subject: None,
+    };
+    let agent = AgentId::new();
+
+    // Unique short header is shown unquoted; multi-word unique header is quoted;
+    // simple single-word IDs stay unquoted.
+    let single = Request {
+        fields: vec![
+            question(
+                "Which style should the How to run it section use?",
+                "Style",
+                "Which style should the How to run it section use?",
+                vec![choice("Brief"), choice("Detailed")],
+            ),
+            question(
+                "Which rate limiting algorithm should we implement?",
+                "Rate limit",
+                "Which rate limiting algorithm should we implement?",
+                vec![choice("Token bucket"), choice("Sliding window")],
+            ),
+            question("engine", "Engine", "Pick one.", vec![choice("pg")]),
+        ],
+        ..base.clone()
+    };
+    let text = requests_lines(agent, &[single], Handles::default());
+    assert!(
+        text.contains(
+            "  --field Style=…  Which style should the How to run it section use? (one of Brief, Detailed, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field 'Rate limit=…'  Which rate limiting algorithm should we implement? (one of Token bucket, Sliding window, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field engine=…  Engine Pick one. (one of pg, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+
+    // Ambiguous duplicate headers, unlabeled multi-word keys, apostrophes, shell
+    // metacharacters, hyphen-prefixed keys, '=' in IDs, and headers that collide
+    // with another field's ID all format as valid, pasteable `--field` flags.
+    let quoted = Request {
+        fields: vec![
+            question(
+                "Which header style?",
+                "Style",
+                "Which header style?",
+                vec![],
+            ),
+            question(
+                "Which footer style?",
+                "Style",
+                "Which footer style?",
+                vec![],
+            ),
+            question("What's the target?", "", "What's the target?", vec![]),
+            question("foo$bar", "", "", vec![]),
+            question("-foo", "", "", vec![]),
+            question("- Which option?", "", "- Which option?", vec![]),
+            question("a=b", "Equation", "Set a=b", vec![]),
+            question("mode", "Mode", "", vec![]),
+            question(
+                "Which mode should it use?",
+                "Mode",
+                "Which mode should it use?",
+                vec![],
+            ),
+        ],
+        ..base
+    };
+    let text = requests_lines(agent, &[quoted], Handles::default());
+    assert!(
+        text.contains("  --field 'Which header style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'Which footer style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'What'\\''s the target?=…'\n"),
+        "{text}"
+    );
+    assert!(text.contains("  --field 'foo$bar=…'\n"), "{text}");
+    assert!(text.contains("  --field=-foo=…\n"), "{text}");
+    assert!(text.contains("  --field='- Which option?=…'\n"), "{text}");
+    assert!(text.contains("  --field Equation=…  Set a=b\n"), "{text}");
+    assert!(text.contains("  --field mode=…  Mode\n"), "{text}");
+    assert!(
+        text.contains("  --field 'Which mode should it use?=…'  Mode\n"),
         "{text}"
     );
 }

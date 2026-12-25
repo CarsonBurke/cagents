@@ -3631,12 +3631,25 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             }
             lines.push(line);
         }
-        for field in &request.fields {
-            let mut line = format!("  --field {}=…", field.id);
-            let id = field.id.trim();
+        for (index, field) in request.fields.iter().enumerate() {
+            let (key, used_label) = displayed_field_key(&request.fields, index, field);
+            // A key beginning with '-' needs '=' so clap does not see another flag.
+            let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
+            let mut line = format!("  --field{flag_separator}{}", field_flag_value(key));
+            let details: [&str; 2] = if used_label {
+                let description = field.description.trim();
+                if description.is_empty() {
+                    [field.id.trim(), ""]
+                } else {
+                    [description, ""]
+                }
+            } else {
+                [field.label.trim(), field.description.trim()]
+            };
+            let shown = key.trim();
             let mut separator = "  ";
-            for text in [field.label.trim(), field.description.trim()] {
-                if !text.is_empty() && text != id {
+            for text in details {
+                if !text.is_empty() && text != shown {
                     line.push_str(separator);
                     line.push_str(text);
                     separator = " ";
@@ -3674,6 +3687,54 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         "answers it",
     )]));
     printable_lines(&lines.join("\n"))
+}
+
+/// The key `requests` shows for `field`, and whether it came from `field.label`
+/// rather than `field.id`. Prefers a shorter, unambiguous `label` when `id`
+/// needs shell quoting (such as Claude's full-sentence question keys) or
+/// contains `=` (which `--field KEY=VALUE` cannot pass by ID), so the user can
+/// pass `--field Style=…` instead of quoting the whole question.
+fn displayed_field_key<'a>(
+    fields: &[cagents::chat::Field],
+    index: usize,
+    field: &'a cagents::chat::Field,
+) -> (&'a str, bool) {
+    let label = field.label.trim();
+    let prefer_label = field.id.contains('=')
+        || (super::format::shell_word(&field.id) != field.id && label.len() < field.id.len());
+    if prefer_label
+        && !label.is_empty()
+        && !label.contains('=')
+        && !label.chars().any(char::is_control)
+        && label_is_unique_alias(fields, index, label)
+    {
+        (label, true)
+    } else {
+        (&field.id, false)
+    }
+}
+
+fn label_is_unique_alias(fields: &[cagents::chat::Field], index: usize, label: &str) -> bool {
+    let mut matches = 0usize;
+    for (other_index, other) in fields.iter().enumerate() {
+        if other_index != index && other.id.eq_ignore_ascii_case(label) {
+            return false;
+        }
+        if other.label.trim().eq_ignore_ascii_case(label) {
+            matches += 1;
+        }
+    }
+    matches == 1
+}
+
+/// `--field` argument placeholder for `key`, shell-quoted when `key` contains
+/// spaces or shell metacharacters so pasting it into a shell keeps it one word.
+fn field_flag_value(key: &str) -> String {
+    if super::format::shell_word(key) == key {
+        format!("{key}=…")
+    } else {
+        format!("'{}=…'", key.replace('\'', r"'\''"))
+    }
 }
 
 /// Says which prompt was answered, by its title where that is known.
