@@ -995,6 +995,12 @@ class Proof(torture.TortureRun):
     def seed_workload(self):
         self.allow_runs()
         super().seed_workload()
+        self.others.seed()
+        self.change_modes()
+        if self.options.past:
+            self.past = add_past(self.workspace_db_path, self.options.past)
+
+    def before_chats(self):
         received = self.work_dir / "typed"
         received.touch()
         # One line at a time, so that each is on the disk before the next is read.
@@ -1002,10 +1008,6 @@ class Proof(torture.TortureRun):
         _, out, _, _ = self.cli("terminal", "spawn", "--cwd", str(self.project), "--", "/bin/sh", "-c", reader)
         self.typist = {"id": out["data"]["terminal"]["session"]["id"], "received": received,
                        "answered": [], "unanswered": []}
-        self.others.seed()
-        self.change_modes()
-        if self.options.past:
-            self.past = add_past(self.workspace_db_path, self.options.past)
 
     def keeps_log(self):
         """Whether the first service is started here, with a log. It isn't running yet once this has been asked."""
@@ -1491,6 +1493,7 @@ class InstalledProof(Proof):
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
+        super().before_chats()
         if self.windows:
             # The first window shows terminals nobody has opened as tabs of its start page, which no version
             # brings back. From the second on they are in a channel, whose tabs every version does.
@@ -1553,9 +1556,11 @@ class InstalledProof(Proof):
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
 
     def window_versions(self):
+        """Leaves out what the version before runs for 10 s, to come back if the new window crashes."""
         return [self.version_of(process["pid"], self.version, "cagents-ui")
                 for process in torture.discover_root_processes(self.root)
-                if process["argv"] and Path(process["argv"][0]).name == "cagents-ui"]
+                if process["argv"] and Path(process["argv"][0]).name == "cagents-ui"
+                and process["argv"][1:2] != ["--watch-window"]]
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""

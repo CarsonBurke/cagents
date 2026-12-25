@@ -186,6 +186,7 @@ class Ending(unittest.TestCase):
         me = proof.os.getpid()
         run.root, run.version = Path("/var/tmp/tr12345678"), "new"
         running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
+                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
                    {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
         with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
             for name in ("old", "new"):
