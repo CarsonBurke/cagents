@@ -80,7 +80,7 @@ impl Operation for MadeUpNext {
 }
 """),
         Edit("crates/cagents-host/src/host/client/named.rs",
-             "    match frame.capability().filter(|&name| negotiated.contains(name)) {", below="""\
+             "        Some(crate::device_trust::RelayStatuses::CAPABILITY) => {", above="""\
         Some(crate::terminal_ipc::named::MadeUpNext::CAPABILITY) => {
             let asked = payload::<crate::terminal_ipc::named::MadeUpNext>(frame)?;
             reply::<crate::terminal_ipc::named::MadeUpNext>(frame, proof, asked.said, Vec::new())
