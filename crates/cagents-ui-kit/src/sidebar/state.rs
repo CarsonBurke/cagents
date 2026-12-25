@@ -2381,13 +2381,18 @@ impl SidebarState {
         true
     }
 
-    /// Which Git view the panel is showing.
+    /// The Git view chosen for the panel, or picked for it.
     ///
-    /// Public because opening `History` is the only request that view makes:
-    /// the application asks for the first page when this becomes
-    /// [`ChangesTab::History`], and nothing else in the panel asks for one.
+    /// Public because showing `History` is the only request that view makes:
+    /// see [`Self::shows_history`].
     pub fn changes_tab(&self) -> ChangesTab {
         self.changes_tab
+    }
+
+    /// Whether the panel shows `source` as History, chosen or in place of a
+    /// Branch view it isn't offered.
+    pub fn shows_history(&self, source: &SourceControlModel) -> bool {
+        PanelView::Git(self.changes_tab).shown(source) == PanelView::Git(ChangesTab::History)
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its
