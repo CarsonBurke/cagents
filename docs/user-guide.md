@@ -2972,8 +2972,7 @@ provider image block or a file explicitly selected in the composer. For remote
 chats, local paths belong to the selected device; a matching filename
 on the UI computer does not identify the same artifact.
 Concrete remote image links open a read-only gallery on the selected device's
-bytes. Loading can be cancelled, and remote files cannot be opened in a local
-external viewer. Missing files and preview-capacity errors report the device
+bytes. Loading can be cancelled. Missing files and preview-capacity errors report the device
 and path so the producer can supply a concrete supported image.
 
 ### Copy, find and attach in a chat
@@ -3093,8 +3092,9 @@ provider keeps no queue and the chat was holding it, it is sent once the chat
 is ready, as after **Reconnect**. A chat whose provider had already stopped is
 not started again unasked, and neither is the chat of an agent started with
 `cagents agent spawn`: its pane rejoins the agent when the daemon still runs
-it, and keeps **Reconnect** otherwise. A window opened on another device does
-not reconnect its chats by itself; use **Reconnect** there.
+it, and keeps **Reconnect** otherwise. A window opened on another device
+reconnects by itself only the chats that device still runs; use **Reconnect**
+for the others.
 Transcripts use a private disk-backed cache and pageable display windows; use
 **Load earlier history** to go back and **New activity**, shown when something
 arrives below where you are reading, to jump to the latest. The cache is not a
