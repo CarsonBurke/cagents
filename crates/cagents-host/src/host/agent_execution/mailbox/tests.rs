@@ -1472,11 +1472,7 @@ fn a_message_from_cagents_waits_for_the_turn_to_end() {
     let registry = fixture.registry.clone();
     // Kept once, however often it is posted again after a restart.
     for _ in 0..2 {
-        registry
-            .lock()
-            .unwrap()
-            .keep_relayed_message(&told)
-            .unwrap();
+        registry.lock().unwrap().keep_message_once(&told).unwrap();
     }
     let state = || {
         registry
@@ -1532,7 +1528,7 @@ fn a_stopped_conversation_hears_nothing_from_cagents() {
             ..fixture.messages[0].clone()
         };
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         message.id
     };
     let state = |id| {
@@ -1568,7 +1564,7 @@ fn what_cagents_says_goes_in_a_prompt_of_its_own() {
     };
     {
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.pass();
     fixture.assert_batch();
@@ -2819,7 +2815,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
             session: None,
             title: None,
             device: None,
-            relayed: None,
+            id: None,
         };
         let outgoing = Outgoing {
             to: To::Sender(asked.id.to_string()),

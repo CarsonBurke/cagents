@@ -852,7 +852,7 @@ fn post(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .keep_relayed_message(message)
+        .keep_message_once(message)
         .map_err(|error| error.to_string())?;
     work.store(|store| store.posted(message.id));
     mailbox::wake(host);

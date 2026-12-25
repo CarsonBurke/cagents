@@ -11,6 +11,7 @@ use cagents::control::grammar::messages::*;
 use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
+use cagents::model::MessageId;
 
 /// How often a waiting caller asks the daemon for a reply.
 const REPLY_POLL: Duration = Duration::from_millis(500);
@@ -24,18 +25,29 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
+/// How long a send looks for the daemon that takes over from the one it was
+/// asking. An update replaces it within about a minute, and the shells agents
+/// run commands in often end them after two.
+const SEND_PATIENCE: Duration = Duration::from_secs(90);
+
+fn answer_lost(error: &ControlError) -> bool {
+    error.is_connection_closed() || is_timeout_error(error)
+}
+
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
-fn unsent(error: ControlError) -> AppError {
-    let answer_lost = error.is_connection_closed() || is_timeout_error(&error);
+fn unsent(error: ControlError, answer_lost: bool) -> AppError {
     let mut refusal = protocol_error(error);
     if answer_lost {
-        refusal.message = format!(
-            "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({})",
-            refusal.message
-        );
+        refusal.message = perhaps_sent(&refusal.message);
     }
     refusal
+}
+
+fn perhaps_sent(why: &str) -> String {
+    format!(
+        "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({why})"
+    )
 }
 
 fn recipient(to: String) -> To {
@@ -549,23 +561,62 @@ impl Mailbox {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
+        let mut handed = match self.send_once(&outgoing)? {
+            Some(handed) => handed,
+            None => self.send_to_older(outgoing)?,
+        };
+        if let Some(
+            Handoff::Held { reason, .. }
+            | Handoff::Ended { reason, .. }
+            | Handoff::Unknown { reason, .. },
+        ) = &mut handed.agent
+        {
+            format::qualify_diagnostic(reason);
+        }
+        Ok(handed)
+    }
+
+    /// Sends under an ID of its own, so that when the daemon goes away before
+    /// it answers, the one that takes over can be asked again and leaves
+    /// nothing twice. `None` where the daemon predates such sends and was
+    /// asked nothing.
+    fn send_once(&mut self, outgoing: &Outgoing) -> Result<Option<Handed>, AppError> {
+        let id = MessageId::new();
+        let authority = &self.authority;
+        // Whether a daemon was asked and may have left the message unheard.
+        let mut lost = false;
+        let sent = super::patience::patiently(
+            &mut self.client,
+            Some(Instant::now() + SEND_PATIENCE),
+            |client| {
+                let sent = client.send_once(authority.clone(), id, outgoing.clone());
+                lost |= sent.as_ref().is_err_and(answer_lost);
+                sent
+            },
+        );
+        match sent {
+            // An older daemon took over: it can't tell whether the message is
+            // there, and would leave a second one.
+            Ok(None) if lost => Err(AppError::new(
+                "message",
+                perhaps_sent("an older background service took over"),
+            )),
+            Ok(sent) => Ok(sent),
+            Err(error) => Err(unsent(error, lost)),
+        }
+    }
+
+    fn send_to_older(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(unsent)?
         {
-            Reply::Handed(mut handed) => {
-                if let Some(
-                    Handoff::Held { reason, .. }
-                    | Handoff::Ended { reason, .. }
-                    | Handoff::Unknown { reason, .. },
-                ) = &mut handed.agent
-                {
-                    format::qualify_diagnostic(reason);
-                }
-                Ok(handed)
+            Ok(Reply::Handed(handed)) => Ok(handed),
+            Ok(_) => Err(AppError::new("message", "Unexpected send response")),
+            Err(error) => {
+                let lost = answer_lost(&error);
+                Err(unsent(error, lost))
             }
-            _ => Err(AppError::new("message", "Unexpected send response")),
         }
     }
 

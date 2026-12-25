@@ -2147,7 +2147,7 @@ fn answer_wire_request(
             | crate::agent_execution::Operation::Deliver(outgoing)),
     } = &request
         && let Some(reply) =
-            super::agent_execution::mailbox::device_reply(host, authority, outgoing)
+            super::agent_execution::mailbox::device_reply(host, authority, outgoing, None)
                 .map_err(agent_acceptance_refusal)?
     {
         return own_admission::reply_to_device(host, &gate, shared, operation, reply, stream);

@@ -260,6 +260,58 @@ pub(super) fn interrupt(
     reply::<InterruptAgent>(frame, proof, interrupted, Vec::new())
 }
 
+/// Leaves a message as `Deliver` does, once however often its sender asks.
+pub(super) fn send_once(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::mailbox::Handed;
+    use crate::host::agent_execution::mailbox;
+    let SendOnce {
+        mut authority,
+        id,
+        outgoing,
+    } = payload::<SendOnce>(frame)?;
+    // Tells the person typing in a shell from the agent whose terminal it
+    // is, who send as different senders.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
+    let gate = control_gate(host);
+    let shared = gate.shared();
+    // Admitted as the baseline send is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::Deliver(outgoing.clone()),
+        },
+    )?;
+    let back = mailbox::device_reply(host, &authority, &outgoing, Some(id))
+        .map_err(agent_acceptance_refusal)?;
+    let handed = match back {
+        Some(reply) => Handed {
+            delivery: own_admission::carry_to_device(
+                host,
+                &gate,
+                Some(shared),
+                reply,
+                Some(stream),
+            )
+            .map_err(WireFailure::reply)?,
+            agent: None,
+        },
+        None => {
+            mailbox::hand_once(host, &authority, id, outgoing).map_err(agent_acceptance_refusal)?
+        }
+    };
+    reply::<SendOnce>(frame, proof, Recorded(handed), Vec::new())
+}
+
 pub(super) fn lost(
     host: &SharedHost,
     client_id: ClientId,
