@@ -259,10 +259,12 @@ pub(crate) struct AdmissionFence {
 
 #[cfg(any(feature = "host", test))]
 impl AdmissionFence {
+    #[cfg(test)]
     pub(crate) fn acquire() -> io::Result<Self> {
         Self::acquire_in(&runtime_directory()?)
     }
 
+    #[cfg(test)]
     pub(super) fn acquire_in(runtime: &Path) -> io::Result<Self> {
         Self::acquire_within(runtime, Duration::ZERO)
     }
@@ -279,6 +281,77 @@ impl AdmissionFence {
             _declaration: declaration,
         })
     }
+}
+
+/// The runtime directories whose launch fence this process holds to check the
+/// windows for a worktree removal. The fence is taken and released under this
+/// lock, so whoever holds it knows whether an exclusive holder is this process.
+#[cfg(any(feature = "host", test))]
+static WORKTREE_CHECKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(feature = "host", test))]
+fn worktree_checks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    WORKTREE_CHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An admission that keeps new windows out while the running daemon checks the
+/// open ones for a worktree removal. The daemon knows it for its own, and so
+/// never takes it for an update.
+#[cfg(any(feature = "host", test))]
+pub(crate) struct WorktreeFence {
+    admission: Option<AdmissionFence>,
+    runtime: PathBuf,
+}
+
+#[cfg(any(feature = "host", test))]
+impl WorktreeFence {
+    #[cfg(feature = "host")]
+    pub(super) fn acquire() -> io::Result<Self> {
+        Self::acquire_in(&runtime_directory()?)
+    }
+
+    fn acquire_in(runtime: &Path) -> io::Result<Self> {
+        // Declaring can wait for a window's probe; do that before the lock.
+        let declaration = declare_admission(runtime);
+        let mut checks = worktree_checks();
+        let fence = owned_lock(&fence_path_in(runtime), libc::LOCK_EX | libc::LOCK_NB)?;
+        checks.insert(runtime.to_owned());
+        Ok(Self {
+            admission: Some(AdmissionFence {
+                _fence: fence,
+                _declaration: declaration,
+            }),
+            runtime: runtime.to_owned(),
+        })
+    }
+}
+
+#[cfg(any(feature = "host", test))]
+impl Drop for WorktreeFence {
+    fn drop(&mut self) {
+        let mut checks = worktree_checks();
+        drop(self.admission.take());
+        checks.remove(&self.runtime);
+    }
+}
+
+/// What `probe` finds at the launch fence, or `None` while this process itself
+/// holds it for a worktree check, when no update can. `probe` must not block:
+/// no such check starts or ends while it runs.
+pub(super) fn probe_foreign_fence<T>(
+    runtime: &Path,
+    probe: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    #[cfg(any(feature = "host", test))]
+    let checks = worktree_checks();
+    #[cfg(any(feature = "host", test))]
+    if checks.contains(runtime) {
+        return Ok(None);
+    }
+    probe(&fence_path_in(runtime)).map(Some)
 }
 
 /// Starting windows hold the declaration exclusively only for the moment it
@@ -1088,6 +1161,57 @@ mod tests {
         let started = Instant::now();
         assert_eq!(refused(Duration::from_secs(60)), io::ErrorKind::WouldBlock);
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_worktree_check_is_not_an_update() {
+        let runtime = tempfile::tempdir().unwrap();
+        let fence = fence_path_in(runtime.path());
+        let updating = || update_fence_held_in(runtime.path()).unwrap();
+        // What new agents wait for.
+        #[cfg(feature = "host")]
+        let holds_agents = || {
+            UpdateFenceRelease::observe(runtime.path())
+                .unwrap()
+                .is_some()
+        };
+        assert!(!updating());
+        let check = WorktreeFence::acquire_in(runtime.path()).unwrap();
+        assert!(!updating());
+        #[cfg(feature = "host")]
+        assert!(!holds_agents());
+        // Starting windows still stay out, and wait rather than give up.
+        assert!(matches!(
+            fence_holder(runtime.path()).unwrap(),
+            FenceHolder::Admission
+        ));
+        // It says nothing about another runtime directory's fence.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let _installing = owned_lock(
+            &fence_path_in(elsewhere.path()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        assert!(update_fence_held_in(elsewhere.path()).unwrap());
+        drop(check);
+        assert!(!updating());
+
+        let update = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(updating());
+        #[cfg(feature = "host")]
+        assert!(holds_agents());
+        // Neither a refused check nor a starting window's probe hides it.
+        assert!(WorktreeFence::acquire_in(runtime.path()).is_err());
+        assert!(updating());
+        let probe = owned_lock(
+            &declaration_path_in(runtime.path()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        assert!(updating());
+        drop(probe);
+        drop(update);
+        assert!(!updating());
     }
 
     #[test]

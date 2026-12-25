@@ -53,11 +53,14 @@ pub(crate) fn update_drains_in(runtime: &Path) -> io::Result<bool> {
 }
 
 /// Whether the update's launch fence is held in `runtime`: the update has
-/// gone past draining and is saving windows or installing.
-#[cfg(feature = "host")]
+/// gone past draining and is saving windows or installing. This process's own
+/// check of the windows for a worktree removal is no update.
 #[doc(hidden)]
 pub fn update_fence_held_in(runtime: &Path) -> io::Result<bool> {
-    exclusive_lock_is_held(&open_owned_lock(&daemon_admission::fence_path_in(runtime))?)
+    daemon_admission::probe_foreign_fence(runtime, |fence| {
+        exclusive_lock_is_held(&open_owned_lock(fence)?)
+    })
+    .map(|held| held.unwrap_or(false))
 }
 
 /// An open observation of the exact launch fence, or drain, an update
@@ -72,7 +75,7 @@ impl UpdateFenceRelease {
     /// for the drain to end then wakes its observer, which observes again
     /// and finds the fence when the update went on to take it.
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
-        match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
+        match daemon_admission::probe_foreign_fence(runtime, Self::observe_at)?.flatten() {
             Some(fence) => Ok(Some(fence)),
             None => Self::observe_at(&drain_path_in(runtime)),
         }
@@ -107,13 +110,8 @@ pub fn update_holds_new_work() -> bool {
 
 pub fn update_in_progress() -> bool {
     runtime_directory()
-        .and_then(|runtime| {
-            owned_lock(
-                &runtime.join(format!("{APPLICATION_LOCK_FILE}.update")),
-                libc::LOCK_SH | libc::LOCK_NB,
-            )
-        })
-        .is_err()
+        .and_then(|runtime| update_fence_held_in(&runtime))
+        .unwrap_or(true)
 }
 
 pub(super) fn update_window(

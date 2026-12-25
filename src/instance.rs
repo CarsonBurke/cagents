@@ -59,7 +59,7 @@ pub use ui_startup::connect_ui_launcher;
 pub mod state_claim;
 #[doc(hidden)]
 pub mod ui_options;
-#[cfg(any(feature = "host", test))]
+#[cfg(test)]
 pub(crate) use daemon_admission::AdmissionFence;
 pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
@@ -1520,10 +1520,11 @@ pub(crate) fn window_protection_ready() -> io::Result<OwnedLock> {
 }
 
 /// Blocks new windows while automatic cleanup authenticates existing owners.
-/// Windows launched meanwhile wait for it rather than report an update.
+/// Windows launched meanwhile wait for it rather than report an update, and
+/// this daemon goes on accepting work.
 #[cfg(feature = "host")]
-pub(crate) fn worktree_mutation_launch_fence() -> io::Result<AdmissionFence> {
-    AdmissionFence::acquire()
+pub(crate) fn worktree_mutation_launch_fence() -> io::Result<daemon_admission::WorktreeFence> {
+    daemon_admission::WorktreeFence::acquire()
 }
 
 pub struct VerifiedWindow {
