@@ -419,7 +419,9 @@ impl Cagents {
             && runtime.next_command != sent
             && let Some(pending) = runtime.commands.newest_mut()
         {
+            let asked = runtime.recalling.len();
             runtime.recalling.retain(|recall| recall.message.id != id);
+            let again = runtime.recalling.len() != asked;
             pending.recall = Some(id);
             runtime.recalling.push(Recall {
                 message,
@@ -427,6 +429,8 @@ impl Cagents {
                 returns,
                 batch,
                 doubtful: false,
+                again,
+                asked: Instant::now(),
             });
         }
         task
@@ -1174,7 +1178,11 @@ impl Cagents {
                     self.finish_reopening_chat(target, result)
                 });
             }
-            Action::Ready(target, ready) => return self.handle_chat_ready(target, ready),
+            Action::Ready(target, ready) => {
+                let task = self.handle_chat_ready(target, ready);
+                self.end_unstarted_idle_resume(target);
+                return task;
+            }
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }

@@ -3450,7 +3450,7 @@ enum Carrying {
     /// What the composer holds, which leaves it now.
     Draft,
     /// The held follow-ups, by ID, as the one message they make.
-    Followups(Vec<u64>, commands::Outgoing),
+    Followups(Vec<u64>, Box<commands::Outgoing>),
     /// The message whose outcome was never confirmed that was sent under
     /// this key, sent again. It stays not confirmed unless the command goes.
     Again(chat::DeliveryKey),
@@ -3911,7 +3911,18 @@ struct Recall {
     /// so its text still has a way back, but nobody waits for it: the
     /// message can be asked for again.
     doubtful: bool,
+    /// Whether this asks again for a message whose first answer was lost.
+    /// The provider may have let go of it then, so refusing now doesn't say
+    /// that its text won't come back.
+    again: bool,
+    /// When it was asked.
+    asked: Instant,
 }
+
+/// How long closing the window waits for a message on its way back: well past
+/// the wait for the command's own answer, and not for good, since the
+/// provider may never say.
+const RECALL_WAIT: Duration = Duration::from_secs(30);
 
 /// One message of a [`RecallBatch`]: the batch, and where it waited among
 /// the messages the batch takes back.

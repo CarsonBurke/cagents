@@ -2083,7 +2083,7 @@ impl Cagents {
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -3221,7 +3221,7 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
             Carrying::Again(key) => {
                 pending.outgoing = runtime
                     .commands

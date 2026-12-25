@@ -1268,15 +1268,26 @@ impl Runtime {
         self.awaited_recalls().next().is_some()
     }
 
+    /// Whether the text of a message asked back may still be about to return,
+    /// which only this window can take.
+    pub(super) fn text_returning(&self) -> bool {
+        self.recalling
+            .iter()
+            .any(|recall| recall.returns && recall.asked.elapsed() < RECALL_WAIT)
+    }
+
     pub(in crate::app) fn is_recalling(&self, id: &str) -> bool {
         self.awaited_recalls().any(|recall| recall.message.id == id)
     }
 
     /// Answers a request to let go of the queued message `id` that failed
-    /// with `error`. A refusal leaves the message waiting. A lost answer or
-    /// connection says nothing of it: the provider may have let go of it all
-    /// the same, and its text exists nowhere else then.
+    /// with `error`. What the provider has said of the message by now goes
+    /// first, as this answer can overtake it. A refusal leaves the message
+    /// waiting. A lost answer or connection says nothing of it, nor does a
+    /// refusal after one: the provider may have let go of it all the same,
+    /// and its text exists nowhere else then.
     pub(super) fn recall_failed(&mut self, id: &str, error: &str) {
+        self.settle_recalls(&self.latest_snapshot());
         let Some(index) = self
             .recalling
             .iter()
@@ -1286,20 +1297,18 @@ impl Runtime {
         };
         let label = self.session.launch.provider.label();
         let connected = self.handle().is_some_and(|handle| handle.is_connected());
-        let note = if !connected || chat::failure::unacknowledged(error) {
-            self.recalling[index].doubtful = true;
-            self.recalling[index].unanswered(label)
+        let recall = &mut self.recalling[index];
+        let note = if !connected || recall.again || chat::failure::unacknowledged(error) {
+            recall.doubtful = true;
+            recall.unanswered(label)
         } else {
-            let listed = self
-                .snapshot
-                .queued_messages
-                .iter()
-                .any(|queued| queued.id == id);
+            // One no longer listed was settled above.
             self.recalling
                 .remove(index)
-                .refused(label, listed, Some(error))
+                .refused(label, true, Some(error))
         };
         self.note_waiting_message(note);
+        self.end_answered_batch();
         let _ = self.present();
     }
 
@@ -1386,8 +1395,16 @@ impl Runtime {
         if let Some(kept) = kept {
             self.note_waiting_message(kept);
         }
-        // Once every message of a batch has been answered, where the rest
-        // would go no longer matters.
+        self.end_answered_batch();
+        // Out of sight, the chat was followed for these.
+        if !self.awaits_recall() {
+            let _ = self.present();
+        }
+    }
+
+    /// Once every message of a batch has been answered, where the rest would
+    /// go no longer matters.
+    fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -1395,10 +1412,6 @@ impl Runtime {
                 .any(|recall| recall.batch.is_some_and(|member| member.batch == batch.id))
         {
             self.recall_batch = None;
-        }
-        // Out of sight, the chat was followed for these.
-        if !self.awaits_recall() {
-            let _ = self.present();
         }
     }
 

@@ -254,13 +254,16 @@ impl Runtime {
     /// waits to go: for an account, for a look at what its start would use,
     /// for an attachment or the last dictated words, or for its chat's
     /// provider. It goes by itself wherever the chat is, but not without
-    /// this window.
+    /// this window. One edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || matches!(self.idle_resume, Some((_, IdleResumeAction::Submit { .. })))
+            || matches!(
+                self.idle_resume,
+                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+            )
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -787,12 +790,18 @@ impl Runtime {
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
     /// before the window goes. An image whose receipt is malformed, answers
-    /// and in-flight work still need a live UI, and a message on its way out
-    /// would come back as an unsent draft.
+    /// and in-flight work still need a live UI, a message on its way out
+    /// would come back as an unsent draft, and the text of one on its way
+    /// back would be lost.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
         self.transition_blocker().or_else(|| {
-            self.send_under_way()
-                .then_some("Wait for your message to be sent first.")
+            if self.send_under_way() {
+                Some("Wait for your message to be sent first.")
+            } else if self.text_returning() {
+                Some("Wait for the message you took back first.")
+            } else {
+                None
+            }
         })
     }
 }

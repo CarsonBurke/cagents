@@ -4300,6 +4300,85 @@ fn a_take_back_that_went_unanswered_still_returns_its_text() {
     }
 }
 
+/// Asked for again, a message the first ask took out of the queue is refused
+/// as no longer there. Its text comes back all the same, whether the provider
+/// said that it let go of it before that refusal or after.
+#[test]
+fn a_take_back_refused_after_one_that_went_unanswered_returns_its_text() {
+    for said_first in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target, handle) =
+            provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("draft"));
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::COMMAND_UNACKNOWLEDGED.into()),
+        );
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+        assert!(chat_runtime(&app, card).is_recalling("queued"));
+        let let_go = |snapshot: &mut Snapshot| {
+            snapshot.queued_messages.clear();
+            snapshot.queue_removals.push(chat::QueueRemoval {
+                id: "queued".into(),
+                removed: true,
+            });
+        };
+        if said_first {
+            // Said, and not looked at yet.
+            republish(&handle, let_go);
+        }
+        settle(
+            &mut app,
+            card,
+            Err("fixture: that message is no longer queued".into()),
+        );
+        if said_first {
+            publish(&mut app, target, &handle, |_| {});
+        } else {
+            assert_eq!(chat_runtime(&app, card).composer.text().trim(), "draft");
+            publish(&mut app, target, &handle, let_go);
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "still waiting\ndraft",
+            "said_first={said_first}"
+        );
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.recalling.is_empty());
+    }
+}
+
+/// Closing the window waits for a message on its way back, whose text is
+/// nowhere else once the provider has let go of it, but not for good. Refused,
+/// the message leaves nothing to wait for.
+#[test]
+fn closing_the_window_waits_for_a_message_on_its_way_back() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    assert_eq!(app.window_close_transient_blocker(), None);
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    settle(&mut app, card, Err("fixture refused".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.recalling.is_empty() && runtime.recall_batch.is_none());
+    assert_eq!(app.window_close_transient_blocker(), None);
+
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(&mut app, card, Ok(()));
+    assert_eq!(
+        app.window_close_transient_blocker(),
+        Some("Wait for the message you took back first.")
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.recalling[0].asked = Instant::now().checked_sub(RECALL_WAIT).unwrap();
+    assert_eq!(app.window_close_transient_blocker(), None);
+}
+
 /// A connection lost while a message was on its way back leaves what became
 /// of it to the next one: the same daemon still says, and one that has
 /// replaced it leaves the message to come back once with the rest it held.
@@ -4321,7 +4400,7 @@ fn a_message_on_its_way_back_survives_a_lost_connection() {
         assert!(
             runtime
                 .composer_note()
-                .is_some_and(|note| note.starts_with("Claude didn't answer")),
+                .is_some_and(|note| note.starts_with("Claude Code didn't answer")),
             "{:?}",
             runtime.composer_note()
         );
@@ -8185,7 +8264,7 @@ fn add_fixture_project(app: &mut Cagents) {
 
 /// Closes the tab of `card`, whose message is on its way out, and checks that
 /// the chat is still there without it.
-fn close_tab_of_sending_chat(app: &mut Cagents, card: CardId) {
+pub(super) fn close_tab_of_sending_chat(app: &mut Cagents, card: CardId) {
     app.sidebar_state.clear_agent_activity(card);
     drop(app.update(Message::CloseCard(card)));
     assert!(app.put_away.holds(card), "only the tab closes");
