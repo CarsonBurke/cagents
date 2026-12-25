@@ -4096,7 +4096,7 @@ fn paint(
     outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
 ) -> (Option<i64>, Vec<Repaint>) {
     let now = Instant::now();
-    let repaints = match ensure_blitter(host, Some((pane, state)), now, outgoing) {
+    let mut repaints = match ensure_blitter(host, Some((pane, state)), now, outgoing) {
         EnsureBlitter::Ready(reopened) => {
             state.waiting_for_gpu = false;
             let mut repaints = if reopened {
@@ -4254,47 +4254,55 @@ fn paint(
                 let delay = handle_device_lost(host, Some((pane, state)), outgoing);
                 return (delay, Vec::new());
             }
-            state.copy_failures = state.copy_failures.saturating_add(1);
-            // One failed copy may be a passing hiccup, as is one that timed
-            // out but has finished since. A copy the GPU is still running,
-            // or copies that keep failing, mean its frames can't be relied
-            // on: the pane goes on in software.
             match blitter.ready() {
                 Err(vk::CopyError::Lost) => {
                     let delay = handle_device_lost(host, Some((pane, state)), outgoing);
                     (delay, Vec::new())
                 }
-                Err(_) => {
-                    give_up(
-                        pane,
-                        state,
-                        format!("The browser stopped copying its frames: {error}"),
-                        outgoing,
-                    );
-                    (None, repaints)
-                }
-                Ok(()) if state.copy_failures >= MAX_COPY_FAILURES => {
-                    give_up(
-                        pane,
-                        state,
-                        format!("The browser stopped copying its frames: {error}"),
-                        outgoing,
-                    );
-                    (None, repaints)
-                }
-                Ok(()) => {
-                    outgoing.push((
-                        Event::Failed {
-                            pane: Some(pane),
-                            message: error.to_string(),
-                        },
-                        Vec::new(),
-                    ));
+                ready => {
+                    repaints.extend(copy_failed(pane, state, &error, ready.is_ok(), outgoing));
                     (None, repaints)
                 }
             }
         }
     }
+}
+
+/// What becomes of a pane whose frame couldn't be copied on a GPU that is
+/// still there, `idle` once no copy runs on it. One failed copy may be a
+/// passing hiccup, as is one that timed out but has finished since: the frame
+/// is asked for again, as it may have been the page's last. A copy the GPU is
+/// still running, or copies that keep failing, mean its frames can't be
+/// relied on: the pane goes on in software.
+fn copy_failed(
+    pane: PaneId,
+    state: &mut Pane,
+    error: &vk::CopyError,
+    idle: bool,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) -> Option<Repaint> {
+    state.copy_failures = state.copy_failures.saturating_add(1);
+    if !idle || state.copy_failures >= MAX_COPY_FAILURES {
+        give_up(
+            pane,
+            state,
+            format!("The browser stopped copying its frames: {error}"),
+            outgoing,
+        );
+        return None;
+    }
+    outgoing.push((
+        Event::Failed {
+            pane: Some(pane),
+            message: error.to_string(),
+        },
+        Vec::new(),
+    ));
+    Some(Repaint {
+        pane,
+        view: true,
+        popup: false,
+    })
 }
 
 /// Set to have the host report, every few seconds, how many frames it
@@ -5570,6 +5578,29 @@ mod tests {
         pane.selected(text("the agent's"));
         pane.driven = false;
         assert_eq!(pane.finished_selection(), None);
+    }
+
+    #[test]
+    fn a_frame_whose_copy_failed_is_asked_for_again_until_the_pane_gives_up() {
+        let pane = PaneId(1);
+        let error = vk::CopyError::Failed("the copy timed out".into());
+        let fail = |state: &mut Pane, idle| {
+            let mut outgoing = Vec::new();
+            let repaint = copy_failed(pane, state, &error, idle, &mut outgoing);
+            let gave_up = outgoing
+                .iter()
+                .any(|(event, _)| matches!(event, Event::SoftwareNeeded { .. }));
+            (repaint.is_some_and(|repaint| repaint.view), gave_up)
+        };
+        let mut state = Pane::new(wire::Size::new(400, 300), 1.0);
+        for _ in 1..MAX_COPY_FAILURES {
+            assert_eq!(fail(&mut state, true), (true, false));
+        }
+        assert_eq!(fail(&mut state, true), (false, true));
+
+        // The GPU still runs the copy, so another would fare no better.
+        let mut state = Pane::new(wire::Size::new(400, 300), 1.0);
+        assert_eq!(fail(&mut state, false), (false, true));
     }
 
     #[test]
