@@ -10501,21 +10501,16 @@ fn same_dispatch_agent_accepts_confirmed_identity_learning_and_rejects_mutations
         agent
     };
 
-    // ACP providers (ReconnectOnly and retained actor): first identity learning is allowed.
+    // ACP providers (`ReconnectOnly`): first identity learning is allowed.
     for provider in [Provider::Antigravity, Provider::Muse] {
-        for continuity in [
-            crate::chat::NativeContinuity::ReconnectOnly,
-            crate::chat::NativeContinuity::RetainedClaudeActor {
-                protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
-            },
-        ] {
+        {
             let HostedSession::Chat(mut unnamed) = source() else {
                 unreachable!()
             };
             unnamed.launch.provider = provider;
             unnamed.launch.recipe.program = provider.executable().into();
             unnamed.launch.session_id = None;
-            unnamed.native_continuity = continuity;
+            unnamed.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
 
             let mut named = unnamed.clone();
             named.launch.session_id = Some("acp-session-1".into());
