@@ -2148,11 +2148,11 @@ the moment an alert is sent can lose or repeat it.
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
 - Unsaved edits are kept in a private file on this computer while you type, also
-  those of a file on another device. If the app or the computer goes down, they are
+  those of a file on another computer. If the app or the computer goes down, they are
   there again when you open the file, still unsaved. If the file has changed in the
   meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
   **Reload** takes the file on disk, and **Compare** shows how they differ. The
-  dialog that browses another device's files says instead that the file isn't the
+  dialog that browses another computer's files says instead that the file isn't the
   version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
