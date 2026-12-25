@@ -1138,6 +1138,9 @@ impl Cagents {
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
+            Action::CodexEnded(card, terminal, result) => {
+                return self.codex_ended_for_chat(card, terminal, result);
+            }
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
@@ -2660,8 +2663,8 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, _card) => {
-                return self.open_edit_in_editor_pane(target, key, item);
+            Action::OpenEdit(target, key, item, control) => {
+                return self.open_edit_in_editor_pane(target, key, item, control);
             }
             Action::ReviewTurnEdits(target) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
@@ -4011,6 +4014,7 @@ impl Cagents {
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
+            Action::OpenHeldEdit => return self.open_held_edit(),
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
             }

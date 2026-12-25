@@ -3157,7 +3157,12 @@ impl Cagents {
             .map_err(|error| error.to_string())
             .and_then(|reply| reply.map_err(|error| error.to_string()));
             let result = reply.and_then(|reply| match reply {
-                Reply::ProjectNavigation(navigation) => Ok(navigation.repository),
+                Reply::ProjectNavigation(navigation) => navigation
+                    .worktrees
+                    .into_iter()
+                    .next()
+                    .map(|row| row.path)
+                    .ok_or_else(|| "Unexpected device response".into()),
                 _ => Err("Unexpected device response".into()),
             });
             Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))
@@ -3260,8 +3265,10 @@ impl Cagents {
         self.recoverable_queued_draft(entry).is_some() || self.has_background_close(&entry.session)
     }
 
-    fn refuse_busy_resume(&mut self) -> bool {
-        if !self.resume_ui.loading {
+    pub(super) fn refuse_busy_resume(&mut self) -> bool {
+        // A Codex being ended for chat opens its conversation next, and has
+        // ended for nothing if another is opening by then.
+        if !self.resume_ui.loading && !self.chat_ui.awaits_ended_codex() {
             return false;
         }
         let error = "A chat is already opening. Wait for it to open, then try again.";

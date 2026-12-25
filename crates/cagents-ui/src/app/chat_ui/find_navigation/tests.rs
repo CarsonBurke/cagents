@@ -2779,8 +2779,31 @@ fn find_capable_handle(
                 }),
             )
             .unwrap();
-        let start: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
-        assert!(matches!(start.request, ClientRequest::ChatStart { .. }));
+        let start = loop {
+            let envelope: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            match envelope.request {
+                ClientRequest::ChatReadExitedQueue { source, .. } => {
+                    codec
+                        .write(
+                            &mut server,
+                            &ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: Some(envelope.request_id),
+                                proof: proof.clone(),
+                                message: ServerMessage::Response {
+                                    response: ServerResponse::ChatExitedQueue {
+                                        source: source.id,
+                                        queued: None,
+                                    },
+                                },
+                            },
+                        )
+                        .unwrap();
+                }
+                ClientRequest::ChatStart { .. } => break envelope,
+                other => panic!("unexpected startup request: {other:?}"),
+            }
+        };
         codec
             .write(
                 &mut server,

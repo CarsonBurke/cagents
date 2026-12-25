@@ -374,6 +374,10 @@ impl Cagents {
             );
             self.shared_views.deferred_project_order = Some((snapshot_sequence, read));
         }
+        if same_registry && !self.shared_views.closed.is_empty() {
+            let admitted: Vec<&crate::workspace_model::views::View> = model.views.iter().collect();
+            self.admit_reopened_panes(&admitted);
+        }
         // `model.sequence` may retain a newer receipt's high watermark; the
         // caller's original read sequence is the complete baseline's floor.
         self.shared_views.snapshot_sequence =
@@ -1095,7 +1099,7 @@ impl Cagents {
         if !matches!(projection, Projection::ScopedChrome(_))
             || !self.shared_views.adoptions.is_empty()
             || !self.shared_views.restorations.is_empty()
-            || !self.shared_views.chat_adoptions.is_empty()
+            || self.shared_views.chats_need_recording()
         {
             self.materialize_replica_snapshot();
         }
@@ -2219,6 +2223,28 @@ impl Cagents {
         changes: ViewChanges,
         current: bool,
     ) -> bool {
+        if !self.shared_views.closed.is_empty() && !changes.views.is_empty() {
+            let admitted: Vec<&crate::workspace_model::views::View> = changes
+                .views
+                .iter()
+                .filter(|view| {
+                    let sequence = changes
+                        .observed
+                        .get(&view.scope)
+                        .copied()
+                        .unwrap_or(changes.sequence);
+                    !self
+                        .shared_views
+                        .scope_absences
+                        .get(&view.scope)
+                        .is_some_and(|absence| *absence >= sequence)
+                        && !changes.removed.iter().any(|(scope, revision)| {
+                            *scope == view.scope && view.revision <= *revision
+                        })
+                })
+                .collect();
+            self.admit_reopened_panes(&admitted);
+        }
         let shared_views = &mut self.shared_views;
         let retirements = &mut shared_views.terminal_retirements;
         let changed = crate::workspace_model::registry_copy::install_view_changes(
@@ -2944,11 +2970,16 @@ impl Cagents {
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        // A chat a save only left out is shown again like one never seen.
-        if let Some(existing) = self
-            .card_state(card_id)
-            .filter(|card| !cagents_window_store::chat_may_return(card))
-        {
+        // A chat (or terminal returning as a chat) a save only left out is
+        // shown again like one never seen.
+        let returning_as_chat = matches!(session, HostedSession::Chat(_));
+        if let Some(existing) = self.card_state(card_id).filter(|card| {
+            !(if returning_as_chat {
+                cagents_window_store::card_may_return_as_chat(card)
+            } else {
+                cagents_window_store::chat_may_return(card)
+            })
+        }) {
             if !existing.existence.is_open() {
                 return None;
             }

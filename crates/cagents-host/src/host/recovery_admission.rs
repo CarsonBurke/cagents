@@ -252,7 +252,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatCapacitySet { .. }
         | R::Candidates { .. }
         // Recovery may still adopt an original that is not resident yet, and
-        // a window prunes the transcripts this leaves out.
+        // transcript pruning removes the files this leaves out.
         | R::ListResidentTerminals => Access::Held,
         R::PrepareUpgrade { .. }
         | R::PrepareConfirmedUpgrade { .. }

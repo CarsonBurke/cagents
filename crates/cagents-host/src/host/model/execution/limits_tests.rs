@@ -1241,9 +1241,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
     {
         let (mut registry, _directory, spawn) = fixture();
         let (run, _queued) = at_work(&mut registry, &spawn);
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         registry.interrupt_unproven_agent_runs(5).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let cut = registry.agent_run_cut(run).unwrap().unwrap();
         assert!(cut.went_down && cut.is_pending());
         assert!(claim(&mut registry, run, 6));
@@ -1268,9 +1268,9 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
             }
         }
 
-        WENT_DOWN.set(down_again);
+        WENT_DOWN.set(Some(down_again));
         registry.interrupt_unproven_agent_runs(20).unwrap();
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         let after = registry.agent_run(run).unwrap();
         if down_again {
             assert_eq!(after.state, State::Interrupted, "{between:?}");
@@ -1452,7 +1452,11 @@ fn only_a_young_conversation_can_be_lost_with_the_power() {
             "killed soon" | "killed soon, from the history" => {
                 registry.interrupt_unproven_agent_runs(5).unwrap()
             }
-            "killed later" => registry.interrupt_unproven_agent_runs(long).unwrap(),
+            "killed later" => {
+                WENT_DOWN.set(Some(false));
+                registry.interrupt_unproven_agent_runs(long).unwrap();
+                WENT_DOWN.set(None);
+            }
             "power" => registry.lose_power(5).unwrap(),
             "power, found later" => registry.lose_power(long).unwrap(),
             "power in a later run" => {
@@ -1476,11 +1480,11 @@ fn only_a_young_conversation_can_be_lost_with_the_power() {
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
     let (mut registry, _directory, spawn) = fixture();
     let (run, _queued) = at_work(&mut registry, &spawn);
-    WENT_DOWN.set(true);
+    WENT_DOWN.set(Some(true));
     registry.interrupt_unproven_agent_runs(5).unwrap();
     assert!(claim(&mut registry, run, 6));
     registry.interrupt_unproven_agent_runs(7).unwrap();
-    WENT_DOWN.set(false);
+    WENT_DOWN.set(None);
     assert_eq!(
         registry.agent_run_cut(run).unwrap(),
         Some(CutOff {
@@ -1938,7 +1942,7 @@ fn a_run_from_before_stops_were_kept_goes_on_after_an_update_though_its_provider
 
 /// Before it killed a daemon that keeps neither, an update noted that the run
 /// was at work, which nobody had asked it to stop, and in which mode.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
     let (mut registry, directory, spawn) = fixture();
@@ -1965,7 +1969,7 @@ fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
 
 /// It noted of a Codex agent that works on without that daemon that nobody was
 /// seen stopping it. Its turn is known by when it was asked for.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
     for noted in [true, false] {
@@ -2004,7 +2008,7 @@ fn a_run_codex_works_on_without_its_killed_daemon_waits_for_that_turn() {
 }
 
 /// A turn that Codex has a name for keeps it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_codex_turn_that_has_a_name_is_not_told_by_its_time() {
     let (mut registry, _directory, spawn) = fixture();

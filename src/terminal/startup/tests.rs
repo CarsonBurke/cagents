@@ -1432,6 +1432,69 @@ fn the_version_before_starts_only_if_the_selected_one_cannot_run() {
 }
 
 #[test]
+fn fallback_launch_names_the_broken_current_only_when_starting_previous() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("install");
+    std::fs::create_dir_all(prefix.join("versions")).unwrap();
+    for private in [&prefix, &prefix.join("versions")] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        prefix.join(".cagents-install-root"),
+        "cagents install root\n",
+    )
+    .unwrap();
+    let install = crate::install::Install::at(&prefix).unwrap();
+    let make_tree = |version: &str| {
+        let bin = prefix.join("versions").join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for program in ["cagents", "cagentsd"] {
+            let path = bin.join(program);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        install.tree(version).unwrap()
+    };
+    let old = make_tree("0.2.20");
+    let new = make_tree("0.2.21");
+    let lock = install.lock().unwrap();
+    install.select(&lock, &old).unwrap();
+    install.keep(&lock, &new).unwrap();
+    drop(lock);
+
+    let cli = old.program("cagents");
+    let old_daemon = old.program("cagentsd");
+    let new_daemon = new.program("cagentsd");
+
+    // Starting `current` itself never marks anything replaced.
+    assert_eq!(replaced_current_for(&cli, &new_daemon, false, None), None);
+    // Starting `previous` without `current` failing never marks anything replaced.
+    assert_eq!(replaced_current_for(&cli, &old_daemon, false, None), None);
+    // Starting `previous` after `current` failed to run names `current`.
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, true, None).as_deref(),
+        Some("0.2.21")
+    );
+    // Inherited marker from `start.sh` names `current` when it matches.
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, Some("0.2.21")).as_deref(),
+        Some("0.2.21")
+    );
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, Some("0.2.19")),
+        None
+    );
+    // An empty (0-byte) `current/bin/cagentsd` marks `current` replaced.
+    std::fs::write(&new_daemon, "").unwrap();
+    assert_eq!(
+        replaced_current_for(&cli, &old_daemon, false, None).as_deref(),
+        Some("0.2.21")
+    );
+}
+
+#[test]
 fn a_daemon_that_needs_a_newer_version_is_not_started_again_without_a_scope() {
     let directory = tempfile::tempdir().unwrap();
     let mut attempts = Vec::new();
