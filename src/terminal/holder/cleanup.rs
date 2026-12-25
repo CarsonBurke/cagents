@@ -220,6 +220,17 @@ pub fn confirmed_owner_with_role(
     confirmed_receipt(expected, proof, None, role)
 }
 
+/// Whether this exact owner released its terminal: its receipt says so, or it
+/// was killed before it could write one and never will.
+pub fn proved_released(
+    expected: &Record,
+    proof: &HostSessionProof,
+    role: Option<&crate::daemon::holder_registry::OriginalRole>,
+) -> Result<bool, String> {
+    Ok(confirmed_owner_with_role(expected, proof, role)?
+        || dead_holder_missing_receipt_settled(expected, proof)?)
+}
+
 fn confirmed_receipt(
     expected: &Record,
     proof: &HostSessionProof,

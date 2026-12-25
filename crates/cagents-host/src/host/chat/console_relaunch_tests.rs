@@ -264,6 +264,33 @@ fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
     );
 }
 
+/// The daemon that starts next finds no worker and no receipt for a console
+/// that was killed, only a helper whose provider still works.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_console_killed_before_the_daemon_changed_is_replaced() {
+    run_case(None, false, WayOut::ReplaceKilled);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_console_killed_before_the_daemon_changed() {
+    run_case(
+        Some("close"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::KilledEarlier,
+        },
+    );
+}
+
 /// Everything of the agent was killed with the daemon and the computer stayed
 /// on, so nothing but the process table says that its console ended.
 #[test]
@@ -438,6 +465,8 @@ enum WayOut {
     },
     /// From its pane rather than by its ID.
     ClosePane,
+    /// Nothing stops it from reconnecting, though its console was killed.
+    ReplaceKilled,
     /// Its provider was killed with the daemon, and its run goes on by itself.
     GoOn(Left),
 }
@@ -459,6 +488,8 @@ enum Console {
     Killed,
     /// No worker in this daemon.
     Unattached,
+    /// No worker either, as it was killed before this daemon started.
+    KilledEarlier,
 }
 
 /// Only the agent whose console failed waits: the daemon is Ready, its
@@ -1224,6 +1255,19 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
             &pair,
         );
         return;
+    }
+    if matches!(
+        way_out,
+        WayOut::ReplaceKilled
+            | WayOut::Close {
+                console: Console::KilledEarlier,
+                ..
+            }
+    ) {
+        for process in [&pair.holder, &pair.root] {
+            super::retained_resolution_tests::stop_fixture_process(process);
+            wait(|| !process.is_current(), "the killed console stayed alive");
+        }
     }
     drop(connection);
     wait(

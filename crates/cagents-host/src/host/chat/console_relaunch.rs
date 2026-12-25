@@ -268,9 +268,7 @@ pub(super) fn close_orphaned(
             .ok_or("The issued replacement lacks its startup owner")?;
         let role =
             crate::daemon::holder_registry::OriginalRole::authenticated(owner, &original, proof)?;
-        if !holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())?
-            && !holder::cleanup::dead_holder_missing_receipt_settled(owner, proof)?
-        {
+        if !holder::cleanup::proved_released(owner, proof, role.as_ref())? {
             return unproved();
         }
     }
@@ -528,7 +526,7 @@ pub(super) fn prepare(
                 )
             };
             // Closing this thin CLI never closes its separately owned provider.
-            // The durable receipt is obtained before the replacement intent.
+            // Its release is proved before the replacement intent.
             if let Some((worker, issued)) = worker {
                 worker.close_with_receipt(&issued, proof)?;
             } else {
@@ -539,7 +537,7 @@ pub(super) fn prepare(
                 let role = crate::daemon::holder_registry::OriginalRole::authenticated(
                     pair, original, proof,
                 )?;
-                if !holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())? {
+                if !holder::cleanup::proved_released(pair, proof, role.as_ref())? {
                     return Err("The original console has not proved its exact release".into());
                 }
             }
@@ -638,7 +636,7 @@ pub(super) fn prepare(
                 let role = crate::daemon::holder_registry::OriginalRole::authenticated(
                     owner, &original, proof,
                 )?;
-                if holder::cleanup::confirmed_owner_with_role(owner, proof, role.as_ref())? {
+                if holder::cleanup::proved_released(owner, proof, role.as_ref())? {
                     intent = registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

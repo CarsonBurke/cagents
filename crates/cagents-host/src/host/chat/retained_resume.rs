@@ -1007,7 +1007,7 @@ pub(super) fn prepare_resume_verified_for_start(
                 {
                     let role = OriginalRole::authenticated(pair, evidence.proof, &proof)
                         .map_err(SetupError::Invalid)?;
-                    if !crate::terminal::holder::cleanup::confirmed_owner_with_role(
+                    if !crate::terminal::holder::cleanup::proved_released(
                         pair,
                         &proof,
                         role.as_ref(),

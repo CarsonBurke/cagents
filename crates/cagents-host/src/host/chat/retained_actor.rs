@@ -2407,7 +2407,7 @@ fn restart_close_scope(host: &SharedHost, id: TerminalId) -> DetachedWork {
 }
 
 /// Whether `issued`'s paired CLI view has no worker here and its original
-/// holder left an exact close receipt, so cleanup may proceed without it.
+/// holder is proved to have released it, so cleanup may proceed without it.
 fn paired_view_proved_closed(
     host: &SharedHost,
     issued: &Session,
@@ -2432,7 +2432,7 @@ fn paired_view_proved_closed(
         .as_ref()
         .ok_or("The retained Claude pair lacks its issuing daemon proof")?;
     let role = crate::daemon::holder_registry::OriginalRole::authenticated(pair, original, proof)?;
-    crate::terminal::holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())
+    crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())
 }
 
 /// Proves that `issued`'s paired CLI view ended if its worker here completed,
@@ -2853,8 +2853,8 @@ fn restore_actor_inner(
         session.terminal = Some(Box::new(replacement.terminal.clone()));
     }
     // A paired CLI view whose worker is gone may have been closed by the
-    // exit that left this helper. Only its original holder's exact close
-    // receipt lets cleanup proceed without it; no terminal worker is touched.
+    // exit that left this helper, or killed. Only proof that its original
+    // holder released it lets cleanup proceed; no terminal worker is touched.
     let pair_closed = !publish_snapshot
         && paired_view_proved_closed(
             host,
@@ -4062,11 +4062,7 @@ fn close_verified_unattached(
                 &receipt.proof,
                 proof,
             )?;
-            if !crate::terminal::holder::cleanup::confirmed_owner_with_role(
-                pair,
-                proof,
-                role.as_ref(),
-            )? {
+            if !crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())? {
                 return Err(
                     "The retired actor's exact paired terminal has no confirmed close proof".into(),
                 );
