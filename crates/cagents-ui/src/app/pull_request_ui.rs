@@ -18,7 +18,7 @@ use memory::can_label_links;
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
 pub(super) use conversation::copy_menu;
-pub(super) use conversation::watch_retry_delay;
+pub(super) use conversation::refusal_delay;
 pub(super) use copy::{CopyAs, Copying};
 
 /// How long the Work header's copy button says it copied.

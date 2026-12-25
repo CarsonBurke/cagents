@@ -116,15 +116,15 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
                 let mut last = None;
                 while !sender.is_closed() {
                     let delay = match poll(conversation, &sender, &mut last) {
-                        Ok(delay) => delay,
+                        Ok(delay) => Some(delay),
+                        Err(error) => super::pull_request_ui::refusal_delay(&error),
+                    };
+                    match delay {
+                        Some(delay) => pause(&sender, delay),
                         // What was listed stays listed while the daemon is
                         // away; it is read again once it answers.
-                        Err(error) => super::pull_request_ui::watch_retry_delay(
-                            Some(&error),
-                            crate::daemon_health::retry_delay(),
-                        ),
-                    };
-                    pause(&sender, delay);
+                        None => crate::daemon_health::wait_to_retry(|| sender.is_closed()),
+                    }
                 }
             });
         if spawned.is_err() {

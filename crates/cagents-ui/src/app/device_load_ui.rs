@@ -896,7 +896,7 @@ fn watch_load_stream(
                             break;
                         }
                     }
-                    std::thread::sleep(crate::daemon_health::retry_delay());
+                    crate::daemon_health::wait_to_retry(|| lock(&held).closed);
                 }
             });
         if let Err(error) = spawned {

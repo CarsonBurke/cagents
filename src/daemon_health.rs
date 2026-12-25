@@ -17,10 +17,10 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::watch;
 
@@ -74,9 +74,13 @@ struct Observation {
     stop_followed: bool,
     /// Whether a thread looks for why it is silent; see [`follow_silence`].
     silence_followed: bool,
+    /// How often it has become available again after it was not.
+    returns: u64,
 }
 struct Monitor {
     state: Mutex<Observation>,
+    /// Notified as [`Observation::returns`] grows.
+    returned: Condvar,
     sender: watch::Sender<State>,
 }
 impl Monitor {
@@ -88,7 +92,9 @@ impl Monitor {
                 replied: 0,
                 stop_followed: false,
                 silence_followed: false,
+                returns: 0,
             }),
+            returned: Condvar::new(),
             sender,
         }
     }
@@ -105,6 +111,33 @@ impl Monitor {
         if let Some(next) = observation.observe(outcome, now, request) {
             tracing::warn!(?next, "daemon transport health changed");
             self.sender.send_replace(next);
+            self.returned.notify_all();
+        }
+    }
+    /// See [`wait_to_retry`].
+    fn wait_to_retry(&self, given_up: impl Fn() -> bool) {
+        // The delay and the returns so far are read together, so a return
+        // between the failure and this wait is not slept through.
+        let (returns, delay) = {
+            let observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (observation.returns, delay_while(&observation.state))
+        };
+        let deadline = Instant::now() + delay;
+        while !given_up() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let (observation, _) = self
+                .returned
+                .wait_timeout_while(observation, left.min(GIVE_UP_POLL), |observation| {
+                    observation.returns == returns
+                })
+                .unwrap_or_else(|p| p.into_inner());
+            if observation.returns != returns {
+                return;
+            }
         }
     }
     /// Whether a stop has begun that nothing follows yet. The caller then
@@ -224,6 +257,9 @@ impl Observation {
         if *state == next {
             return None;
         }
+        if state.unavailable() && !next.unavailable() {
+            observation.returns += 1;
+        }
         *state = next.clone();
         Some(next)
     }
@@ -267,6 +303,7 @@ impl Devices {
             replied: 0,
             stop_followed: false,
             silence_followed: false,
+            returns: 0,
         });
         // A device's first answer is news too: until then, nothing said it
         // could be reached.
@@ -550,8 +587,20 @@ pub(crate) fn disconnected(stream: &UnixStream, request: Request) {
         observe(target, Outcome::Unreachable, request);
     }
 }
+/// How long to leave the daemon alone before asking it again.
 pub fn retry_delay() -> Duration {
-    let state = current();
+    delay_while(&current())
+}
+/// How often a thread that waits to ask again looks whether it still should.
+const GIVE_UP_POLL: Duration = Duration::from_millis(250);
+/// Waits [`retry_delay`] on a thread that lost the daemon, or until
+/// `given_up`. The wait ends early when a daemon that was away answers someone
+/// else. One that was there all along ends nothing early, or a request that
+/// keeps failing would be sent without a pause.
+pub fn wait_to_retry(given_up: impl Fn() -> bool) {
+    monitor().wait_to_retry(given_up);
+}
+fn delay_while(state: &State) -> Duration {
     // One that is stopping refuses at once, and its successor may be a moment
     // away.
     if state.unavailable() && !matches!(state, State::Stopping { .. }) {
@@ -704,6 +753,34 @@ mod tests {
         );
         monitor.observe(Outcome::Responsive, first + Duration::from_secs(31));
         assert_eq!(*monitor.sender.borrow(), State::Responsive);
+    }
+    #[test]
+    fn a_wait_to_retry_ends_when_the_daemon_returns_and_not_because_it_is_there() {
+        let now = SystemTime::UNIX_EPOCH;
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Unreachable, now);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| monitor.wait_to_retry(|| false));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            monitor.observe(Outcome::Responsive, now);
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Further replies of a daemon that never went away change nothing.
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| monitor.wait_to_retry(|| false));
+            std::thread::sleep(Duration::from_millis(50));
+            monitor.observe(Outcome::Responsive, now);
+        });
+        assert!(started.elapsed() >= delay_while(&State::Responsive));
+
+        monitor.observe(Outcome::Unreachable, now);
+        let started = Instant::now();
+        monitor.wait_to_retry(|| started.elapsed() > Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
     #[test]
     fn a_newer_reply_fences_an_older_request_failure() {

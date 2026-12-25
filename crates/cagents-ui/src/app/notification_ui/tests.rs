@@ -2600,6 +2600,21 @@ fn activation_selects_the_owning_channel_and_exact_pane() {
         "missing targets cannot invent replacement sessions"
     );
 }
+/// What the daemon did not take while it was away is sent as soon as the window
+/// watches it again.
+#[test]
+fn watching_the_daemon_again_delivers_what_is_pending() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let (wake, woken) = crossbeam_channel::bounded(1);
+    app.notification_ui.wake = Some(wake);
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("returned"),
+        boot_id: crate::model::BootId::new("returned"),
+        host_incarnation: crate::model::HostIncarnation::new("returned"),
+    };
+    drop(app.update_notifications(Action::HostBound(proof)));
+    assert_eq!(woken.try_recv(), Ok(()));
+}
 fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     let mut app = super::super::tests::context_inspector_test_app(true);
     app.workspace_model.identity = uuid::Uuid::new_v4();

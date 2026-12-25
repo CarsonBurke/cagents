@@ -365,6 +365,11 @@ impl State {
 
     fn changed(&self, change: impl FnOnce(&mut Pending)) {
         change(&mut self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        self.deliver_pending();
+    }
+
+    /// Has what is pending sent now rather than when its retry is due.
+    fn deliver_pending(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -804,7 +809,7 @@ impl Cagents {
                         let _ = observer.try_send(Action::AutomationRequestsChanged(None));
                         let _ = observer.try_send(Action::AutomationsUnwatched);
                     }
-                    thread::sleep(crate::daemon_health::retry_delay());
+                    crate::daemon_health::wait_to_retry(|| observer.is_closed());
                 }
             });
         if let Some(device) = crate::device::selected() {
@@ -1345,6 +1350,9 @@ impl Cagents {
                     self.notification_ui.lifecycle_activation = None;
                 }
                 self.notification_ui.host = Some(proof);
+                // The daemon is there, so what it didn't take while it was
+                // away needn't wait.
+                self.notification_ui.deliver_pending();
                 // Watching again after a disconnect or outage: catch live
                 // panes up once, merged with `DaemonHealth`'s return signal.
                 self.live_panes_host_bound()
