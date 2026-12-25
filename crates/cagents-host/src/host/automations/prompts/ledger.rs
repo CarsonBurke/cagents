@@ -90,6 +90,49 @@ fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request
     ((session, request.id.clone()), request)
 }
 
+/// Whether `shown` is the prompt kept as `kept`, though an update or a
+/// restart changed how cagents words it. A provider reuses IDs, so the ID
+/// both have says too little; what the agent itself said has to match.
+fn same_prompt(kept: &chat::Request, shown: &chat::Request) -> bool {
+    if kept == shown {
+        return true;
+    }
+    // The names and terms of the answers may change, and answers be added.
+    let offered = |kept: &chat::Choice| shown.actions.iter().any(|now| now.id == kept.id);
+    if kept.kind != shown.kind
+        || kept.title != shown.title
+        || kept.fields != shown.fields
+        || !kept.actions.iter().all(offered)
+    {
+        return false;
+    }
+    match (&kept.subject, &shown.subject) {
+        // Each daemon writes a change too large to carry to a file anew.
+        (Some(before), Some(now)) => {
+            kept.actions == shown.actions
+                && kept.description == shown.description
+                && **before
+                    == chat::Subject {
+                        whole: before.whole.clone(),
+                        ..(**now).clone()
+                    }
+        }
+        // Kept before requests had a subject. What is no command, such as a
+        // change of an unknown kind, wasn't in the description then.
+        (None, Some(now)) => {
+            let command = now.changes.is_empty() && now.unshown.is_empty();
+            kept.description.contains(&now.reason)
+                && (!command || kept.description.contains(&now.literal))
+        }
+        // A line may have been added, such as which server asks.
+        (None, None) => shown
+            .description
+            .strip_prefix(&kept.description)
+            .is_some_and(|added| added.is_empty() || added.starts_with('\n')),
+        (Some(_), None) => false,
+    }
+}
+
 impl Ledger {
     /// Starts from prompts settled before, as the store kept them.
     pub(super) fn restore(&mut self, settled: impl IntoIterator<Item = (Key, chat::Request, u64)>) {
@@ -123,7 +166,7 @@ impl Ledger {
         let mut newly_settled = Vec::new();
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
-        // what it was. One still shown stays settled however long it waits;
+        // what it was, in the words it has now. One still shown stays settled however long it waits;
         // only one gone is forgotten, after a while.
         let shown = |key: &Key| {
             pending
@@ -133,9 +176,12 @@ impl Ledger {
         };
         self.settled
             .retain(|key, (request, at_ms)| match shown(key) {
-                Some(current) if current == request => {
+                Some(current) if same_prompt(request, current) => {
                     // Kept fresh in the store too, which forgets by age.
-                    if now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2 {
+                    if *current != *request
+                        || now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2
+                    {
+                        request.clone_from(current);
                         *at_ms = now_ms;
                         newly_settled.push((key.clone(), request.clone()));
                     }
@@ -183,7 +229,12 @@ impl Ledger {
     ) -> Vec<(Key, chat::Request)> {
         let mut settled = Vec::new();
         for (key, request) in shown.into_iter().map(keyed) {
-            if self.prompts.contains_key(&key) || self.settled.contains_key(&key) {
+            // One settled before its ID was used again says nothing of this one.
+            let known = self
+                .settled
+                .get(&key)
+                .is_some_and(|(kept, _)| same_prompt(kept, &request));
+            if known || self.prompts.contains_key(&key) {
                 continue;
             }
             self.settled.insert(key.clone(), (request.clone(), now_ms));
