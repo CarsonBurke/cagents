@@ -958,6 +958,35 @@ impl Cagents {
         ]))
     }
 
+    /// Shows `card` in `opener`'s slot (or the marked slot when `opener` is
+    /// absent or not in a slot) and focuses it, when the workspace is showing
+    /// and no slot holds `card` yet. Returns `None` when `card` is already in
+    /// a slot or the workspace is not showing.
+    pub(super) fn show_in_slot_for(
+        &mut self,
+        card: CardId,
+        opener: Option<CardId>,
+    ) -> Option<Task<Message>> {
+        if !self.slots_ui.installed
+            || self.slots_ui.slots.contains(card)
+            || !card_is_open(&self.durable, card)
+        {
+            return None;
+        }
+        let anchor = opener
+            .filter(|id| self.slots_ui.slots.contains(*id))
+            .or_else(|| self.slots_target());
+        if !self.slots_ui.slots.open(card, anchor) {
+            return None;
+        }
+        self.slots_ui.placement = Placement::Marked;
+        self.slots_ui.arrival = Some(Arrival::Card(card));
+        Some(Task::batch([
+            self.install_slots(),
+            self.save_window_view_soon(),
+        ]))
+    }
+
     /// Notes that the next scope installed while the workspace shows puts
     /// `arrival` in the focused slot rather than replacing the strip.
     pub(super) fn arrive_in_slots(&mut self, arrival: Arrival) {
@@ -1261,10 +1290,15 @@ impl Cagents {
     }
 
     /// Files `card`, opened in the workspace, with the pane it was opened
-    /// from: in its channel, or in the view that pane was filed in. A pane
-    /// in neither belongs where its directory puts it.
+    /// from: the pane whose inspector emitted the action when present, else
+    /// the marked pane, in its channel or in the view that pane was filed in.
+    /// A pane in neither belongs where its directory puts it.
     pub(super) fn register_slots_card(&mut self, card: CardId) {
-        if let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) {
+        let opener = self
+            .inspector_action_card
+            .filter(|opener| *opener != card && self.workspace.card(*opener).is_some())
+            .or_else(|| self.placement_anchor().filter(|opener| *opener != card));
+        if let Some(opener) = opener {
             self.file_beside(card, opener);
         }
     }

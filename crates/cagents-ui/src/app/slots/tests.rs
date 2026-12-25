@@ -2022,3 +2022,488 @@ fn restarting_in_workspace_falls_back_cleanly_when_saved_focus_is_unavailable_or
     );
     assert!(non_slots.sidebar_state.expanded_display_paths().is_empty());
 }
+
+fn repository_browser_card(project: ProjectId, worktree: &Path) -> CardState {
+    CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "Repository".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Repository(RepositoryView {
+            selected_file: None,
+            project,
+            repository: worktree.to_path_buf(),
+            worktree: worktree.to_path_buf(),
+            reveal: None,
+        }),
+    }
+}
+
+#[test]
+fn opening_from_non_active_channel_inspector_in_slots_reuses_its_dirty_editor() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    let root = app.active_workspace.clone().unwrap();
+    let project = app.sidebar_model.projects[0].id;
+    let key = app.sidebar_model.worktree_at(&root).unwrap();
+
+    // Add a repository browser with unsaved edits on `notes.txt` to Channel B.
+    let editor_card = repository_browser_card(project, &root);
+    let b_editor = editor_card.id;
+    let CardKind::Repository(editor_view) = editor_card.kind.clone() else {
+        unreachable!("repository card");
+    };
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(editor_card);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == second)
+            .unwrap()
+            .cards
+            .push(b_editor);
+    }
+    app.index_cards();
+    let mut dirty = RepositoryRuntime::dirty_fixture(b_editor);
+    dirty.descriptor = editor_view;
+    app.cards
+        .insert(b_editor, CardRuntime::Repository(Box::new(dirty)));
+
+    // Workspace shows Slot 0 = a2 (Channel A, active & focused), Slot 1 = b1 (Channel B).
+    app.settings.panes_side_by_side = 3;
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert!(app.slots_shown());
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(a2));
+
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+
+    // Clicking `notes.txt` in b1's inspector reuses Channel B's offscreen dirty
+    // editor in b1's slot without spawning a duplicate or touching Channel A.
+    drop(app.update(Message::InspectorSidebar(
+        b1,
+        SidebarAction::OpenFile {
+            key: key.clone(),
+            path: RepoPath::parse("notes.txt").unwrap(),
+        },
+    )));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_editor]);
+    assert_eq!(strip(&app), [a2, b_editor]);
+    assert_eq!(app.workspace.focused(), Some(b_editor));
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+    assert_eq!(channel_cards(&app, second), [b1, b_editor]);
+    assert!(app.pending_panel_open.is_none());
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&b_editor) else {
+        panic!("dirty editor remains attached");
+    };
+    assert!(runtime.is_dirty());
+    assert!(runtime.blocks_navigation());
+
+    // When Channel B's dirty editor is already in another slot, clicking its
+    // diff in b1's inspector focuses that existing slot instead of duplicating.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Card(b1),
+    ))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_editor, b1]);
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.workspace.focused(), Some(a2));
+
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+    drop(app.update(Message::InspectorSidebar(
+        b1,
+        SidebarAction::OpenChange {
+            key,
+            path: RepoPath::parse("notes.txt").unwrap(),
+            area: ChangeArea::Untracked,
+        },
+    )));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_editor, b1]);
+    assert_eq!(app.workspace.focused(), Some(b_editor));
+    assert_eq!(channel_cards(&app, first), [a1, a2]);
+    assert_eq!(channel_cards(&app, second), [b1, b_editor]);
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&b_editor) else {
+        panic!("dirty editor remains attached");
+    };
+    assert!(runtime.is_dirty());
+}
+
+#[test]
+fn opening_new_file_and_diff_from_non_active_channel_inspector_files_in_that_channel() {
+    let Fixture {
+        mut app,
+        first,
+        second,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    let root = app.active_workspace.clone().unwrap();
+    let project = app.sidebar_model.projects[0].id;
+    let key = app.sidebar_model.worktree_at(&root).unwrap();
+
+    // Channel A already has a clean repository browser on the same worktree;
+    // Channel B's inspector must neither hijack it nor file new panes into Channel A.
+    let a_repo_card = repository_browser_card(project, &root);
+    let a_repo = a_repo_card.id;
+    let CardKind::Repository(a_repo_view) = a_repo_card.kind.clone() else {
+        unreachable!("repository card");
+    };
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(a_repo_card);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == first)
+            .unwrap()
+            .cards
+            .push(a_repo);
+    }
+    app.index_cards();
+    app.cards.insert(
+        a_repo,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::file_list_fixture(
+            a_repo_view,
+            &["README.md", "src/app.rs", "notes.txt"],
+        ))),
+    );
+
+    app.settings.panes_side_by_side = 3;
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(second),
+    ))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(app.durable.active_channel, Some(first));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(a2));
+
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+
+    // Step 1: Opening a file from b1's inspector creates a browser in Channel B
+    // and places it in b1's slot, leaving Channel A and Slot 0 untouched.
+    drop(app.update(Message::InspectorSidebar(
+        b1,
+        SidebarAction::OpenFile {
+            key: key.clone(),
+            path: RepoPath::parse("README.md").unwrap(),
+        },
+    )));
+    let b_repo = app.workspace.focused().expect("opened browser is focused");
+    assert_ne!(b_repo, a_repo);
+    assert_ne!(b_repo, a2);
+    assert_ne!(b_repo, b1);
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_repo]);
+    assert_eq!(strip(&app), [a2, b_repo]);
+    assert_eq!(channel_cards(&app, first), [a1, a2, a_repo]);
+    assert_eq!(channel_cards(&app, second), [b1, b_repo]);
+    assert_eq!(
+        app.pending_panel_open.as_ref().map(|open| open.card),
+        Some(b_repo)
+    );
+
+    // Step 2: Clicking a diff from b_repo's own inspector reuses b_repo in place.
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+    drop(app.update(Message::InspectorSidebar(
+        b_repo,
+        SidebarAction::OpenChange {
+            key: key.clone(),
+            path: RepoPath::parse("src/app.rs").unwrap(),
+            area: ChangeArea::Staged,
+        },
+    )));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_repo]);
+    assert_eq!(app.workspace.focused(), Some(b_repo));
+    assert_eq!(channel_cards(&app, first), [a1, a2, a_repo]);
+    assert_eq!(channel_cards(&app, second), [b1, b_repo]);
+
+    // Step 3: Returning Slot 1 to b1 and clicking a diff again in b1's inspector
+    // reuses Channel B's existing browser instead of spawning a duplicate.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: b1 })));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b1]);
+    assert_eq!(app.workspace.focused(), Some(a2));
+
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+    drop(app.update(Message::InspectorSidebar(
+        b1,
+        SidebarAction::OpenChange {
+            key: key.clone(),
+            path: RepoPath::parse("notes.txt").unwrap(),
+            area: ChangeArea::Untracked,
+        },
+    )));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_repo]);
+    assert_eq!(app.workspace.focused(), Some(b_repo));
+    assert_eq!(channel_cards(&app, first), [a1, a2, a_repo]);
+    assert_eq!(channel_cards(&app, second), [b1, b_repo]);
+
+    // Step 4: Even after `b_repo` is released while offscreen, clicking its
+    // file in `b1`'s inspector reuses and re-attaches `b_repo` without a
+    // redundant `RefreshFiles`.
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: b1 })));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: first,
+    })));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b1]);
+    app.cards.remove(&b_repo);
+    Arc::make_mut(&mut app.durable)
+        .repository_navigation
+        .insert(
+            b_repo,
+            crate::model::RepositoryNavigation {
+                project,
+                worktree: root,
+                selected_file: Some(PathBuf::from("README.md")),
+                editor: None,
+            },
+        );
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(
+        key.clone(),
+        &sidebar::test_support::snapshot(),
+    ));
+    let task = app.update(Message::InspectorSidebar(
+        b1,
+        SidebarAction::OpenFile {
+            key,
+            path: RepoPath::parse("README.md").unwrap(),
+        },
+    ));
+    assert_eq!(app.slots_ui.slots.cards(), [a2, b_repo]);
+    assert_eq!(app.workspace.focused(), Some(b_repo));
+    assert_eq!(channel_cards(&app, first), [a1, a2, a_repo]);
+    assert_eq!(channel_cards(&app, second), [b1, b_repo]);
+    assert!(matches!(
+        app.cards.get(&b_repo),
+        Some(CardRuntime::Repository(_))
+    ));
+    assert_eq!(
+        app.pending_panel_open.as_ref().map(|open| open.card),
+        Some(b_repo)
+    );
+    let messages = super::super::tests::ready_app_messages(task);
+    assert!(
+        !messages.iter().any(|message| matches!(
+            message,
+            Message::Repository(RepositoryAction::RefreshFiles { card }) if *card == b_repo
+        )),
+        "re-attaching a released browser uses initial_load rather than a redundant RefreshFiles"
+    );
+}
+
+#[test]
+fn opening_from_secondary_worktree_inspector_in_slots_reuses_and_files_in_its_channel() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let wt_a = root.join("alpha-main");
+    let wt_b = root.join("alpha-feature");
+    let repository = wt_a.join(".git");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+    let administrative = repository.join("worktrees").join("feature");
+    std::fs::create_dir_all(&administrative).unwrap();
+    std::fs::write(
+        administrative.join("gitdir"),
+        format!("{}\n", wt_b.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        wt_b.join(".git"),
+        format!("gitdir: {}\n", administrative.display()),
+    )
+    .unwrap();
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    let make_wt = |path: &Path, branch: &str| {
+        SidebarWorktree::new(
+            WorktreeId::new(),
+            path.to_path_buf(),
+            Some(branch.into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+    };
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "alpha".into(),
+        repository,
+        vec![make_wt(&wt_a, "main"), make_wt(&wt_b, "feature")],
+        Vec::new(),
+    )];
+    app.settings.set_experiment(Experiment::WorkspaceView, true);
+
+    let card_a = terminal(&wt_a);
+    let card_b = terminal(&wt_b);
+    let b_editor_card = repository_browser_card(project, &wt_b);
+    let [a_id, b_id, b_editor] = [card_a.id, card_b.id, b_editor_card.id];
+    let CardKind::Repository(b_editor_view) = b_editor_card.kind.clone() else {
+        unreachable!("repository card");
+    };
+    let [ch_a, ch_b] = [ChannelId::new(), ChannelId::new()];
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels = vec![
+            ProjectChannel {
+                id: ch_a,
+                project_id: project,
+                title: "Main".into(),
+                title_source: Default::default(),
+                ordinal: 0,
+                shared: false,
+                focused: Some(a_id),
+                cards: vec![a_id],
+                checkout: None,
+            },
+            ProjectChannel {
+                id: ch_b,
+                project_id: project,
+                title: "Feature".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                focused: Some(b_id),
+                cards: vec![b_id, b_editor],
+                checkout: Some(wt_b.clone()),
+            },
+        ];
+        durable.active_channel = Some(ch_a);
+        durable.active_worktree = Some(wt_a.clone());
+        durable.focused = Some(a_id);
+        durable.cards = vec![card_a, card_b, b_editor_card].into();
+    }
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1800.0);
+    app.index_cards();
+    let mut dirty = RepositoryRuntime::dirty_fixture(b_editor);
+    dirty.descriptor = b_editor_view;
+    app.cards
+        .insert(b_editor, CardRuntime::Repository(Box::new(dirty)));
+    drop(app.restore_window_view(None, None));
+
+    // Enter workspace with Slot 0 = a_id (Channel A, active & focused), Slot 1 = b_id (Channel B).
+    drop(app.update(Message::Slots(Action::Toggle)));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+        SelectionRow::Channel(ch_b),
+    ))));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: ch_a,
+    })));
+    assert_eq!(app.durable.active_channel, Some(ch_a));
+    assert_eq!(app.slots_ui.slots.cards(), [a_id, b_id]);
+    assert_eq!(app.workspace.focused(), Some(a_id));
+
+    let key_a = app.sidebar_model.worktree_at(&wt_a).unwrap();
+    let key_b = app.sidebar_model.worktree_at(&wt_b).unwrap();
+    let snap = sidebar::test_support::snapshot();
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, true);
+    app.open_pane_inspector_now(b_id);
+    app.sync_pane_inspectors();
+    drop(app.rebind_source_control());
+    app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap));
+    app.inspector_sources.entries.insert(
+        key_b.clone(),
+        source_control_ui::SecondarySource {
+            model: SourceControlModel::ready(key_b.clone(), &snap),
+            generation: 1,
+            cancel: None,
+            dirty: false,
+        },
+    );
+
+    // Clicking the dirty file in b_id's secondary inspector reuses b_editor.
+    drop(app.update(Message::InspectorSidebar(
+        b_id,
+        SidebarAction::OpenFile {
+            key: key_b.clone(),
+            path: RepoPath::parse("notes.txt").unwrap(),
+        },
+    )));
+    assert_eq!(app.slots_ui.slots.cards(), [a_id, b_editor]);
+    assert_eq!(app.workspace.focused(), Some(b_editor));
+    assert_eq!(channel_cards(&app, ch_a), [a_id]);
+    assert_eq!(channel_cards(&app, ch_b), [b_id, b_editor]);
+
+    // Swapping Slot 1 back to b_id and opening a different staged diff opens a
+    // new pane filed in Channel B (leaving b_editor dirty and Channel A untouched).
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: b_id })));
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: ch_a,
+    })));
+    assert_eq!(app.slots_ui.slots.cards(), [a_id, b_id]);
+    assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+    app.inspector_sources.entries.insert(
+        key_b.clone(),
+        source_control_ui::SecondarySource {
+            model: SourceControlModel::ready(key_b.clone(), &snap),
+            generation: 2,
+            cancel: None,
+            dirty: false,
+        },
+    );
+    drop(app.update(Message::InspectorSidebar(
+        b_id,
+        SidebarAction::OpenChange {
+            key: key_b,
+            path: RepoPath::parse("src/app.rs").unwrap(),
+            area: ChangeArea::Staged,
+        },
+    )));
+    let b_diff = app.workspace.focused().expect("opened diff is focused");
+    assert_ne!(b_diff, a_id);
+    assert_ne!(b_diff, b_id);
+    assert_ne!(b_diff, b_editor);
+    assert_eq!(app.slots_ui.slots.cards(), [a_id, b_diff]);
+    assert_eq!(channel_cards(&app, ch_a), [a_id]);
+    assert_eq!(channel_cards(&app, ch_b), [b_id, b_editor, b_diff]);
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&b_editor) else {
+        panic!("dirty editor remains attached");
+    };
+    assert!(runtime.is_dirty());
+}
