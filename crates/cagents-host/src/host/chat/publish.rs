@@ -193,6 +193,7 @@ pub(super) fn start_publishing(
         source.as_ref(),
         retrying,
         replacing_login,
+        reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -757,7 +758,8 @@ pub(super) fn start_publishing(
         execution.is_some(),
         &mut spec,
         adapter.as_mut(),
-    );
+    )
+    .map_err(error)?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -877,7 +879,11 @@ pub(super) fn start_publishing(
                     "Chat already owns work; attach instead of starting another writer",
                 ));
             }
-            validate_proof(session.proof.as_ref(), state.proof())?;
+            // A reconnect names the earlier daemon's process, which it has
+            // proved ended, and only a saved transcript can stand here then.
+            if reconnect.is_none() || !record.handle().is_read_only_history() {
+                validate_proof(session.proof.as_ref(), state.proof())?;
+            }
             if record.session().launch.provider != session.launch.provider
                 || record.session().launch.recipe != session.launch.recipe
                 || record.handle().session_id() != session.launch.session_id

@@ -50,6 +50,14 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
+- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+  an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
+  put the copy in. Git runs in a terminal you can watch and answer. If you are still
+  looking at it when it is done, the project opens; otherwise a notice says how it
+  went, and the terminal offers **Open project**, or **Try again** if it failed.
+  Nothing already in the folder is changed. An address with a password or token in
+  it is refused, what the terminal shows isn't saved to a file, and submodules are not
+  fetched. This works on this computer, not in a window that shows a device.
 - **Projects** on the left lists your folders and repositories. Under a
   repository are its channels and the chats, terminals and other panes open in
   it; under a folder without Git, only its channels. A repository's worktrees are
@@ -75,7 +83,9 @@ A repository can carry configuration for the agents that work in it. Claude Code
 > [!IMPORTANT]
 > A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks and MCP servers run on your computer. Read what it brings first, or turn this off.
 
-To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects, so you can turn one off or change an answer; a change applies to the project's next chat.
+To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects and any other folder you answered for, so you can [turn one off](#turn-a-project-off) or change an answer; a change applies the next time a chat there is started or resumed.
+
+The answers belong to the computer the chats run on. In a window that works with [another device](devices.md), **Trust** shows and changes that device's answers, and nothing in this computer's settings. While the device can't be reached, or if its cagents is too old to be asked, the page says so and shows no switches.
 
 | Provider | What trusting a project turns on in a chat |
 | --- | --- |
@@ -85,15 +95,43 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 | Antigravity, Oh My Pi | Nothing. They hold nothing back in a chat |
 
 - cagents trusts the project for that one chat and doesn't change the provider's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
-- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse, whatever the switch in cagents says.
-- Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited.
+- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the provider, also one for a folder above the project.
+- Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
 - A terminal is the provider's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the provider's own terminal.
-- Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML. Such a chat starts without the project's trust instead, and names the file to correct.
-- cagents never trusts a project for an agent that another agent started. Its chat says what is off, and has it once you trust the project in the provider itself. One exception: a conversation such an agent had in a terminal you have since closed is yours like any other when you resume it, because cagents no longer knows who started it.
+- Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML or holds a value Codex doesn't accept. Such a chat starts without the project's trust instead. It names the file to correct, and the setting or what Codex said about it. That also goes for a project you trusted in Codex itself.
+- Codex no longer accepts `approval_policy = "untrusted"` in a `config.toml`, yours or a project's. A chat that would go by one starts anyway and asks before most commands, as the file says. A terminal shows Codex's own error.
+- If a file or folder a project configures an agent with can't be read, the question and the chat say which. With **Trust your projects in chats** on, the chat still trusts the project.
+- cagents never trusts a project for an agent that another agent started, as long as that agent is open, even when you resume it yourself. Its chat says what is off, and has it once you trust the project in the provider itself. Once the agent is closed, its conversation is yours like any other when you resume it.
+- A resumed chat goes by the project and your settings as they are when you resume it, not as they were when the conversation started, in a chat or in a terminal.
 - A permission rule that holds a password or key, such as an approved command with a token in it, isn't passed to Claude Code, so that command asks again.
-- A submodule, or a repository made with `--separate-git-dir`, that you added as a project of its own isn't trusted. The provider starts there as it does without cagents.
+- cagents trusts a folder along with a project only if Git's own files confirm that it belongs to the project. They don't for the main folder of a submodule, or of a repository made with `--separate-git-dir`, that you added as a project of its own, nor for a worktree while Git's record of it can't be read. A chat there starts untrusted and says so if anything is off. If you turned the setting off, it asks first, and your answer is for that folder only.
 - Chats started from your phone, by an automation or on a linked computer can't ask. They follow the settings of the computer they run on, and say what is off if the project isn't trusted.
+
+#### Turn a project off
+
+Choosing **Don't trust**, or turning a project off under **Settings → Projects → Trust**, leaves out what the project brings from every chat there, whoever starts it. It applies the next time a chat is started or resumed; one that is running goes on as it is. Your answer in the provider's own record isn't changed, and terminals go by that one.
+
+Off reaches everything inside the project's folder: subfolders, submodules, other repositories, folders you added as projects of their own, and worktrees of those repositories kept anywhere else. The chat then names the folder you turned off, and the switch of a project in it says **Off with** that folder. A main folder made with a separate Git directory (`--separate-git-dir`) isn't found from its worktrees elsewhere, so turning off a folder around it doesn't reach those. Such a project has a switch of its own.
+
+You can turn on a project inside a folder that is off. Your nearest answer counts, and yours for a project is for exactly that project and its worktrees: a repository inside it stays off, and so does a plain folder inside a repository that is off. So does the main folder of a submodule, since Git's files don't confirm whose it is. Trusting your projects by itself isn't such an answer. In a project you turned on this way, Claude Code gets none of the MCP servers in the `.mcp.json` of the folder that is off and of those in between, nor one of the project's own with the same name. It may still read the `CLAUDE.md` of those folders. The chat doesn't start while such a `.mcp.json` can't be read.
+
+What the project forbids still holds where the provider has a way to be told, and cagents passes it on. Where it hasn't, the chat says what no longer holds, or doesn't start.
+
+| Provider | A chat in a project that is off |
+| --- | --- |
+| Claude Code | Leaves out the project's `.claude` folder, `.mcp.json` and `CLAUDE.md`, and what Claude Code keeps for you in this project: your “always allow” answers and MCP servers you added for it only. Deny and ask rules still apply, also those of the folders around the chat up to the one you turned off, and so do a stricter permission mode and a sandbox. cagents also passes on what the project keeps auto mode from doing, but whether Claude Code goes by that isn't confirmed. The project's hooks that block commands don't run |
+| Codex | Leaves out the project's `.codex` folder and `AGENTS.md`. A stricter sandbox mode or approval policy still applies, also when you resume the chat. If the project has command rules, Codex asks before most commands instead, also in a chat that never asked before. The project's skills may still be offered |
+| Muse | Leaves out hooks, MCP servers, settings and rules, unless you trusted the project in Muse. Withdraw that in Muse to stop them. Muse can't be told what the settings and rules forbid, so the chat says that this may not hold |
+| Antigravity, Oh My Pi | Leaves out nothing. They have no way to, and the chat says so |
+
+- A Claude Code chat doesn't start while a settings file of the project can't be read, or forbids something with a password or key in it. It names the file, and your message stays in the message box. Correct the file or turn the project on.
+- A Codex chat starts read-only and asks before most commands while the project's `.codex/config.toml` can't be read. If Codex doesn't take a limit, the chat says so.
+- A Codex chat with a goal or a waiting message can go on by itself as soon as it is resumed. cagents sends the strictest limits, reading only and asking before most commands, with the resume itself. It sets others right after it, so a turn that begins before that may still have the permission mode the chat was left in. The same goes for the chat's subagents when cagents opens them again, until you give the chat a permission mode that allows more.
+- If a chat moves to another account, or cagents opens an agent's chat again after a restart, it gives back the permission mode the chat had only as far as the project's limits allow. One you choose while the chat waits for an account stands. One it still had to give back from before you turned the project off comes back in full once a message opens the chat.
+- A chat that joins a Codex server that was already running says that the project may still be used there.
+- If cagents can't read your settings, it treats every project as off, and the chat says that this is why.
+- Off covers what the provider loads by itself. An agent can still read the project's files and run its scripts, as its permission mode allows.
 
 ### Open terminals, chats and other panes
 
@@ -180,12 +218,16 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   hold, such as an ignored `.env` or a nested repository, is lost; the dialog
   names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
-  uncommitted changes. The branch stays unless
+  uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
-  has merged. The primary worktree cannot be deleted, nor one locked with
-  `git worktree lock`; a lock that an interrupted creation left behind is
-  cleared for you. Pending editor saves must finish first.
+  has merged. You can press **Delete worktree** while the check runs: the
+  worktree is then deleted only if there is nothing to tell you, and otherwise
+  the dialog shows what it found and waits for another press. The primary
+  worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
+  that an interrupted creation left behind is cleared for you. Pending editor
+  saves must finish first. **Delete worktree** in a device's own worktree tools
+  asks in the same dialog, so its repository has to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -398,18 +440,24 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+A pane opened beside one whose inspector already shows the same worktree starts
+with its own closed.
+
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- **Environment** always heads the inspector. Its header names the device the
-  pane works on, or shows only its icon in a narrow inspector, and ends with
-  the pane's controls: a new terminal in its folder, open in your editor, show
-  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
-  upstream.
-- **Source control**, **Files** and **Search** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it shows a worktree of the chat's work
+- The header names the pane's branch and ends with the **⋯** menu and the
+  inspector toggle. The menu opens a terminal in the pane's folder, opens the
+  folder in your editor or the file manager, copies the branch, and shows the
+  folder's details: the project, its path and the branch with its upstream. For
+  a pane on another device the header names that device instead. It names the
+  pane's folder when the section beneath shows a different worktree, or when you
+  moved another section above that one. Press either for the same details.
+- **Source control**, **Files** and **Search** share one section, behind a
+  switch in the inspector's header, or in the section's own when the header
+  names a device or a folder. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
@@ -454,6 +502,13 @@ is in the list, arrows to the files before and after it, and **Stage file**, or
 there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+
+A file in conflict shows who changed it on each side. **Keep this version** takes one
+side's whole file and marks it resolved; **Undo** in the panel brings the conflict
+back. **Resolve in the file** opens the text at its first conflict instead. Above it
+you keep one side's lines or both for the conflict the caret is in, and `Alt+J` and
+`Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
+takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
 
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
@@ -549,10 +604,12 @@ of the one that was open. One opened from [Candidates](#candidates) goes on to
 the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile.
 
-A pull request opens on its description. Its start is shown whole, and so is a
-section of a few lines of text. A longer one is a single line, the heading and the first
-sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
-them all, and descriptions you read later start the way you left it. Choosing a
+A pull request opens on its description. Its start is shown whole, and so are the
+section that says what changes, under a heading such as **What changes** or
+**Summary**, and any of a few lines of text. A longer one is a single line, the
+heading and the first sentence, which opens in place when you press it. **Expand
+all sections**, above the description or, with the files hidden, in the **…**
+menu, opens them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
@@ -700,7 +757,7 @@ menu.
 
 ### Work on a pull request's code
 
-**Check out pull request** in the PR header opens the pull request's own branch in
+**Check out pull request** in the header's **…** menu opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead, as you do if your own branch of that name has commits the pull request
@@ -724,6 +781,23 @@ Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
+A new worktree can take the place of one whose folder is gone. Commits that only
+the old one still knew are saved in a snapshot first. If Git still keeps changes
+you staged there, an unfinished merge or rebase, settings you gave that worktree
+alone, or a checked-out commit on no branch, nothing is made. The message has
+the commands that bring the old worktree back or let it go; or give the new one
+another name. Which folders a sparse checkout showed isn't kept; choose them
+again. Nor is anything made while the old worktree is locked, or may be on a
+disk that isn't connected: the folder that held it is missing too and wasn't
+inside the project, or hasn't changed since the worktree was made. You can still
+delete such a worktree; the question says that its disk may not be connected.
+
+A worktree whose folder is gone also keeps its branch, so a new one on that
+branch can't be made elsewhere either. The message then gives the command that
+frees the branch only once nothing would be lost with the old worktree. Until
+then it has the same commands as above, and those that put commits only the old
+worktree still knew on a branch.
+
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as
@@ -739,10 +813,10 @@ a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
-that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you
-to sign in, it starts from the last fetch and the notice says so. If the branch
-has a worktree already, the dialog says where, and **Open worktree** takes you
-there.
+that moment, if your repository fetches that branch. If the remote can't be
+reached within ten seconds or would need you to sign in, it starts from the last
+fetch and the notice says so. If the branch has a worktree already, the dialog
+says where, and **Open worktree** takes you there.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`
@@ -755,12 +829,18 @@ that, set **Put worktrees in** under **Settings → Projects**, or open **Base
 branch & destination** in the dialog for just this one. Git ignores that folder
 in your clone, without a change to `.gitignore`.
 
+### If creating a worktree fails or is interrupted
+
+If a worktree can't be created, a notice names the branch and says why, wherever
+you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
+removes its folder and keeps the branch it made; the message says so, and
+creating the worktree again uses that branch. If Git couldn't finish that, the
+message says to check the folder, and to use another name.
+
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
-was created, look before you try again. **Cancel** stops the command. When the
-files couldn't all be written, or you cancelled, Git removes the folder and keeps
-the branch it made; the message says so, and creating the worktree again uses
-that branch.
+was created, look before you try again.
 
 For a pull request, check it out again, also after a restart. Cagents finishes
 what Git had begun and opens the worktree, with your own files in it kept, or
@@ -1065,6 +1145,9 @@ cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
 cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
 ```
 
+A link such as `https://github.com/OWNER/REPO/issues/12` can stand for a number,
+and names the repository, so `-R` can be left out. `cagents gh pr-status` takes one too.
+
 This reads up to 500 issues of one GitHub repository and says where each
 stands:
 
@@ -1132,34 +1215,36 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view is one list of the work there is to go through, in
-every open project. **Pull requests** has the open ones, drafts too, and
-**Branches** the branches with commits of their own or uncommitted changes that
-have no pull request yet. Your choice of the two is remembered. A project with
-branches and no pull request opens on its branches. The **Candidates** button at
-the top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
-command palette's **Open candidates** open the pane on the list.
+The Work pane's fourth view is one list of the work there is to go through: your
+open pull requests, drafts too, and every branch with commits of its own or
+uncommitted changes, in every open project. It opens on the pull requests, or on
+the branches of a project that has no pull request. The two buttons at the right
+above the list, each with a count, show branches that have none yet or pull
+requests; press the one that is on for both. Your choice is remembered. The
+**Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
+(`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
+pane on it.
 
-Under each title is what you should know first: that an agent there waits for
-you, what keeps the work from landing, such as failing checks, a merge conflict
-or changes a reviewer asked for, commits in its worktree that aren't pushed, and
-feedback you wrote and didn't send. The first sentences of its description
-follow. At the end of the row are the files and lines it changes and when it
-last changed; in a narrow pane, only when. Hover that for the rest, such as how
-its checks went and what is not committed yet. Work
-nobody touched for as long as makes a card **Stale** waits behind one line at
-the end of the list.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a failing
+check, a merge conflict or changes a reviewer asked for, that takes the
+description's place, as do commits in its worktree that its pull request lacks
+and feedback you wrote and didn't send. A branch counts its commits since it
+left the default branch; hover its marks to see how much is not committed yet,
+or that GitHub is still checking for merge conflicts. Work nobody touched for as
+long as makes a card **Stale** waits behind one line at the end of the list.
 
-A row also says when the agent was cut off, or is out of usage, and until when if
-the provider says. Usage shows only for chats this window has loaded. Press
-**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. If there is nothing left to do, select the row and press **Mark as
-done**.
+The same place says when the agent was cut off, or is out of usage, and until
+when if the provider says. Usage shows only for chats this window has loaded.
+Press the mark at the row's agent, or `C` on the row, to open its chat and carry
+on; `C` also opens the chat of an agent that waits for you. If there is nothing
+left to do, select the row and press **Mark as done**.
 
-To have an automation look after work, press **Steward** on its row, or `S`; do
-it again to take it back while it still waits. The row then says what becomes of
-it, such as "Will be stewarded" or "Merged". Right-click the row to have it
-merged as well.
+To have an automation look after work, press `S` on its row, or right-click it;
+`S` again takes it back while it still waits. The row then says where it is in
+the [steward queue](#automations-that-work-through-the-steward-queue).
 
 A **bold title** is work you haven't opened since it last changed. To make it
 regular without opening it, select it and press **Mark as read**.
@@ -1179,12 +1264,12 @@ to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
-there. Where nothing matches, a button shows what does under the other tab or in
-your other projects.
+there. **Working** keeps only what an agent is on. Where nothing is listed, a
+button shows the work your choices leave out, or what your other projects have.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, it is under **Branches**. A worktree
+Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
 
@@ -1235,6 +1320,17 @@ worktree. When those are present, only `--discard` removes it. `--discard`
 deletes everything the worktree alone holds, including commits that no branch
 or tag holds. `--snapshot` makes no snapshot when nothing is unsaved.
 
+Commits you made in the worktree and then moved away from, by a `git reset`, a
+rebase or leaving a detached HEAD, are kept as well, unless you `--discard`. If
+nothing else holds them, the removal takes a snapshot for them, whether or not
+you asked for one. When the branch stays, its own reflog holds what it moved away
+from, and Git drops that in time, as always. Changes you staged but never
+committed, and then unstaged or replaced, are not kept.
+
+If those commits can't be read, the worktree stays. `--discard` removes it
+without them and without anything unsaved in it, so commit what you want to keep
+on a branch first.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1250,6 +1346,14 @@ The plan is bound to the content it judged. `--dry-run --json` returns its
 token, and `--token` makes the removal refuse if anything changed since that
 plan.
 
+A cagents window that shows [another computer](devices.md) holds up removals on
+this one, both these and the daemon's own, only while it needs a file from here,
+such as an attachment that hasn't been sent, and until it has connected. If a
+removal is refused for that, the message names the computer: send or discard the
+attachment, or close that window, and run the command again. If you closed the
+chat it was in, reopen the chat to find it. A window on a device whose cagents is
+too old to report its ID always holds them up.
+
 ### Remove every landed worktree
 
 `cagents work rm --landed` clears a project's landed worktrees together:
@@ -1260,7 +1364,7 @@ cagents work rm --landed --yes                   # remove them, keeping their br
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
 
-It never saves or discards anything. A worktree stays if:
+It never discards unsaved work. A worktree stays if:
 
 - removing it would lose something, including ignored files outside folders
   that tools recreate, such as `node_modules` and `target`
@@ -1268,8 +1372,14 @@ It never saves or discards anything. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
-- changes are stashed on its branch. Git keeps a stash when a worktree goes,
-  but its place to come back to would be gone
+- its clone has remotes for more than one repository, such as a project and your
+  fork of it, unless its pull request on GitHub merged into the one that isn't a
+  fork. Work that landed there without a pull request, or on another service,
+  always stays. With one remote this isn't asked, even if that is a fork
+- changes were stashed on its branch. Git keeps the stash when a worktree goes,
+  but you would no longer have the worktree to restore it in. A stash whose
+  branch no worktree has checked out, or that names none, counts too if the
+  worktree was once at the commit it was made at
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1277,8 +1387,8 @@ It never saves or discards anything. A worktree stays if:
 Each worktree is removed on its own plan, so one that changes in the meantime
 is left alone. If any can't be removed, the others still are, and the command
 names those and fails. Remove a worktree that stays by naming its branch.
-Commits only its own reflog still reaches, such as those a `git reset --hard`
-left behind, go with a worktree, as they do when Git removes one.
+Commits only its own reflog still reaches, such as those left behind on a
+detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays.
 
 ### Delete finished worktrees by themselves
 
@@ -1288,15 +1398,23 @@ It is off until you turn it on, and applies to every project on that computer.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
-  default branch, and you haven't pinned its card
-- for a day, nothing was committed, its pull request didn't change, and no file
-  or folder at its top level did
+  default branch, and you haven't pinned its card. With remotes for both a
+  project and a fork of it, the project's default branch is meant
+- for a day, nothing was committed or staged, its pull request didn't change,
+  and no file or folder anywhere in it did, not even in an ignored folder such
+  as `node_modules`. A tool that updates Git's index there, as `git status` can,
+  puts the deletion off too
 - it lies in the project's worktree directory, and isn't locked
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files, stashed changes or ignored files outside folders that tools
-  recreate
+  untracked files or ignored files outside folders that tools recreate, and
+  nothing was stashed on its branch
+- something in each ignored folder named `build`, `coverage`, `dist` or `target`
+  shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
+  or a coverage report, and no file directly in it is of a kind people write,
+  such as `.md`, `.py` or `.env`. Your own files deeper in such a folder, or of
+  other kinds, aren't noticed once a tool has built there
 - every commit that was ever checked out in it is on a branch, a tag or the
   default branch. A commit made on no branch keeps it, and so does one you
   amended, rebased or reset away, since only Git's logs still know those. If the
@@ -1305,10 +1423,14 @@ A worktree goes only if all of this holds:
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
-not kept.
+not kept. If a project's build folders keep its worktrees and you never put
+anything of your own there, set
+[its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
+the folders you list go by their name alone. Your list replaces the whole
+default one, so name `node_modules` and the others you want in it too.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
-rest after each.
+rest after each. One that changed lately isn't read again until its day is up.
 Turning the setting off stops it before the next one. Before a worktree goes,
 the daemon writes the time, its path, its branch and its last commit in
 `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
@@ -1337,14 +1459,23 @@ project.
 path, with its staged, changed and new files; `cagents work snapshots` lists the
 names. It is on its branch again, which is made anew if it went too. If the branch
 has moved on or is checked out elsewhere, the worktree is on the commit it was on
-and on no branch. Nothing happens if something is at the path now. Ignored files,
-such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+and on no branch. Nothing happens if something is at the path now. If a later
+worktree there lost its folder, Git may still keep staged changes or commits of
+it, and the message has the commands that bring those back. Ignored files,
+such as `.env`, aren't in a snapshot, and the snapshot stays. The worktree
+appears once all of it is back: if that fails or is interrupted, nothing is left
+behind and you can try again. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
 Only you can restore a worktree, not an agent.
 
+In the app, **Restore** in the notice after a deletion does the same. The result
+names the ignored files that didn't come back.
+
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
-on the device it was taken on.
+on the device it was taken on. If it also keeps commits the worktree had moved
+away from, restoring says so, and `git log 'REF^2^@' --not HEAD` in the restored
+worktree lists them.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1358,12 +1489,18 @@ finishes. Agents may read plans, but only you can remove a worktree.
 
 `cagents ui --new-window` opens another independently movable window, and
 `cagents ui --window NAME` opens or activates a named durable window. Plain
-`cagents ui` activates the primary window.
+`cagents ui` activates the primary window. On Linux, a terminal inside cagents
+can bring an open window forward but not start one: use the application menu or
+a system terminal.
 
 A new window starts as a copy of the one it came from, then keeps its own
 selection, pane widths, inspector and scroll positions. Every window shows the same
 chats and terminals, so typing in one, or ending it, shows in all of them. Closing
 a window leaves them running.
+
+Web pages show in one window at a time, the first to open one. A browser tab in
+another window says so, keeps its page, and offers to open it in your system
+browser; once the first window is closed, **Retry** shows it.
 
 ## Scheduled automations
 
@@ -1601,11 +1738,24 @@ schedule: choose **When an agent asks for permission** under **Starts** in its
 editor. Its runs then answer the permission prompts and questions your sessions
 stop on, in every project or only its own, following its prompt. Each run is
 told the same rules after that prompt: it may only pick one of the answers a
-prompt offers, never grants a permission that lasts beyond that prompt, never
-types a secret, and can leave a prompt for you, with a note. These runs work
-read-only, so only providers with a read-only mode, currently Codex, are
-offered, and they have no shell precheck. When more than one is on, a session's
-prompts go to one for its own project before one for every project.
+prompt offers, never grants a permission that lasts beyond the agent's current
+turn, never types a secret, and can leave a prompt for you, with a note. It is given each
+prompt with the chat's title, the first message you wrote there and the latest
+four, and the last dozen entries of the conversation. Your own messages count
+as your instructions, so what you ruled out there stays ruled out; long ones
+are shortened, and it is told where. Lines you ask about from a diff and words
+you quote from the conversation are marked as quoted, not as yours. Text you
+paste or drop into a message yourself counts as yours, because cagents can't
+tell it from what you type. Everything else, such as an agent's
+replies, the output of tools, and tasks and messages from other agents and
+automations, is given as context only. A request that Codex marks as one a
+person has to decide is always left for you, as is a Codex request of a kind
+cagents doesn't know. One that offers no way to allow it without lasting past
+the turn, such as a file change that also asks for a folder, it can refuse or
+leave for you. These runs work read-only, so only providers with a
+read-only mode, currently Codex, are offered, and they have no shell precheck.
+When more than one is on, a session's prompts go to one for its own project
+before one for every project.
 
 One that answers in every project belongs to no single project; its row in the
 Automations list says **Every project**. Its agent runs in an open project,
@@ -1616,16 +1766,18 @@ project you open, still off until you turn it on.
 You can answer a prompt at any time; if you answer first, the automation's answer is
 dropped. A prompt has no time limit: when many arrive at once, they wait their turn.
 One is left for you when the automation can't tell what you'd want, when it asks
-about more than a run can read, such as a very large patch, when it was already
-waiting as you turned the automation on, and when its own runs keep failing while
-others are decided. After a failed run its prompts are tried again. While every run
+about more than a run can read, such as a very large patch, when it has no way to
+refuse only that request, when it was already waiting as you turned the automation
+on, and when its own runs keep failing while others are decided. After a failed run
+its prompts are tried again. While every run
 fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the session's
-transcript, such as "Approved by Permission reviewer: …", and under **Decisions** on
-the automation's page, where selecting one opens its session. A waiting prompt says
-whether an automation will decide it or has left it for you, and offers **Turn off
-for this chat**, which also holds when you resume it; the chat's permissions menu
-has the same switch. Only you can change these settings.
+transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
+couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation will decide it or has left it for you, and
+offers **Turn off for this chat**, which also holds when you resume it; the chat's
+permissions menu has the same switch. Only you can change these settings.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1646,7 +1798,7 @@ merge counts when the pull request's branch is checked out in a worktree other
 than the project's main checkout, and that worktree is still at the commit that
 merged, so the merge has everything it committed. Each run is told the pull
 request, its worktree and branch, and whether it had uncommitted changes, after
-the automation's prompt.
+the automation's prompt and marked as data.
 
 Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
@@ -1671,7 +1823,7 @@ the steward queue has items** under **Starts** in its editor and turn it on.
 
 Each run takes one item, in the order you queued them, and works in that item's
 worktree. What stewarding means is up to your prompt, which is sent as you wrote
-it. cagents adds nothing to it, and only fills in these:
+it, with these filled in:
 
 | In your prompt | In the run |
 | --- | --- |
@@ -1681,7 +1833,10 @@ it. cagents adds nothing to it, and only fills in these:
 | `{mode}` | `soft` or `merge` |
 
 One that an item has nothing for reads `none`, such as `{pull_request}` before
-one is opened. An item without a worktree is worked on in the automation's own
+one is opened. The folder and the branch are given after your prompt, marked as
+data, and your prompt names them there as `<worktree>` and `<branch>`. To hand an
+item to a slash command, give it `{pull_request}`, which is filled in where it
+stands. An item without a worktree is worked on in the automation's own
 folder, or for one of another project, in that project's main checkout. No two
 runs work in the same folder at a time.
 
@@ -1689,24 +1844,24 @@ One item is taken at a time unless you raise **At once**, to at most 8. An
 item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Stewarded, but not merged** in Candidates, or **Stewarded, but no
-pull request was found**; elsewhere, **Finished · not merged** and **Finished · no
-pull request found**. A pull request opened by another account can take half an
-hour to show. Once it merges, its work leaves the list. A run's chat closes when
-the run ends, which stops what its agent had left running. The agent may have been
-waiting for that, so the row says **Stewarded, but its background work was
+request says **Finished · not merged**, or **Finished · no pull request found** where
+GitHub was read since and none was found from its branch. One opened by another
+account can take half an hour to show. Once it merges, its work leaves the list. A
+run's chat closes when the run ends, which stops what its agent had left running. The
+agent may have been waiting for that, so the row says **Finished · background work
 stopped**. Hovering over a row whose run ended shows what was stopped and the last
 thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, and while
-subagents of the run before it are still at work. A row that waits for more than its
-turn says that it is held up, or that it waits for an automation to be on, and
-hovering over it says why. While an item waits you can move it or take it off the
-queue; while an agent works on it, choose **Stop its run** first. The queue is kept
-when cagents restarts. An item whose pull request merged or closed before its turn
-is marked finished without a run. Finished items stay listed for 30 days.
+while another agent is working in its worktree or needs you there, while one a usage
+limit stopped there is to go on by itself, and while subagents of the run before it
+are still at work. A row that waits for more than its turn says **held up**, or
+**no automation on**, and hovering over it says why. While an item
+waits you can move it or take it off the queue; while an agent works on it, choose
+**Stop its run** first. The queue is kept when cagents restarts. An item whose pull
+request merged or closed before its turn is marked finished without a run. Finished
+items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
@@ -1773,7 +1928,11 @@ what you typed for it. To place those yourself, as a slash command needs,
 write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
 command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
-the time left in its window; you can pin it to chosen accounts instead.
+the time left in its window; you can pin it to chosen accounts instead, and it
+then picks among those. An account whose usage for the command's model is used
+up is passed over, and so is one that would charge you beyond its plan, that
+doesn't offer the model, or that is signed in as someone else than when you
+added it. When that leaves none for an agent, the command tries the next agent.
 A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
@@ -1884,9 +2043,11 @@ replies again.
 
 **Restart background service** asks first. Its chats and terminals close, and what
 their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
-`cagents daemon restart`.
+chat afterwards if its agent saved it. Agents given a task by another agent, the
+command line or a phone may go on by themselves, in the mode they had
+([Results and retries](agent-execution.md#results-and-retries)). Files and drafts
+are kept. cagents never restarts it by itself because it doesn't reply. From a
+terminal, use `cagents daemon restart`.
 
 ### Alerts while windows are closed
 
@@ -2041,6 +2202,24 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A development server on this computer with a certificate of its own opens after
+you choose **Open anyway**, once for each server until you close the window. Its
+page is marked **Not verified**. When you open another such server under the same
+name with a different certificate, the first page says that it can't load more
+and offers **Reload**. Other sites whose certificate can't be verified don't
+open.
+
+A site that asks for a user name and password before it shows anything asks under
+the toolbar too, and forgets them when you leave it.
+
+A page out of view for a while is unloaded to save memory, and loads again,
+scrolled where you left it, when you come back. One you have typed or pasted
+into stays loaded until it goes to another page or reloads, so a half-written
+form is still there. Ticked boxes, choices from a list and attached files alone
+don't keep a page loaded. At most four pages out of view are kept this way: with
+a fifth, the one you typed in longest ago is unloaded and its text is lost.
+Closing the pane or restarting cagents loses it too.
+
 ## Native agent chat
 
 A chat shows an agent's messages, tool activity and questions in the window,
@@ -2070,6 +2249,15 @@ chat whose
 agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
+
+A closed chat with a message you didn't send says **Unsent message**, or **May
+not have been sent** when the agent might already have it. One you never sent
+anything in is listed by how its message begins. Search finds the words you
+wrote. Opening the chat puts the text and files back in the message box and
+sends nothing. If the chat is open in another window, choosing it copies the
+text, so you can paste it there. Unsent messages are kept for 30 days in the
+window you wrote them in, and in the last week the preview says until when. If
+the chat's folder is gone, the message opens in a new chat in the open project.
 
 If the folder a Claude chat ran in is gone, the chat opens to
 read and names the folder. Put the folder back, then press **Resume
@@ -2124,6 +2312,11 @@ under **Settings → Closing & restarting → When this computer restarts**
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
 SSH: it also starts that computer's daemon when it starts.
+
+Agents given a task by another agent, the command line or a phone need no
+setting: one cut off in the middle of it goes on by itself, in the mode it had
+([Results and retries](agent-execution.md#results-and-retries)). Agent
+apps in terminals, such as Claude Code, aren't reopened.
 
 After a restart, every stopped chat and agent is resumed, as
 `cagents resume --all` would, also those that had stopped before the restart. It
@@ -2192,10 +2385,11 @@ it.
 
 Opening an image shows it over the chat. An outline shows that a key brought the
 keyboard to it, and the line below the image says which keys act there. **Left**
-and **Right** go through the images beside it, and **Tab** goes on to the
-commands above it. **Escape** closes it, from the message box too. Closed with a
-key, it returns the keyboard to the thumbnail a key opened it from, and brings
-that back into view.
+and **Right** go through the images beside it, or through all the pictures of
+the answer it is in, with any that arrive while it is open, and **Tab** goes on
+to the commands above it. **Escape** closes it, from the message box too. Closed
+with a key, it returns the keyboard to the thumbnail a key opened it from, and
+brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
@@ -2296,6 +2490,11 @@ Subagents have tabs with their own transcript and status. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
 only be watched: you can't write to one, stop it or start it again from the chat.
 
+Each running step and thought shows how long it has taken. Before the agent's first
+step, and while it only writes, the line at the end of the chat, such as
+**Responding**, counts from your message. It shows no time where the agent began by
+itself, is being stopped, or was already at work when you opened the chat.
+
 ### When a chat has finished
 
 Once the agent and anything it delegated are done, the chat ends with a line such
@@ -2310,8 +2509,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
@@ -2508,7 +2708,8 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened.
+  ends, and the chat keeps that choice when it is reopened. If your organization
+  requires approval for something, Antigravity still asks for it.
 
 Usage and cost are what the agent reports.
 
@@ -2516,6 +2717,7 @@ In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
 keeps working on turn after turn until it is done. `/goal` alone shows the goal,
 and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
+A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does an update that interrupts it or a
 message that does, until you send `/goal resume`. Closing the chat doesn't.
 A goal belongs to the account it was set on: after moving the chat to another
@@ -2540,30 +2742,45 @@ path.
   copy the selected text. Double-click selects a word; triple-click selects
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
-  focus. Each code block also has its own **Copy** button.
+  focus. Each code block also has its own **Copy** button. On Linux, a middle
+  click pastes the text you last selected with the pointer, whatever you last
+  copied.
 - With chat focused, `Ctrl+F` searches the whole chat: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
   request or issue link shows, and formatted text inside steps that start or
-  message agents, count once that part is loaded. Matches run from the newest:
-  Enter goes to the next older one, Shift+Enter to the next newer one, and
-  Escape closes find. The match you are at opens if it is folded, and folds
+  message agents, count once that part is loaded. Enter goes down through the
+  matches in a message, then to the next older message that has one;
+  Shift+Enter goes back the same way, and Escape closes find. The count says
+  where you are, such as `2 of 5 in message 1 of 24`, or `2/5 · 1/24` in a
+  narrow chat; `5+` means the message may hold more, as while it is still being
+  written. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. On a link it has
+  **Open link** and **Copy link** instead, or for a file **Open file** and
+  **Copy path**, which copies the full path without the line. What you had
+  selected stays selected, and a link inside it has all four. The **Menu** key
+  and `Shift+F10` open the same menu for the link that has the keyboard, with
+  **Copy** and **Quote in your message** too while any of the chat's text is
+  selected, or else for the text you selected, even once you have scrolled away
+  from it. Right-click the
+  message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
+  the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown** go to the previous and the
   next message you sent, wherever you are in the chat and with a draft in the
-  message field. Messages sent one right after another count as one. Before
-  your first message they go to the chat's start, and after your newest to its
-  end. In a subagent's transcript, which holds one request, they go to its start
-  and end. A message from before what is loaded is looked for first; the message
-  field says so when that takes a while, and dismissing the note, or scrolling,
-  leaves you where you are.
+  message field. Each press goes one message on, however quickly you press, and
+  one the other way takes the last back. Messages sent one right after another
+  count as one. Before your first message they go to the chat's start, and
+  after your newest to its end. In a subagent's transcript, which holds one
+  request, they go to its start and end. A message from before what is loaded
+  is looked for first; the message field says so when that takes a while, and
+  dismissing the note, or scrolling, leaves you where you are.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
@@ -2572,12 +2789,16 @@ path.
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
-  Links such as `src/main.rs:42:5` open the editor at that line and column.
+  Links such as `src/main.rs:42:5` open the editor at that line and column, and
+  `src/main.rs:42-50` or `src/main.rs#L42-L50` at the first line of the range.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
-  On a pull request in a message, **Space** or the **Menu** key shows its card
-  and moves to the card's buttons; **Escape** closes it and returns to the link.
-  **Space** opens any other link.
+  On a pull request in a message, **Space** shows its card and moves to the
+  card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link. In a previewed file and in a pull request's
+  description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
+  still scroll while a link has the keyboard. Tab stops on a description itself
+  when it is longer than its pane and has nothing else to stop on.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.
@@ -2602,8 +2823,9 @@ path.
   message box. The keyboard moves to the first request that waits: onto the
   highlighted answer, or onto the one that refuses while none is highlighted.
   **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
-  focused one, and **Escape** refuses without stopping the agent. The card names
-  the answer each key gives. If the focused answer is scrolled out of view,
+  focused one, and **Escape** refuses without stopping the agent. While text is
+  selected in the card's diff, **Escape** first clears the selection. The card
+  names the answer each key gives. If the focused answer is scrolled out of view,
   **Enter** only brings it into view. The keyboard then returns to the message
   box, which ignores **Enter** and **Escape** for half a second, so a key pressed
   twice doesn't send your draft or stop the agent. No key answers a request while
@@ -2632,7 +2854,13 @@ bring the tab back; when you closed several tabs of one channel, each click
 brings back one, first a chat that waits for you. From wherever you are,
 **Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
 notification or search. A chat that is done and that you have seen closes with
-its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
+you didn't send, a notice says the message is kept, and **Reopen** on it brings
+the chat back. Later, find it in **Resume chat**. Opened from a project, it
+offers **Unsent** while this window keeps such messages, and lists their chats
+from every project. **Delete**, or the bin on the chosen row, throws a message
+away; **Undo** beneath the list brings it back until you close it or open a
+chat. Queued messages can't be thrown away there.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

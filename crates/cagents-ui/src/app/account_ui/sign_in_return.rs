@@ -49,6 +49,50 @@ pub(in crate::app) fn sign_in_name(provider: Provider) -> &'static str {
 }
 
 impl Cagents {
+    /// What the notice under `key` offers where a sign-in left something to
+    /// do, while that is still to be done.
+    pub(in crate::app) fn sign_in_notice_action(
+        &self,
+        key: &NoticeKey,
+        id: String,
+    ) -> Option<NoticeAction> {
+        match key {
+            NoticeKey::SignIn(login) => self
+                .account_ui
+                .logins
+                .iter()
+                .any(|pending| {
+                    pending.key == *login
+                        && matches!(
+                            pending.phase,
+                            LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+                        )
+                })
+                .then(|| {
+                    NoticeAction::new(
+                        "Try again",
+                        "Check again which account signed in",
+                        id,
+                        Message::AccountUi(Action::CheckLogin(*login)),
+                    )
+                }),
+            NoticeKey::AccountSignIn(account) => {
+                let state = self.account_ui.account(account)?;
+                (self.account_ui.sign_in_lapsed(state).is_some()
+                    && !self.account_sign_in_running(&state.account))
+                .then(|| {
+                    NoticeAction::new(
+                        "Sign in again",
+                        format!("Sign in again to {}", self.account_ui.display_name(state)),
+                        id,
+                        Message::AccountUi(Action::SignIn(account.clone())),
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Opens `id`'s sign-in, prepared as `launch`, in a terminal of its own
     /// that leads back to the pane it was asked for in.
     pub(super) fn open_account_sign_in(
@@ -61,6 +105,7 @@ impl Cagents {
         };
         let title = format!("Sign in to {}", sign_in_name(state.account.provider));
         state.begin_sign_in(now_ms());
+        self.resolve_notice(NoticeKey::AccountSignIn(id.clone()));
         let from = self
             .sign_ins
             .asked_in

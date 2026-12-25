@@ -49,6 +49,8 @@ pub mod transcript_output;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
+#[cfg(target_os = "linux")]
+pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
 pub use launch::{
@@ -65,8 +67,11 @@ const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the daemon lets a provider binary download while it keeps moving.
+pub const RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Maintenance can download and verify a full provider binary before replying.
-const PROVIDER_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROVIDER_MAINTENANCE_TIMEOUT: Duration =
+    RELEASE_DOWNLOAD_TIMEOUT.saturating_add(Duration::from_secs(5 * 60));
 // Match the window's attachment budget, which gives the daemon time to
 // publish and acknowledge a newly started holder.
 const TERMINAL_SPAWN_REPLY_TIMEOUT: Duration =
@@ -85,6 +90,9 @@ const AGENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 // A prompt or message for an agent whose process stopped first reopens its
 // conversation, which waits for the provider to confirm it, then submits.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(90);
+// A page of a conversation's transcript can need its whole file read, which for
+// one of hundreds of megabytes takes longer than an ordinary reply.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 // Close is acknowledged only after interruption and process teardown. Allow
 // those grace periods plus time to schedule the worker and deliver its reply.
 const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
@@ -306,6 +314,13 @@ impl ControlError {
             ),
             _ => false,
         }
+    }
+
+    /// Whether the daemon may have carried the request out although it never
+    /// answered. Nothing here says whether it did, so a command that hands
+    /// work over must not tell its caller simply to run it again.
+    pub fn may_have_been_carried_out(&self) -> bool {
+        matches!(self, Self::ReplyTimeout { .. }) || self.is_connection_closed()
     }
 
     /// Whether one daemon is taking over from another: the one this connection
@@ -2643,13 +2658,15 @@ impl ControlClient {
         // Keep receiving this exact worker's output during recovery RPCs even
         // when completion returns an error; envelope and foreign-ID checks stay.
         self.terminal_streams.insert(terminal_id);
-        let response = self.request_attached(
+        let response = self.request_attached_with_deadline(
             ClientRequest::CompletePendingTerminal {
                 pane,
                 terminal_id,
                 options,
             },
             terminal_id,
+            // It starts the terminal, as `spawn` does.
+            Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT,
         )?;
         let terminal = match response {
             ServerResponse::Spawned { terminal } if terminal.session.id == terminal_id => terminal,
@@ -3622,6 +3639,7 @@ impl ControlClient {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
             | ClientRequest::Command { authority, .. }
+            | ClientRequest::Candidates { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -3657,6 +3675,10 @@ impl ControlClient {
             ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
+            },
+            ClientRequest::Candidates { request, .. } => ClientRequest::Candidates {
+                authority: peer,
+                request,
             },
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
@@ -3746,6 +3768,11 @@ impl ControlClient {
             ServerResponse::DeviceProof { peer, claim, proof } => (peer, claim, proof),
             response => return Err(unexpected_response("a device proof", &response)),
         };
+        // This computer may have linked the name to another one while this
+        // connection stood. Checked once signed, since a link is made only
+        // after its device is saved, so no later link's proof goes out here.
+        crate::device::verify_selected()
+            .map_err(|error| ControlError::DeviceAccess(error.to_string()))?;
         match self
             .device_proof_request(
                 ClientRequest::PeerAuthenticate { peer, claim, proof },
@@ -3844,7 +3871,7 @@ impl ControlClient {
     /// [`Self::device_operation`] answered by `deadline`, or failed with a
     /// timeout.
     #[cfg(feature = "ui")]
-    pub(crate) fn device_operation_until(
+    pub fn device_operation_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,
@@ -3903,8 +3930,9 @@ impl ControlClient {
     /// `None` from a daemon that predates artifacts.
     pub fn show_artifact(
         &mut self,
-        request: crate::terminal_ipc::named::ArtifactShow,
+        mut request: crate::terminal_ipc::named::ArtifactShow,
     ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        request.authority = self.device_authority(request.authority)?;
         self.request_named(request)
     }
 
@@ -3961,14 +3989,6 @@ impl ControlClient {
             }
             None => self.request_strict(request),
         }
-    }
-
-    fn request_attached(
-        &mut self,
-        request: ClientRequest,
-        terminal_id: TerminalId,
-    ) -> Result<ServerResponse, ControlError> {
-        self.request_attached_before(request, terminal_id, None)
     }
 
     fn request_attached_before(
@@ -4165,7 +4185,10 @@ impl ControlClient {
         if let Some(deadline) = deadline {
             // Only the holder's acknowledgement can need the longer spawn
             // budget. Sending its request must still use normal I/O.
-            let write_deadline = if matches!(envelope.request, ClientRequest::Spawn { .. }) {
+            let write_deadline = if matches!(
+                envelope.request,
+                ClientRequest::Spawn { .. } | ClientRequest::CompletePendingTerminal { .. }
+            ) {
                 deadline.min(Instant::now() + io_timeout())
             } else {
                 deadline

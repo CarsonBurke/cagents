@@ -1295,9 +1295,7 @@ fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launc
         // argv or environment policy to inherit.
         launch_window_at(
             &executable,
-            false,
-            Some(PRIMARY_WINDOW),
-            None,
+            PRIMARY_WINDOW,
             WindowRestorePolicy::Ordinary,
             #[cfg(target_os = "linux")]
             None,
@@ -1850,6 +1848,31 @@ fn device_window_relaunch_retains_target_and_missing_identity_fails_closed() {
     assert_eq!(
         window_device_identity(runtime.path(), "build-host-primary", &[device]).unwrap(),
         None
+    );
+}
+
+#[test]
+fn a_running_window_tells_which_device_it_shows() {
+    let runtime = tempdir().unwrap();
+    let lease = |slot: &str| runtime.path().join(slot_lock_name(slot));
+    let slot = crate::device::scoped_window_slot("build-host", "primary");
+    assert_eq!(device_shown_by(&lease("primary")), None);
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("another computer"),
+        "a name that can't be read doesn't make it a window of this computer"
+    );
+    owned_lock(
+        &runtime.path().join(device_identity_file_name(&slot)),
+        libc::LOCK_EX,
+    )
+    .unwrap()
+    .file_mut()
+    .write_all(b"build-host")
+    .unwrap();
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("build-host")
     );
 }
 

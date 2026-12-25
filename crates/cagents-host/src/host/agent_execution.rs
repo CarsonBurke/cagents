@@ -2606,9 +2606,10 @@ fn dispatch(
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
-        mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
+        let late = mailbox::given_late(&registry, &request, now());
+        mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
     } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt)
+        mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
     } else {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
@@ -3980,7 +3981,6 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
     }
     // A closed agent's conversation takes its schedule and lines with it.
     if let Some(HostedSession::Chat(session)) = session {
-        super::schedules::closed(host, session.id);
         continuation::closed_for_good(host, session.id);
     }
 }
@@ -4594,13 +4594,26 @@ pub(super) fn answers_grant(
         .any(|request| request.id == request_id && answer_grants(provider, request.kind))
 }
 
-/// Whether answering `request` with `action` is kept past the conversation
-/// that asks, so it holds for the person's other ones too.
-fn answer_outlasts_chat(request: &chat::Request, action: &str) -> bool {
-    request
-        .actions
-        .iter()
-        .any(|choice| choice.id == action && crate::automations::prompts::outlasts_chat(choice))
+/// The answer `action` is to `request`, or why it is none.
+fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Choice, String> {
+    let choice = request.actions.iter().find(|choice| choice.id == action);
+    choice.ok_or_else(|| {
+        let actions: Vec<_> = request.actions.iter().map(|c| c.id.as_str()).collect();
+        format!(
+            "Request {} accepts the actions {}",
+            request.id,
+            actions.join(", ")
+        )
+    })
+}
+
+/// Whether answering `request` with `choice` lasts past that request, which
+/// an agent that is asked itself doesn't decide. A plan's modes aren't
+/// counted: an agent approves one only into a mode it could start its child
+/// in.
+fn answer_lasts(request: &chat::Request, choice: &chat::Choice) -> bool {
+    request.kind != chat::RequestKind::Plan
+        && !crate::automations::prompts::may_choose(request, choice)
 }
 
 /// A retained provider reports its run Waiting through the durable outbox,
@@ -4981,21 +4994,35 @@ fn control(
             let request = requests
                 .iter()
                 .find(|request| request.id == request_id)
-                .ok_or_else(|| format!("No pending request {request_id}"))?;
-            if !request.actions.iter().any(|choice| choice.id == action) {
-                let actions: Vec<_> = request.actions.iter().map(|c| c.id.as_str()).collect();
-                return Err(format!(
-                    "Request {request_id} accepts the actions {}",
-                    actions.join(", ")
-                ));
-            }
+                .ok_or(chat::PROMPT_GONE)?;
+            let choice = offered(request, &action)?;
             let caller = caller_ceiling(host, authority)?;
-            // What is kept past the child's conversation also holds for the
-            // person's own, so no agent decides it, whatever it may do itself.
-            if caller.is_some() && answer_outlasts_chat(request, &action) {
-                return Err(format!(
-                    "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
-                ));
+            // An agent that runs with nothing asking gives any answer the
+            // request offers: it may do what each of them allows by itself.
+            // What the child's provider marks for a person, no agent allows.
+            let limited = match &caller {
+                Some(ceiling) => !ceiling.may_approve(),
+                None => !by_person,
+            };
+            // The conversation checks most of this as well; here the agent is
+            // told what to do instead, and a helper from before that check is
+            // sent nothing but a refusal.
+            let withheld = (caller.is_some() || limited)
+                .then(|| {
+                    withheld_from_agent(request, choice, &answers, agent.spec.provider, limited)
+                })
+                .flatten();
+            // One that is kept for later chats here, even if it refuses, isn't
+            // for a session of another computer either.
+            if caller.is_some()
+                && crate::automations::prompts::outlasts_chat(choice)
+                && !terminals::full_agent(host, authority)?
+            {
+                return Err(withheld.unwrap_or_else(|| {
+                    format!(
+                        "A session of another computer can't give the answer {action}, which is kept for later chats here. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
+                    )
+                }));
             }
             // Only an agent that runs with nothing asking may grant what its
             // child asked for. Any agent may refuse it, as the provider's
@@ -5047,13 +5074,17 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (run.state.is_terminal() && !by_person) || ceiling.is_some() {
-                handle
-                    .decline_answer(command)
-                    .map_err(|error| match &ceiling {
-                        Some(ceiling) if error == chat::runtime::NOT_A_DECLINE => refusal(ceiling),
-                        _ => error,
-                    })?;
+            if (run.state.is_terminal() && !by_person) || ceiling.is_some() || withheld.is_some() {
+                handle.decline_answer(command).map_err(|error| {
+                    if error != chat::runtime::NOT_A_DECLINE {
+                        return error;
+                    }
+                    withheld
+                        .or_else(|| ceiling.as_ref().map(refusal))
+                        .unwrap_or(error)
+                })?;
+            } else if limited {
+                handle.answer_by_agent(command)?;
             } else {
                 handle.command(command)?;
             }
@@ -5127,6 +5158,61 @@ pub(in crate::host) fn losses(
         }
     }
     Ok(losses)
+}
+
+/// Why an agent may only refuse `request` rather than give it `choice`, and
+/// what to do instead: its provider marks it for a person, or the agent is
+/// `limited` to its own mode, in which it is asked itself.
+fn withheld_from_agent(
+    request: &chat::Request,
+    choice: &chat::Choice,
+    answers: &[chat::Answer],
+    provider: crate::agent::Provider,
+    limited: bool,
+) -> Option<String> {
+    const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
+    if request.is_marked_for_a_person() {
+        return Some(format!(
+            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
+            chat::PERSON_ONLY,
+            provider.label()
+        ));
+    }
+    if !limited {
+        return None;
+    }
+    if request.only_a_person_answers() {
+        return Some(format!(
+            "{} other than to refuse it, as this agent doesn't run with full access. {INSTEAD}",
+            chat::PERSON_ONLY
+        ));
+    }
+    let lasting = if answer_lasts(request, choice) {
+        choice
+    } else {
+        crate::automations::prompts::lasting_choice(request, answers)?
+    };
+    Some(format!(
+        "The answer {} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
+        lasting.id
+    ))
+}
+
+/// Why a console, where an agent may be the one that types, doesn't take
+/// `choice`. The sentence goes on with the command that does.
+fn withheld_from_console(request: &chat::Request, choice: &chat::Choice) -> Option<String> {
+    if crate::automations::prompts::outlasts_chat(choice) {
+        return Some(format!(
+            "The answer {} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run",
+            choice.id
+        ));
+    }
+    (request.is_marked_for_a_person() && request.declined_by(choice) != Some(true)).then(|| {
+        format!(
+            "{} other than to refuse it, and this console can't tell a person from an agent. Answer it in the agent's pane in cagents, or run",
+            chat::PERSON_ONLY
+        )
+    })
 }
 
 enum ConsoleError {
@@ -5420,11 +5506,12 @@ fn console(
                 let request = requests
                     .iter()
                     .find(|request| request.id == *request_id)
-                    .ok_or_else(|| format!("No pending request {request_id}"))?;
-                if answer_outlasts_chat(request, action) {
+                    .ok_or(chat::PROMPT_GONE)?;
+                let refusal = withheld_from_console(request, offered(request, action)?);
+                if let Some(refusal) = refusal {
                     use crate::process::shell_quote;
                     return Err(format!(
-                        "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
+                        "{refusal} `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),
                         shell_quote(action),
                     )
@@ -5493,9 +5580,16 @@ fn console(
             let cursor = (after_run == Some((run.id, run.revision)))
                 .then_some(after_generation)
                 .flatten();
-            let Some(snapshot) = handle.snapshot(cursor) else {
+            let Some(mut snapshot) = handle.snapshot(cursor) else {
                 return Ok(Reply::Console(None));
             };
+            // A console follows the end of the conversation, wherever a
+            // reader of it has moved to.
+            if snapshot.has_later
+                && let Ok(newest) = handle.newest()
+            {
+                snapshot = newest;
+            }
             let (text, truncated) = console_text(&snapshot, chat::now_ms().unwrap_or(0));
             let mut requests = snapshot.requests;
             hide_secrets(&mut requests);

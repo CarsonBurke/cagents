@@ -131,6 +131,27 @@ fn end_notices(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// The notice of a signed-out account filed under `automation`, if there is
+/// one, is withdrawn by a change to that automation. It spoke for every run
+/// that waits for the account, so the reader is told again while any does.
+pub(super) fn withdrawn(tx: &Transaction<'_>, automation: Uuid) -> Result<(), String> {
+    let automation = automation.to_string();
+    tx.execute(
+        "UPDATE automation_sign_in_waits SET told = 0 WHERE account IN (
+             SELECT account FROM automation_sign_in_notices
+             WHERE automation = ?1 AND over = 0 AND substr(account, 1, length(?2)) <> ?2)",
+        params![automation, START],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM automation_sign_in_notices
+         WHERE automation = ?1 AND over = 0 AND substr(account, 1, length(?2)) <> ?2",
+        params![automation, START],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Whether the notice sent of `automation` at `sequence` asked for something
 /// that nothing waits for any more.
 pub(super) fn notice_is_over(
@@ -211,13 +232,18 @@ impl Untold {
         } else {
             "sign-in"
         };
-        format!(
+        let key = format!(
             "automation:{}:{what}:{}:{}",
             self.automation, self.firing, self.since_ms
-        ) + if self.missed == Some(Missed::Failed) {
-            crate::notifications::FAILED_RUN
+        );
+        if self.missed == Some(Missed::Failed) {
+            key + crate::notifications::FAILED_RUN
+        } else if self.missed.is_none() && !self.is_refused_start() {
+            // A change to the automation withdraws the notice, and the same
+            // wait is then told of again.
+            format!("{key}:{}", self.sequence)
         } else {
-            ""
+            key
         }
     }
 }
@@ -297,12 +323,24 @@ impl Registry {
     }
 
     /// The notice of `told` is in the notification journal. It is over
-    /// already where the wait ended meanwhile.
+    /// already where the wait ended meanwhile, and nobody was told where the
+    /// automation changed meanwhile, which settles the notice.
     pub(in crate::host) fn told_of_wait(&mut self, told: &Untold) -> Result<(), String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let settled: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automation_attention_resolution
+                     WHERE automation = ?1 AND sequence > ?2)",
+                params![told.automation.to_string(), told.sequence],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if settled {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE automation_sign_in_waits SET told = 1 WHERE account = ?1",
             [&told.account],

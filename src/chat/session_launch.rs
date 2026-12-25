@@ -190,6 +190,24 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     })
 }
 
+/// The mode a Claude conversation of `recipe` starts in without the files of a
+/// project the person turned off, whose own choice
+/// [`claude_configured_default_mode`] leaves to Claude Code.
+#[cfg(feature = "host")]
+pub fn claude_own_default_mode(recipe: &LaunchRecipe) -> Option<String> {
+    if crate::device::is_remote()
+        || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
+    {
+        return None;
+    }
+    managed_permission::claude_configured_mode(recipe, || {
+        let homes = crate::account::home::Homes::installation();
+        let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
+        let (_, root) = claude_launch_homes(recipe)?;
+        claude_account_default_mode(&root, homes.as_ref(), system_home.as_deref())
+    })
+}
+
 /// The `permissions.defaultMode` a Claude CLI reads itself under `recipe`:
 /// its own configuration home's, without the system choice cagents pins
 /// for a managed account's native conversation, which a terminal does not
@@ -412,7 +430,8 @@ pub(super) fn claude_settings_sandbox_in(
     }
 
     // Collect project/local ancestors from farthest ancestor down to cwd,
-    // stopping before `user_home`. Canonicalize `working_directory` so
+    // stopping before `user_home`, whose own files belong only to a session
+    // running in it. Canonicalize `working_directory` so
     // symlinked `$HOME` (e.g. macOS `/var` -> `/private/var`, Silverblue
     // `/home` -> `/var/home`) matches `user_home` consistently.
     let canonical_cwd = if recipe.working_directory.is_absolute() {
@@ -424,10 +443,13 @@ pub(super) fn claude_settings_sandbox_in(
         if let Some(cwd) = canonical_cwd.as_deref() {
             let mut dirs = Vec::new();
             for directory in cwd.ancestors() {
-                if user_home.as_deref() == Some(directory) {
+                let at_home = user_home.as_deref() == Some(directory);
+                if !at_home || directory == cwd {
+                    dirs.push(directory);
+                }
+                if at_home {
                     break;
                 }
-                dirs.push(directory);
             }
             dirs.reverse();
             dirs
@@ -455,9 +477,8 @@ pub(super) fn claude_settings_sandbox_in(
         }
     }
 
-    // Layer 3: local settings (`<primary>/.claude/settings.local.json`,
-    // `<dir>/.claude/settings.local.json`, and `<HOME>/.claude/settings.local.json`
-    // only when `working_directory == HOME`).
+    // Layer 3: local settings (`<primary>/.claude/settings.local.json` and
+    // `<dir>/.claude/settings.local.json`).
     if use_local && let Some(cwd) = canonical_cwd.as_deref() {
         if let Some(primary) = claude_local_checkout(cwd).map(canonical_or_raw)
             && Some(primary.as_path()) != user_home.as_deref()
@@ -472,15 +493,6 @@ pub(super) fn claude_settings_sandbox_in(
         }
         for directory in &ancestors {
             let path = directory.join(".claude/settings.local.json");
-            apply(
-                &mut enabled,
-                &mut unreadable,
-                read_sandbox_file(&path, false),
-                observed,
-            );
-        }
-        if user_home.as_deref() == Some(cwd) {
-            let path = cwd.join(".claude/settings.local.json");
             apply(
                 &mut enabled,
                 &mut unreadable,
@@ -612,42 +624,6 @@ fn claude_default_mode_in(
     system_home: Option<&std::path::Path>,
     fail_closed_on_project_error: bool,
 ) -> Option<String> {
-    fn setting(path: &std::path::Path) -> Result<Option<String>, ()> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(_) => return Err(()),
-        };
-        let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        let settings = settings.as_object().ok_or(())?;
-        let Some(permissions) = settings.get("permissions") else {
-            return Ok(None);
-        };
-        let Some(value) = permissions.as_object().ok_or(())?.get("defaultMode") else {
-            return Ok(None);
-        };
-        let mode = value.as_str().ok_or(())?;
-        matches!(
-            mode,
-            "default"
-                | "manual"
-                | "auto"
-                | "acceptEdits"
-                | "plan"
-                | "dontAsk"
-                | "bypassPermissions"
-        )
-        .then(|| Some(mode.to_owned()))
-        .ok_or(())
-    }
-
     if launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
         // An explicit environment choice outranks settings.
         return None;
@@ -658,7 +634,7 @@ fn claude_default_mode_in(
         user_home.as_deref(),
         &root,
         &["settings.local.json", "settings.json"],
-        |path| match setting(path) {
+        |path| match claude_mode_setting(path) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(()) => fail_closed_on_project_error,
@@ -666,18 +642,59 @@ fn claude_default_mode_in(
     ) {
         return None;
     }
+    claude_account_default_mode(&root, homes, system_home)
+}
 
+/// The `permissions.defaultMode` the settings file at `path` sets.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn claude_mode_setting(path: &std::path::Path) -> Result<Option<String>, ()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    let settings = settings.as_object().ok_or(())?;
+    let Some(permissions) = settings.get("permissions") else {
+        return Ok(None);
+    };
+    let Some(value) = permissions.as_object().ok_or(())?.get("defaultMode") else {
+        return Ok(None);
+    };
+    let mode = value.as_str().ok_or(())?;
+    matches!(
+        mode,
+        "default" | "manual" | "auto" | "acceptEdits" | "plan" | "dontAsk" | "bypassPermissions"
+    )
+    .then(|| Some(mode.to_owned()))
+    .ok_or(())
+}
+
+/// The mode the settings of the account at `root` start a conversation in.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn claude_account_default_mode(
+    root: &std::path::Path,
+    homes: Option<&crate::account::home::Homes>,
+    system_home: Option<&std::path::Path>,
+) -> Option<String> {
     // A managed home isolates a login, not the user's permission preference.
     // Its settings were copied when the account was created and may now be
     // stale. Read the current system choice; explicit launch and project
     // choices still take precedence. Linked homes keep independent settings.
     if homes.is_some_and(|homes| {
         homes
-            .managed_identity(&root)
+            .managed_identity(root)
             .is_some_and(|(provider, _)| provider == Provider::Claude)
     }) {
         let mode = system_home
-            .and_then(|home| setting(&home.join("settings.json")).ok())
+            .and_then(|home| claude_mode_setting(&home.join("settings.json")).ok())
             .flatten();
         // Pin Manual too when the global choice is absent/default, otherwise
         // Claude would fall back to a stale managed-home permission default.
@@ -690,7 +707,7 @@ fn claude_default_mode_in(
 
     // Local settings belong to a project; a settings.local.json beside the
     // account's user settings is not a user configuration layer.
-    setting(&root.join("settings.json"))
+    claude_mode_setting(&root.join("settings.json"))
         .ok()?
         .filter(|mode| mode != "default")
 }

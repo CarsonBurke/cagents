@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::UnreadPrompts;
 
 impl Drop for Remote {
     fn drop(&mut self) {
@@ -126,6 +127,40 @@ pub(super) struct ReservedInput {
     pub(super) response: crossbeam_channel::Receiver<Result<(), Rejection>>,
 }
 
+/// What the answer to `newest` holds beside the snapshot, for a daemon that
+/// asks: [`Snapshot::unread_prompts`], null where some may be lost and left
+/// out where nothing says.
+const UNREAD_PROMPTS: &str = "unread_prompts";
+
+pub(super) fn newest_answer(mut snapshot: Snapshot) -> Result<Value, String> {
+    let unread = std::mem::take(&mut snapshot.unread_prompts);
+    let mut answer = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
+    match unread {
+        UnreadPrompts::Unsaid => {}
+        UnreadPrompts::Lost => answer[UNREAD_PROMPTS] = Value::Null,
+        UnreadPrompts::Known(unread) => {
+            answer[UNREAD_PROMPTS] =
+                serde_json::to_value(unread).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(answer)
+}
+
+/// Reads what [`newest_answer`] wrote. A helper that predates the messages
+/// says nothing of them; one that words them otherwise may know of some.
+pub(super) fn read_newest(mut answer: Value) -> Result<Snapshot, String> {
+    let unread = answer
+        .as_object_mut()
+        .and_then(|answer| answer.remove(UNREAD_PROMPTS))
+        .map_or(UnreadPrompts::Unsaid, |unread| {
+            serde_json::from_value(unread).map_or(UnreadPrompts::Lost, UnreadPrompts::Known)
+        });
+    let mut snapshot: Snapshot =
+        serde_json::from_value(answer).map_err(|error| error.to_string())?;
+    snapshot.unread_prompts = unread;
+    Ok(snapshot)
+}
+
 pub(super) fn close_only_refusal() -> String {
     "This retained actor attachment is close-only; provider input and ownership preservation are refused".into()
 }
@@ -138,6 +173,7 @@ pub(super) fn close_only_method(method: &str) -> bool {
             | "exit_recovery_queue"
             | "recognize_sources"
             | "snapshot"
+            | "newest"
             | "presentation"
             | "presentation_codec"
             | "presentation_binary"

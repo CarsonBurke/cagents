@@ -423,6 +423,7 @@ fn the_message_names_tasks_as_their_provider_did_and_counts_the_unnamed() {
         waiting: false,
     });
     let message = continue_prompt(&work);
+    assert!(message.starts_with(crate::chat::RESUME_STOPPED_WORK));
     assert!(
         !message.contains("toolu_") && !message.contains("bash_7"),
         "{message}"

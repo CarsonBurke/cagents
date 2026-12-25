@@ -1588,6 +1588,13 @@ impl Operation for crate::mobile::access::Request {
     type Reply = crate::mobile::access::Reply;
 }
 
+/// Reads and changes which projects chats on the daemon's computer trust: see
+/// [`crate::device_service::project_trust`].
+impl Operation for crate::device_service::project_trust::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::Reply;
+}
+
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
 /// which the app does at least every 10 seconds while it shows the computer,
@@ -3772,10 +3779,23 @@ mod tests {
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
     {
+        exchange_matches_the_recording_of(R::CAPABILITY, version, request, reply);
+    }
+
+    /// The same for what `R` answers only a client that offered `recorded`.
+    fn exchange_matches_the_recording_of<R>(
+        recorded: Capability,
+        version: u16,
+        request: &R,
+        reply: &R::Reply,
+    ) where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
         let feature = R::CAPABILITY;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities")
-            .join(format!("{}.json", feature.name()));
+            .join(format!("{}.json", recorded.name()));
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -3786,7 +3806,7 @@ mod tests {
         let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
         assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
+        frames.insert("feature".into(), recorded.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -5676,6 +5696,75 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_match_the_recording() {
+        use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::SetAutomatic(false),
+            Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ];
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn device_worktree_removal_frames_match_the_recording() {
         use crate::device_service::worktree_removal::{
             CheckOutcome, CheckoutIdentity, Reply, Request,
@@ -5862,6 +5951,26 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn a_review_of_a_disconnected_worktree_matches_its_recording() {
+        use crate::worktree_deletion::{Content, Reply, Request, Review};
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content: Content::Disconnected {
+                branch: Some("feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
     }
 
     #[test]

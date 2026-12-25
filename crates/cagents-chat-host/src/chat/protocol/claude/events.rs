@@ -250,6 +250,8 @@ impl Claude {
                 // the conversation.
                 prepared_identity,
                 settings,
+                limits,
+                added_rules,
                 restore_settings,
                 reported_permission_mode,
                 resumed,
@@ -262,6 +264,7 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                saved_outputs,
                 plans,
                 mode_before_plan,
                 history_only,
@@ -406,6 +409,7 @@ impl Claude {
                 delivered_task_endings,
                 handed_back,
                 addressed_agents,
+                refused_agents,
                 restarted_agents,
                 unreported_agents,
                 unconfirmed_agents,
@@ -904,8 +908,9 @@ impl Claude {
                                 &response["response"],
                             ) {
                                 Ok(snapshot) => {
-                                    step.events
-                                        .push(Event::PermissionSettings(snapshot.settings.clone()));
+                                    step.events.push(Event::PermissionSettings(
+                                        self.shown_permissions(&snapshot.settings),
+                                    ));
                                     if let Some(update) = request.get("_cagents_permission_update")
                                     {
                                         let update = serde_json::from_value::<
@@ -924,6 +929,14 @@ impl Claude {
                                         } else {
                                             let (key, value) = snapshot.flag_setting(&update);
                                             self.settings.flags.insert(key.into(), value);
+                                            if let chat::PermissionSettingsUpdate::AddRule {
+                                                behavior,
+                                                rule,
+                                            } = update
+                                                && self.limits_with(behavior, &rule)
+                                            {
+                                                self.added_rules.push((behavior, rule));
+                                            }
                                         }
                                     }
                                     let deferred =

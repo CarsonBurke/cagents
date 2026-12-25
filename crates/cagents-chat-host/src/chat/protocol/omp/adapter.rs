@@ -48,12 +48,31 @@ impl Adapter for Omp {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let request = self.requests.get(request_id)?;
+        // Submitting or cancelling answers this request alone; what a chosen
+        // option means beyond it is only in the question's own words.
+        let offered = request.actions.iter().any(|choice| choice.id == action);
+        offered.then_some(false)
+    }
     fn compaction_pending(&self) -> bool {
         self.compact_request.is_some()
     }
 
     fn compacting(&self) -> bool {
         self.activity.is_compacting()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        if self.lost_track {
+            return chat::UnreadPrompts::Lost;
+        }
+        chat::UnreadPrompts::Known(
+            self.steers
+                .iter()
+                .map(|steer| steer.message.clone())
+                .collect(),
+        )
     }
 
     fn command_for_run(
@@ -199,6 +218,7 @@ impl Adapter for Omp {
                 let mode = if self.activity.is_busy() { mode } else { PromptMode::Send };
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
                 let mut request=self.request(kind);
+                let typed = (mode != PromptMode::Send).then(|| message.clone());
                 let ordered = super::super::image_references::ordered(&message, &attachments)?;
                 let mut prepared = Vec::with_capacity(ordered.len());
                 for attachment in ordered {
@@ -292,15 +312,21 @@ impl Adapter for Omp {
                     // should OMP never report one.
                     if handed.len() == MAX_FOLLOW_UPS {
                         handed.pop_front();
+                        self.lost_track = true;
                     }
+                    let id = text(&request, "id").to_owned();
+                    let mut message = chat::QueuedMessage::new(id.clone(), typed.unwrap_or_default());
+                    message.attachments = attachments;
                     handed.push_back(Handed {
-                        request: text(&request, "id").into(),
+                        request: id,
                         sequence: self.sequence,
                         said: text(&request, "message").into(),
+                        message,
                         images: request["images"].is_array(),
                         answered: None,
                         stop: None,
                         unclear: false,
+                        counted_out: false,
                         reading: false,
                         told: false,
                     });
@@ -1289,7 +1315,12 @@ impl Adapter for Omp {
                     .map(|most| format!(" of {most}"))
                     .unwrap_or_default();
                 step.events.push(Event::Item(deliveries::notice(
-                    format!("retry:{}:{}", self.process_tag.0, self.retries),
+                    format!(
+                        "{}{}:{}",
+                        chat::OMP_RETRY_PREFIX,
+                        self.process_tag.0,
+                        self.retries
+                    ),
                     format!("The model didn't answer · retry {attempt}{of}"),
                     text(&frame, "errorMessage").trim(),
                 )));

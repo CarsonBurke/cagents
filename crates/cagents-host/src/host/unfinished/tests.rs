@@ -838,3 +838,40 @@ fn an_agent_without_its_console_is_told_of_until_it_reconnects() {
     host.lock().unwrap().settle_native_adoption(failed.id);
     assert!(handle.chats(&host).is_empty());
 }
+
+/// A chat the person stopped isn't set to work again because the disk lost
+/// something else about it.
+#[test]
+fn a_damaged_record_opens_with_what_can_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = TerminalId::new();
+    let latest = crate::chat::latest::Latest {
+        asked: "Read the fixture".into(),
+        said: "Done".into(),
+        ..Default::default()
+    };
+    let mut store = store::Store::open(&path).unwrap();
+    store
+        .write(
+            &[],
+            &[(chat, Some(Who::Person))],
+            &[(chat, Some(latest))],
+            now(),
+        )
+        .unwrap();
+    drop(store);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        drop(Handle::at(path).unwrap_or_else(|error| panic!("{part} is damaged: {error}")));
+        let mut store = store::Store::open(path).unwrap();
+        let halted = store.load_halted().unwrap().contains_key(&chat);
+        let latest = store.load_latest(now()).unwrap().len();
+        let expected = match part {
+            "halted" => (false, 1),
+            "latest" => (true, 0),
+            "sqlite_schema" => (false, 0),
+            _ => (true, 1),
+        };
+        assert_eq!((halted, latest), expected, "{part}");
+    });
+}

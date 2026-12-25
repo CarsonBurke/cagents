@@ -4957,6 +4957,54 @@ fn cancelled_and_unsupported_interactive_requests_are_never_generically_answered
     assert!(dialog.writes.is_empty());
 }
 
+/// Whether an answer lasts is said only for a request that is pending and an
+/// answer it offers.
+#[test]
+fn an_answer_is_read_only_for_a_pending_request_that_offers_it() {
+    let mut adapter = Claude::default();
+    let mut bash = approval("bash", "Bash", json!({"command":"git push origin feature"}));
+    bash["request"]["permission_suggestions"] = json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git push origin feature"}]}]);
+    let asked = requested(&adapter.receive(bash).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+    let unknown = Request {
+        id: "another-request".into(),
+        ..asked
+    };
+    assert_eq!(adapter.only_a_person_answers(&unknown), None);
+
+    let plan = plan_request("plan", json!({"plan": "# Plan"}));
+    let asked = requested(&adapter.receive(plan).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+
+    adapter
+        .receive(json!({"type":"control_request","request_id":"form","request":{
+            "subtype":"elicitation","mcp_server_name":"forms","message":"Name?",
+            "mode":"form","requested_schema":{"type":"object","properties":{"name":{"type":"string"}}}}}))
+        .unwrap();
+    for (request, action, lasts) in [
+        ("bash", "allow", Some(false)),
+        ("bash", "deny", Some(false)),
+        ("bash", "allow_session", Some(true)),
+        ("bash", "accept", None),
+        ("another-request", "allow", None),
+        ("plan", "deny", Some(false)),
+        ("plan", "allow", None),
+        ("plan", "approve:another-mode", None),
+        ("form", "accept", Some(false)),
+        ("form", "allow", None),
+    ] {
+        assert_eq!(
+            adapter.answer_lasts(request, action),
+            lasts,
+            "{request} {action}"
+        );
+    }
+    adapter
+        .answer("bash".into(), "allow".into(), vec![])
+        .unwrap();
+    assert_eq!(adapter.answer_lasts("bash", "allow"), None);
+}
+
 fn plan_request(id: &str, input: Value) -> Value {
     let mut request = approval(id, "ExitPlanMode", input);
     request["request"]["requires_user_interaction"] = json!(true);
@@ -9058,7 +9106,11 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
     let command = |command: &str, label: &str, action| ItemContent::Command {
         label: label.into(),
         command: command.into(),
-        working_directory: "/workspace".into(),
+        // Where a shell command runs is said once it is whole.
+        working_directory: match action {
+            CommandAction::Run => String::new(),
+            _ => "/workspace".into(),
+        },
         action,
         status: ToolStatus::Running,
         exit_code: None,
@@ -9151,14 +9203,24 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 .unwrap(),
         );
         // A call already shown as what it is has nothing left to say
-        // when its input ends; an edit, which could not say what it
-        // would do, says it now.
+        // when its input ends, but for a shell command, which says where it
+        // runs; an edit, which could not say what it would do, says it now.
         match (name, &stopped[..]) {
+            ("Bash", [content]) => {
+                let mut whole = command("git status", "Show status", CommandAction::Run);
+                if let ItemContent::Command {
+                    working_directory, ..
+                } = &mut whole
+                {
+                    *working_directory = "/workspace".into();
+                }
+                assert_eq!(*content, whole);
+            }
             ("Edit", [ItemContent::Changes { changes, .. }]) => assert_eq!(changes.len(), 1),
             ("mcp__linear__get_issue", [content]) => {
                 assert_eq!(*content, tool(r#"{"id":"ENG-1"}"#));
             }
-            (_, []) if name != "Edit" => {}
+            (_, []) if !matches!(name, "Bash" | "Edit") => {}
             (_, stopped) => panic!("{name} stopped as {stopped:?}"),
         }
     }
@@ -9498,6 +9560,293 @@ fn restored_failures_are_scoped_to_the_latest_actual_user_prompt() {
     assert!(activity.failed[0].detail.contains("could not validate"));
 }
 
+/// Claude Code answers a launch past its limit of agents with a failed
+/// result and nothing else, so no agent is listed for it. One whose task it
+/// reported ran, whatever its result says, and stays to be opened.
+#[test]
+fn only_a_launch_that_started_its_agent_leaves_one_listed_when_it_fails() {
+    let refusal =
+        "Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry.";
+    for (background, started) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut lead = Lead::default();
+        lead.receive(scoped_call(
+            None,
+            "call",
+            "worker",
+            "Agent",
+            json!({"description":"Review the change","run_in_background":background}),
+        ));
+        assert_eq!(subagent_ids(&lead.snapshot), ["worker"]);
+        if started {
+            lead.receive(json!({"type":"system","subtype":"task_started","uuid":"start","task_id":"a1","tool_use_id":"worker","task_type":"local_agent","description":"Review the change"}));
+        }
+        lead.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":refusal}]}}));
+        // The call's own row says why either way.
+        let call = lead
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == "worker")
+            .unwrap();
+        assert!(
+            matches!(&call.content, ItemContent::Tool { output, status: ToolStatus::Failed, .. } if output == refusal)
+        );
+        let failed = lead.snapshot.subagent_activity().failed.len();
+        if started {
+            assert_eq!(subagent_ids(&lead.snapshot), ["worker"], "{background}");
+            assert_eq!(failed, 1);
+        } else {
+            assert!(lead.snapshot.subagents.is_empty(), "{background}");
+            assert_eq!(failed, 0);
+        }
+    }
+}
+
+/// A launch the person refused by stopping is settled again by the stop's
+/// record, which lists no agent for it.
+#[test]
+fn a_stop_does_not_list_a_refused_launch_again() {
+    let mut lead = Lead::default();
+    lead.receive(scoped_call(
+        None,
+        "call",
+        "worker",
+        "Agent",
+        json!({"description":"Review the change"}),
+    ));
+    lead.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":REFUSED_FOR_STOP}]}}));
+    assert!(lead.snapshot.subagents.is_empty());
+    lead.receive(stop_record_frame(
+        "stop-record",
+        "[Request interrupted by user for tool use]",
+    ));
+    assert!(lead.snapshot.subagents.is_empty());
+    assert_eq!(
+        lead.snapshot
+            .items
+            .iter()
+            .find(|item| item.id == "worker")
+            .and_then(|item| item.content.status()),
+        Some(ToolStatus::Stopped)
+    );
+}
+
+/// Reopened, a conversation's agent files say which failed launches ran,
+/// though only the newest of them are read whole, and whatever words Claude
+/// Code refused the others in.
+#[test]
+fn a_reopened_conversation_lists_the_agents_its_files_name() {
+    const AGENTS: usize = 40;
+    let call = |tool: &str| {
+        scoped_call(
+            None,
+            &format!("{tool}-call"),
+            tool,
+            "Agent",
+            json!({"description":tool}),
+        )
+    };
+    let failure = |tool: &str, said: &str| json!({"type":"user","uuid":format!("{tool}-result"),"message":{"content":[{"type":"tool_result","tool_use_id":tool,"is_error":true,"content":said}]}});
+    let mut frames = vec![
+        json!({"type":"user","uuid":"prompt","message":{"content":"Review every module"}}),
+        call("worker-0"),
+        failure("worker-0", "The agent gave up."),
+    ];
+    for index in 1..AGENTS {
+        let tool = format!("worker-{index}");
+        frames.push(call(&tool));
+        frames.push(json!({"type":"user","uuid":format!("{tool}-result"),"toolUseResult":{"agentId":format!("a{index}")},"message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Reviewed"}]}}));
+    }
+    frames.push(call("refused"));
+    frames.push(failure("refused", "There is no room for another agent."));
+    let mut history = correlation_history(frames);
+    let directory = tempfile::tempdir().unwrap();
+    for index in 0..AGENTS {
+        std::fs::write(
+            directory.path().join(format!("agent-a{index}.meta.json")),
+            json!({"toolUseId":format!("worker-{index}"),"agentType":"Explore"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join(format!("agent-a{index}.jsonl")),
+            format!("{}\n", json!({"type":"assistant","uuid":format!("a{index}-said"),"sessionId":history.session_id,"agentId":format!("a{index}"),"isSidechain":true,"message":{"content":"Reading"}})),
+        )
+        .unwrap();
+    }
+    history.subagent_dir = Some(directory.path().into());
+    let mut lead = Lead {
+        adapter: Claude {
+            history: Some(history),
+            ..Claude::default()
+        },
+        ..Lead::default()
+    };
+    let replayed = lead.adapter.initialize().unwrap().events;
+    lead.snapshot.apply(replayed);
+    let listed = subagent_ids(&lead.snapshot);
+    assert_eq!(listed.len(), AGENTS);
+    assert!(!listed.contains(&"refused"));
+    let failed = lead.snapshot.subagent_activity().failed;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].id, "worker-0");
+    assert!(
+        lead.snapshot
+            .items
+            .iter()
+            .any(|item| item.id == "refused" && item.content.status() == Some(ToolStatus::Failed))
+    );
+}
+
+/// Without the agents' files only a refusal's own words tell it from an
+/// agent that ran and failed, and any other words leave the agent listed.
+#[test]
+fn a_reopened_conversation_without_agent_files_reads_a_refusal_by_its_words() {
+    for (said, ran) in [
+        (
+            "Concurrent subagent limit reached. You can run 20 subagents at once. Do not retry.",
+            false,
+        ),
+        (
+            "<tool_use_error>Agent type 'reviewer' not found. Available agents: Explore</tool_use_error>",
+            false,
+        ),
+        (
+            "Agent type 'reviewer' has been denied by permission rule 'Agent(reviewer)'",
+            false,
+        ),
+        ("Permission to use Agent has been denied.", false),
+        (REFUSED_FOR_STOP, false),
+        (
+            "Agent terminated early due to an API error: Overloaded",
+            true,
+        ),
+        (
+            "<tool_use_error>Error calling tool (Agent)</tool_use_error>",
+            true,
+        ),
+    ] {
+        let history = correlation_history(vec![
+            json!({"type":"user","message":{"content":"Review it"}}),
+            scoped_call(
+                None,
+                "call",
+                "worker",
+                "Agent",
+                json!({"description":"Review the change"}),
+            ),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":said}]}}),
+        ]);
+        let mut lead = Lead {
+            adapter: Claude {
+                history: Some(history),
+                ..Claude::default()
+            },
+            ..Lead::default()
+        };
+        let replayed = lead.adapter.initialize().unwrap().events;
+        lead.snapshot.apply(replayed);
+        assert_eq!(!lead.snapshot.subagents.is_empty(), ran, "{said}");
+    }
+}
+
+/// A stop says the same of a launch still waiting to be allowed and of an
+/// agent at work, so reopened, the conversation's agent files tell which it
+/// was: with none ever made no agent ran, and with some missing the agent
+/// stays listed.
+#[test]
+fn a_reopened_conversation_lists_only_the_stopped_agents_that_ran() {
+    #[derive(Debug)]
+    enum Files {
+        NeverMade,
+        Named,
+        OthersOnly,
+        SomeMissing,
+        OutOfReach,
+    }
+    for (files, listed) in [
+        (Files::NeverMade, false),
+        (Files::Named, true),
+        (Files::OthersOnly, false),
+        (Files::SomeMissing, true),
+        (Files::OutOfReach, true),
+    ] {
+        let earlier = !matches!(files, Files::NeverMade | Files::OutOfReach);
+        let mut frames =
+            vec![json!({"type":"user","uuid":"prompt","message":{"content":"Review it"}})];
+        if earlier {
+            frames.push(scoped_call(
+                None,
+                "earlier-call",
+                "earlier",
+                "Agent",
+                json!({"description":"Read the change"}),
+            ));
+            frames.push(json!({"type":"user","uuid":"earlier-result","toolUseResult":{"agentId":"a1"},"message":{"content":[{"type":"tool_result","tool_use_id":"earlier","content":"Read"}]}}));
+        }
+        frames.push(scoped_call(
+            None,
+            "call",
+            "worker",
+            "Agent",
+            json!({"description":"Review the change"}),
+        ));
+        frames.push(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"worker","is_error":true,"content":REFUSED_FOR_STOP}]}}));
+        frames.push(stop_record_frame(
+            "stop-record",
+            "[Request interrupted by user for tool use]",
+        ));
+        let mut history = correlation_history(frames);
+        let directory = tempfile::tempdir().unwrap();
+        let name = |agent: &str, call: &str| {
+            std::fs::write(
+                directory.path().join(format!("agent-{agent}.meta.json")),
+                json!({"toolUseId":call,"agentType":"Explore"}).to_string(),
+            )
+            .unwrap();
+        };
+        history.subagent_dir = match files {
+            Files::NeverMade => Some(directory.path().join("subagents")),
+            Files::OutOfReach => None,
+            Files::Named => {
+                name("a1", "earlier");
+                name("a2", "worker");
+                Some(directory.path().into())
+            }
+            Files::OthersOnly => {
+                name("a1", "earlier");
+                Some(directory.path().into())
+            }
+            Files::SomeMissing => {
+                name("a3", "another");
+                Some(directory.path().into())
+            }
+        };
+        let mut lead = Lead {
+            adapter: Claude {
+                history: Some(history),
+                ..Claude::default()
+            },
+            ..Lead::default()
+        };
+        let replayed = lead.adapter.initialize().unwrap().events;
+        lead.snapshot.apply(replayed);
+        assert_eq!(
+            subagent_ids(&lead.snapshot).contains(&"worker"),
+            listed,
+            "{files:?}"
+        );
+        assert_eq!(
+            lead.snapshot
+                .items
+                .iter()
+                .find(|item| item.id == "worker")
+                .and_then(|item| item.content.status()),
+            Some(ToolStatus::Stopped),
+            "{files:?}"
+        );
+    }
+}
+
 #[test]
 fn recent_failure_retires_only_when_human_input_is_consumed() {
     for queued in [false, true] {
@@ -9515,6 +9864,7 @@ fn recent_failure_retires_only_when_human_input_is_consumed() {
                 "Agent",
                 json!({"description":"Validate release"}),
             ),
+            json!({"type":"assistant","uuid":"worker-said","parent_tool_use_id":"failed-worker","message":{"id":"worker-said","content":[{"type":"text","text":"Checking the release."}]}}),
             json!({"type":"user","uuid":"failed-result","message":{"content":[{"type":"tool_result","tool_use_id":"failed-worker","is_error":true,"content":"Validation failed"}]}}),
         ] {
             state.apply(adapter.receive(frame).unwrap().events);
@@ -9728,6 +10078,7 @@ fn fixture_subagent_scene_publishes_each_named_state() {
             "builder",
             json!({"name":"Builder","subagent_type":"general-purpose","description":"Rebuild"}),
         ),
+        json!({"type":"assistant","uuid":"fixture-builder-answer","parent_tool_use_id":"builder","message":{"id":"fixture-builder-answer","role":"assistant","content":[{"type":"text","text":"Packing the submission archive."}]}}),
         settle("builder", true),
     ] {
         events.extend(adapter.receive(frame).unwrap().events);
@@ -13458,7 +13809,16 @@ fn notification_old_interrupt_ack_preserves_the_new_question_and_topic() {
         assert_eq!(callbacks[0].1.conversation, "Review B migration");
         assert!(callbacks[0].1.preview.contains("Which B migration"));
         assert_eq!(state.requests.len(), 1);
-        assert_eq!(state.requests[0].id, "question-b");
+        assert!(
+            state.requests[0]
+                .fields
+                .iter()
+                .any(|field| [&field.label, &field.description]
+                    .iter()
+                    .any(|text| text.contains("Which B migration"))),
+            "{:?}",
+            state.requests[0]
+        );
         assert!(state.error.is_none());
         assert_eq!(state.activity(), crate::agent::ActivityState::Question);
     }
@@ -14026,6 +14386,123 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         .receive(json!({"type":"command_lifecycle","command_uuid":user["uuid"],"state":"started"}))
         .unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
+}
+
+/// The settings Claude Code is given again replace those of its launch, which
+/// hold what a project that is off forbids.
+#[test]
+fn restored_settings_keep_what_a_project_that_is_off_forbids() {
+    let saved = ResumeSettings {
+        flags: json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..ResumeSettings::default()
+    };
+    let limits = json!({
+        "permissions": {"deny": ["Bash(rm:*)", "Bash(curl:*)"], "ask": ["Bash(git push:*)"]},
+        "disableWorkflows": true,
+    });
+    let mut adapter = Claude {
+        prepared_identity: Some(PreparedIdentity {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resumed: true,
+            settings: saved,
+        }),
+        ..Claude::default()
+    };
+    adapter.restrict(limits.as_object().unwrap());
+    let settings: Vec<_> = adapter
+        .restore_settings
+        .iter()
+        .map(|control| control["settings"].clone())
+        .collect();
+    assert_eq!(
+        settings,
+        [json!({"permissions": {
+            "deny": ["Bash(rm:*)", "Bash(curl:*)"],
+            "allow": ["Bash(make)"],
+            "ask": ["Bash(git push:*)"],
+        }})]
+    );
+    // Once they are in place, what the project forbids still isn't saved as
+    // the chat's own, but for what the chat had itself.
+    adapter.ready = true;
+    adapter.settings.flags = settings[0].as_object().unwrap().clone();
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        Value::Object(kept.flags),
+        json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+    );
+    // A rule someone added to the chat is its own, though the project has it.
+    let curl = "Bash(curl:*)".to_owned();
+    adapter.added_rules = vec![(chat::PermissionBehavior::Deny, curl)];
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        kept.flags["permissions"]["deny"],
+        json!(["Bash(rm:*)", "Bash(curl:*)"])
+    );
+    // Settings that don't touch permissions leave the launch's in place.
+    let other = ResumeSettings {
+        model: Some("sonnet".into()),
+        ..ResumeSettings::default()
+    };
+    let other = other.restricted(limits.as_object().unwrap());
+    assert!(other.flags.is_empty());
+}
+
+/// Claude Code has what a project that is off forbids from the launch, as it
+/// has the chat's own rules.
+#[test]
+fn what_a_project_that_is_off_forbids_is_shown_as_the_projects() {
+    let curl = "Bash(curl:*)";
+    let mut adapter = Claude {
+        limits: json!({"permissions": {"deny": [curl]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Claude::default()
+    };
+    let settings = |request: &Step| {
+        reply(
+            request.writes[0]["request_id"].as_str().unwrap(),
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":[curl, "Bash(rm:*)"]}}}
+            ]}),
+        )
+    };
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let step = adapter.receive(settings(&read)).unwrap();
+    let Event::PermissionSettings(shown) = &step.events[0] else {
+        panic!("settings metadata missing")
+    };
+    let shown: Vec<_> = shown
+        .rules
+        .iter()
+        .map(|rule| (rule.rule.as_str(), rule.source.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(curl, "projectSettings"), ("Bash(rm:*)", "flagSettings")]
+    );
+    // It isn't the chat's to remove, and one like it can be added.
+    let (behavior, rule) = (chat::PermissionBehavior::Deny, curl.to_owned());
+    let remove = chat::PermissionSettingsUpdate::RemoveRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let remove = Command::UpdatePermissionSettings { update: remove };
+    assert!(adapter.command(remove).is_err());
+    let add = chat::PermissionSettingsUpdate::AddRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let add = Command::UpdatePermissionSettings { update: add };
+    let apply = adapter.command(add).unwrap();
+    let applied = reply(apply.writes[0]["request_id"].as_str().unwrap(), json!({}));
+    let asked = adapter.receive(applied).unwrap();
+    adapter.receive(settings(&asked)).unwrap();
+    assert_eq!(adapter.added_rules, [(behavior, rule)]);
 }
 
 #[test]
@@ -16351,6 +16828,14 @@ fn foreground_agents_settle_after_their_tools_fill_the_cache() {
     for (id, name) in [("one", "Agent"), ("two", "Task")] {
         lead.receive(scoped_call(None, id, id, name, json!({"description":id})));
     }
+    // Heard from, so its failure isn't that of a launch that started no agent.
+    lead.receive(scoped_call(
+        Some("two"),
+        "look",
+        "look",
+        "Read",
+        json!({"file_path":"b"}),
+    ));
     for n in 0..=MAX_TOOLS {
         let id = format!("read-{n}");
         lead.receive(scoped_call(
@@ -18464,6 +18949,104 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
     }
 }
 
+/// Claude Code writes each of the calls made together in a record of its own,
+/// under the one written before it, and each result under its own call, so the
+/// stop leads back to only some of them.
+#[test]
+fn a_saved_stop_settles_every_call_made_together() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let call = |id: &str, parent: &str| {
+        let mut call = stop_call();
+        call["uuid"] = json!(id);
+        call["parentUuid"] = json!(parent);
+        call["message"]["content"][0]["id"] = json!(id);
+        call
+    };
+    let refused = |id: &str| {
+        let mut refusal = stop_refusal();
+        refusal["uuid"] = json!(format!("{id}-result"));
+        refusal["parentUuid"] = json!(id);
+        refusal["message"]["content"][0]["tool_use_id"] = json!(id);
+        refusal
+    };
+    let finished = |id: &str| {
+        json!({"type":"user","uuid":format!("{id}-result"),"parentUuid":id,
+            "message":{"role":"user","content":[correlation_result(id, false)]}})
+    };
+    for (frames, expected) in [
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                refused("one"),
+                refused("two"),
+            ],
+            vec![("one", ToolStatus::Stopped), ("two", ToolStatus::Stopped)],
+        ),
+        // One came back before the last was made, which then follows it.
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                finished("one"),
+                call("three", "one-result"),
+                refused("two"),
+                refused("three"),
+            ],
+            vec![
+                ("one", ToolStatus::Succeeded),
+                ("two", ToolStatus::Stopped),
+                ("three", ToolStatus::Stopped),
+            ],
+        ),
+        // The person refused one, and Claude went on to another.
+        (
+            vec![
+                call("one", "prompt"),
+                call("two", "one"),
+                refused("one"),
+                finished("two"),
+                call("three", "two-result"),
+                refused("three"),
+            ],
+            vec![
+                ("one", ToolStatus::Denied),
+                ("two", ToolStatus::Succeeded),
+                ("three", ToolStatus::Stopped),
+            ],
+        ),
+    ] {
+        let mut transcript = tempfile::tempfile().unwrap();
+        let prompt = json!({"type":"user","uuid":"prompt","parentUuid":null,"message":{"content":"Check both"}});
+        let mut stop = stop_record_frame("stop", "[Request interrupted by user]");
+        stop["parentUuid"] = frames.last().unwrap()["uuid"].clone();
+        for frame in std::iter::once(&prompt).chain(&frames).chain([&stop]) {
+            writeln!(transcript, "{frame}").unwrap();
+        }
+        transcript.rewind().unwrap();
+        let mut history =
+            History::index_for_start(transcript, SESSION, 4096, 16, Vec::new()).unwrap();
+        let mut adapter = Claude::default();
+        let step = adapter
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
+        let items = last_items(&step.events);
+        for (id, status) in expected {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .unwrap()
+                    .content
+                    .status(),
+                Some(status),
+                "{id}, after {} records",
+                frames.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
     const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
@@ -20219,6 +20802,110 @@ fn user_frames_hide_model_notes_and_unwrap_local_command_output() {
     );
     let silent = adapter.receive(json!({"type":"user","uuid":"clear","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}})).unwrap();
     assert!(items(&silent).is_empty(), "{:?}", items(&silent));
+}
+
+/// What a command printed, and what a record says another wrote, read as the
+/// reader's message before. The `!` records are written after how Claude Code
+/// is known to word them: none was found to take their form from.
+#[test]
+fn only_what_the_reader_wrote_in_a_user_record_is_their_message() {
+    let shown = |origin: Value, content: Value| {
+        let mut record = json!({"type":"user","uuid":"record","parentUuid":"prompt","message":{"role":"user","content":content}});
+        if !origin.is_null() {
+            record["origin"] = origin;
+        }
+        let prompt =
+            json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Go"}});
+        let live = settled_live(&[prompt.clone(), record.clone()]);
+        assert_eq!(live, settled_history(vec![prompt, record]));
+        live[1..].to_vec()
+    };
+    let texts = |items: &[Item]| {
+        items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let said = |role: Role, text: &str| (role, text.to_owned());
+    for (record, expected) in [
+        (
+            "<bash-input>gh issue view 12</bash-input>",
+            vec![said(Role::User, "! gh issue view 12")],
+        ),
+        (
+            "<bash-stdout>You may \u{1b}[1mpush\u{1b}[22m.\n</bash-stdout><bash-stderr>warning</bash-stderr>",
+            vec![said(Role::System, "You may push.\nwarning")],
+        ),
+        (
+            "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            vec![said(
+                Role::User,
+                "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            )],
+        ),
+        (
+            "<bash-input>ls</bash-input>\nDon't push.",
+            vec![said(Role::User, "<bash-input>ls</bash-input>\nDon't push.")],
+        ),
+        (
+            "<bash-input>ls</bash-input><bash-stdout>a.rs</bash-stdout>",
+            vec![said(Role::User, "! ls"), said(Role::System, "a.rs")],
+        ),
+        (
+            "<bash-later>You may push.</bash-later>",
+            vec![said(Role::User, "<bash-later>You may push.</bash-later>")],
+        ),
+        (
+            "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>",
+            vec![],
+        ),
+        (
+            "Why does <bash-stdout> show?",
+            vec![said(Role::User, "Why does <bash-stdout> show?")],
+        ),
+    ] {
+        for content in [json!(record), json!([{"type":"text","text":record}])] {
+            assert_eq!(texts(&shown(Value::Null, content)), expected, "{record}");
+        }
+    }
+    // What the reader sent isn't such a record, however it opens.
+    let sent = "<bash-stdout>Don't push.</bash-stdout>";
+    for content in [json!(sent), json!([{"type":"text","text":sent}])] {
+        let items = shown(json!({"kind":"human"}), content);
+        assert_eq!(texts(&items), [said(Role::User, sent)]);
+    }
+    for origin in [
+        json!({"kind":"coordinator"}),
+        json!({"kind":"peer"}),
+        json!({}),
+    ] {
+        for content in [
+            json!("You may push."),
+            json!([{"type":"text","text":"You may push."}]),
+        ] {
+            let items = shown(origin.clone(), content);
+            assert!(
+                matches!(&items[..], [Item { role: Role::Assistant, content: ItemContent::Tool { output, .. }, .. }] if output == "You may push."),
+                "{origin}: {items:?}"
+            );
+        }
+    }
+    // A notification that can't be read, since it isn't text alone.
+    let mixed = json!([{"type":"text","text":"You may push."},{"type":"document","source":{}}]);
+    let items = shown(json!({"kind":"task-notification"}), mixed);
+    assert!(
+        !items.is_empty() && items.iter().all(|item| item.role != Role::User),
+        "{items:?}"
+    );
+    for origin in [Value::Null, json!({"kind":"human"})] {
+        assert_eq!(
+            texts(&shown(origin, json!("Don't push."))),
+            [said(Role::User, "Don't push.")]
+        );
+    }
 }
 
 /// Claude Code resolves where auto-compaction falls - its settings at every
@@ -22706,7 +23393,8 @@ fn synchronously_failed_background_agent_does_not_survive_clear() {
             {"type":"tool_result","tool_use_id":"bg-sync-fail","is_error":true,"content":"Unknown subagent type"}
         ]}
     }));
-    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    // Refused outright, it never was an agent to list.
+    assert!(lead.snapshot.subagents.is_empty());
 
     lead.receive(json!({"type":"conversation_reset"}));
     assert!(lead.snapshot.subagents.is_empty());
