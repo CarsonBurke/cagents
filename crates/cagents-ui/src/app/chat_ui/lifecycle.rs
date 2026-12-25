@@ -1388,20 +1388,24 @@ impl Cagents {
         if session.is_unstarted() {
             return self.open_chat_draft(card, session);
         }
-        // A conversation whose close was refused still runs, as does one whose
-        // agent outlived its pane: the pane goes back to it rather than start
-        // another beside it.
-        let intent = if session.native_continuity.retains_provider()
-            || self.reopens_refused_close(&session)
-            || self
-                .agent_left_without_pane(&session)
-                .is_some_and(|running| running.id == session.id)
-        {
-            chat::Intent::Restore
-        } else {
-            chat::Intent::Start
-        };
+        // The pane goes back to what still runs rather than start another
+        // beside it.
+        let intent =
+            if session.native_continuity.retains_provider() || self.known_to_run_still(&session) {
+                chat::Intent::Restore
+            } else {
+                chat::Intent::Start
+            };
         self.open_chat(card, session, intent)
+    }
+
+    /// Whether this window knows, without a connection to it, that `session`
+    /// still runs: its close was refused, or its agent outlived its pane.
+    fn known_to_run_still(&self, session: &chat::Session) -> bool {
+        self.reopens_refused_close(session)
+            || self
+                .agent_left_without_pane(session)
+                .is_some_and(|running| running.id == session.id)
     }
 
     /// Preserve only the exact explicit launch the failed pane was trying.
@@ -3277,10 +3281,11 @@ impl Cagents {
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.
-    /// This window may be unable to tell: it is still attaching, waits for
-    /// the view that lists the pane, lost the connection and didn't get it
-    /// back, can't ask the service on the chat's device, failed to attach to
-    /// a start made elsewhere, or still holds the draft that start came from.
+    /// This window may be unable to tell: it is still attaching, also to an
+    /// agent a reopened chat goes back to, waits for the view that lists the
+    /// pane, lost the connection and didn't get it back, can't ask the service
+    /// on the chat's device, failed to attach to a start made elsewhere, or
+    /// still holds the draft that start came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
         let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
@@ -3334,6 +3339,17 @@ impl Cagents {
                 false
             }
             _ if self.chat_out_of_reach(card) => false,
+            // Closing gives up the start under way, and with it the agent it
+            // goes back to. A start that only waits to be admitted leaves the
+            // agent as it is; see `chat_abandon_start`.
+            _ if self
+                .chat_ui
+                .attempt(card)
+                .is_some_and(|attempt| attempt.reopening_admission.is_none())
+                && self.known_to_run_still(session) =>
+            {
+                false
+            }
             // A pane whose provider stopped, or that was told why it can't
             // be brought back, says so already, and closing is how the
             // reader clears it.

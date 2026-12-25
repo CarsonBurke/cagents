@@ -3303,6 +3303,7 @@ impl Cagents {
                         runtime.earlier_asked = None;
                         runtime.later_asked = None;
                         runtime.sought = None;
+                        runtime.scroll_memory.no_window_comes();
                         if runtime.deferred_page != Some(HistoryNavigation::Seek) {
                             runtime.scroll_memory.release(scroll::Edge::Start);
                             runtime.scroll_memory.cancel_landing();
@@ -3343,11 +3344,13 @@ impl Cagents {
                             runtime.later_asked = None;
                             runtime.sought = None;
                             runtime.own_message_seek_failed();
+                            runtime.scroll_memory.no_window_comes();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
                                 runtime.scroll_memory.release(scroll::Edge::Start);
                                 runtime.scroll_memory.cancel_landing();
+                                runtime.scroll_memory.give_up_return();
                                 if runtime.deferred_page == Some(HistoryNavigation::ContinueSeek) {
                                     runtime.deferred_page = None;
                                 }

@@ -2860,7 +2860,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
@@ -3735,6 +3734,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))

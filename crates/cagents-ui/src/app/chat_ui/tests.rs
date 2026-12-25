@@ -5722,6 +5722,59 @@ fn escape_goes_back_to_what_was_read_before_find_moved_it() {
     }
 }
 
+/// Rows that are prepared anew while the reader scrolls are measured again
+/// only then. The one they were at says meanwhile where they were.
+#[test]
+fn escape_goes_back_to_where_rows_were_still_prepared() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let memory = &chat_runtime(&app, card).scroll_memory;
+    memory.save_window(None, &["step-30", "step-31"]);
+    memory.pass_unprepared(50.0);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, -50.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+}
+
+/// A window on its way to a match can't be called back. Where the reader was is
+/// loaded still, and is asked for again once that window took it away.
+#[test]
+fn escape_goes_back_though_a_match_is_still_on_its_way() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    chat_runtime(&app, card)
+        .scroll_memory
+        .save_window(None, &["step-30"]);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 100 })
+    );
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+
+    publish_around_the_match(&mut app, target, &handle);
+    let runtime = chat_runtime(&app, card);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 230 }));
+    assert_eq!(runtime.scroll_memory.landing(), Some(230));
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+}
+
 /// Messages that arrive before the reader's place move it, both while Find is
 /// open and while the chat can't be asked for that place yet.
 #[test]

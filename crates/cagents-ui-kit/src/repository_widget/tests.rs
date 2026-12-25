@@ -16784,7 +16784,7 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
 }
 
 /// The accessible names in `element`, laid out at a desktop pane's size.
-fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
