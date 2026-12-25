@@ -692,8 +692,8 @@ impl Limited {
     }
 
     /// Shows the window the process the conversation moved to, as its pane
-    /// does once that names it. A pane asks again where the process is still
-    /// being published.
+    /// does once that names it. A test can learn the name before the process
+    /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
         eventually("the pane showing the conversation", || {
             let session = self.session(successor);
