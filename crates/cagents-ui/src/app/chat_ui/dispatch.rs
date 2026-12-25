@@ -3153,17 +3153,6 @@ impl Cagents {
                 let Some(mut pending) = runtime.commands.finish(id) else {
                     return Task::none();
                 };
-                // A stop cagents could not carry out leaves what it named
-                // scheduled, and Stop offered again.
-                if pending.stops_scheduled() && result.is_err() {
-                    runtime.schedule_stops.clear();
-                }
-                // A Stop made here that came to nothing says nothing of how
-                // the turn ends: someone else may still stop it.
-                if result.is_err() && pending.stops_turn() {
-                    runtime.followups_go = None;
-                    runtime.stopped_turn = None;
-                }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.
                 if result.is_err() && runtime.automatic_check_refused(id) {
@@ -3434,10 +3423,6 @@ impl Cagents {
                         if failed_earlier_page || failed_provider_seek {
                             runtime.earlier_page_failed = Some(error.clone());
                         }
-                        if pending.page == Some(view::Page::Latest) {
-                            runtime.scroll_memory.release(scroll::Edge::Latest);
-                            runtime.scroll_memory.cancel_preserve(pending.id);
-                        }
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3452,57 +3437,22 @@ impl Cagents {
                             runtime.kept_place_refused();
                         }
                         if reading {
-                            runtime.page_request = None;
-                            runtime.earlier_asked = None;
-                            runtime.later_asked = None;
-                            runtime.sought = None;
                             asked |= runtime.own_message_seek_failed();
-                            runtime.scroll_memory.no_window_comes();
-                            // Stop the failed request's own continuation.
-                            // A newer gesture still gets to choose the next window.
-                            if runtime.deferred_page != Some(HistoryNavigation::Seek) {
-                                runtime.scroll_memory.release(scroll::Edge::Start);
-                                runtime.scroll_memory.cancel_landing();
-                                runtime.scroll_memory.give_up_return();
-                                if runtime.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                                    runtime.deferred_page = None;
-                                }
-                            }
                         }
-                        // A message the provider did not take goes back to
-                        // the composer, and so does any written after it:
-                        // sent without it, they would arrive out of order.
-                        // Held follow-ups were written after it too, or are
-                        // what it carried.
-                        match (pending.take_unsent(), &pending.request) {
-                            (Some(changes), Some(plan)) => {
-                                runtime.return_plan_changes(plan, changes);
-                                runtime.prepare_local_prompt();
-                                resave = true;
-                            }
-                            (Some(outgoing), None) => {
-                                let mut messages = vec![outgoing];
-                                messages.extend(runtime.commands.withdraw_messages());
-                                runtime.take_back_lined_up(messages);
-                                runtime.prepare_local_prompt();
-                                resave = true;
-                            }
-                            // In the composer they would be one message, and
-                            // so another command than was written.
-                            (None, _)
-                                if !pending.followups.is_empty()
-                                    && runtime.holds_command_among_others() =>
-                            {
-                                runtime.followups_stopped = true;
-                                draft_start::hold_followups_with_note(runtime, &error);
-                                let _ = runtime.present();
-                                resave = true;
-                            }
-                            (None, _) if !pending.followups.is_empty() => {
-                                runtime.restore_followups();
-                                resave = true;
-                            }
-                            (None, _) => {}
+                        if runtime.unwind_failed_command(&mut pending, None, None) {
+                            resave = true;
+                        // In the composer they would be one message, and
+                        // so another command than was written.
+                        } else if !pending.followups.is_empty()
+                            && runtime.holds_command_among_others()
+                        {
+                            runtime.followups_stopped = true;
+                            draft_start::hold_followups_with_note(runtime, &error);
+                            let _ = runtime.present();
+                            resave = true;
+                        } else if !pending.followups.is_empty() {
+                            runtime.restore_followups();
+                            resave = true;
                         }
                         runtime.fork_requested = false;
                         runtime.going_back = None;
